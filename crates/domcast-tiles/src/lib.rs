@@ -328,6 +328,16 @@ impl TileCapture {
         cmds
     }
 
+    /// The host abandoned the commands in flight (they read a document that is gone): nothing
+    /// waits on their answers any more.
+    pub fn abandon(&mut self) {
+        self.inflight = None;
+        self.shot_inflight = false;
+        for tr in self.tracks.values_mut() {
+            tr.drm_inflight = false;
+        }
+    }
+
     pub fn is_casting(&self) -> bool {
         self.casting
     }

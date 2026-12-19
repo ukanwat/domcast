@@ -15,6 +15,26 @@ pub enum SessionError {
     },
 }
 
+/// A CDP command in [`RecordingSession`]'s in-flight list while it waits for its answer (also
+/// when its wait is abandoned).
+struct InFlight<'a> {
+    list: &'a Mutex<std::collections::BTreeMap<u64, (String, u64)>>,
+    n: u64,
+}
+
+impl<'a> InFlight<'a> {
+    fn new(list: &'a Mutex<std::collections::BTreeMap<u64, (String, u64)>>, n: u64, method: &str, at: u64) -> Self {
+        list.lock().unwrap_or_else(|e| e.into_inner()).insert(n, (method.to_string(), at));
+        Self { list, n }
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.list.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.n);
+    }
+}
+
 /// Sheet reads [`RecordingSession::pump`] has in flight at once.
 const SHEET_READS_AT_ONCE: usize = 16;
 
@@ -37,6 +57,10 @@ pub struct RecordingSession<T: CdpTransport, S: EventSink = ArchiveSink> {
     sends: std::sync::atomic::AtomicU64,
     /// Wakes the host's [`Self::work_queued`] when a read is queued for [`Self::pump`].
     pump_waker: Mutex<Option<std::task::Waker>>,
+    /// Wakes the tick's chain when a top-level commit replaced the document it reads.
+    commit_waker: Mutex<Option<std::task::Waker>>,
+    /// Diagnostics: (window start, events, engine ms, events by method) of the current 200 ms.
+    burst: Mutex<(f64, u32, f64, std::collections::HashMap<String, u32>)>,
 }
 
 impl<T: CdpTransport> RecordingSession<T, ArchiveSink> {
@@ -66,6 +90,8 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
             in_flight: Mutex::new(Default::default()),
             sends: Default::default(),
             pump_waker: Mutex::new(None),
+            commit_waker: Mutex::new(None),
+            burst: Mutex::new(Default::default()),
         }
     }
 
@@ -117,7 +143,38 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
     /// Feeds one page event (for push-style transports such as `chrome.debugger.onEvent`).
     pub async fn handle_event(&self, ev: TransportEvent) {
         let now = self.now_ms();
-        let cmds = self.engine().handle_event_from(ev.session.as_deref(), &ev.method, &ev.params, now);
+        let (cmds, wait, took) = {
+            let t0 = super::trace_clock();
+            let mut engine = self.engine();
+            let t1 = super::trace_clock();
+            let doc = engine.doc_gen();
+            let cmds = engine.handle_event_from(ev.session.as_deref(), &ev.method, &ev.params, now);
+            if engine.doc_gen() != doc
+                && let Some(w) = self.commit_waker.lock().unwrap_or_else(|e| e.into_inner()).take()
+            {
+                w.wake();
+            }
+            (cmds, t1 - t0, super::trace_clock() - t1)
+        };
+        if took >= 5.0 || wait >= 5.0 {
+            super::trace(|| serde_json::json!({ "ev": "engev", "m": ev.method, "ms": took.round(), "wait": wait.round() }));
+        }
+        if super::trace_on() {
+            // Diagnostics: event bursts (many events, each too short to trace on its own).
+            let mut b = self.burst.lock().unwrap_or_else(|e| e.into_inner());
+            let now = super::trace_clock();
+            if now - b.0 >= 200.0 {
+                if b.1 >= 50 {
+                    let top: Vec<(String, u32)> = { let mut v: Vec<_> = b.3.drain().collect(); v.sort_by_key(|e| std::cmp::Reverse(e.1)); v.truncate(3); v };
+                    let (n, ms) = (b.1, b.2);
+                    super::trace(|| serde_json::json!({ "ev": "burst", "n": n, "ms": ms.round(), "top": top }));
+                }
+                *b = (now, 0, 0.0, Default::default());
+            }
+            b.1 += 1;
+            b.2 += took + wait;
+            *b.3.entry(ev.method.clone()).or_insert(0) += 1;
+        }
         let _ = self.run_cmds(cmds, false, true).await;
     }
 
@@ -197,8 +254,17 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
         if let Some(accept) = answer {
             let _ = self.transport.send(None, "Page.handleJavaScriptDialog", serde_json::json!({ "accept": accept })).await;
         }
-        let cmds = self.engine().tick(now);
-        let _ = self.run_cmds(cmds, true, true).await;
+        let (cmds, wait, took) = {
+            let t0 = super::trace_clock();
+            let mut engine = self.engine();
+            let t1 = super::trace_clock();
+            let cmds = engine.tick(now);
+            (cmds, t1 - t0, super::trace_clock() - t1)
+        };
+        if took >= 5.0 || wait >= 5.0 {
+            super::trace(|| serde_json::json!({ "ev": "engtick", "ms": took.round(), "wait": wait.round() }));
+        }
+        let _ = self.run_chain(cmds, true, true, true).await;
     }
 
     /// See [`RecorderEngine::set_reads_paused`]. Resuming also asks for a read.
@@ -330,30 +396,83 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
         self.run_cmds(cmds, ordered, false).await
     }
 
+    /// Resolves once a top-level commit replaced document generation `doc` (the engine handled
+    /// it). Only the tick's chain waits on it (one at a time).
+    fn superseded(&self, doc: u64) -> impl std::future::Future<Output = ()> + '_ {
+        std::future::poll_fn(move |cx| {
+            *self.commit_waker.lock().unwrap_or_else(|e| e.into_inner()) = Some(cx.waker().clone());
+            if self.engine().doc_gen() != doc { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }
+        })
+    }
+
     /// `ordered`: results are fed back only after every event that preceded them on the wire
     /// was handled (state reads then see the changes reported before them). Only for callers
     /// other than the event loop itself, while it runs. `defer`: sheet and asset byte reads
-    /// (and such follow-ups) go to [`Self::pump`] (the event loop and the tick).
+    /// (and such follow-ups) go to [`Self::pump`] (the event loop and the tick). `abandon`: the
+    /// chain reads the current document (the tick's): once a top-level commit replaces it, its
+    /// reads are abandoned, in flight or queued (their answers are ignored), so the new
+    /// document's reads never wait on the old one's.
     async fn run_cmds(&self, cmds: Vec<CdpCommand>, ordered: bool, defer: bool) -> Result<(), SessionError> {
+        self.run_chain(cmds, ordered, defer, false).await
+    }
+
+    async fn run_chain(&self, cmds: Vec<CdpCommand>, ordered: bool, defer: bool, abandon: bool) -> Result<(), SessionError> {
         let cmds = if defer { cmds.into_iter().filter_map(|c| self.defer(c)).collect() } else { cmds };
-        let mut queue: std::collections::VecDeque<CdpCommand> = cmds.into();
-        while let Some(cmd) = queue.pop_front() {
-            let sent_at = self.now_ms();
-            let n = self.sends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.in_flight.lock().unwrap_or_else(|e| e.into_inner()).insert(n, (cmd.method.clone(), sent_at));
-            let res = if ordered {
-                self.transport.send_ordered(cmd.session.as_deref(), &cmd.method, cmd.params).await
-            } else {
-                self.transport.send(cmd.session.as_deref(), &cmd.method, cmd.params).await
+        let doc = abandon.then(|| self.engine().doc_gen());
+        let mut abandoned = false;
+        // Each command with its answer once it came (a pipelined batch answers ahead).
+        type Answer = Option<(Result<Value, TransportError>, u64)>;
+        let mut queue: std::collections::VecDeque<(CdpCommand, Answer)> = cmds.into_iter().map(|c| (c, None)).collect();
+        while let Some((cmd, answer)) = queue.pop_front() {
+            if let Some(g) = doc
+                && cmd.reads_document()
+                && (abandoned || self.engine().doc_gen() != g)
+            {
+                abandoned = true;
+                continue;
+            }
+            let (res, took) = match answer {
+                Some(a) => a,
+                None => {
+                    // The batch: this command and the pipelined ones queued right after it.
+                    let mut batch = vec![cmd];
+                    if batch[0].pipelined {
+                        while queue.front().is_some_and(|(c, a)| c.pipelined && a.is_none()) {
+                            batch.push(queue.pop_front().expect("checked").0);
+                        }
+                    }
+                    let sent_at = self.now_ms();
+                    let sends = batch.iter().map(|cmd| async move {
+                        let _sent = InFlight::new(&self.in_flight, self.sends.fetch_add(1, std::sync::atomic::Ordering::Relaxed), &cmd.method, sent_at);
+                        let res = if ordered {
+                            self.transport.send_ordered(cmd.session.as_deref(), &cmd.method, cmd.params.clone()).await
+                        } else {
+                            self.transport.send(cmd.session.as_deref(), &cmd.method, cmd.params.clone()).await
+                        };
+                        (res, self.now_ms().saturating_sub(sent_at))
+                    });
+                    let all = futures_util::future::join_all(sends);
+                    let answers = match doc {
+                        Some(g) => match futures_util::future::select(Box::pin(all), Box::pin(self.superseded(g))).await {
+                            futures_util::future::Either::Left((a, _)) => Some(a),
+                            futures_util::future::Either::Right(_) => None,
+                        },
+                        None => Some(all.await),
+                    };
+                    let Some(answers) = answers else {
+                        // Their answers would describe a dead document: dropped in flight.
+                        abandoned = true;
+                        continue;
+                    };
+                    for (c, a) in batch.into_iter().zip(answers).rev() {
+                        queue.push_front((c, Some(a)));
+                    }
+                    continue;
+                }
             };
-            self.in_flight.lock().unwrap_or_else(|e| e.into_inner()).remove(&n);
-            let took = self.now_ms().saturating_sub(sent_at);
-            if took > 1000 && std::env::var_os("DOMCAST_ENGINE_TRACE").is_some() {
-                // Diagnostics: a CDP command that held this command queue for over a second.
-                eprintln!(
-                    "{}",
-                    serde_json::json!({ "ev": "slow_cdp", "method": cmd.method, "session": cmd.session, "ms": took, "ok": res.is_ok() })
-                );
+            if took >= 10 {
+                // Diagnostics: a CDP command that held this command queue.
+                super::trace(|| serde_json::json!({ "ev": "cdp", "m": cmd.method, "child": cmd.session.is_some(), "ms": took, "ok": res.is_ok() }));
             }
             if cmd.required
                 && let Err(e) = &res
@@ -364,11 +483,29 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
                 });
             }
             let now = self.now_ms();
-            let more = self.engine().handle_response(cmd.followup, res.as_ref().map_err(|_| ()), now);
+            let method = super::trace_on().then(|| cmd.method.clone());
+            let (more, wait, took) = {
+                let t0 = super::trace_clock();
+                let mut engine = self.engine();
+                let t1 = super::trace_clock();
+                let more = engine.handle_response(cmd.followup, res.as_ref().map_err(|_| ()), now);
+                (more, t1 - t0, super::trace_clock() - t1)
+            };
+            if let Some(m) = method {
+                // Diagnostics: engine (and sink) time spent on one response, and the wait for the
+                // engine before it.
+                if took >= 5.0 || wait >= 5.0 {
+                    super::trace(|| serde_json::json!({ "ev": "eng", "m": m, "ms": took.round(), "wait": wait.round() }));
+                }
+            }
             let more: Vec<CdpCommand> = if defer { more.into_iter().filter_map(|c| self.defer(c)).collect() } else { more };
             for c in more.into_iter().rev() {
-                queue.push_front(c);
+                queue.push_front((c, None));
             }
+        }
+        if abandoned {
+            let now = self.now_ms();
+            self.engine().abandon_reads(now);
         }
         Ok(())
     }
