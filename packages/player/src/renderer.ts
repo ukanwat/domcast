@@ -866,12 +866,19 @@ export class DcastRenderer {
     // Reconstruct <style> contents with CSS sanitizer
     if (lowerTag === "style") {
       let cssText = "";
+      const textIds: number[] = [];
       if (children) {
         for (const ch of children) {
-          if (ch[1] === "#t") cssText += ch[2];
+          if (ch[1] === "#t") {
+            cssText += ch[2];
+            textIds.push(ch[0] as number);
+          }
         }
       }
       el.textContent = sanitizeCss(cssText, this.resolveUrl);
+      // The style's text node keeps its recorded id, so later `txt` updates of the sheet text
+      // (rules inserted at runtime, e.g. CSS-in-JS) apply at once, not at the next keyframe.
+      if (textIds.length === 1 && el.firstChild) this.registerNode(textIds[0], el.firstChild);
       return el;
     }
 

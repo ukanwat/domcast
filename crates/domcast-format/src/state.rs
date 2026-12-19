@@ -2097,6 +2097,12 @@ fn verify_node_invariants(
                 if k.eq_ignore_ascii_case("style") {
                     verify_css_invariants(doc, v, t_ms, violations);
                 }
+                if crate::urls::inert_in_replay(&lower_tag, &k.to_ascii_lowercase()) {
+                    violations.push(InvariantViolation::new(
+                        "INERT_URL_KEPT",
+                        format!("@{:.2}s <{tag} {k}> would make a replay fetch (inert in a replay)", t_ms as f64 / 1000.0),
+                    ));
+                }
                 // Subresource URLs must be packed or self-contained (navigation URLs load nothing).
                 let unpacked: Vec<String> = match crate::urls::subresource_attr(&lower_tag, &k.to_ascii_lowercase(), *ns) {
                     crate::urls::UrlAttr::None => Vec::new(),

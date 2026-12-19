@@ -15,7 +15,7 @@ pub mod state;
 pub mod urls;
 
 pub use annotate::{add_annotation, list_annotations, remove_annotations, retime_annotations};
-pub use urls::{CssUrl, ElementIndex, SrcsetCandidate, css_urls, map_css_urls, UrlAttr, format_srcset, is_self_contained_url, parse_srcset, subresource_attr};
+pub use urls::{drop_dead_font_faces, inert_in_replay, CssUrl, ElementIndex, SrcsetCandidate, css_urls, map_css_urls, UrlAttr, format_srcset, is_self_contained_url, parse_srcset, subresource_attr};
 pub use codec::{DcastArchive, DcastError, HEADER_LEN, Result};
 pub use freeze::{FreezeOpts, FreezeReport, freeze_html, resolve_color_scheme_css};
 pub use retarget::retarget_document;

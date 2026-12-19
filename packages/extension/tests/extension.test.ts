@@ -51,13 +51,17 @@ describe.skipIf(!CHROME)("extension (unpacked, headless Chrome)", () => {
     return { tabId: tabId as number, targetId, page: sessionId };
   }
 
-  /** Waits for the newest finished download. */
-  async function download(name: string): Promise<Uint8Array> {
+  /** Waits for a finished download: the file exists with the size the extension reported (it
+   *  can appear before its bytes are written). */
+  async function download(name: string, size: number): Promise<Uint8Array> {
     for (let i = 0; i < 100; i++) {
-      if (readdirSync(downloads).includes(name)) return new Uint8Array(readFileSync(join(downloads, name)));
+      if (readdirSync(downloads).includes(name)) {
+        const bytes = new Uint8Array(readFileSync(join(downloads, name)));
+        if (bytes.length === size) return bytes;
+      }
       await sleep(100);
     }
-    throw new Error(`download ${name} never appeared`);
+    throw new Error(`download ${name} (${size} B) never finished`);
   }
 
   it("records a tab; the download verifies, equals the engine's final state, and opens in the editor", async () => {
@@ -69,8 +73,7 @@ describe.skipIf(!CHROME)("extension (unpacked, headless Chrome)", () => {
     const status = await chrome.evaluate(sw, `domcast.stop().then((s) => s)`);
     expect(status.state).toBe("idle");
     const { name, report, id } = status.last;
-    const bytes = await download(name);
-    expect(bytes.length).toBe(status.last.bytes);
+    const bytes = await download(name, status.last.bytes);
     expect(report.selfCheck.ok, JSON.stringify(report.selfCheck)).toBe(true);
     const replay = await recordingMetrics(bytes);
     expect(metricsDiff(replay, report.final)).toBe("");
@@ -104,7 +107,7 @@ describe.skipIf(!CHROME)("extension (unpacked, headless Chrome)", () => {
     await chrome.evaluate(sw, `domcast.start(${tabId}).then((s) => s.state)`);
     await sleep(RECORD_MS);
     const status = await chrome.evaluate(sw, `domcast.stop(undefined, { openEditor: false })`);
-    const bytes = await download(status.last.name);
+    const bytes = await download(status.last.name, status.last.bytes);
     const cli = await cliRecord(url, RECORD_MS);
 
     expect(status.last.report.selfCheck.ok).toBe(true);

@@ -367,6 +367,8 @@ pub fn rewrite_archive_assets(
                     let Some(v) = val else { continue };
                     if name.eq_ignore_ascii_case("style") {
                         *v = rewrite_css(v, &default_base, url_to_hash, css_texts_by_url, &mut visited_imports);
+                    } else if elements.tag(*id).is_some_and(|t| domcast_format::inert_in_replay(t, &name.to_ascii_lowercase())) {
+                        *val = None;
                     } else {
                         // An unpacked subresource URL becomes an attribute removal.
                         *val = rewrite_url_attr(elements.subresource_attr(*id, name), v, &default_base, url_to_hash);
@@ -467,6 +469,10 @@ fn rewrite_node(
                 let lk = k.to_ascii_lowercase();
                 if lk == "style" {
                     *v = rewrite_css(v, base, url_to_hash, css_texts_by_url, visited_imports);
+                    continue;
+                }
+                if domcast_format::inert_in_replay(&lower_tag, &lk) {
+                    gone.push(k.clone());
                     continue;
                 }
                 match rewrite_url_attr(subresource_attr(&lower_tag, &lk, *ns), v, base, url_to_hash) {
@@ -577,7 +583,9 @@ pub fn rewrite_css(
     });
 
     // 2. Every URL token: the packed asset, a self-contained URL, or nothing (the one rule).
-    domcast_format::map_css_urls(&inlined, |raw| packed_url(raw.trim(), base, url_to_hash))
+    let mapped = domcast_format::map_css_urls(&inlined, |raw| packed_url(raw.trim(), base, url_to_hash));
+    // 3. A font face whose sources the browser never loaded rendered nothing: drop it.
+    domcast_format::drop_dead_font_faces(&mapped)
 }
 
 fn lookup_url_hash<'a>(

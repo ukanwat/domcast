@@ -21,6 +21,26 @@ describe("DcastRenderer & deterministic seek()", () => {
     vi.restoreAllMocks();
   });
 
+  it("applies runtime updates of a <style>'s text from a keyframe immediately", async () => {
+    const frame = makeFrame();
+    const body = (frame.tree as any)[3][1][3][1];
+    body[3].push([40, "style", {}, [[41, "#t", ".modal{color:red}"]]]);
+    const doc: DcastDocument = makeDoc({
+      events: [
+        [0, "kf", { epoch: 0, frame }],
+        [1000, "mut", { epoch: 0, txt: [[41, ".modal{color:red}.panel{display:flex}"]] }],
+      ],
+    });
+    const player = await createPlayer(mount, { src: doc });
+    const idoc = mount.querySelector("iframe")!.contentDocument!;
+    await player.seek(500);
+    expect(idoc.querySelectorAll("style:not([data-dc-base])")[0]?.textContent ?? "").not.toContain(".panel");
+    await player.seek(1500);
+    const css = Array.from(idoc.querySelectorAll("style")).map((s) => s.textContent).join("\n");
+    expect(css).toContain(".panel{display:flex}");
+    player.destroy();
+  });
+
   it("handles forward incremental deltas and backward keyframe rebuilds cleanly", async () => {
     const doc: DcastDocument = makeDoc({
       meta: {

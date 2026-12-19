@@ -120,8 +120,8 @@ slot.addEventListener('click', (e) => {
     assert!(!end.nodes.contains_key(&id), "and was replaced afterwards");
 }
 
-/// Every subresource URL in a recording is the packed asset Chrome loaded, or it is gone:
-/// `<link>` of any rel (icon, apple-touch-icon, manifest, preload), and `srcset` candidates.
+/// Every subresource URL in a recording is the packed asset Chrome loaded, or it is gone; a
+/// `<link>` of any rel (icon, apple-touch-icon, manifest, preload) keeps none; `srcset` candidates.
 /// Nothing in the file makes a replay request anything (no CSP errors in the player).
 #[tokio::test]
 async fn every_subresource_url_is_packed_or_removed() {
@@ -173,12 +173,10 @@ async fn every_subresource_url_is_packed_or_removed() {
             _ => None,
         }
     };
-    assert!(
-        attr("link[rel=preload]", "href").is_some_and(|h| h.starts_with("dcast://a/")),
-        "loaded preload is packed: {:?} assets {:?}",
-        attr("link[rel=preload]", "href"),
-        archive.doc.assets.values().map(|a| a.orig_url.clone()).collect::<Vec<_>>()
-    );
+    // A <link> loads nothing in a replay (stylesheets are inline): its URL is inert and removed,
+    // even when the resource was loaded; the image itself is packed through the <img>.
+    assert_eq!(attr("link[rel=preload]", "href"), None, "preload link is inert");
+    assert!(attr("#pic", "src").is_some_and(|h| h.starts_with("dcast://a/")), "loaded image packed");
     assert_eq!(attr("link[rel=icon]", "href"), None, "unloaded icon href removed");
     let srcset = attr("#pic", "srcset").unwrap_or_default();
     assert!(srcset.starts_with("data:image/png;base64,iVBORw0KGgo="), "data: candidate kept whole: {srcset}");

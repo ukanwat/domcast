@@ -35,6 +35,14 @@ pub fn subresource_attr(tag: &str, attr: &str, ns: Option<Namespace>) -> UrlAttr
     }
 }
 
+/// URL attributes that do nothing in a replay and are removed: a replay is a closed,
+/// script-free document, and its stylesheets are inline, so every remaining `<link>` (preload,
+/// prefetch, modulepreload, preconnect, icon, manifest, ...) affects nothing it shows. Kept, a
+/// player would only try to fetch through them.
+pub fn inert_in_replay(tag: &str, attr: &str) -> bool {
+    tag == "link" && matches!(attr, "href" | "imagesrcset" | "imagesizes")
+}
+
 /// A URL that needs nothing from outside the recording: empty, same-document `#fragment`,
 /// `data:`, a packed `dcast:` asset, or `about:blank`.
 pub fn is_self_contained_url(url: &str) -> bool {
@@ -66,6 +74,11 @@ impl ElementIndex {
                 _ => {}
             }
         }
+    }
+
+    /// Lowercase tag of element `id`.
+    pub fn tag(&self, id: u32) -> Option<&str> {
+        self.0.get(&id).map(|(t, _)| t.as_str())
     }
 
     /// How attribute `attr` of element `id` holds subresource URLs.
@@ -105,6 +118,12 @@ pub fn css_urls(css: &str) -> Vec<CssUrl> {
     };
     while i < b.len() {
         match b[i] {
+            // An escape makes the next character part of an identifier, never syntax (Tailwind
+            // selectors like `.bg-\[url\(\"…\"\)\]` must not open strings or functions).
+            b'\\' => {
+                i += 1 + css[(i + 1).min(b.len())..].chars().next().map(|c| c.len_utf8()).unwrap_or(0);
+                continue;
+            }
             b'/' if b.get(i + 1) == Some(&b'*') => {
                 i = css[i + 2..].find("*/").map(|e| i + 2 + e + 2).unwrap_or(b.len());
                 continue;
@@ -215,6 +234,63 @@ pub fn map_css_urls(css: &str, mut f: impl FnMut(&str) -> Option<String>) -> Str
     out
 }
 
+/// Removes `@font-face` rules left with no usable source: every `url()` was emptied (the
+/// browser never loaded it, so it rendered nothing) and there is no `local()`. Such a face is
+/// invalid in a replay (it fails at once instead of staying unloaded). Faces with a packed or
+/// self-contained source, or a `local()` fallback, are kept.
+pub fn drop_dead_font_faces(css: &str) -> String {
+    let lower = css.to_ascii_lowercase();
+    let b = css.as_bytes();
+    let mut out = String::with_capacity(css.len());
+    let mut last = 0;
+    let mut from = 0;
+    while let Some(rel) = lower[from..].find("@font-face") {
+        let start = from + rel;
+        let Some(open) = css[start..].find('{').map(|o| start + o) else { break };
+        // Matching brace, skipping strings, comments and escapes.
+        let (mut depth, mut i, mut end) = (0usize, open, None);
+        while i < b.len() {
+            match b[i] {
+                b'\\' => i += 1,
+                b'"' | b'\'' => {
+                    let q = b[i];
+                    i += 1;
+                    while i < b.len() && b[i] != q {
+                        if b[i] == b'\\' {
+                            i += 1;
+                        }
+                        i += 1;
+                    }
+                }
+                b'/' if b.get(i + 1) == Some(&b'*') => {
+                    i = css[i + 2..].find("*/").map(|e| i + 2 + e + 1).unwrap_or(b.len());
+                }
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let Some(end) = end else { break };
+        let block = &css[start..end];
+        let usable = css_urls(block).iter().any(|u| !u.url.trim().is_empty())
+            || block.to_ascii_lowercase().contains("local(");
+        if !usable {
+            out.push_str(&css[last..start]);
+            last = end;
+        }
+        from = end;
+    }
+    out.push_str(&css[last..]);
+    out
+}
+
 /// One `srcset` candidate: URL and its descriptor (`2x`, `640w`, or empty).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SrcsetCandidate {
@@ -300,10 +376,23 @@ mod tests {
         assert_eq!(urls, ["a.png", "b.png", "c.png", "d.css", "e.woff2", "f.woff", "g.png"]);
         let tricky: Vec<String> = css_urls("a{b:url('x(1).png')} c{d:url(javascript:alert(6))}").into_iter().map(|u| u.url).collect();
         assert_eq!(tricky, ["x(1).png", "javascript:alert(6)"]);
+        // Escaped syntax in selectors (Tailwind arbitrary values) is identifier text.
+        let tw = r#".bg-\[url\(\"\/static\/t\.png\"\)\,x\]{background-image:url(/static/t.png),linear-gradient(1deg,red 5%,blue)}"#;
+        let urls: Vec<String> = css_urls(tw).into_iter().map(|u| u.url).collect();
+        assert_eq!(urls, ["/static/t.png"]);
         let mapped = map_css_urls(css, |u| (u != "b.png").then(|| format!("dcast://a/{u}")));
         assert!(mapped.contains(r#"image-set("" 1x, url("dcast://a/c.png") 2x)"#), "{mapped}");
         assert!(mapped.contains(r#"@import "dcast://a/d.css" screen"#), "{mapped}");
         assert!(mapped.contains(r#"content: "not/a/url.png""#) && mapped.contains("url(/comment.png)"), "{mapped}");
+    }
+
+    #[test]
+    fn font_faces_without_a_usable_source_are_dropped() {
+        let css = r#"a{x:y}@font-face{font-family:Geist Mono;src:url("")format("woff2");unicode-range:U+460-52F}@font-face{font-family:Geist Mono;src:url("dcast://a/ab")format("woff2")}@font-face{font-family:F Fallback;src:local("Arial");size-adjust:104%}@media (x){@font-face{font-family:G;src:url('')}}b{c:d}"#;
+        let out = drop_dead_font_faces(css);
+        assert_eq!(out.matches("@font-face").count(), 2, "{out}");
+        assert!(out.contains("dcast://a/ab") && out.contains(r#"local("Arial")"#) && out.starts_with("a{x:y}") && out.ends_with("b{c:d}"), "{out}");
+        assert!(out.contains("@media (x){}"), "{out}");
     }
 
     #[test]
