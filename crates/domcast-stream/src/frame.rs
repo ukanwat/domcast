@@ -24,18 +24,18 @@ pub const ASSET: u8 = 0x04;
 pub const PING: u8 = 0x05;
 pub const PONG: u8 = 0x06;
 pub const END: u8 = 0x07;
+/// S->C: a piece of a large frame, `[u32 off LE][u32 total LE][bytes]` of that frame's full
+/// encoding; the viewer reassembles it by seq and handles the whole frame.
+pub const FRAME_PART: u8 = 0x09;
 // Client -> server.
 pub const RESUME: u8 = 0x10;
 pub const HAVE: u8 = 0x11;
 /// C->S `{want: [hash…]}`: assets the viewer needs now, most urgent first (visible ones).
 pub const WANT: u8 = 0x12;
-/// C->S `{n}`: asset bytes received so far on this connection. A viewer that sends it gets
-/// assets paced to [`ASSET_WINDOW`] bytes in flight, so frames never queue behind asset bytes
-/// buffered in sockets and proxies.
+/// C->S `{n}`: bytes received so far on this connection (all frames). A viewer that sends it
+/// gets bulk bytes (asset pieces, pieces of large frames) paced to about one round trip ahead
+/// of anything else (see `pace`), so small frames never queue behind them.
 pub const GOT: u8 = 0x13;
-/// Asset bytes in flight per paced viewer: about one bandwidth-delay product of a long link
-/// (2.4 MB/s at 160 ms RTT), so assets use the link while a frame waits at most this much.
-pub const ASSET_WINDOW: usize = 384 * 1024;
 pub const INPUT: u8 = 0x20;
 pub const CONTROL_REQUEST: u8 = 0x21;
 /// Server -> client: who holds control now (`{holder, you}`), sent to every viewer on change.
@@ -130,7 +130,22 @@ pub struct AssetHeader {
 
 /// `ASSET` frame for `bytes[off..off+CHUNK]`.
 pub fn asset_chunk(seq: u32, hash: &str, mime: &str, bytes: &[u8], off: usize) -> Vec<u8> {
-    let end = (off + CHUNK).min(bytes.len());
+    asset_chunk_sized(seq, hash, mime, bytes, off, CHUNK)
+}
+
+/// A piece of a large frame (`frame` is its full encoding).
+pub fn frame_part(frame: &[u8], off: usize, size: usize) -> Vec<u8> {
+    let seq = u32::from_le_bytes([frame[1], frame[2], frame[3], frame[4]]);
+    let end = (off + size).min(frame.len());
+    let mut p = Vec::with_capacity(8 + end - off);
+    p.extend_from_slice(&(off as u32).to_le_bytes());
+    p.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+    p.extend_from_slice(&frame[off..end]);
+    encode(FRAME_PART, seq, &p)
+}
+
+pub fn asset_chunk_sized(seq: u32, hash: &str, mime: &str, bytes: &[u8], off: usize, size: usize) -> Vec<u8> {
+    let end = (off + size).min(bytes.len());
     let header = serde_json::to_vec(&AssetHeader {
         hash: hash.to_string(),
         mime: mime.to_string(),

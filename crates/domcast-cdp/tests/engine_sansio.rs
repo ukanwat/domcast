@@ -479,3 +479,53 @@ fn a_new_document_with_the_same_root_id_is_a_new_document() {
     assert_eq!(epochs.len(), 2);
     assert_ne!(epochs[0], epochs[1], "a new epoch");
 }
+
+/// The per-tick cap on dirty sheet re-reads defers, never drops: ten changed sheets are all
+/// read again over the next ticks.
+#[test]
+fn the_sheet_reread_cap_defers_and_never_drops() {
+    let mut page = Page { body: vec![(10, "p", "a".into())], input_value: String::new() };
+    let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    let setup = engine.setup_commands();
+    answer(&mut engine, &mut page, setup, 0);
+    tick(&mut engine, &mut page, 10);
+    tick(&mut engine, &mut page, 60);
+    let ids: Vec<String> = (0..10).map(|i| format!("S{i}")).collect();
+    let text_for = |sid: &str, v: u32| format!(".{sid}{{color:#{v:06x}}}");
+    // Answers sheet reads with the sheet's current text; records which sheets were read.
+    let run = |engine: &mut RecorderEngine<Collect>, cmds: Vec<CdpCommand>, v: u32, now: u64| -> Vec<String> {
+        let mut q = cmds;
+        let mut read = Vec::new();
+        while !q.is_empty() {
+            let cmd = q.remove(0);
+            let more = match &cmd.followup {
+                Followup::SheetSource { sheet } => {
+                    read.push(sheet.clone());
+                    engine.handle_response(cmd.followup.clone(), Ok(&json!({ "text": text_for(sheet, v) })), now)
+                }
+                _ => engine.handle_response(cmd.followup, Err(()), now),
+            };
+            for (i, c) in more.into_iter().enumerate() {
+                q.insert(i, c);
+            }
+        }
+        read
+    };
+    for (i, sid) in ids.iter().enumerate() {
+        let added = json!({ "header": { "styleSheetId": sid, "origin": "regular", "ownerNode": 4, "sourceURL": "", "isConstructed": false, "disabled": false } });
+        let cmds = engine.handle_event("CSS.styleSheetAdded", &added, 100 + i as u64);
+        run(&mut engine, cmds, 1, 100);
+    }
+    // The heartbeat marks all ten dirty; each tick re-reads at most a few, the rest wait.
+    let mut reread = std::collections::BTreeSet::new();
+    for k in 0..10u64 {
+        let cmds = engine.tick(2000 + k * 10);
+        let read = run(&mut engine, cmds, 2, 2000 + k * 10);
+        assert!(read.iter().filter(|s| s.starts_with('S')).count() <= 4, "at most 4 per tick: {read:?}");
+        reread.extend(read);
+    }
+    for sid in &ids {
+        assert!(reread.contains(sid), "{sid} was deferred and then read: {reread:?}");
+    }
+}

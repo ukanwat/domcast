@@ -3,6 +3,7 @@
 //! holds control. Sans-IO: the server moves bytes, the hub decides what they are.
 
 use crate::frame::{self, Resume};
+use crate::pace::Pacer;
 use domcast_cdp::engine::diff_trees;
 use domcast_format::{
     CanEvent, DcastEvent, EventPayload, FrameSnapshot, InpEvent, KfEvent, PtrEvent, PtrKind, ScrEvent, VirtualDom,
@@ -49,6 +50,8 @@ struct Asset {
 
 struct Out {
     bytes: Bytes,
+    /// Bytes of a large frame already written in pieces.
+    off: usize,
     needs: Vec<String>,
     at: Instant,
     /// An `ACK` frame's seq: a reset may drop stale state frames, never an ack.
@@ -66,9 +69,10 @@ struct Lanes {
     /// Assets to send, chunked, whenever no frame waits; `WANT` moves the viewer's visible
     /// ones to the front.
     assets: VecDeque<Asset>,
-    /// Asset bytes written, and acknowledged by the viewer (`GOT`; `None` = not paced).
-    asset_sent: usize,
-    asset_got: Option<usize>,
+    /// Pacing of bulk bytes (asset pieces, pieces of large frames) by the viewer's acks.
+    pacer: Pacer,
+    /// Clock origin for the pacer.
+    t0: Option<Instant>,
     asset_off: usize,
     /// Hashes the viewer has (sent on this connection, or announced with HAVE).
     sent: HashSet<String>,
@@ -79,6 +83,59 @@ struct Lanes {
     lost_ack: Option<u64>,
     /// END is queued: close once everything before it is sent.
     closing: bool,
+}
+
+/// Frames up to this size are written whole and never held by the pacer; larger ones go in
+/// pieces (`FRAME_PART`), paced like asset bytes, so control messages pass between them.
+const SMALL_FRAME: usize = 16 * 1024;
+
+impl Lanes {
+    fn now_ms(&mut self) -> f64 {
+        self.t0.get_or_insert_with(Instant::now).elapsed().as_secs_f64() * 1000.0
+    }
+
+    /// What to write next: control first; then state frames in order (small ones whole, large
+    /// ones in paced pieces); then asset pieces, paced. Never a backlog of bulk bytes ahead of
+    /// a frame beyond what the pacer allows.
+    fn next_write(&mut self) -> Option<Bytes> {
+        if let Some(b) = self.urgent.pop_front() {
+            return Some(b);
+        }
+        if let Some(f) = self.frames.front_mut() {
+            if f.bytes.len() <= SMALL_FRAME && f.off == 0 {
+                let f = self.frames.pop_front().expect("front");
+                self.frame_bytes -= f.bytes.len();
+                return Some(f.bytes);
+            }
+            if !self.pacer.bulk_open() {
+                return None;
+            }
+            let piece = self.pacer.piece();
+            let f = self.frames.front_mut().expect("front");
+            let part = frame::frame_part(&f.bytes, f.off, piece);
+            f.off = (f.off + piece).min(f.bytes.len());
+            if f.off >= f.bytes.len() {
+                let f = self.frames.pop_front().expect("front");
+                self.frame_bytes -= f.bytes.len();
+            }
+            return Some(Bytes::from(part));
+        }
+        if !self.pacer.bulk_open() {
+            return None;
+        }
+        let a = self.assets.front().cloned()?;
+        let off = self.asset_off;
+        let piece = self.pacer.piece();
+        let chunk = frame::asset_chunk_sized(0, &a.hash, &a.mime, &a.bytes, off, piece);
+        self.asset_off = (off + piece).min(a.bytes.len());
+        if self.asset_off >= a.bytes.len() {
+            self.assets.pop_front();
+            self.asset_off = 0;
+            self.queued.remove(&a.hash);
+            self.sent.insert(a.hash);
+        }
+        Some(Bytes::from(chunk))
+    }
 }
 
 /// One connected viewer: its send queue. The server's writer drains it with [`Client::next`].
@@ -124,27 +181,11 @@ impl Client {
             return Poll::Close;
         }
         let mut l = self.lanes.lock().unwrap();
-        if let Some(b) = l.urgent.pop_front() {
-            return Poll::Send(b);
-        }
-        // State frames always go first: an asset (or a full asset window) never delays one.
-        if let Some(f) = l.frames.pop_front() {
-            l.frame_bytes -= f.bytes.len();
-            return Poll::Send(f.bytes);
-        }
-        let window_open = l.asset_got.is_none_or(|got| l.asset_sent.saturating_sub(got) < frame::ASSET_WINDOW);
-        if window_open && let Some(a) = l.assets.front().cloned() {
-            let off = l.asset_off;
-            let chunk = frame::asset_chunk(0, &a.hash, &a.mime, &a.bytes, off);
-            l.asset_off = (off + frame::CHUNK).min(a.bytes.len());
-            l.asset_sent += l.asset_off - off;
-            if l.asset_off >= a.bytes.len() {
-                l.assets.pop_front();
-                l.asset_off = 0;
-                l.queued.remove(&a.hash);
-                l.sent.insert(a.hash);
-            }
-            return Poll::Send(Bytes::from(chunk));
+        let now = l.now_ms();
+        let out = l.next_write();
+        if let Some(b) = &out {
+            l.pacer.on_write(b.len(), now);
+            return Poll::Send(out.unwrap());
         }
         if l.behind {
             return Poll::NeedState;
@@ -153,6 +194,16 @@ impl Client {
             return Poll::Close;
         }
         Poll::Idle
+    }
+
+    /// The viewer has received `n` bytes in total on this connection (`GOT`).
+    pub fn got(&self, n: usize) {
+        let mut l = self.lanes.lock().unwrap();
+        let now = l.now_ms();
+        let bulk_waiting = !l.assets.is_empty() || l.frames.front().is_some_and(|f| f.bytes.len() > SMALL_FRAME);
+        l.pacer.on_got(n as u64, now, bulk_waiting);
+        drop(l);
+        self.notify.notify_one();
     }
 
     pub fn push_urgent(&self, bytes: Vec<u8>) {
@@ -181,12 +232,6 @@ impl Client {
 
     pub fn is_joined(&self) -> bool {
         self.joined.load(Ordering::Acquire)
-    }
-
-    /// The viewer has received `n` asset bytes: more may be sent.
-    pub fn got(&self, n: usize) {
-        self.lanes.lock().unwrap().asset_got = Some(n);
-        self.notify.notify_one();
     }
 
     /// Forgets queued assets, except the one being chunked.
@@ -226,8 +271,9 @@ impl Client {
     /// Queue state for the trace log: frames and bytes waiting, assets queued, bytes in flight.
     pub fn queue_state(&self) -> serde_json::Value {
         let l = self.lanes.lock().unwrap();
+        let (rate, rtt, cap, inflight) = l.pacer.state();
         json!({ "frames": l.frames.len(), "frameBytes": l.frame_bytes, "assets": l.assets.len(),
-            "inflight": l.asset_got.map(|g| l.asset_sent.saturating_sub(g)), "behind": l.behind })
+            "rate": rate.round(), "rtt": if rtt.is_finite() { rtt.round() } else { -1.0 }, "cap": cap, "inflight": inflight, "behind": l.behind })
     }
 
     /// Bytes waiting in the frame lane (for tests and stats).
@@ -339,7 +385,9 @@ impl Hub {
                     self.stats.kf_kept += 1;
                 }
                 self.flush_run(&mut run);
-                self.emit(frame::KF, std::slice::from_ref(ev));
+                for (i, part) in crate::split::split_keyframe(ev).iter().enumerate() {
+                    self.emit(if i == 0 { frame::KF } else { frame::EVENTS }, part);
+                }
             } else {
                 run.push(ev.clone());
             }
@@ -360,21 +408,34 @@ impl Hub {
                 acks.insert(c.id, s);
             }
         }
-        let mut run: Vec<DcastEvent> = Vec::new();
+        // The read's events as frames: one frame, unless a new document's keyframe is split
+        // (visible first: a small keyframe, then its remaining content as adds).
+        let mut frames: Vec<Vec<DcastEvent>> = vec![Vec::new()];
         for ev in events {
             if let EventPayload::Kf(kf) = &ev.payload {
                 if let Some(evs) = self.state.as_ref().and_then(|vd| kf_as_diff(vd, ev.t, kf)) {
                     self.stats.kf_as_diff += 1;
-                    run.extend(evs);
+                    frames.last_mut().expect("one").extend(evs);
                     continue;
                 }
                 if self.state.as_ref().is_some_and(|vd| vd.epoch == kf.epoch) {
                     self.stats.kf_kept += 1;
                 }
+                let parts = crate::split::split_keyframe(ev);
+                if parts.len() > 1 {
+                    if frames.last().is_some_and(|f| f.is_empty()) {
+                        frames.pop();
+                    }
+                    frames.extend(parts);
+                    frames.push(Vec::new());
+                    continue;
+                }
             }
-            run.push(ev.clone());
+            frames.last_mut().expect("one").push(ev.clone());
         }
-        let next = if run.is_empty() { None } else { Some(self.seq + 1) };
+        frames.retain(|f| !f.is_empty());
+        // The ack names the read's last frame: the state it describes is complete there.
+        let next = if frames.is_empty() { None } else { Some(self.seq + frames.len() as u32) };
         for (id, s) in &acks {
             if let Some(c) = self.clients.get(id).filter(|c| c.is_joined()) {
                 let bytes = Bytes::from(frame::encode_json(frame::ACK, self.seq, &json!({ "s": s, "seq": next })));
@@ -384,14 +445,14 @@ impl Hub {
                     l.lost_ack = l.lost_ack.max(Some(*s));
                 } else {
                     l.frame_bytes += bytes.len();
-                    l.frames.push_back(Out { bytes, needs: Vec::new(), at: Instant::now(), ack: Some(*s) });
+                    l.frames.push_back(Out { bytes, off: 0, needs: Vec::new(), at: Instant::now(), ack: Some(*s) });
                 }
                 drop(l);
                 crate::trace(json!({ "ev": "ackq", "t": wall_ms(), "client": id, "s": s, "read": index, "q": c.queue_state() }));
             }
         }
-        if !run.is_empty() {
-            self.emit(frame::EVENTS, &run);
+        for f in &frames {
+            self.emit(frame::EVENTS, f);
         }
     }
 
@@ -448,6 +509,7 @@ impl Hub {
                 &c,
                 Out {
                     bytes: bytes.clone(),
+                    off: 0,
                     needs: needs.clone(),
                     at: now,
                     ack: None,
@@ -514,7 +576,7 @@ impl Hub {
             let bytes = Bytes::from(frame::encode_json(frame::ACK, self.seq, &json!({ "s": s, "seq": self.seq })));
             let mut l = c.lanes.lock().unwrap();
             l.frame_bytes += bytes.len();
-            l.frames.push_back(Out { bytes, needs: Vec::new(), at: Instant::now(), ack: None });
+            l.frames.push_back(Out { bytes, off: 0, needs: Vec::new(), at: Instant::now(), ack: None });
         }
         self.send_state(c);
         if self.ended {
@@ -586,19 +648,24 @@ impl Hub {
         }
         let now = Instant::now();
         let mut l = c.lanes.lock().unwrap();
-        let kf_json = serde_json::to_string(&kf).unwrap_or_default();
-        let needs = self.needs(&kf_json, std::slice::from_ref(&kf));
-        self.queue_assets(&mut l, &needs);
-        let bytes = Bytes::from(frame::encode_json_bytes(frame::KF, self.seq, kf_json.as_bytes()));
-        l.frame_bytes += bytes.len();
-        l.frames.push_back(Out { bytes, needs, at: now, ack: None });
+        // Visible first, as for a new document: a small keyframe, then the rest as adds. All
+        // at the head seq (they are one state).
+        for (i, part) in crate::split::split_keyframe(&kf).iter().enumerate() {
+            let json = if i == 0 { serde_json::to_string(&part[0]) } else { serde_json::to_string(part) }.unwrap_or_default();
+            let needs = self.needs(&json, part);
+            self.queue_assets(&mut l, &needs);
+            let ty = if i == 0 { frame::KF } else { frame::EVENTS };
+            let bytes = Bytes::from(frame::encode_json_bytes(ty, self.seq, json.as_bytes()));
+            l.frame_bytes += bytes.len();
+            l.frames.push_back(Out { bytes, off: 0, needs, at: now, ack: None });
+        }
         if !extra.is_empty() {
             let json = serde_json::to_string(&extra).unwrap_or_default();
             let needs = self.needs(&json, &extra);
             self.queue_assets(&mut l, &needs);
             let bytes = Bytes::from(frame::encode_json_bytes(frame::EVENTS, self.seq, json.as_bytes()));
             l.frame_bytes += bytes.len();
-            l.frames.push_back(Out { bytes, needs, at: now, ack: None });
+            l.frames.push_back(Out { bytes, off: 0, needs, at: now, ack: None });
         }
     }
 
@@ -645,6 +712,7 @@ impl Hub {
                     l.frame_bytes += e.bytes.len();
                     l.frames.push_back(Out {
                         bytes: e.bytes.clone(),
+                        off: 0,
                         needs: e.needs.clone(),
                         at: Instant::now(),
                         ack: None,
@@ -693,6 +761,7 @@ impl Hub {
         l.frame_bytes += bytes.len();
         l.frames.push_back(Out {
             bytes,
+            off: 0,
             needs: Vec::new(),
             at: Instant::now(),
             ack: None,
@@ -991,7 +1060,9 @@ mod tests {
         let Poll::Send(first) = c.poll_next() else { panic!() };
         assert_eq!(first[0], frame::KF);
         let got = drain(&c);
-        assert_eq!(types(&got), vec![frame::EVENTS, frame::ASSET, frame::ASSET, frame::ASSET]);
+        let t = types(&got);
+        assert_eq!(t[0], frame::EVENTS, "the frame first");
+        assert!(t[1..].iter().all(|&x| x == frame::ASSET), "then the asset, in pieces");
         let mut total = 0;
         for f in got.iter().filter(|f| f.0 == frame::ASSET) {
             let (h, data) = decode_asset(&f.2).unwrap();
@@ -1007,8 +1078,9 @@ mod tests {
         drain(&c);
         c.got(0);
         hub.publish(&[kf(0, mk_frame(page(""), vec![], vec![]))]);
-        drain(&c);
-        let big = vec![1u8; frame::ASSET_WINDOW * 2];
+        let first = drain(&c);
+        let mut seen: usize = first.iter().map(|f| f.2.len() + 5).sum();
+        let big = vec![1u8; 512 * 1024];
         hub.add_asset("00000000000000cc".into(), "video/mp4".into(), big);
         hub.publish(&[DcastEvent::new(
             1,
@@ -1016,17 +1088,18 @@ mod tests {
         )]);
         let got = drain(&c);
         let sent: usize = got.iter().filter(|f| f.0 == frame::ASSET).map(|f| decode_asset(&f.2).unwrap().1.len()).sum();
-        assert_eq!(sent, frame::ASSET_WINDOW, "stops at the window");
-        assert!(got.iter().any(|f| f.0 == frame::EVENTS), "frames are not held by the window");
-        // A closed window never holds frames, however many arrive (the demo stall: frames were
-        // rationed to one per asset round trip).
+        assert!(sent > 0 && sent <= crate::pace::MIN_CAP as usize, "at startup the cap is {} B: sent {sent}", crate::pace::MIN_CAP);
+        assert!(got.iter().any(|f| f.0 == frame::EVENTS), "frames are not held by the cap");
+        // A closed cap never holds frames, however many arrive.
         for i in 0..5 {
             hub.publish(&[mutation(2 + i, 50 + 2 * i as u32, "x")]);
         }
-        assert_eq!(types(&drain(&c)), vec![frame::EVENTS; 5], "every frame goes while the window is full");
-        c.got(sent);
-        let rest: usize = drain(&c).iter().filter(|f| f.0 == frame::ASSET).map(|f| decode_asset(&f.2).unwrap().1.len()).sum();
-        assert_eq!(rest, frame::ASSET_WINDOW, "acknowledged bytes open the window again");
+        assert_eq!(types(&drain(&c)), vec![frame::EVENTS; 5], "every frame goes while bulk waits");
+        // Acks open the cap again.
+        seen += got.iter().map(|f| f.2.len() + 5).sum::<usize>() + 5 * 60;
+        c.got(seen);
+        let more: usize = drain(&c).iter().filter(|f| f.0 == frame::ASSET).map(|f| decode_asset(&f.2).unwrap().1.len()).sum();
+        assert!(more > 0, "acknowledged bytes let more go");
     }
 
     #[test]

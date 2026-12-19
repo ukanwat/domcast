@@ -190,3 +190,26 @@ Hover, menu, typing, backspace and scroll use 15 reps; navigation uses 8, with 1
 **Open:**
 - Visible images after navigation have a long tail: the first reps took 5–12 s, the later ones 1.4–2.9 s. Asset bursts themselves arrive at about 1.2 MB/s, with 384 KB in flight. The tail isn't root-caused yet.
 - The menu's p95 (797 ms) comes from sporadic frame delays on the link ("down" p95 708).
+
+### Pacing and visible-first pages (22 Dec, second pass)
+
+**Pacing.** Run B's "slow everything" came from a slow stretch of the link (50–120 KB/s) and a fixed 384 KB asset window. Up to ~220 KB of image bytes sat in flight ahead of every frame and ack.
+- **The rule now.** The viewer acknowledges every byte it receives (`GOT {n}`), and the server paces bulk bytes (asset pieces and pieces of large frames) to at most `max(16 KB, 2 × delivery rate × base RTT)` in flight.
+- **The estimates.**
+  - The *delivery rate* is measured from the acks over at least one round trip. It rises at once, falls halfway on each lower sample while bulk is waiting, and is never lowered by an idle viewer.
+  - The *base RTT* comes only from writes that had nothing in flight ahead of them. Anything else includes the queue the pacer allowed, which inflates the cap and the queue further.
+  - Bulk pieces are about 20 ms of link (4–64 KB).
+- **What it never holds.** Control messages and frames of 16 KB or less are never held. Larger frames go in `FRAME_PART` pieces and are reassembled by seq. State order is unchanged.
+- **Simulated** (`pace` unit tests, 160 ms RTT): a small frame waits at most 240 ms at 100 KB/s, 181 ms at 1 MB/s and 166 ms at 10 MB/s, and the rate estimate converges to the link.
+- **Measured** through a local link model (token bucket plus 80 ms each way), with 40 fresh images streaming while a JS menu is hovered 12 times. Menu reaction in ms, before → after:
+  - 100 KB/s: 11 of 12 lost (>15 s) → p50 449, max 555, 0 lost; all images in 58.6 s, which is the link's full rate.
+  - 1 MB/s: 12 of 12 lost → p50 193, max 437; all images in 19.4 s.
+  - 10 MB/s: p50 184 with 1 lost → p50 244, max 303, 0 lost.
+
+**Visible first.** A new document's keyframe over 64 KB of tree is sent as a small keyframe followed by `mut` add events. The small keyframe holds the document skeleton, `<head>` (every stylesheet), and the body's content in document order up to 64 KB. The adds carry the rest in document order, in frames of 64 KB or less. Live values of deferred inputs and the window scroll follow the adds.
+- **Invariant:** after the batch, the stream's state equals the file's (the engine's keyframe).
+- **Tested:**
+  - `split` unit tests (tree, inputs and scroll equal after the batch).
+  - `real_big_pages_end_equal_after_the_batch` on YouTube, GitHub and Wikipedia (`DOMCAST_REAL_SITES=1`).
+- The file keeps the engine's keyframe. Joining viewers get the current state the same way.
+- Assets referenced by the first frame are queued first, and the viewer's `WANT` still puts visible ones ahead.

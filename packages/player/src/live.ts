@@ -21,6 +21,7 @@ const ACK = 0x27;
 const NAV_RESULT = 0x28;
 const WANT = 0x12;
 const GOT = 0x13;
+const FRAME_PART = 0x09;
 
 /** One input for the recorded page, in its CSS pixels (see `domcast_stream::Input`). */
 export type LiveInput =
@@ -201,7 +202,16 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   const latencies: number[] = [];
   const trace: LiveTrace = { inputs: [], frames: [], assets: [] };
   const assetFirst = new Map<string, number>();
-  let assetBytes = 0;
+  let receivedBytes = 0;
+  let ackedBytes = 0;
+  let gotTimer = 0;
+  const parts = new Map<number, { buf: Uint8Array; got: number }>();
+  const sendGot = (): void => {
+    clearTimeout(gotTimer);
+    gotTimer = 0;
+    ackedBytes = receivedBytes;
+    send(enc(GOT, { n: receivedBytes }));
+  };
   const sentAtRef: { m: Map<number, number> | null } = { m: null };
   const traffic: Array<[number, number, number]> = []; // [wall ms, bytes, events]
   const partial = new Map<string, { mime: string; buf: Uint8Array; got: number }>();
@@ -530,9 +540,6 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       const h = JSON.parse(new TextDecoder().decode(p.subarray(4, 4 + n))) as { hash: string; mime: string; off: number; total: number };
       const data = p.subarray(4 + n);
       if (!assetFirst.has(h.hash)) assetFirst.set(h.hash, arrived);
-      // Pacing: tell the server what arrived, so it keeps only a window of bytes in flight.
-      assetBytes += data.length;
-      send(enc(GOT, { n: assetBytes }));
       let a = partial.get(h.hash);
       if (!a) partial.set(h.hash, (a = { mime: h.mime, buf: new Uint8Array(h.total), got: 0 }));
       a.buf.set(data, h.off);
@@ -583,7 +590,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
           if (trace.frames.length > 200) trace.frames.shift();
           requestAnimationFrame(() => (f.painted = wallNow()));
         }
-        if (type === KF) firstState();
+        if (evs.some((e) => e[1] === "kf")) firstState();
         break;
       }
       case PING:
@@ -649,13 +656,38 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       const have = [...new Set([...cached, ...assetUrls.keys()])].slice(-4096);
       s.send(enc(RESUME, { lastSeq: lastSeq >= 0 ? lastSeq : null, have }));
       if (wantControl) s.send(enc(CONTROL_REQUEST, {}));
-      assetBytes = 0;
+      receivedBytes = 0;
+      ackedBytes = 0;
+      parts.clear();
       send(enc(GOT, { n: 0 }));
       send(enc(PING, { clientTime: wallNow() }));
     };
     s.onmessage = (m) => {
       const arrived = wallNow();
-      chain = chain.then(() => onFrame(m.data as ArrayBuffer, arrived)).catch(() => {});
+      const data = m.data as ArrayBuffer;
+      // Pacing: acknowledge every byte as it arrives (batched to ~20 ms or 16 KB), so the
+      // server keeps about one round trip of bulk in flight. Not part of the frame queue.
+      receivedBytes += data.byteLength;
+      if (receivedBytes - ackedBytes >= 16 * 1024) sendGot();
+      else if (!gotTimer) gotTimer = window.setTimeout(sendGot, 20);
+      const b = new Uint8Array(data);
+      if (b[0] === FRAME_PART) {
+        // A piece of a large frame: reassemble, then handle the whole frame in order.
+        const seq = b[1] | (b[2] << 8) | (b[3] << 16) | (b[4] << 24);
+        const dv = new DataView(data, 5, 8);
+        const off = dv.getUint32(0, true);
+        const total = dv.getUint32(4, true);
+        let p = parts.get(seq);
+        if (!p) parts.set(seq, (p = { buf: new Uint8Array(total), got: 0 }));
+        p.buf.set(b.subarray(13), off);
+        p.got += b.length - 13;
+        if (p.got < total) return;
+        parts.delete(seq);
+        const whole = p.buf.buffer as ArrayBuffer;
+        chain = chain.then(() => onFrame(whole, arrived)).catch(() => {});
+        return;
+      }
+      chain = chain.then(() => onFrame(data, arrived)).catch(() => {});
     };
     s.onclose = () => {
       connected = false;
