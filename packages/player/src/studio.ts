@@ -117,7 +117,13 @@ export function attachStudio(el: HTMLElement & { player: DomcastPlayer | null },
   // read as one continuous movement; time jumps (seek, loop) snap instead of sliding.
   let cursorEl: HTMLDivElement | null = null;
   let pos = { x: -100, y: -100 }, vel = { x: 0, y: 0 }, lastMs = -1, lastWall = 0, raf = 0;
-  const target = () => { const c = p.cursor(); return { x: c.screen.x, y: c.screen.y, down: c.down, seen: c.x !== 0 || c.y !== 0 }; };
+  // Map the recorded pointer (viewport px) with our own, untransformed fit: cursor().screen is
+  // measured from the stage's on-screen box, which already includes the zoom transform, and the
+  // pointer is drawn inside that transformed stage, so using it would scale twice.
+  const target = () => {
+    const c = p.cursor(), f = fit();
+    return { x: f.ox + c.x * f.s, y: f.oy + c.y * f.s, down: c.down, seen: c.x !== 0 || c.y !== 0 };
+  };
   if (opts.cursor !== false) {
     cursorEl = document.createElement("div");
     cursorEl.className = "dcs-cursor";
