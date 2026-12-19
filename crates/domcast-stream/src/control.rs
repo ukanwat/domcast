@@ -26,6 +26,9 @@ pub trait PageControl: Send + Sync + 'static {
     fn reads_started(&self) -> BoxFuture<'_, u64>;
 }
 
+/// Longest an input waits for the read in flight before it is dispatched anyway.
+const PAUSE_BOUND_MS: u64 = 300;
+
 /// The page's next frame, then the tasks it queued in reaction (frameworks schedule their
 /// re-render as a task), then the frame that paints them.
 const NEXT_FRAME: &str =
@@ -53,7 +56,16 @@ where
     fn pause_reads(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             self.set_reads_paused(true).await;
+            // A read takes milliseconds; never wait on one unboundedly (input must flow even if
+            // a read is stuck). Past the bound, the input goes ahead and the stuck read is traced.
+            let start = std::time::Instant::now();
             while self.read_in_flight().await {
+                if start.elapsed() > std::time::Duration::from_millis(PAUSE_BOUND_MS) {
+                    if crate::trace_on() {
+                        crate::trace(json!({ "ev": "pause_timeout", "t": crate::hub::wall_ms(), "engineNow": self.now_ms(), "engine": self.read_debug().await }));
+                    }
+                    break;
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
         })
@@ -190,12 +202,21 @@ impl Input {
     }
 }
 
-/// Navigation by the controller: `{op, url?}`.
+/// Navigation by the controller: `{op, url?, s?}` (`s`: the viewer's seq for it).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Nav {
     pub op: String,
     #[serde(default)]
     pub url: Option<String>,
+    #[serde(default)]
+    pub s: Option<u64>,
+}
+
+/// A navigation that started: a label for the recording, and whether a new document follows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NavStarted {
+    pub label: String,
+    pub new_doc: bool,
 }
 
 /// `example.com` -> `https://example.com/`; only http(s) and `about:blank` are allowed.
@@ -220,16 +241,25 @@ pub fn normalize_url(raw: &str) -> Result<String, String> {
 
 impl Nav {
     /// Runs the navigation on the page. Returns a label for the recording's marker.
-    pub async fn run(&self, ctl: &dyn PageControl) -> Result<String, String> {
+    pub async fn run(&self, ctl: &dyn PageControl) -> Result<NavStarted, String> {
+        let started = |label: String, new_doc: bool| Ok(NavStarted { label, new_doc });
         match self.op.as_str() {
             "navigate" => {
                 let url = normalize_url(self.url.as_deref().unwrap_or(""))?;
-                ctl.cdp("Page.navigate", json!({ "url": url })).await?;
-                Ok(format!("navigate {url}"))
+                let r = ctl.cdp("Page.navigate", json!({ "url": url })).await?;
+                if let Some(e) = r["errorText"].as_str().filter(|e| !e.is_empty()) {
+                    return Err(format!("{e} ({url})"));
+                }
+                // No loaderId: a same-document navigation (fragment); no new keyframe follows.
+                started(format!("navigate {url}"), r["loaderId"].as_str().is_some_and(|l| !l.is_empty()))
             }
             "reload" => {
                 ctl.cdp("Page.reload", json!({})).await?;
-                Ok("reload".into())
+                started("reload".into(), true)
+            }
+            "stop" => {
+                ctl.cdp("Page.stopLoading", json!({})).await?;
+                started("stop".into(), false)
             }
             "back" | "forward" => {
                 let h = ctl.cdp("Page.getNavigationHistory", json!({})).await?;
@@ -240,7 +270,7 @@ impl Nav {
                     .and_then(|e| e.get(usize::try_from(to).ok()?))
                     .ok_or_else(|| format!("no history entry for {}", self.op))?;
                 ctl.cdp("Page.navigateToHistoryEntry", json!({ "entryId": entry["id"] })).await?;
-                Ok(format!("{} {}", self.op, entry["url"].as_str().unwrap_or("")))
+                started(format!("{} {}", self.op, entry["url"].as_str().unwrap_or("")), true)
             }
             other => Err(format!("bad nav op '{other}'")),
         }

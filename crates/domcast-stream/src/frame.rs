@@ -41,8 +41,11 @@ pub const CONTROL_REQUEST: u8 = 0x21;
 /// Server -> client: who holds control now (`{holder, you}`), sent to every viewer on change.
 pub const CONTROL_GRANT: u8 = 0x22;
 pub const CONTROL_RELEASE: u8 = 0x23;
-/// Controller -> server: `{op: "navigate"|"back"|"forward"|"reload", url?}`.
+/// Controller -> server: `{op: "navigate"|"back"|"forward"|"reload"|"stop", url?, s?}`.
 pub const NAV: u8 = 0x24;
+/// Server -> controller: `{s, ok, newDoc, error?}`: navigation `s` started (`newDoc`: a new
+/// document will arrive as a keyframe) or failed.
+pub const NAV_RESULT: u8 = 0x28;
 /// Controller -> server: `{w, h}`, the viewer's size; the page's viewport follows it.
 pub const VIEWPORT: u8 = 0x25;
 /// S->C, to the controller: `{s, recv, disp}`: input `s` arrived and was dispatched (wall ms;

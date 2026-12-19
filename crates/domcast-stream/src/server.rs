@@ -172,8 +172,12 @@ async fn handle(tcp: TcpStream, opts: Arc<ServerOpts>, hub: Arc<Mutex<Hub>>, con
     let writer_hub = hub.clone();
     let writer = tokio::spawn(async move {
         while let Some(b) = writer_client.next(&writer_hub).await {
+            let ack = (crate::trace_on() && b.first() == Some(&frame::ACK)).then(|| frame::decode(&b).ok().and_then(|(_, _, p)| frame::decode_json::<Value>(p).ok())).flatten();
             if tx.send(Message::Binary(b)).await.is_err() {
                 break;
+            }
+            if let Some(a) = ack {
+                crate::trace(json!({ "ev": "ackw", "t": wall_ms(), "client": writer_client.id, "s": a["s"], "q": writer_client.queue_state() }));
             }
         }
         let _ = tx.close().await;
@@ -205,7 +209,10 @@ async fn handle(tcp: TcpStream, opts: Arc<ServerOpts>, hub: Arc<Mutex<Hub>>, con
                 batch.push(more);
             }
             let Some(ctl) = disp_control.get() else { continue };
+            let t_start = wall_ms();
+            crate::trace(json!({ "ev": "batch", "t": t_start, "client": disp_client.id, "n": batch.len() }));
             ctl.pause_reads().await;
+            let t_paused = wall_ms();
             let mut react = false;
             let mut last = None;
             for (seq, inputs, recv) in batch {
@@ -218,7 +225,10 @@ async fn handle(tcp: TcpStream, opts: Arc<ServerOpts>, hub: Arc<Mutex<Hub>>, con
                         Input::Mouse { .. } => false,
                     };
                     if let Ok((method, params)) = input.to_cdp() {
-                        let _ = ctl.cdp(method, params).await;
+                        // Bounded: a page that stops answering must not hold later input.
+                        if tokio::time::timeout(Duration::from_secs(2), ctl.cdp(method, params)).await.is_err() {
+                            crate::trace(json!({ "ev": "dispatch_timeout", "t": wall_ms(), "method": method }));
+                        }
                     }
                 }
                 if let Some(s) = seq {
@@ -226,12 +236,16 @@ async fn handle(tcp: TcpStream, opts: Arc<ServerOpts>, hub: Arc<Mutex<Hub>>, con
                     last = Some(s);
                 }
             }
+            let t_disp = wall_ms();
             if react {
                 let _ = tokio::time::timeout(Duration::from_millis(150), ctl.settle()).await;
             }
+            let t_settled = wall_ms();
             if let Some(s) = last {
                 let begun = ctl.reads_started().await;
                 disp_hub.lock().unwrap().settled(disp_client.id, s, begun);
+                crate::trace(json!({ "ev": "disp", "t": wall_ms(), "client": disp_client.id, "s": s, "start": t_start,
+                    "pauseWait": t_paused - t_start, "dispatch": t_disp - t_paused, "settle": t_settled - t_disp, "begun": begun }));
             }
             ctl.resume_reads().await;
         }
@@ -314,12 +328,24 @@ async fn handle(tcp: TcpStream, opts: Arc<ServerOpts>, hub: Arc<Mutex<Hub>>, con
                     continue;
                 }
                 let Ok(nav) = frame::decode_json::<Nav>(p) else { continue };
-                match nav.run(ctl.as_ref()).await {
-                    Ok(label) => {
-                        ctl.mark("control".into(), Some(format!("viewer {}: {label}", client.id)), Some(json!({ "holder": client.id, "nav": nav.op }))).await;
+                // A navigation can take as long as the server takes to answer: it runs on its
+                // own, so input keeps flowing meanwhile. Its outcome goes back to the viewer.
+                let ctl = ctl.clone();
+                let nav_client = client.clone();
+                tokio::spawn(async move {
+                    let r = nav.run(ctl.as_ref()).await;
+                    let (ok, new_doc, error) = match &r {
+                        Ok(st) => (true, st.new_doc, None),
+                        Err(e) => (false, false, Some(e.clone())),
+                    };
+                    nav_client.push_urgent(frame::encode_json(frame::NAV_RESULT, 0, &json!({ "s": nav.s, "ok": ok, "newDoc": new_doc, "error": error })));
+                    match r {
+                        Ok(st) => {
+                            ctl.mark("control".into(), Some(format!("viewer {}: {}", nav_client.id, st.label)), Some(json!({ "holder": nav_client.id, "nav": nav.op }))).await;
+                        }
+                        Err(e) => eprintln!("domcast: viewer {} {}: {e}", nav_client.id, nav.op),
                     }
-                    Err(e) => eprintln!("domcast: viewer {} {}: {e}", client.id, nav.op),
-                }
+                });
             }
             frame::INPUT => {
                 let recv = wall_ms();
@@ -330,6 +356,7 @@ async fn handle(tcp: TcpStream, opts: Arc<ServerOpts>, hub: Arc<Mutex<Hub>>, con
                     Err(_) => (None, Value::Null),
                 };
                 if hub.lock().unwrap().controller() != Some(client.id) {
+                    crate::trace(json!({ "ev": "rejected", "t": recv, "client": client.id, "s": seq }));
                     // Not applied, but acked: a viewer that lost control drops its predictions.
                     if let Some(s) = seq {
                         hub.lock().unwrap().settled(client.id, s, 0);
@@ -341,6 +368,9 @@ async fn handle(tcp: TcpStream, opts: Arc<ServerOpts>, hub: Arc<Mutex<Hub>>, con
                     Value::Null => Vec::new(),
                     v => serde_json::from_value(v).ok().into_iter().collect(),
                 };
+                crate::trace(json!({ "ev": "in", "t": recv, "client": client.id, "s": seq,
+                    "k": inputs.iter().map(|i| match i { Input::Mouse { t, .. } | Input::Key { t, .. } => t.as_str(), Input::Wheel { .. } => "wheel", Input::Text { .. } => "text" }).collect::<Vec<_>>(),
+                    "q": client.queue_state() }));
                 let _ = input_tx.send((seq, inputs, recv));
             }
             _ => {}

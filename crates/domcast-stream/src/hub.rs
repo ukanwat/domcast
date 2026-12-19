@@ -51,6 +51,8 @@ struct Out {
     bytes: Bytes,
     needs: Vec<String>,
     at: Instant,
+    /// An `ACK` frame's seq: a reset may drop stale state frames, never an ack.
+    ack: Option<u64>,
 }
 
 #[derive(Default)]
@@ -61,11 +63,9 @@ struct Lanes {
     /// assets fill in as they land (the viewer resolves `dcast://a/<hash>` on arrival).
     frames: VecDeque<Out>,
     frame_bytes: usize,
-    /// Assets to send, chunked, interleaved with frames; `WANT` moves the viewer's visible ones
-    /// to the front.
+    /// Assets to send, chunked, whenever no frame waits; `WANT` moves the viewer's visible
+    /// ones to the front.
     assets: VecDeque<Asset>,
-    /// The last write was a frame: a waiting asset chunk goes next.
-    last_frame: bool,
     /// Asset bytes written, and acknowledged by the viewer (`GOT`; `None` = not paced).
     asset_sent: usize,
     asset_got: Option<usize>,
@@ -75,6 +75,8 @@ struct Lanes {
     queued: HashSet<String>,
     /// Fell behind: new frames are dropped until the queue drains, then it gets the state.
     behind: bool,
+    /// The highest ack dropped with a backlog; sent with the catch-up state.
+    lost_ack: Option<u64>,
     /// END is queued: close once everything before it is sent.
     closing: bool,
 }
@@ -125,17 +127,13 @@ impl Client {
         if let Some(b) = l.urgent.pop_front() {
             return Poll::Send(b);
         }
-        // Frames and asset chunks alternate, so neither starves the other.
-        if (!l.last_frame || l.assets.is_empty())
-            && let Some(f) = l.frames.pop_front()
-        {
+        // State frames always go first: an asset (or a full asset window) never delays one.
+        if let Some(f) = l.frames.pop_front() {
             l.frame_bytes -= f.bytes.len();
-            l.last_frame = true;
             return Poll::Send(f.bytes);
         }
         let window_open = l.asset_got.is_none_or(|got| l.asset_sent.saturating_sub(got) < frame::ASSET_WINDOW);
         if window_open && let Some(a) = l.assets.front().cloned() {
-            l.last_frame = false;
             let off = l.asset_off;
             let chunk = frame::asset_chunk(0, &a.hash, &a.mime, &a.bytes, off);
             l.asset_off = (off + frame::CHUNK).min(a.bytes.len());
@@ -223,6 +221,13 @@ impl Client {
         }
         drop(l);
         self.notify.notify_one();
+    }
+
+    /// Queue state for the trace log: frames and bytes waiting, assets queued, bytes in flight.
+    pub fn queue_state(&self) -> serde_json::Value {
+        let l = self.lanes.lock().unwrap();
+        json!({ "frames": l.frames.len(), "frameBytes": l.frame_bytes, "assets": l.assets.len(),
+            "inflight": l.asset_got.map(|g| l.asset_sent.saturating_sub(g)), "behind": l.behind })
     }
 
     /// Bytes waiting in the frame lane (for tests and stats).
@@ -374,10 +379,15 @@ impl Hub {
             if let Some(c) = self.clients.get(id).filter(|c| c.is_joined()) {
                 let bytes = Bytes::from(frame::encode_json(frame::ACK, self.seq, &json!({ "s": s, "seq": next })));
                 let mut l = c.lanes.lock().unwrap();
-                if !l.behind {
+                if l.behind {
+                    // The state it names is dropped; the catch-up keyframe carries the ack.
+                    l.lost_ack = l.lost_ack.max(Some(*s));
+                } else {
                     l.frame_bytes += bytes.len();
-                    l.frames.push_back(Out { bytes, needs: Vec::new(), at: Instant::now() });
+                    l.frames.push_back(Out { bytes, needs: Vec::new(), at: Instant::now(), ack: Some(*s) });
                 }
+                drop(l);
+                crate::trace(json!({ "ev": "ackq", "t": wall_ms(), "client": id, "s": s, "read": index, "q": c.queue_state() }));
             }
         }
         if !run.is_empty() {
@@ -440,6 +450,7 @@ impl Hub {
                     bytes: bytes.clone(),
                     needs: needs.clone(),
                     at: now,
+                    ack: None,
                 },
             );
         }
@@ -482,6 +493,8 @@ impl Hub {
         l.frames.push_back(out);
         let stale = l.frames.front().is_some_and(|f| f.at.elapsed() > self.cfg.max_queue_age);
         if stale || l.frame_bytes > self.cfg.max_queue_bytes {
+            let lost = l.frames.iter().filter_map(|f| f.ack).max();
+            l.lost_ack = l.lost_ack.max(lost);
             l.frames.clear();
             l.frame_bytes = 0;
             l.behind = true;
@@ -494,13 +507,14 @@ impl Hub {
     /// A viewer that fell behind has drained its queue: send it the current state.
     fn catch_up(&self, c: &Client) {
         c.lanes.lock().unwrap().behind = false;
-        // Acks dropped with the backlog: everything settled so far, applied with the state.
-        let s = c.settled.lock().unwrap().drain(..).map(|(s, _)| s).max();
+        // Acks dropped with the backlog, and everything settled so far, apply with the state.
+        let lost = c.lanes.lock().unwrap().lost_ack.take();
+        let s = c.settled.lock().unwrap().drain(..).map(|(s, _)| s).max().max(lost);
         if let Some(s) = s {
             let bytes = Bytes::from(frame::encode_json(frame::ACK, self.seq, &json!({ "s": s, "seq": self.seq })));
             let mut l = c.lanes.lock().unwrap();
             l.frame_bytes += bytes.len();
-            l.frames.push_back(Out { bytes, needs: Vec::new(), at: Instant::now() });
+            l.frames.push_back(Out { bytes, needs: Vec::new(), at: Instant::now(), ack: None });
         }
         self.send_state(c);
         if self.ended {
@@ -577,14 +591,14 @@ impl Hub {
         self.queue_assets(&mut l, &needs);
         let bytes = Bytes::from(frame::encode_json_bytes(frame::KF, self.seq, kf_json.as_bytes()));
         l.frame_bytes += bytes.len();
-        l.frames.push_back(Out { bytes, needs, at: now });
+        l.frames.push_back(Out { bytes, needs, at: now, ack: None });
         if !extra.is_empty() {
             let json = serde_json::to_string(&extra).unwrap_or_default();
             let needs = self.needs(&json, &extra);
             self.queue_assets(&mut l, &needs);
             let bytes = Bytes::from(frame::encode_json_bytes(frame::EVENTS, self.seq, json.as_bytes()));
             l.frame_bytes += bytes.len();
-            l.frames.push_back(Out { bytes, needs, at: now });
+            l.frames.push_back(Out { bytes, needs, at: now, ack: None });
         }
     }
 
@@ -633,6 +647,7 @@ impl Hub {
                         bytes: e.bytes.clone(),
                         needs: e.needs.clone(),
                         at: Instant::now(),
+                        ack: None,
                     });
                 }
             }
@@ -680,6 +695,7 @@ impl Hub {
             bytes,
             needs: Vec::new(),
             at: Instant::now(),
+            ack: None,
         });
         l.closing = true;
         drop(l);
@@ -705,14 +721,9 @@ impl Hub {
         match self.controller {
             _ if !allowed => ControlChange::Denied,
             Some(h) if h == id => ControlChange::Unchanged,
-            Some(_) => {
-                // Tell the requester who holds it.
-                if let Some(c) = self.clients.get(&id) {
-                    c.push_urgent(self.control_frame(id));
-                }
-                ControlChange::Denied
-            }
-            None => {
+            // The most recent viewer who asks takes control (a person at the keyboard); the
+            // previous holder is told and drops its predictions with its acks.
+            Some(_) | None => {
                 self.controller = Some(id);
                 self.broadcast_control();
                 ControlChange::Granted
@@ -857,9 +868,9 @@ mod tests {
         hub.publish(&[kf(0, mk_frame(page("dcast://a/00000000000000aa"), vec![], vec![]))]);
         hub.publish(&[mutation(5, 10, "a"), mutation(6, 12, "b")]);
         let got = drain(&c);
-        assert_eq!(types(&got), vec![frame::KF, frame::ASSET, frame::EVENTS]);
-        assert_eq!((got[0].1, got[2].1), (1, 2));
-        let evs: Vec<DcastEvent> = decode_json(&got[2].2).unwrap();
+        assert_eq!(types(&got), vec![frame::KF, frame::EVENTS, frame::ASSET]);
+        assert_eq!((got[0].1, got[1].1), (1, 2));
+        let evs: Vec<DcastEvent> = decode_json(&got[1].2).unwrap();
         assert_eq!(evs.len(), 2, "a run of events is one EVENTS frame");
         // A second reference to the same asset does not resend it. A refresh keyframe of the
         // same document reaches connected viewers as the diff that reproduces it.
@@ -976,11 +987,11 @@ mod tests {
             1,
             EventPayload::Mut(MutEvent { epoch: 1, attr: vec![(3, "src".into(), Some("dcast://a/00000000000000bb".into()))], ..Default::default() }),
         )]);
-        // Frames go in order and never wait for an asset: chunks and frames alternate.
+        // Frames go first and never wait for an asset; chunks follow.
         let Poll::Send(first) = c.poll_next() else { panic!() };
         assert_eq!(first[0], frame::KF);
         let got = drain(&c);
-        assert_eq!(types(&got), vec![frame::ASSET, frame::EVENTS, frame::ASSET, frame::ASSET]);
+        assert_eq!(types(&got), vec![frame::EVENTS, frame::ASSET, frame::ASSET, frame::ASSET]);
         let mut total = 0;
         for f in got.iter().filter(|f| f.0 == frame::ASSET) {
             let (h, data) = decode_asset(&f.2).unwrap();
@@ -1007,31 +1018,57 @@ mod tests {
         let sent: usize = got.iter().filter(|f| f.0 == frame::ASSET).map(|f| decode_asset(&f.2).unwrap().1.len()).sum();
         assert_eq!(sent, frame::ASSET_WINDOW, "stops at the window");
         assert!(got.iter().any(|f| f.0 == frame::EVENTS), "frames are not held by the window");
-        hub.publish(&[mutation(2, 50, "x")]);
-        assert_eq!(types(&drain(&c)), vec![frame::EVENTS], "a new frame goes while assets wait");
+        // A closed window never holds frames, however many arrive (the demo stall: frames were
+        // rationed to one per asset round trip).
+        for i in 0..5 {
+            hub.publish(&[mutation(2 + i, 50 + 2 * i as u32, "x")]);
+        }
+        assert_eq!(types(&drain(&c)), vec![frame::EVENTS; 5], "every frame goes while the window is full");
         c.got(sent);
         let rest: usize = drain(&c).iter().filter(|f| f.0 == frame::ASSET).map(|f| decode_asset(&f.2).unwrap().1.len()).sum();
         assert_eq!(rest, frame::ASSET_WINDOW, "acknowledged bytes open the window again");
     }
 
     #[test]
-    fn single_controller() {
+    fn single_controller_the_latest_asker_takes_it() {
         let mut hub = Hub::new(HubConfig::default());
         let a = hub.connect(true);
         let b = hub.connect(true);
         let viewer = hub.connect(false);
-        assert_eq!(hub.request_control(viewer.id), ControlChange::Denied);
+        assert_eq!(hub.request_control(viewer.id), ControlChange::Denied, "view-only token");
         assert_eq!(hub.request_control(a.id), ControlChange::Granted);
-        assert_eq!(hub.request_control(b.id), ControlChange::Denied);
-        assert_eq!(hub.controller(), Some(a.id));
+        assert_eq!(hub.request_control(a.id), ControlChange::Unchanged);
         let grants: Vec<serde_json::Value> = drain(&a)
             .into_iter()
             .filter(|f| f.0 == frame::CONTROL_GRANT)
             .map(|f| decode_json(&f.2).unwrap())
             .collect();
         assert_eq!(grants, vec![json!({"holder": a.id, "you": true})]);
-        assert!(!hub.release_control(b.id));
-        assert!(hub.disconnect(a.id), "disconnect releases control");
+        // A person asking later takes it; the previous holder is told.
         assert_eq!(hub.request_control(b.id), ControlChange::Granted);
+        assert_eq!(hub.controller(), Some(b.id));
+        let to_a: Vec<serde_json::Value> =
+            drain(&a).into_iter().filter(|f| f.0 == frame::CONTROL_GRANT).map(|f| decode_json(&f.2).unwrap()).collect();
+        assert_eq!(to_a, vec![json!({"holder": b.id, "you": false})]);
+        assert!(!hub.release_control(a.id));
+        assert!(hub.disconnect(b.id), "disconnect releases control");
+        assert_eq!(hub.controller(), None);
+    }
+
+    #[test]
+    fn a_reset_never_drops_an_ack() {
+        let mut hub = Hub::new(HubConfig { max_queue_bytes: 1, ..HubConfig::default() });
+        let c = hub.connect(true);
+        hub.join(&c, Resume::default());
+        hub.publish(&[kf(0, mk_frame(page(""), vec![], vec![]))]);
+        drain_with(&c, Some(&hub));
+        hub.settled(c.id, 7, 0);
+        // The viewer is slow: this read's ACK and frame overflow its queue and are dropped.
+        hub.publish_read(1, &[mutation(1, 40, "x")]);
+        hub.publish_read(2, &[mutation(2, 42, "y")]);
+        let got = drain_with(&c, Some(&hub));
+        let acks: Vec<serde_json::Value> = got.iter().filter(|f| f.0 == frame::ACK).map(|f| decode_json(&f.2).unwrap()).collect();
+        assert_eq!(acks.last().map(|a| a["s"].clone()), Some(json!(7)), "the catch-up carries the dropped ack: {:?}", types(&got));
+        assert_eq!(types(&got).last(), Some(&frame::KF));
     }
 }

@@ -18,6 +18,7 @@ const NAV = 0x24;
 const VIEWPORT = 0x25;
 const INPUT_TIMING = 0x26;
 const ACK = 0x27;
+const NAV_RESULT = 0x28;
 const WANT = 0x12;
 const GOT = 0x13;
 
@@ -97,8 +98,15 @@ export interface LivePlayer extends DomcastPlayer {
   reload(): boolean;
   /** Controller only: set the page's viewport (CSS px). Done automatically to fit this viewer. */
   setViewport(w: number, h: number): boolean;
-  /** URL of the page shown at the head. */
+  /** The address bar's URL: a navigation this viewer started shows its URL until it commits
+   *  (or fails or is stopped), like a browser's address bar. */
   url(): string;
+  /** A navigation this viewer started has not committed yet. */
+  loading(): boolean;
+  /** Stops the page's loading (the browser's stop button). */
+  stop(): boolean;
+  /** Why the last navigation failed, if it did. */
+  navError(): string | null;
 }
 
 const wallNow = (): number => performance.timeOrigin + performance.now();
@@ -183,6 +191,10 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   let canControl = false;
   let pageUrl = "";
   let hasControl = false;
+  // This viewer asked for control: ask again after a reconnect, unless someone else took it.
+  let wantControl = false;
+  let pendingNav: { s: number; url: string | null; epoch: number; at: number } | null = null;
+  let navError: string | null = null;
   let retry = 0;
   const latencies: number[] = [];
   const trace: LiveTrace = { inputs: [], frames: [], assets: [] };
@@ -346,6 +358,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   const track = (e: DcastEvent): void => {
     if (e[1] === "kf") {
       const f = e[2].frame;
+      if (pendingNav && e[2].epoch !== pendingNav.epoch) pendingNav = null; // committed
       if (e[2].epoch !== epoch) {
         // A new document: ops target the old one's nodes and are dropped.
         epoch = e[2].epoch;
@@ -607,8 +620,15 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         } else ackNext = { s: v.s, seq: v.seq };
         break;
       }
+      case NAV_RESULT:
+        if (pendingNav && v.s === pendingNav.s) {
+          if (!v.ok) navError = v.error || "navigation failed";
+          if (!v.ok || !v.newDoc) pendingNav = null;
+        }
+        break;
       case CONTROL_GRANT:
         hasControl = !!v.you;
+        if (!v.you && v.holder != null) wantControl = false;
         for (const fn of controlFns) fn({ holder: v.holder ?? null, you: hasControl });
         break;
     }
@@ -626,6 +646,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       // Opening frame: what we have, so the server sends only what is missing.
       const have = [...new Set([...cached, ...assetUrls.keys()])].slice(-4096);
       s.send(enc(RESUME, { lastSeq: lastSeq >= 0 ? lastSeq : null, have }));
+      if (wantControl) s.send(enc(CONTROL_REQUEST, {}));
       assetBytes = 0;
       send(enc(GOT, { n: 0 }));
       send(enc(PING, { clientTime: wallNow() }));
@@ -707,9 +728,12 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     let move: { x: number; y: number; buttons: number; mods: number } | null = null;
     let wheel: { x: number; y: number; dx: number; dy: number; mods: number } | null = null;
     let raf = 0;
+    let timer = 0;
     const flush = (): void => {
       if (raf) cancelAnimationFrame(raf);
+      clearTimeout(timer);
       raf = 0;
+      timer = 0;
       const batch: LiveInput[] = [];
       if (move) batch.push({ k: "mouse", t: "mouseMoved", x: move.x, y: move.y, button: move.buttons & 1 ? "left" : "none", buttons: move.buttons, mods: move.mods });
       if (wheel) batch.push({ k: "wheel", x: wheel.x, y: wheel.y, dx: wheel.dx, dy: wheel.dy, mods: wheel.mods });
@@ -717,8 +741,11 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       wheel = null;
       if (batch.length && sendInput(batch)) for (const o of ops) if (o.s === UNSENT) o.s = inputSeq;
     };
+    // One send per animation frame; the timer covers a tab whose frames are throttled, so input
+    // never waits on rendering.
     const later = (): void => {
       if (!raf) raf = requestAnimationFrame(flush);
+      if (!timer) timer = window.setTimeout(flush, 20);
     };
     const now = (input: LiveInput): void => {
       flush();
@@ -949,9 +976,18 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     afterApply = bindReplica;
   }
 
+  // A navigation is a prediction like typing: the address bar shows it at once and adopts
+  // the page's URL only when the new document arrives (or the navigation fails or stops).
   const nav = (op: string, url?: string): boolean => {
     if (!hasControl) return false;
-    send(enc(NAV, { op, url }));
+    const s = ++inputSeq;
+    send(enc(NAV, { op, url, s }));
+    navError = null;
+    if (op === "stop") pendingNav = null;
+    else {
+      const shown = op === "navigate" && url ? (/^[a-z][a-z0-9+.-]*:/i.test(url) ? url : `https://${url}`) : null;
+      pendingNav = { s, url: shown, epoch, at: wallNow() };
+    }
     return true;
   };
 
@@ -998,15 +1034,28 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     ended: () => ended,
     canControl: () => canControl,
     hasControl: () => hasControl,
-    requestControl: () => send(enc(CONTROL_REQUEST, {})),
-    releaseControl: () => send(enc(CONTROL_RELEASE, {})),
+    requestControl: () => {
+      wantControl = true;
+      send(enc(CONTROL_REQUEST, {}));
+    },
+    releaseControl: () => {
+      wantControl = false;
+      send(enc(CONTROL_RELEASE, {}));
+    },
     sendInput,
     navigate: (url: string) => nav("navigate", url),
     back: () => nav("back"),
     forward: () => nav("forward"),
     reload: () => nav("reload"),
     setViewport: (w: number, h: number) => hasControl && (send(enc(VIEWPORT, { w, h })), true),
-    url: () => pageUrl,
+    url: () => {
+      // A navigation that never produces a document (e.g. a download) stops showing after 60 s.
+      if (pendingNav && wallNow() - pendingNav.at > 60_000) pendingNav = null;
+      return pendingNav?.url ?? pageUrl;
+    },
+    loading: () => !!pendingNav,
+    stop: () => nav("stop"),
+    navError: () => navError,
     onControl: (fn) => {
       controlFns.add(fn);
       return () => controlFns.delete(fn);

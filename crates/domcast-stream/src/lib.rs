@@ -18,6 +18,19 @@ pub mod server;
 pub use control::{Input, PageControl};
 pub use hub::{ControlChange, Hub, HubConfig, HubStats};
 pub use publish::{PublishOpts, Publisher};
+
+/// `DOMCAST_STREAM_LOG=1`: one JSON line per input stage on stderr (received, dispatched,
+/// ack queued, ack written) with the viewer's queue state, to diagnose a live session.
+pub(crate) fn trace_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DOMCAST_STREAM_LOG").is_some_and(|v| v != "0"))
+}
+
+pub(crate) fn trace(v: serde_json::Value) {
+    if trace_on() {
+        eprintln!("{v}");
+    }
+}
 pub use server::{ServerOpts, StreamServer};
 
 use domcast_cdp::engine::Tap;
