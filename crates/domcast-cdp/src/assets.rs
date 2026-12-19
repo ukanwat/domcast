@@ -639,7 +639,8 @@ mod tests {
             "@import 'base.css' screen; .a{background:url(img/a.png)} .b{background:url(data:image/png;base64,AA)}",
             "https://cdn.test/css/site.css",
         );
-        assert!(out.contains(r#"@import url("https://cdn.test/css/base.css") screen;"#), "{out}");
+        // The import string is absolutized in place (the inliner accepts both forms).
+        assert!(out.contains(r#"@import "https://cdn.test/css/base.css" screen;"#), "{out}");
         assert!(out.contains(r#"url("https://cdn.test/css/img/a.png")"#), "{out}");
         assert!(out.contains("url(data:image/png;base64,AA)"), "{out}");
     }
