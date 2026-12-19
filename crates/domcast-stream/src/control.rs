@@ -1,5 +1,6 @@
 //! Takeover: `INPUT` frames from the viewer holding control, replayed on the recorded page with
-//! CDP `Input.*`. Only these four shapes are accepted; nothing else reaches CDP.
+//! CDP `Input.*` (a viewer's native scroll without a wheel as its offset, see [`scroll_to`]).
+//! Only the shapes of [`Input`] are accepted; nothing else reaches CDP.
 
 use domcast_cdp::engine::{CdpTransport, EventSink, RecordingSession};
 use futures_util::future::BoxFuture;
@@ -28,6 +29,10 @@ pub trait PageControl: Send + Sync + 'static {
     fn engine_state(&self) -> BoxFuture<'_, Value>;
     /// The page's `backendNodeId` of a recorded node id (`.dcast` ids are the engine's own).
     fn page_backend(&self, id: u32) -> Option<u64>;
+    /// The top frame's isolated world, where page JS never runs.
+    fn isolated_context(&self) -> BoxFuture<'_, Option<i64>> {
+        Box::pin(async { None })
+    }
 }
 
 /// Longest an input waits for the read in flight before it is dispatched anyway.
@@ -96,6 +101,10 @@ where
 
     fn page_backend(&self, id: u32) -> Option<u64> {
         RecordingSession::page_backend(self, id)
+    }
+
+    fn isolated_context(&self) -> BoxFuture<'_, Option<i64>> {
+        Box::pin(RecordingSession::isolated_context(self))
     }
 }
 
@@ -168,6 +177,9 @@ pub enum Input {
         #[serde(default)]
         label: String,
     },
+    /// The viewer scrolled scroller `id` (0: the document) to `x`, `y` natively without a wheel
+    /// (a scrollbar drag, autoscroll): the user's action as state (see [`scroll_to`]).
+    Scroll { id: u32, x: f64, y: f64 },
     /// The viewer answered the page's JS dialog (alert/confirm/prompt/beforeunload).
     Dialog {
         accept: bool,
@@ -244,6 +256,7 @@ impl Input {
                 ("Page.handleJavaScriptDialog", p)
             }
             Input::Choice { .. } => return Err("a choice is a key sequence (see choose)".into()),
+            Input::Scroll { .. } => return Err("a scroll is state (see scroll_to)".into()),
         })
     }
 }
@@ -291,6 +304,49 @@ pub async fn choose(ctl: &dyn PageControl, id: u32, i: u32, v: &str, label: &str
         let _ = ctl.cdp("Input.dispatchKeyEvent", p).await;
     }
     true
+}
+
+const SCROLL_TO: &str = "function(x,y){(this.nodeType===9?this.scrollingElement:this).scrollTo(x,y)}";
+
+/// Scrolls scroller `id` (an engine node id; 0: the top document) to `x`, `y`, as the viewer's
+/// own scroll left it. Run in the isolated world, so page JS cannot intercept it; the page sees
+/// the scroll as from a scrollbar. A node of another frame runs in that frame's main world.
+pub async fn scroll_to(ctl: &dyn PageControl, id: u32, x: f64, y: f64) -> bool {
+    if !x.is_finite() || !y.is_finite() {
+        return false;
+    }
+    // Engine ids are not the page's: the node's backend id comes from the engine's allocator.
+    let backend = match id {
+        0 => None,
+        id => match ctl.page_backend(id) {
+            Some(b) => Some(b),
+            None => return false,
+        },
+    };
+    let ctx = ctl.isolated_context().await;
+    let args = json!([{ "value": x }, { "value": y }]);
+    let call = if id == 0 {
+        let Some(ctx) = ctx else { return false };
+        json!({ "executionContextId": ctx, "functionDeclaration": "function(x,y){document.scrollingElement.scrollTo(x,y)}", "arguments": args })
+    } else {
+        let resolve = |ctx: Option<i64>| {
+            let mut p = json!({ "backendNodeId": backend, "objectGroup": "domcast" });
+            if let Some(c) = ctx {
+                p["executionContextId"] = json!(c);
+            }
+            ctl.cdp("DOM.resolveNode", p)
+        };
+        let obj = match resolve(ctx).await {
+            Ok(r) => r,
+            Err(_) => match resolve(None).await {
+                Ok(r) => r,
+                Err(_) => return false,
+            },
+        };
+        let Some(obj) = obj.pointer("/object/objectId").and_then(|o| o.as_str()) else { return false };
+        json!({ "objectId": obj, "functionDeclaration": SCROLL_TO, "arguments": args })
+    };
+    ctl.cdp("Runtime.callFunctionOn", call).await.is_ok()
 }
 
 /// Navigation by the controller: `{op, url?, s?}` (`s`: the viewer's seq for it).
@@ -663,6 +719,66 @@ mod choice_tests {
         // The page's option at that index is another one (its list changed): nothing is sent,
         // and the viewer's prediction rolls back at the ack.
         assert_eq!(keys(Value::Null).await, (false, vec![]));
+    }
+
+    struct Iso(Page);
+    impl PageControl for Iso {
+        fn cdp(&self, method: &'static str, p: Value) -> BoxFuture<'_, Result<Value, String>> {
+            self.0.cdp(method, p)
+        }
+        fn set_viewport(&self, _: u32, _: u32) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+        fn mark(&self, _: String, _: Option<String>, _: Option<Value>) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+        fn pause_reads(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+        fn resume_reads(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+        fn settle(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+        fn reads_started(&self) -> BoxFuture<'_, u64> {
+            Box::pin(async { 0 })
+        }
+        fn engine_state(&self) -> BoxFuture<'_, Value> {
+            Box::pin(async { Value::Null })
+        }
+        fn page_backend(&self, id: u32) -> Option<u64> {
+            self.0.page_backend(id)
+        }
+        fn isolated_context(&self) -> BoxFuture<'_, Option<i64>> {
+            Box::pin(async { Some(42) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_scroll_is_set_in_the_isolated_world() {
+        let i: Input = serde_json::from_str(r#"{"k":"scroll","id":7,"x":0,"y":300}"#).unwrap();
+        assert_eq!(i, Input::Scroll { id: 7, x: 0.0, y: 300.0 });
+        assert!(i.to_cdp().is_err(), "state, not an Input.* event");
+        // An element: engine id 7 is the page's node 107, resolved in the isolated world and scrolled there.
+        let page = Iso(Page { steps: Value::Null, sent: Mutex::new(Vec::new()) });
+        assert!(scroll_to(&page, 7, 0.0, 300.0).await);
+        let sent = page.0.sent.into_inner().unwrap();
+        assert_eq!(sent[0], ("DOM.resolveNode".to_string(), json!({ "backendNodeId": 107, "objectGroup": "domcast", "executionContextId": 42 })));
+        assert_eq!(sent[1].0, "Runtime.callFunctionOn");
+        assert_eq!(sent[1].1["objectId"], "sel");
+        assert_eq!(sent[1].1["arguments"], json!([{ "value": 0.0 }, { "value": 300.0 }]));
+        // The document: its scrolling element, in the isolated world.
+        let page = Iso(Page { steps: Value::Null, sent: Mutex::new(Vec::new()) });
+        assert!(scroll_to(&page, 0, 0.0, 120.0).await);
+        let sent = page.0.sent.into_inner().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1["executionContextId"], 42);
+        // Without an isolated world the document is not scrolled from the page's own; bad numbers never reach CDP.
+        let page = Page { steps: Value::Null, sent: Mutex::new(Vec::new()) };
+        assert!(!scroll_to(&page, 0, 0.0, 120.0).await);
+        assert!(!scroll_to(&page, 7, f64::NAN, 1.0).await);
+        assert!(page.sent.into_inner().unwrap().is_empty());
     }
 
     #[test]

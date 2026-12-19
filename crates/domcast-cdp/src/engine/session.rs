@@ -239,6 +239,11 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
         self.engine().navigation_error().map(|s| s.to_string())
     }
 
+    /// The top frame's isolated world (see [`RecorderEngine::isolated_context`]).
+    pub async fn isolated_context(&self) -> Option<i64> {
+        self.engine().isolated_context()
+    }
+
     pub async fn read_in_flight(&self) -> bool {
         self.engine().read_in_flight()
     }

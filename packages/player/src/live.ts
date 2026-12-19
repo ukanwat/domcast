@@ -40,6 +40,8 @@ export type LiveInput =
   | { k: "key"; t: "keyDown" | "keyUp" | "rawKeyDown" | "char"; key?: string; code?: string; text?: string; vk?: number; mods?: number; location?: number; commands?: string[] }
   | { k: "text"; text: string }
   | { k: "choice"; id: number; i: number; v: string; label: string }
+  /** Scroller `id` (0: the document) moved natively without a wheel (a scrollbar drag). */
+  | { k: "scroll"; id: number; x: number; y: number }
   | { k: "dialog"; accept: boolean; text?: string };
 
 export interface LiveOptions extends Omit<PlayerOptions, "src"> {
@@ -367,11 +369,15 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   // properties are set from the page's own values, then the ops the page has not acked yet
   // are re-applied in seq order. Ops never build on earlier predictions, only on remote state,
   // so once input stops the replica equals the page.
+  // Scrolling is the viewer's own: a scroller the user wheels moves natively (the OS's deltas,
+  // momentum and overscroll) and is held, so no frame moves it, until the page has acked every
+  // wheel input aimed at it and the local scroll has ended. Then it takes the page's offset,
+  // which is the same unless the page itself moved or clamped it.
   /** `pv`: the value this viewer showed right after the op (what the page should ack). */
   /** An edit is anchored to the text after it (`tail` chars), so typing at the end stays at
    *  the end whatever the page's value is when it is re-applied. */
   type EditOp = { k: "edit"; s: number; id: number; tail: number; del: number; ins: string; base: string; pv: string };
-  type ScrollOp = { k: "scroll"; s: number; id: number; dx: number; dy: number; base: [number, number] };
+  type ScrollOp = { k: "scroll"; s: number; id: number };
   /** An option chosen in the viewer's own picker of a `<select>` (the browser draws pickers). */
   type ChoiceOp = { k: "choice"; s: number; id: number; i: number };
   type Op = EditOp | ScrollOp | ChoiceOp;
@@ -382,6 +388,11 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   const remoteScroll = new Map<number, [number, number]>();
   const remoteSel = new Map<number, number>();
   const predicted = new Map<string, string>();
+  /** Scrollers the user is scrolling (to their ids), those of them still moving locally, and
+   *  those scrolled by the wheel (the page gets the wheel, not the offsets). */
+  const held = new Map<Element, number>();
+  const moving = new Set<Element>();
+  const wheeled = new Set<Element>();
   let remoteFocus: number | null = null;
   let composingId: number | null = null;
   let ackNext: { s: number; seq: number } | null = null;
@@ -396,6 +407,9 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         epoch = e[2].epoch;
         ops = [];
         predicted.clear();
+        held.clear();
+        moving.clear();
+        wheeled.clear();
         remoteFocus = null;
         followedFocus = null;
       }
@@ -416,10 +430,6 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
 
   const rnode = (id: number): Node | null => (player ? (player as unknown as { node(i: number): Node | null }).node(id) : null);
   const rid = (n: Node): number | null => (player ? (player as unknown as { nodeId(x: Node): number | null }).nodeId(n) : null);
-  const scrollerOf = (id: number): Element | null => {
-    if (id === 0) return (mountEl.querySelector("iframe")?.contentDocument?.scrollingElement as Element | null) ?? null;
-    return rnode(id) as Element | null;
-  };
 
   const ackUpTo = (s: number): void => {
     const acked = ops.filter((o) => o.s <= s);
@@ -436,19 +446,25 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         if (pstats.recent.length > 20) pstats.recent.shift();
       }
     }
-    // Scrolls: once a scroller has nothing pending, its predicted offset vs the page's.
-    const seen = new Set<string>();
-    for (const o of acked) {
-      const key = `${o.k}:${o.id}`;
-      if (o.k !== "scroll" || seen.has(key) || ops.some((x) => x.k === o.k && x.id === o.id)) continue;
-      seen.add(key);
-      const want = predicted.get(key);
-      if (want === undefined) continue;
-      pstats.scrolls.checked++;
-      if (JSON.stringify((remoteScroll.get(o.id) ?? [0, 0]).map(Math.round)) !== want) pstats.scrolls.corrected++;
-      predicted.delete(key);
-    }
+    release();
     followFocus();
+  };
+
+  /** A held scroller with no wheel input pending and no local scroll running takes the page's
+   *  offset (a correction if it differs from the one the viewer scrolled to). */
+  const release = (): void => {
+    for (const [el, id] of held) {
+      if (moving.has(el) || ops.some((o) => o.k === "scroll" && o.id === id)) continue;
+      held.delete(el);
+      wheeled.delete(el);
+      const r = remoteScroll.get(id);
+      if (!r) continue;
+      pstats.scrolls.checked++;
+      if (Math.round(el.scrollLeft) !== Math.round(r[0]) || Math.round(el.scrollTop) !== Math.round(r[1])) {
+        pstats.scrolls.corrected++;
+        el.scrollTo({ left: r[0], top: r[1], behavior: "instant" as ScrollBehavior });
+      }
+    }
   };
 
   // Editing focus is page state: once nothing is pending, the replica's editing focus is the
@@ -502,17 +518,6 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         const el = rnode(id) as HTMLSelectElement | null;
         const want = mine.length ? (mine[mine.length - 1] as ChoiceOp).i : remoteSel.get(id);
         if (el && want !== undefined && el.selectedIndex !== want) el.selectedIndex = want;
-      } else {
-        const el = scrollerOf(id);
-        if (!el) continue;
-        const base = remoteScroll.get(id) ?? (mine[0] as ScrollOp | undefined)?.base ?? [el.scrollLeft, el.scrollTop];
-        let [x, y] = base;
-        for (const o of mine as ScrollOp[]) {
-          x += o.dx;
-          y += o.dy;
-        }
-        if (Math.round(el.scrollLeft) !== Math.round(x) || Math.round(el.scrollTop) !== Math.round(y)) el.scrollTo({ left: x, top: y, behavior: "instant" as ScrollBehavior });
-        if (mine.length) predicted.set(key, JSON.stringify([Math.round(el.scrollLeft), Math.round(el.scrollTop)]));
       }
     }
     pstats.pending = ops.length;
@@ -852,6 +857,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       ops = [];
       ackNext = null;
       reconcile(touched);
+      release();
       if (!destroyed && !ended) setTimeout(connect, Math.min(5000, 250 * 2 ** retry++));
     };
   };
@@ -865,6 +871,8 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   mountEl.style.visibility = "hidden";
   const base = await mountPlayer(mountEl, { ...opts, src: doc, localPointer: true, tracker: assets }, decoded);
   player = base;
+  const renderer = base.renderer;
+  renderer.held = held;
   if (doc.events.length) await base.seek(head());
   styleGate();
   askWant();
@@ -924,6 +932,8 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     // Replica events are in the replica's CSS px, which are the page's (same viewport).
     let move: { x: number; y: number; buttons: number; mods: number } | null = null;
     let wheel: { x: number; y: number; dx: number; dy: number; mods: number } | null = null;
+    // Native scrolls without a wheel: the latest offset per scroller.
+    const scrolled = new Map<number, [number, number]>();
     let raf = 0;
     let timer = 0;
     const flush = (): void => {
@@ -934,8 +944,10 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       const batch: LiveInput[] = [];
       if (move) batch.push({ k: "mouse", t: "mouseMoved", x: move.x, y: move.y, button: move.buttons & 1 ? "left" : "none", buttons: move.buttons, mods: move.mods });
       if (wheel) batch.push({ k: "wheel", x: wheel.x, y: wheel.y, dx: wheel.dx, dy: wheel.dy, mods: wheel.mods });
+      for (const [id, [x, y]] of scrolled) batch.push({ k: "scroll", id, x, y });
       move = null;
       wheel = null;
+      scrolled.clear();
       if (batch.length && sendInput(batch)) for (const o of ops) if (o.s === UNSENT) o.s = inputSeq;
     };
     // One send per animation frame; the timer covers a tab whose frames are throttled, so input
@@ -970,13 +982,13 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     };
     // A press says what it was aimed at: the node under the pointer and where in its box, so
     // the page can be hit there even if its layout differs from the replica's (it is loading).
-    const press = (t: "mousePressed" | "mouseReleased", e: MouseEvent): void => {
+    const press = (t: "mousePressed" | "mouseReleased", e: MouseEvent, [x, y] = [e.clientX, e.clientY]): void => {
       let el: Element | null = origin(e);
       let id: number | null = null;
       while (el && (id = rid(el)) === null) el = el.parentElement ?? ((el.getRootNode() as ShadowRoot).host || null);
       const b = el?.getBoundingClientRect();
       const at = b && b.width > 0 && b.height > 0 && id !== null ? { id, fx: (e.clientX - b.left) / b.width, fy: (e.clientY - b.top) / b.height } : {};
-      now({ k: "mouse", t, x: e.clientX, y: e.clientY, button: buttons[e.button] || "left", buttons: e.buttons, clicks: e.detail || 1, mods: mods(e), ...at });
+      now({ k: "mouse", t, x, y, button: buttons[e.button] || "left", buttons: e.buttons, clicks: e.detail || 1, mods: mods(e), ...at });
     };
     const key = (t: "keyDown" | "keyUp", keepDefault = false) => (e: KeyboardEvent) => {
       if (!hasControl || e.isComposing || e.keyCode === 229) return;
@@ -1016,57 +1028,84 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       if (hasControl) press("mouseReleased", e as MouseEvent);
     });
 
-    // The replica document is replaced on navigation (and `document.open` drops listeners), so
-    // its listeners are (re)bound whenever its root element changes.
-    let bound: Element | null = null;
-    let ac: AbortController | null = null;
+    // Input listeners are on every document of the replica: the top one and each frame's (events
+    // do not cross into a parent document). A document is replaced on navigation (and
+    // `document.open` drops listeners), so its listeners are (re)bound whenever its root element
+    // changes.
+    const bound = new Map<Document, { root: Element; ac: AbortController }>();
     unbindReplica = (): void => {
-      ac?.abort();
-      ac = null;
-      bound = null;
+      for (const b of bound.values()) b.ac.abort();
+      bound.clear();
     };
     bindReplica = (): void => {
-      const rd = mountEl.querySelector("iframe")?.contentDocument;
-      const root = rd?.documentElement ?? null;
-      if (!rd || !root || root === bound) return;
-      unbindReplica();
-      bound = root;
-      ac = new AbortController();
-      const o = { capture: true, signal: ac.signal };
+      const top = mountEl.querySelector("iframe")?.contentDocument;
+      if (!top?.documentElement) return;
+      const renderer = player?.renderer;
+      for (const rd of [top, ...(renderer ? renderer.frameDocs() : [])]) {
+        const root = rd.documentElement;
+        const b = bound.get(rd);
+        if (!root || b?.root === root) continue;
+        b?.ac.abort();
+        const ac = new AbortController();
+        bound.set(rd, { root, ac });
+        bindDoc(rd, top, ac.signal);
+      }
+    };
+    /** A point in a frame's viewport, in the top document's (the page's) viewport. */
+    const toTop = (d: Document, top: Document, x: number, y: number): [number, number] => {
+      for (let f; d !== top && (f = d.defaultView?.frameElement as HTMLElement | null); d = f.ownerDocument) {
+        const b = f.getBoundingClientRect();
+        const cs = getComputedStyle(f);
+        x += b.left + f.clientLeft + parseFloat(cs.paddingLeft);
+        y += b.top + f.clientTop + parseFloat(cs.paddingTop);
+      }
+      return [x, y];
+    };
+    const bindDoc = (rd: Document, top: Document, signal: AbortSignal): void => {
       const w = rd.defaultView ?? rd;
-      const r = (type: string, fn: (e: never) => void, passive = true): void => w.addEventListener(type, fn as EventListener, { ...o, passive });
+      const r = (type: string, fn: (e: never) => void, passive = true): void => w.addEventListener(type, fn as EventListener, { capture: true, signal, passive });
+      const at = (e: MouseEvent): [number, number] => toTop(rd, top, e.clientX, e.clientY);
+      // A press on a scrollbar drags the replica's own (its scrolls are sent as offsets).
+      const onBar = (e: MouseEvent): boolean => {
+        const t = origin(e);
+        const b = t === rd.documentElement ? { left: 0, top: 0 } : t.getBoundingClientRect();
+        return t.clientWidth > 0 && (e.clientX - b.left - t.clientLeft >= t.clientWidth || e.clientY - b.top - t.clientTop >= t.clientHeight);
+      };
       // Hover and :active are where the viewer's pointer is: local state, at once.
       r("mousemove", (e: MouseEvent) => {
-        pt = { x: e.clientX, y: e.clientY, down: e.buttons > 0 };
+        const [x, y] = at(e);
+        pt = { x, y, down: e.buttons > 0 };
         player?.renderer.pointer(origin(e), pt.down);
         if (!hasControl) return;
-        move = { x: e.clientX, y: e.clientY, buttons: e.buttons, mods: mods(e) };
+        move = { x, y, buttons: e.buttons, mods: mods(e) };
         later();
       });
       r(
         "mousedown",
         (e: MouseEvent) => {
-          pt = { x: e.clientX, y: e.clientY, down: true };
+          const [x, y] = at(e);
+          pt = { x, y, down: true };
           player?.renderer.pointer(origin(e), true);
           // A <select>'s picker is browser UI, never in the page's DOM: the replica's own
           // select opens the viewer's native picker, and the choice goes to the page.
-          if (!hasControl || picker(origin(e))) return;
+          if (!hasControl || picker(origin(e)) || onBar(e)) return;
           down = true;
           // Native selection and :active stay local. Editing focus only where typing is
           // predicted (text inputs, textareas); other widgets are the page's alone.
           if (editable(origin(e)) && !predictable(origin(e))) e.preventDefault();
-          press("mousePressed", e);
+          press("mousePressed", e, [x, y]);
         },
         false,
       );
       r(
         "mouseup",
         (e: MouseEvent) => {
-          pt = { x: e.clientX, y: e.clientY, down: false };
+          const [x, y] = at(e);
+          pt = { x, y, down: false };
           player?.renderer.pointer(origin(e), false);
           if (!hasControl || !down) return;
           down = false;
-          press("mouseReleased", e);
+          press("mouseReleased", e, [x, y]);
           if (!predictable(deepActive(rd))) kb.focus({ preventScroll: true });
         },
         false,
@@ -1096,37 +1135,68 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         "wheel",
         (e: WheelEvent) => {
           if (!hasControl) return;
-          e.preventDefault();
+          // Pinch zoom (ctrl+wheel) is the page's; scrolling is the replica's own (see `held`).
+          if (e.ctrlKey) e.preventDefault();
           const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? rd.documentElement.clientHeight : 1;
           const dx = e.deltaX * unit;
           const dy = e.deltaY * unit;
-          wheel = { x: e.clientX, y: e.clientY, dx: (wheel?.dx ?? 0) + dx, dy: (wheel?.dy ?? 0) + dy, mods: mods(e) };
+          const [x, y] = at(e);
+          wheel = { x, y, dx: (wheel?.dx ?? 0) + dx, dy: (wheel?.dy ?? 0) + dy, mods: mods(e) };
           later();
-          // Predict: the scroller the engine picks is the nearest one that can move this way.
+          // Hold the scroller the engine picks: the nearest one that can move this way, out
+          // through shadow hosts and frames to the top document's.
           if (e.ctrlKey) return;
-          const root = rd.scrollingElement;
+          const can = (el: Element, root: boolean): boolean => {
+            const cs = root ? null : el.ownerDocument.defaultView?.getComputedStyle(el);
+            const ok = (o: string | undefined): boolean => root || /(auto|scroll|overlay)/.test(o ?? "");
+            const sy = ok(cs?.overflowY) && (dy > 0 ? el.scrollTop < el.scrollHeight - el.clientHeight - 0.5 : dy < 0 && el.scrollTop > 0);
+            const sx = ok(cs?.overflowX) && (dx > 0 ? el.scrollLeft < el.scrollWidth - el.clientWidth - 0.5 : dx < 0 && el.scrollLeft > 0);
+            return sy || sx;
+          };
+          let target: Element | null = null;
+          let id: number | null = null;
           let el: Element | null = origin(e);
-          for (; el && el !== root; el = el.parentElement) {
-            const cs = el.ownerDocument.defaultView?.getComputedStyle(el);
-            const sy = /(auto|scroll|overlay)/.test(cs?.overflowY ?? "") && (dy > 0 ? el.scrollTop < el.scrollHeight - el.clientHeight - 0.5 : dy < 0 && el.scrollTop > 0);
-            const sx = /(auto|scroll|overlay)/.test(cs?.overflowX ?? "") && (dx > 0 ? el.scrollLeft < el.scrollWidth - el.clientWidth - 0.5 : dx < 0 && el.scrollLeft > 0);
-            if (sy || sx) break;
+          for (let d: Document | null = rd; d && el; d = el?.ownerDocument ?? null) {
+            const root = d.scrollingElement;
+            for (; el && el !== root && !target; el = el.parentElement ?? ((el.getRootNode() as ShadowRoot).host || null)) if (can(el, false)) target = el;
+            if (target) id = rid(target);
+            else if (root && (d === top || can(root, true))) [target, id] = [root, d === top ? 0 : (rid(d) ?? rid(root))];
+            if (target) break;
+            el = (d.defaultView?.frameElement as Element | null) ?? null;
           }
-          const target = el && el !== root ? el : root;
-          const id = !target ? null : target === root ? 0 : rid(target);
           if (id === null || !target) return;
-          let op = ops.find((o): o is ScrollOp => o.k === "scroll" && o.id === id && o.s === UNSENT);
-          if (!op) {
-            op = { k: "scroll", s: UNSENT, id, dx: 0, dy: 0, base: remoteScroll.get(id) ?? [target.scrollLeft, target.scrollTop] };
-            ops.push(op);
+          if (!ops.some((o) => o.k === "scroll" && o.id === id && o.s === UNSENT)) {
+            ops.push({ k: "scroll", s: UNSENT, id });
             pstats.scrolls.made++;
           }
-          op.dx += dx;
-          op.dy += dy;
-          reconcile();
+          held.set(target, id);
+          wheeled.add(target);
         },
         false,
       );
+      // A held scroller moves natively until the browser says its scroll ended (momentum and
+      // smooth scrolling included).
+      const scroller = (e: Event): Element => ((e.target as Node).nodeType === 9 ? (e.target as Document).scrollingElement! : (e.target as Element));
+      // (A browser without `scrollend` releases at the ack.)
+      // A scroller that moved natively without a wheel (a scrollbar drag, autoscroll) sends its
+      // offset, held like a wheel's scroll. (Offsets the replica set itself are the page's.)
+      r("scroll", (e: Event) => {
+        const el = scroller(e);
+        if (held.has(el) && "onscrollend" in w) moving.add(el);
+        if (!hasControl || wheeled.has(el)) return;
+        const id = el === top.scrollingElement ? 0 : el === rd.scrollingElement ? (rid(rd) ?? rid(el)) : rid(el);
+        const at: [number, number] = [el.scrollLeft, el.scrollTop];
+        const r = id === null ? undefined : remoteScroll.get(id);
+        if (id === null || (!held.has(el) && r && Math.round(r[0]) === Math.round(at[0]) && Math.round(r[1]) === Math.round(at[1]))) return;
+        scrolled.set(id, at);
+        if (!ops.some((o) => o.k === "scroll" && o.id === id && o.s === UNSENT)) ops.push({ k: "scroll", s: UNSENT, id });
+        held.set(el, id);
+        later();
+      });
+      r("scrollend", (e: Event) => {
+        moving.delete(scroller(e));
+        release();
+      });
       // Typing into a focused text input or textarea is predicted: the replica's own editing
       // runs natively (caret, selection, IME) and becomes an op tagged with the input's seq.
       const before = new Map<Element, { v: string; s: number }>();

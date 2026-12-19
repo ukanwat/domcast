@@ -249,6 +249,8 @@ export class DcastRenderer {
   #stateEls = new Map<string, Element[]>();
   /** Recorded scroll offset of each scroller (0 = the top document) at the current time. */
   #scrollState = new Map<number, [number, number]>();
+  /** Scrollers the live viewer is scrolling itself: recorded offsets leave them alone. */
+  held?: { has(el: Element): boolean };
   /** Recorded box size of each `content-visibility: auto` element (its skipped size is engine state). */
   #sizeState = new Map<number, number[] | null>();
   #docUrl = new WeakMap<Document, string>();
@@ -345,6 +347,11 @@ export class DcastRenderer {
 
   getCurrentMs(): number {
     return Math.max(0, this.#currentMs);
+  }
+
+  /** The documents of the frames inside the replica. */
+  frameDocs(): Iterable<Document> {
+    return this.#frameDocs.values();
   }
 
   byId(id: number): Node | null {
@@ -1341,7 +1348,7 @@ export class DcastRenderer {
       const n = id === 0 ? this.getDoc() : this.#nodeMap.get(id);
       const el = (n?.nodeType === 9 ? (n as Document).scrollingElement : n) as Element | null | undefined;
       // Setting the offset it already has is a no-op. (No layout, no scrollTo: jsdom.)
-      el?.scrollTo?.({ left: x, top: y, behavior: "instant" });
+      if (el && !this.held?.has(el)) el.scrollTo?.({ left: x, top: y, behavior: "instant" });
     }
   }
 

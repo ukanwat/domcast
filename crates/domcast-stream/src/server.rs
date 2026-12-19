@@ -270,7 +270,7 @@ async fn handle(tcp: TcpStream, opts: Arc<ServerOpts>, hub: Arc<Mutex<Hub>>, con
             // and key-ups do not.
             let predicted = |input: &Input| match input {
                 Input::Key { t, .. } => t != "keyUp",
-                Input::Text { .. } | Input::Wheel { .. } => true,
+                Input::Text { .. } | Input::Wheel { .. } | Input::Scroll { .. } => true,
                 Input::Mouse { .. } | Input::Choice { .. } | Input::Dialog { .. } => false,
             };
             let react = batch.iter().any(|(_, inputs, _)| inputs.iter().any(predicted));
@@ -283,6 +283,10 @@ async fn handle(tcp: TcpStream, opts: Arc<ServerOpts>, hub: Arc<Mutex<Hub>>, con
                 for input in inputs {
                     if let Input::Choice { id, i, v, label } = &input {
                         crate::control::choose(ctl.as_ref(), *id, *i, v, label).await;
+                        continue;
+                    }
+                    if let Input::Scroll { id, x, y } = &input {
+                        crate::control::scroll_to(ctl.as_ref(), *id, *x, *y).await;
                         continue;
                     }
                     if let Ok((method, mut params)) = input.to_cdp() {
@@ -451,7 +455,7 @@ async fn handle(tcp: TcpStream, opts: Arc<ServerOpts>, hub: Arc<Mutex<Hub>>, con
                     v => serde_json::from_value(v).ok().into_iter().collect(),
                 };
                 crate::trace(json!({ "ev": "in", "t": recv, "client": client.id, "s": seq,
-                    "k": inputs.iter().map(|i| match i { Input::Mouse { t, .. } | Input::Key { t, .. } => t.as_str(), Input::Wheel { .. } => "wheel", Input::Text { .. } => "text", Input::Choice { .. } => "choice", Input::Dialog { .. } => "dialog" }).collect::<Vec<_>>(),
+                    "k": inputs.iter().map(|i| match i { Input::Mouse { t, .. } | Input::Key { t, .. } => t.as_str(), Input::Wheel { .. } => "wheel", Input::Text { .. } => "text", Input::Choice { .. } => "choice", Input::Scroll { .. } => "scroll", Input::Dialog { .. } => "dialog" }).collect::<Vec<_>>(),
                     "q": client.queue_state() }));
                 // A dialog answer goes at once, never behind the dispatch queue: the input that
                 // opened the dialog does not return until the dialog is answered.

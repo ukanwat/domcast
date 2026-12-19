@@ -940,6 +940,11 @@ impl<S: EventSink> RecorderEngine<S> {
         self.nav_error.as_deref()
     }
 
+    /// The top frame's isolated world (where page JS never runs), once it exists.
+    pub fn isolated_context(&self) -> Option<i64> {
+        self.iso_ctx
+    }
+
     /// A state read (full or subtree) is in flight.
     pub fn read_in_flight(&self) -> bool {
         self.read.is_some() || self.subtree.is_some()
