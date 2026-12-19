@@ -18,6 +18,8 @@ Little-endian binary framing:
 | `16` | `meta_len` | `bytes` | Standard RFC 1952 gzip stream inflating to UTF-8 JSON (`DcastDocument`) |
 | `16 + meta_len` | `rest` | `bytes` | Concatenated raw binary asset pack referenced by `assets[hash].off` + `assets[hash].len` |
 
+**Inflate bound (readers MUST enforce).** The gzip trailer's `ISIZE` declares the JSON's uncompressed size. A reader rejects the file (`INVALID_DCAST`) if `ISIZE > min(max_json_bytes, 64 × meta_len)` (default `max_json_bytes` = 512 MiB; real recordings inflate < 10×), and stops inflating as soon as the stream produces more than `ISIZE` bytes. Writers therefore emit one gzip member whose JSON stays within the bound.
+
 ### Decoding in Browser (Zero Dependencies)
 ```ts
 const view = new DataView(buf);
@@ -110,7 +112,7 @@ export type DomNode =
 
 export interface StyleSheetRecord {
   id: number;                  // unique sheet ID within epoch
-  css: string;                 // resolved CSS text (with dcast://a/<hash> URLs and .dc-hover/.dc-focus/.dc-active rules)
+  css: string;                 // the page's CSS text, with dcast://a/<hash> URLs (interaction pseudo-classes stay as written; the player maps them, see §5)
   media?: string;
   disabled?: boolean;
   adopted?: boolean;           // true if constructable adoptedStyleSheet
@@ -157,7 +159,7 @@ Every event is `[t_ms: number, code: string, payload: object]`:
 | `"css"` | `{ epoch: number, op: "add" \| "replace" \| "insert" \| "delete" \| "adopted", sheetId?: number, css?: string, idx?: number, rule?: string, ownerId?: number, sheetIds?: number[] }` | Live CSSOM / `adoptedStyleSheets` update |
 | `"inp"` | `{ epoch: number, id: number, val?: string, chk?: boolean, sel?: number }` | Form element value/checked/selectedIndex update |
 | `"scr"` | `{ epoch: number, id: number, x: number, y: number }` | Scroll (`id = 0` for window) |
-| `"ptr"` | `{ epoch: number, k: "m" \| "d" \| "u" \| "c", x: number, y: number, id?: number, tx?: number, ty?: number, sel?: string, label?: string, hover?: number[], focus?: number, loc?: Locator }` | Pointer move/down/up/click + hover/focus node IDs. `x`/`y` are raw viewport CSS px; `id` is the target node and `tx`/`ty` (0..1) the pointer offset within that node's border box, so a player can re-derive the cursor after edits reflow the layout (optional; older files omit them) |
+| `"ptr"` | `{ epoch: number, k: "m" \| "d" \| "u" \| "c", x: number, y: number, id?: number, tx?: number, ty?: number, sel?: string, label?: string, hover?: number[], focus?: number, fv?: boolean, loc?: Locator }` | Pointer move/down/up/click + hover/focus node IDs. `x`/`y` are raw viewport CSS px; `id` is the target node and `tx`/`ty` (0..1) the pointer offset within that node's border box, so a player can re-derive the cursor after edits reflow the layout (optional; older files omit them). `fv` = the focused element matches `:focus-visible` (absent = not visible) |
 | `"sel"` | `{ epoch: number, aId: number, aOff: number, fId: number, fOff: number }` | Text selection range |
 | `"vp"` | `{ w: number, h: number, dpr: number }` | Viewport resize |
 | `"can"` | `{ epoch: number, id: number, asset: string, w: number, h: number }` | Canvas/video bitmap WebP snapshot |
@@ -175,6 +177,8 @@ Both `domcast-format::sanitize` (Rust) and `@domcast/player` (JS) MUST enforce i
 - **Forbidden `<meta>`:** any `<meta>` with `http-equiv` matching `refresh` or `content-security-policy` (case-insensitive)
 - **Forbidden attributes:** any attribute starting with `on` (e.g., `onclick`, `onerror`, `onload`), `srcdoc` on `<iframe>`
 - **Forbidden URI schemes** in `href`, `src`, `xlink:href`, `action`, `formaction`, `poster`, `data`, CSS `url(...)`: `javascript:`, `vbscript:`, `data:text/html`
+- **Replay is a closed document:** clicks never navigate the replay or change its recorded state (capture-phase `preventDefault`); a clicked link is reported to the embedder (`player.on("link", {ms, href, nodeId})`), which decides what to do.
+- **Interaction state is recorded state:** in style-rule selectors only (not at-rule preludes, declarations, strings, comments, escapes, or after a pseudo-element) the player rewrites `:hover`, `:active`, `:focus`, `:focus-visible`, `:focus-within` to `.dc-hover`, `.dc-active`, `.dc-focus`, `.dc-focus-visible`, `.dc-focus-within` and `:defined` to `:not([data-dc-undefined])`, and sets those classes from `ptr` (`hover` chain; `:active` and `:focus-within` on the element and its flat-tree ancestors). Same specificity as the pseudo-class.
 - **Iframe replay sandbox:** `<iframe sandbox="allow-same-origin">` (NEVER `allow-scripts`), with injected `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline' blob: data:; img-src blob: data:; font-src blob: data:; media-src blob: data:;">`.
 
 ---

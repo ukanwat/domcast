@@ -46,7 +46,7 @@ Existing tools fail in opposite directions:
 - **First-class Stylesheet Table (`sheets`):**
   - Captures `<link rel="stylesheet">`, `<style>`, AND constructable `document.adoptedStyleSheets` / `shadowRoot.adoptedStyleSheets` by reading live `CSSStyleSheet.cssRules` (fixing `rrweb`'s #1 unstyled-page failure on Tailwind v4, Lit, styled-components, Emotion).
   - All CSS `url(...)` references (resolved relative to each stylesheet's `href`, not `location.href`) and `<img src>` / active `currentSrc` are rewritten to `dcast://a/<hash>`. At playback time, `dcast://a/<hash>` resolves to local `blob:` URLs in memory — **zero external network calls, immune to link rot & CORS forever.**
-  - **Pseudo-state preservation:** `:hover`, `:focus`, `:focus-visible`, and `:active` selectors are augmented at capture/optimize time to also match `.dc-hover`, `.dc-focus`, `.dc-active` so virtual cursor playback triggers real hover/focus styles!
+  - **Pseudo-state preservation:** the file keeps the page's CSS as written and records the interaction state (hover chain, focus, pressed element) in `ptr`. The player maps `:hover`, `:active`, `:focus`, `:focus-visible`, `:focus-within` and `:defined` in selectors onto that recorded state when it loads a sheet (SCHEMA §5). This is done at replay, not at capture or in `opt`: the file stays the page's real CSS (state, not a player-specific rewrite), streams get it with no extra pass, and there is one mechanism.
 
 ### 2.3 Minimal Orthogonal Event Set (13 Event Types)
 Every event is a compact tuple `[t_ms, code, payload]`:
@@ -156,7 +156,7 @@ Untrusted `.dcast` files must be 100% safe to embed on any domain:
 | **1. Unstyled Shadow DOM / CSS-in-JS** | `adoptedStyleSheets` & `CSSStyleSheet.insertRule` aren't in DOM text | Read `cssRules` + `adoptedStyleSheets` across document & open shadow roots; hook `insertRule`/`deleteRule`/`replaceSync` |
 | **2. Multi-MB font/image bloat** | Full WOFF2 families + 2× PNGs | Collect exact rendered Unicode codepoints across timeline → native Rust font subsetting + WebP transcode + SHA-256 dedup |
 | **3. Broken relative CSS URLs & `@import`** | Resolving against `location.href` instead of sheet URL | Resolve against `sheet.href`; inline `@import` recursively; capture active `img.currentSrc` |
-| **4. Missing hover/focus visual states** | Virtual cursor doesn't trigger browser `:hover` | Rewrite `:hover`/`:focus`/`:active` selectors → `.dc-hover`/`.dc-focus`/`.dc-active` classes driven by recorded pointer/focus events |
+| **4. Missing hover/focus visual states** | Virtual cursor doesn't trigger browser `:hover` | The player maps `:hover`/`:focus`/`:active`/... in selectors → `.dc-*` classes driven by recorded pointer/focus state |
 | **5. Blank `<canvas>` / `<video>` boxes** | Canvas pixels aren't DOM nodes | Auto-detect visible `<canvas>`/`<video>`, capture diff-skipped WebP frames into asset pack |
 | **6. Slow backward scrubbing** | Replaying 10,000 mutations from `t=0` | Periodic full `kf` keyframes (every ~5s or 500 muts) → backward seek jumps to nearest prior `kf` and replays ≤500 small deltas (<30 ms) |
 | **7. Broken SVG icons / `blob:` images / `srcset`** | `createElement` vs `createElementNS`, external `<use>` sprites, expired `blob:` URLs | Track explicit SVG/MathML namespaces; inline external `<use href>` sprites; capture rendered `img.currentSrc` and snapshot `blob:` images immediately |

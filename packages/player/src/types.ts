@@ -157,6 +157,11 @@ export interface PtrPayload {
   label?: string;
   hover?: number[];
   focus?: number;
+  /** The focused element matches `:focus-visible`. */
+  fv?: boolean;
+  tx?: number;
+  ty?: number;
+  loc?: unknown;
 }
 
 export interface SelPayload {
@@ -255,6 +260,8 @@ export interface PlayerOptions {
   loop?: boolean;
   rate?: number;
   muted?: boolean;
+  /** Inflate cap for the file's JSON section (default 512 MiB; it is also capped at 64× its compressed size). */
+  maxJsonBytes?: number;
 }
 
 export interface ScreenBox {
@@ -350,8 +357,16 @@ export interface TimeEvent {
   durationMs: number;
 }
 
+/** A recorded link was clicked in the replay. Replays never navigate; the embedder decides. */
+export interface LinkEvent {
+  ms: number;
+  href: string;
+  nodeId?: number;
+}
+
 export interface PlayerEventMap {
   click: ClickEvent;
+  link: LinkEvent;
   navigate: NavigateEvent;
   marker: MarkerEvent;
   console: ConsoleEvent;

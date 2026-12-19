@@ -138,6 +138,96 @@ function sanitizeSrcset(value: string, resolveUrl?: (u: string) => string): stri
   return out.join(", ");
 }
 
+/** State pseudo-classes and the recorded state they replay from (classes set by the renderer;
+ *  `data-dc-undefined` marks custom elements that were not defined when recorded). */
+const STATE_PSEUDOS: Record<string, string> = {
+  hover: ".dc-hover",
+  active: ".dc-active",
+  focus: ".dc-focus",
+  "focus-visible": ".dc-focus-visible",
+  "focus-within": ".dc-focus-within",
+  defined: ":not([data-dc-undefined])",
+};
+
+/** Index just past the string, comment, escape or unquoted `url()` starting at `i`, or `i`. */
+function skipToken(css: string, i: number): number {
+  const c = css[i];
+  if ((c === "u" || c === "U") && /^url\(\s*(?!["'\s])/i.test(css.slice(i, i + 64))) {
+    const j = css.indexOf(")", i);
+    return j < 0 ? css.length : j + 1;
+  }
+  if (c === "\\") return i + 2;
+  if (c === '"' || c === "'") {
+    let j = i + 1;
+    while (j < css.length && css[j] !== c) j += css[j] === "\\" ? 2 : 1;
+    return j + 1;
+  }
+  if (c === "/" && css[i + 1] === "*") {
+    const j = css.indexOf("*/", i + 2);
+    return j < 0 ? css.length : j + 2;
+  }
+  return i;
+}
+
+/**
+ * The replay's interaction state is the recorded state, not the viewer's pointer: rewrite
+ * `:hover`, `:active`, `:focus`, `:focus-visible`, `:focus-within` and `:defined` in style-rule
+ * selectors onto it. At-rule preludes (`@media (hover:hover)`), declarations, strings, comments
+ * and escapes (`.hover\:x`) are left alone, and so are states after a pseudo-element
+ * (`::-webkit-scrollbar-thumb:hover`), where a class would invalidate the selector list.
+ */
+export function mapStatePseudos(css: string): string {
+  let out = "";
+  let start = 0;
+  for (let i = 0; i < css.length; ) {
+    const j = skipToken(css, i);
+    if (j > i) {
+      i = j;
+      continue;
+    }
+    const c = css[i++];
+    if (c === "{" || c === ";" || c === "}") {
+      const seg = css.slice(start, i);
+      out += c === "{" && seg.trim()[0] !== "@" ? mapSelector(seg) : seg;
+      start = i;
+    }
+  }
+  return out + css.slice(start);
+}
+
+function mapSelector(sel: string): string {
+  let out = "";
+  let afterPseudoElement = false;
+  for (let i = 0; i < sel.length; ) {
+    const j = skipToken(sel, i);
+    if (j > i) {
+      out += sel.slice(i, j);
+      i = j;
+      continue;
+    }
+    const c = sel[i];
+    if (/[\s,>+~]/.test(c)) afterPseudoElement = false;
+    if (c === ":" && sel[i + 1] === ":") {
+      afterPseudoElement = true;
+      out += "::";
+      i += 2;
+      continue;
+    }
+    if (c === ":") {
+      const name = /^[\w-]*/.exec(sel.slice(i + 1))![0];
+      const to = STATE_PSEUDOS[name.toLowerCase()];
+      if (to && !afterPseudoElement) {
+        out += to;
+        i += 1 + name.length;
+        continue;
+      }
+    }
+    out += c;
+    i++;
+  }
+  return out;
+}
+
 /**
  * Sanitize CSS text:
  * - Blocks `javascript:`, `vbscript:`, `data:text/html` (including CSS-escaped variants) inside `url(...)` and `@import`
@@ -152,11 +242,7 @@ export function sanitizeCss(
   if (!css) return "";
   let out = css.replace(/<\/style/gi, "<\\/style");
 
-  // Custom-element definedness is recorded as state (`data-dc-undefined` marks elements whose
-  // tag was not defined when recorded). Replays run no scripts, so map `:defined` onto it.
-  out = out
-    .replace(/:not\(\s*:defined\s*\)/gi, "[data-dc-undefined]")
-    .replace(/:defined\b/gi, ":not([data-dc-undefined])");
+  out = mapStatePseudos(out);
 
   // Neutralize url(...) values (quoted or unquoted)
   out = out.replace(

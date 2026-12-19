@@ -796,3 +796,31 @@ fn ptr_element_offsets_are_optional_and_round_trip() {
     let again: DcastEvent = serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
     assert_eq!(again, new);
 }
+
+/// REVIEW-W25 M8: a 408 KB file whose JSON inflates to 400 MB of whitespace must fail cleanly,
+/// before inflating, and a gzip trailer that under-declares the size must stop inflation.
+#[test]
+fn gzip_bomb_is_rejected_before_inflating() {
+    let bomb = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/bomb.dcast")).unwrap();
+    assert_eq!(bomb.len(), 408_155);
+    let t = std::time::Instant::now();
+    match DcastArchive::decode(&bomb) {
+        Err(DcastError::InflateLimit { declared, limit }) => {
+            assert_eq!(declared, 419_431_238);
+            assert_eq!(limit, 64 * 408_139);
+        }
+        other => panic!("bomb must hit the inflate limit, got {:?}", other.map(|_| ())),
+    }
+    assert!(t.elapsed().as_millis() < 500, "rejected without inflating ({:?})", t.elapsed());
+
+    // A normal file decodes; with an explicit cap below its size it fails.
+    let archive = DcastArchive::new(make_base_doc(simple_tree(), vec![]));
+    let mut bytes = archive.encode().unwrap();
+    assert!(DcastArchive::decode(&bytes).is_ok());
+    assert!(matches!(DcastArchive::decode_with_limit(&bytes, 10), Err(DcastError::InflateLimit { .. })));
+
+    // A trailer that claims fewer bytes than the stream produces: inflation stops at the claim.
+    let meta_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    bytes[16 + meta_len - 4..16 + meta_len].copy_from_slice(&20u32.to_le_bytes());
+    assert!(matches!(DcastArchive::decode(&bytes), Err(DcastError::InflateLimit { declared: 21, limit: 20 })));
+}

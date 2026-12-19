@@ -225,11 +225,10 @@ fn optimize_dedup_gc_webp_css_fonts_and_keyframes() {
         "SVG asset must be preserved verbatim"
     );
 
-    // Verify pseudo-state CSS rewriting.
+    // Interaction pseudo-classes stay as written (the player maps them at replay).
     if let EventPayload::Kf(kf) = &opt.doc.events[0].payload {
         let out_css = &kf.frame.sheets[0].css;
-        assert!(out_css.contains(".btn.dc-hover"), "missing .dc-hover: {out_css}");
-        assert!(out_css.contains(".btn.dc-focus"), "missing .dc-focus: {out_css}");
+        assert!(out_css.contains(".btn:hover") && !out_css.contains("dc-hover"), "pseudo-states rewritten: {out_css}");
         assert!(!out_css.contains("UnusedFont"), "UnusedFont should be pruned");
         assert!(out_css.contains("UsedFont"), "UsedFont should remain");
     } else {
@@ -278,15 +277,6 @@ fn optimize_dedup_gc_webp_css_fonts_and_keyframes() {
     // Verify state reconstruction after rebalancing matches final text at 12000ms.
     let dom = reconstruct_at(&decoded.doc, 12000).unwrap();
     assert_eq!(dom.text_content(2), "Final text!");
-}
-
-#[test]
-fn css_pseudo_and_unused_font_face_unit_checks() {
-    let input = "a:hover, button:active { color: red; } @media (min-width: 600px) { .x:focus { outline: none; } }";
-    let out = rewrite_pseudo_states(input);
-    assert!(out.contains("a:hover, a.dc-hover"));
-    assert!(out.contains("button:active, button.dc-active"));
-    assert!(out.contains(".x:focus, .x.dc-focus"));
 }
 
 #[test]

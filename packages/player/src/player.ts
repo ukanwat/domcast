@@ -188,7 +188,7 @@ export async function createPlayer(
   mountEl: HTMLElement,
   opts: PlayerOptions,
 ): Promise<DomcastPlayer> {
-  const decoded = await decodeDcast(opts.src);
+  const decoded = await decodeDcast(opts.src, opts.maxJsonBytes);
   const { doc, assetUrls } = decoded;
 
   const fit: FitMode = opts.fit ?? "contain";
@@ -310,6 +310,7 @@ export async function createPlayer(
     muted: opts.muted,
     onViewportChange: () => updateLayout(),
     onEmitEvent: handleTimelineEvent,
+    onLink: (href, nodeId, ms) => emit("link", { ms, href, nodeId }),
   });
 
   // Track responsive container resizes
@@ -454,6 +455,8 @@ export async function createPlayer(
     renderer.seek(clamped, false);
     emit("time", { ms: currentMs, durationMs });
     runFrameHooks(currentMs);
+    // Resolve only when the frame is complete (canvas drawn, images decoded, fonts ready).
+    await renderer.settle();
   };
 
   const play = (): void => {

@@ -36,20 +36,48 @@ function assertValidDoc(doc: unknown): asserts doc is DcastDocument {
   }
 }
 
-async function gunzipToText(gzBytes: Uint8Array): Promise<string> {
+/** Default inflate cap for the JSON section (SCHEMA.md §1): 512 MiB. */
+export const MAX_JSON_BYTES = 512 * 1024 * 1024;
+/** The JSON section may inflate to at most this multiple of its compressed size (real recordings: < 10×). */
+export const MAX_INFLATE_RATIO = 64;
+
+/**
+ * Inflate the gzip JSON section with a hard bound. The gzip trailer declares the uncompressed size
+ * (ISIZE); it must fit `min(maxBytes, 64 × compressed)`, and inflation stops as soon as it
+ * produces more than it declared, so a bomb fails before it allocates.
+ */
+async function gunzipToText(gzBytes: Uint8Array, maxBytes = MAX_JSON_BYTES): Promise<string> {
   if (typeof DecompressionStream === "undefined") {
     throw new Error("DecompressionStream('gzip') is required to decode .dcast files");
   }
-  const readable = new ReadableStream<Uint8Array>({
-    start(controller) {
-      controller.enqueue(gzBytes);
-      controller.close();
+  const n = gzBytes.byteLength;
+  const declared = n < 18 ? -1 : new DataView(gzBytes.buffer, gzBytes.byteOffset + n - 4, 4).getUint32(0, true);
+  const limit = Math.min(maxBytes, MAX_INFLATE_RATIO * n);
+  if (declared < 0 || declared > limit) {
+    throw new Error(`INVALID_DCAST: JSON declares ${declared} B, limit ${limit} B`);
+  }
+  const out = new Uint8Array(declared);
+  let len = 0;
+  const reader = new ReadableStream<Uint8Array>({
+    start(c) {
+      c.enqueue(gzBytes);
+      c.close();
     },
-  });
-  const stream = readable.pipeThrough(
-    new DecompressionStream("gzip") as unknown as TransformStream<Uint8Array, Uint8Array>,
-  );
-  return new Response(stream).text();
+  })
+    .pipeThrough(new DecompressionStream("gzip") as unknown as TransformStream<Uint8Array, Uint8Array>)
+    .getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (len + value.byteLength > declared) {
+      reader.cancel().catch(() => {});
+      throw new Error(`INVALID_DCAST: JSON size != declared ${declared} B`);
+    }
+    out.set(value, len);
+    len += value.byteLength;
+  }
+  if (len !== declared) throw new Error(`INVALID_DCAST: JSON size != declared ${declared} B`);
+  return new TextDecoder().decode(out);
 }
 
 /**
@@ -59,6 +87,7 @@ async function gunzipToText(gzBytes: Uint8Array): Promise<string> {
  */
 export async function decodeDcastBuffer(
   input: ArrayBuffer | Uint8Array,
+  maxBytes?: number,
 ): Promise<DecodedDcast> {
   const bytes =
     input instanceof Uint8Array
@@ -86,7 +115,7 @@ export async function decodeDcastBuffer(
   }
 
   const gzSlice = bytes.subarray(HEADER_SIZE, HEADER_SIZE + metaLen);
-  const jsonText = await gunzipToText(gzSlice);
+  const jsonText = await gunzipToText(gzSlice, maxBytes);
   const doc: unknown = JSON.parse(jsonText);
   assertValidDoc(doc);
 
@@ -140,7 +169,7 @@ async function readBlob(blob: Blob): Promise<ArrayBuffer> {
  * Load and decode a `.dcast` source from URL string, `URL`, `Blob`,
  * `ArrayBuffer`, `Uint8Array`, or pre-parsed `DcastDocument`.
  */
-export async function decodeDcast(src: PlayerSource): Promise<DecodedDcast> {
+export async function decodeDcast(src: PlayerSource, maxBytes?: number): Promise<DecodedDcast> {
   if (isDcastDocument(src)) {
     assertValidDoc(src);
     return {
@@ -158,15 +187,15 @@ export async function decodeDcast(src: PlayerSource): Promise<DecodedDcast> {
     if (!res.ok) {
       throw new Error(`Failed to fetch .dcast source (${res.status} ${res.statusText})`);
     }
-    return decodeDcastBuffer(await res.arrayBuffer());
+    return decodeDcastBuffer(await res.arrayBuffer(), maxBytes);
   }
 
   if (typeof Blob !== "undefined" && src instanceof Blob) {
-    return decodeDcastBuffer(await readBlob(src));
+    return decodeDcastBuffer(await readBlob(src), maxBytes);
   }
 
   if (src instanceof ArrayBuffer || src instanceof Uint8Array) {
-    return decodeDcastBuffer(src);
+    return decodeDcastBuffer(src, maxBytes);
   }
 
   throw new Error("Unsupported .dcast source type");

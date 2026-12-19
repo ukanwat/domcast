@@ -117,4 +117,16 @@ describe("decodeDcast / decodeDcastBuffer", () => {
     const badAsset = encodeDcast(doc);
     await expect(decodeDcastBuffer(badAsset)).rejects.toThrow(/bounds/i);
   });
+
+  it("bounds inflation by the gzip trailer's declared size and the inflate limits", async () => {
+    const binary = encodeDcast(makeDoc(), {}, 0);
+    await expect(decodeDcastBuffer(binary, 10)).rejects.toThrow(/^INVALID_DCAST/);
+    // A trailer that under-declares: inflation stops at the declared size (Node's stream may
+    // itself reject the bad trailer first; Chrome is covered by tests/chrome/gzip-bomb.mjs).
+    const lying = binary.slice();
+    const metaLen = new DataView(lying.buffer).getUint32(8, true);
+    new DataView(lying.buffer).setUint32(16 + metaLen - 4, 20, true);
+    await expect(decodeDcastBuffer(lying)).rejects.toThrow();
+    expect((await decodeDcastBuffer(binary)).doc.v).toBe(1);
+  });
 });

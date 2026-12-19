@@ -214,17 +214,6 @@ describe("createPlayer headless imperative API", () => {
   });
 
   it("supports playUntil(), playback event emission, and rate scaling", async () => {
-    let fakeNow = 0;
-    let rafQueue: FrameRequestCallback[] = [];
-    vi.spyOn(performance, "now").mockImplementation(() => fakeNow);
-    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
-      rafQueue.push(cb);
-      return rafQueue.length;
-    });
-    vi.stubGlobal("cancelAnimationFrame", () => {
-      rafQueue = [];
-    });
-
     const doc: DcastDocument = makeDoc({
       events: [
         [0, "kf", { epoch: 0, frame: makeFrame() }],
@@ -236,6 +225,17 @@ describe("createPlayer headless imperative API", () => {
     });
 
     const player = await createPlayer(mount, { src: doc });
+    // Fake clock once the first frame is up (createPlayer waits for a painted frame).
+    let fakeNow = 0;
+    let rafQueue: FrameRequestCallback[] = [];
+    vi.spyOn(performance, "now").mockImplementation(() => fakeNow);
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    vi.stubGlobal("cancelAnimationFrame", () => {
+      rafQueue = [];
+    });
     const seen: string[] = [];
     player.on("click", (e) => seen.push(`click:${e.selector}`));
     player.on("marker", (e) => seen.push(`mark:${e.name}`));

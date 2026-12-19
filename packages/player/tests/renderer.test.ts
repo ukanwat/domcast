@@ -291,10 +291,8 @@ describe("DcastRenderer & deterministic seek()", () => {
     expect(btn.classList.contains("dc-focus")).toBe(true);
     expect(btn.classList.contains("dc-active")).toBe(true);
 
-    // Canvas overlay fallback (jsdom lacks 2d canvas context)
-    const overlay = idoc.querySelector('img[data-dc-canvas-overlay="60"]') as HTMLImageElement;
-    expect(overlay).not.toBeNull();
-    expect(overlay.src).toMatch(/^blob:/);
+    // Canvas frames are painted as the canvas's background once decoded; jsdom can't decode
+    // images, so that path is covered in real Chrome by tests/chrome/seek-paint.mjs.
 
     player.destroy();
     // Blob URLs revoked cleanly on destroy
