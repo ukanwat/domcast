@@ -7,6 +7,8 @@ import { execFileSync } from "node:child_process"; import os from "node:os"; imp
 const here=path.dirname(new URL(import.meta.url).pathname);
 const P=path.join(here,"../../dist/player.min.js");
 const tmp=fs.mkdtempSync(path.join(os.tmpdir(),"dc-realm-"));
+// media.min.js ships next to the player: it applies the recorded top layer (the modal) in files.
+fs.copyFileSync(path.join(path.dirname(P),"media.min.js"),path.join(tmp,"media.min.js"));
 const tree=[0,"#doc",{},[[1,"#d","html"],[2,"html",{},[[3,"head",{},[]],[4,"body",{},[[6,"h1",{id:"t"},[[7,"#t","Hi"]]],[8,"button",{id:"b"},[[9,"#t","Go"]]],[10,"x-card",{id:"host"},[[11,"#s","open",[4],[[12,"span",{id:"in"},[[13,"#t","shadow"]]]]]]],[14,"dialog",{id:"dlg",open:""},[[15,"#t","modal"]]]]]]]]];
 const frame={url:"https://e.test/",title:"T",vp:{w:800,h:400,dpr:1},scroll:[0,0],
  sheets:[{id:1,css:"h1{color:rgb(0,0,255)}"},{id:3,css:"h1{color:rgb(255,165,0)}",adopted:true},{id:4,css:"#in{color:rgb(128,0,128)}",adopted:true}],adoptedSheets:[3],topLayer:[{id:14,kind:"dialog-modal"}],tree};
