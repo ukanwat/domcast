@@ -97,6 +97,9 @@ impl CdpTransport for WsTransport {
 pub struct RecordReport {
     pub self_check: Option<crate::engine::SelfCheck>,
     pub reads: crate::engine::ReadStats,
+    /// The final engine state read (the instant the recording ends).
+    #[serde(skip)]
+    pub final_frame: Option<domcast_format::FrameSnapshot>,
 }
 
 /// Active recording of one page.
@@ -229,6 +232,7 @@ impl CdpRecorder {
         let report = RecordReport {
             self_check: pending.self_check.clone(),
             reads: self.session.read_stats().await,
+            final_frame: pending.final_frame.clone(),
         };
         if let Some(check) = &report.self_check
             && !check.ok

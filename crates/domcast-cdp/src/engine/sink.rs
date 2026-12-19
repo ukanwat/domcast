@@ -140,6 +140,7 @@ impl ArchiveSink {
             audio: Vec::new(),
             events: std::mem::take(&mut self.events),
         };
+        let final_frame = self.final_state.as_ref().map(|(_, f)| f.clone());
         let self_check = self.final_state.take().map(|(epoch, frame)| self_check(&mut doc, epoch, frame));
         Some(PendingArchive {
             archive: DcastArchive::new(doc),
@@ -147,6 +148,7 @@ impl ArchiveSink {
             cookies: None,
             user_agent: None,
             self_check,
+            final_frame,
         })
     }
 }
@@ -185,6 +187,8 @@ pub struct PendingArchive {
     pub user_agent: Option<String>,
     /// Replay of the stream vs. the page's final state (`None` if no final state was read).
     pub self_check: Option<SelfCheck>,
+    /// The page's final state read at stop (before packing/sanitizing).
+    pub final_frame: Option<FrameSnapshot>,
 }
 
 impl PendingArchive {
