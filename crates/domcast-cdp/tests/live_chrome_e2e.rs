@@ -207,7 +207,7 @@ async fn live_engine_first_record_verify_render_guide() {
     assert_eq!((loc.role.as_str(), loc.name.as_str(), loc.css.as_str()), ("button", "Increment", "#btn"), "{loc:?}");
     // Canvas pixels are a video tile from the engine's screencast (not a page-JS snapshot).
     assert!(
-        doc.events.iter().any(|e| matches!(&e.payload, EventPayload::Tile(t) if t.key && t.codec.as_deref().is_some_and(|c| c.starts_with("avc1.")))),
+        doc.events.iter().any(|e| matches!(&e.payload, EventPayload::Tile(t) if t.key && t.codec.as_deref().is_some_and(|c| c.starts_with("vp09.")))),
         "canvas tile key frame"
     );
     assert!(!doc.events.iter().any(|e| matches!(&e.payload, EventPayload::Can(_))), "no `can` snapshots with tiles on");

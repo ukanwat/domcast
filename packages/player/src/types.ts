@@ -175,7 +175,7 @@ export interface CanPayload {
   h: number;
 }
 
-/** One access unit of an element's pixel tile track (H.264 Annex B in asset `a`). */
+/** One coded frame of an element's pixel tile track (asset `a`; `codec` on key frames is the WebCodecs codec string). */
 export interface TilePayload {
   epoch: number;
   id: number;

@@ -694,7 +694,7 @@ fn trim_and_cut_carry_tile_chains_and_media_state() {
     let tree = DomNode::Element { id: 0, tag: "#doc".into(), attrs: BTreeMap::new(), children: vec![], ns: None };
     let mut archive = base_archive(tree, vec![]);
     let tile = |t: u64, a: &str, key: bool| {
-        let json = format!(r#"[{t},"tile",{{"epoch":0,"id":5,"w":64,"h":32,"a":"{a}"{}}}]"#, if key { r#","key":true,"codec":"avc1.42c01f""# } else { "" });
+        let json = format!(r#"[{t},"tile",{{"epoch":0,"id":5,"w":64,"h":32,"a":"{a}"{}}}]"#, if key { r#","key":true,"codec":"vp09.00.21.08.01.06.06.06.00""# } else { "" });
         serde_json::from_str::<DcastEvent>(&json).unwrap()
     };
     for (i, t) in [0u64, 100, 2000, 2100, 2200, 4000].into_iter().enumerate() {

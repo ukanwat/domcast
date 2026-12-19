@@ -8,7 +8,7 @@
 //! elements of each state ([`TileCapture::set_targets`]), forwards `Page.screencastFrame`
 //! events and the results of the commands it asks for, and drains finished frames
 //! ([`TileCapture::take_frames`]) into `tile` events + assets. The encoder is injected
-//! ([`EncoderFactory`]); natively that is [`h264::OpenH264`].
+//! ([`EncoderFactory`]); natively that is [`vp9::Vp9`].
 //!
 //! Capture per screencast frame:
 //! 1. ack the frame (so the compositor keeps sending), keep only the newest while busy;
@@ -25,8 +25,8 @@
 //! the viewport, which other observers of the page (the user's screen) can see. At DPR 1 the
 //! screencast frame is already exact and nothing more is read.
 
-#[cfg(feature = "h264")]
-pub mod h264;
+#[cfg(feature = "vp9")]
+pub mod vp9;
 
 use base64::Engine as _;
 use serde_json::{Value, json};
@@ -99,9 +99,10 @@ pub enum TileFollowup {
     /// Isolated-world handle of a video, for the protection check.
     DrmNode { id: u32 },
     DrmCheck { id: u32 },
-    /// Device-pixel screenshot of the viewport (`vw` CSS px wide) for the changed targets of
-    /// frame `seq`.
-    Shot { seq: u64, vw: f64, retry: u8 },
+    /// Device-pixel screenshot of the viewport (`vw` CSS px wide) for changed targets (id,
+    /// content quad in viewport CSS px). Always used, even if newer frames were read since: a
+    /// screenshot shows the current pixels.
+    Shot { targets: Vec<(u32, [f64; 4])>, vw: f64, retry: u8 },
 }
 
 /// A finished tile frame for the engine to emit (`asset` key + bytes, then a `tile` event).
@@ -197,8 +198,6 @@ pub struct TileCapture {
     seq: u64,
     inflight: Option<InFlight>,
     queued: Option<Pending>,
-    /// Changed targets awaiting the device-pixel screenshot: content quads (viewport CSS px).
-    shot: BTreeMap<u32, [f64; 4]>,
     last_processed_ms: Option<u64>,
     out: Vec<TileFrame>,
     /// Encode/crop/decode time spent, in microseconds (host-measured CPU cost).
@@ -218,7 +217,6 @@ impl TileCapture {
             seq: 0,
             inflight: None,
             queued: None,
-            shot: BTreeMap::new(),
             last_processed_ms: None,
             out: Vec::new(),
             cpu_us: 0,
@@ -364,12 +362,8 @@ impl TileCapture {
                 cmds.extend(self.tick(now_ms));
                 cmds
             }
-            TileFollowup::Shot { seq, vw, retry } => {
+            TileFollowup::Shot { targets, vw, retry } => {
                 let start = Clock::start();
-                let targets = std::mem::take(&mut self.shot);
-                if seq != self.seq {
-                    return Vec::new();
-                }
                 let img = result
                     .and_then(|r| r.get("data")?.as_str())
                     .and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok())
@@ -377,10 +371,18 @@ impl TileCapture {
                 // Another client's capture can momentarily change the output scale: only a
                 // device-pixel image is used (the next change reads again).
                 let img = img.filter(|i| (i.width() as f64 - vw * self.dpr).abs() <= 2.0);
-                if img.is_none() && retry < 3 {
-                    self.shot = targets;
+                if img.is_none() {
                     self.cpu_us += start.elapsed_us();
-                    return vec![self.shot_cmd(vw, retry + 1)];
+                    if retry < 3 {
+                        return vec![self.shot_cmd(targets, vw, retry + 1)];
+                    }
+                    // Gave up: the next screencast frame of these targets reads again.
+                    for (id, _) in targets {
+                        if let Some(tr) = self.tracks.get_mut(&id) {
+                            tr.last_hash = None;
+                        }
+                    }
+                    return Vec::new();
                 }
                 if let Some(img) = img {
                     let img = img.into_rgb8();
@@ -471,6 +473,7 @@ impl TileCapture {
         // scroll offset.
         let (dx, dy) = (scroll.0 - frame.scroll.0, scroll.1 - frame.scroll.1);
         let px = img.as_raw();
+        let mut shot = Vec::new();
         for (id, q) in quads {
             let Some(tr) = self.tracks.get_mut(&id) else { continue };
             if q[2] * out_scale < 2.0 || q[3] * out_scale < 2.0 {
@@ -531,21 +534,21 @@ impl TileCapture {
                 }
                 continue;
             }
-            self.shot.insert(id, q);
+            shot.push((id, q));
         }
-        if !self.shot.is_empty() {
-            cmds.push(self.shot_cmd(css_w, 0));
+        if !shot.is_empty() {
+            cmds.push(self.shot_cmd(shot, css_w, 0));
         }
         self.cpu_us += start.elapsed_us();
         cmds
     }
 
-    fn shot_cmd(&self, vw: f64, retry: u8) -> TileCmd {
+    fn shot_cmd(&self, targets: Vec<(u32, [f64; 4])>, vw: f64, retry: u8) -> TileCmd {
         let mut p = json!({ "format": self.opts.format, "optimizeForSpeed": true });
         if self.opts.format == "jpeg" {
             p["quality"] = json!(self.opts.quality);
         }
-        TileCmd { method: "Page.captureScreenshot", params: p, followup: TileFollowup::Shot { seq: self.seq, vw, retry } }
+        TileCmd { method: "Page.captureScreenshot", params: p, followup: TileFollowup::Shot { targets, vw, retry } }
     }
 }
 
@@ -589,6 +592,31 @@ fn encode(id: u32, tr: &mut Track, now_ms: u64) -> Option<TileFrame> {
     Some(TileFrame { now_ms, id, w: tr.w, h: tr.h, css: tr.css, key: e.key, codec, bytes: e.bytes, drm: false })
 }
 
+/// RGB8 (`w`x`h`, both even) to planar I420 (`w*h*3/2` bytes: Y, U, V), BT.601 limited range
+/// with 2x2 chroma averaging, rounded.
+pub fn rgb_to_i420(rgb: &[u8], w: usize, h: usize, out: &mut [u8]) {
+    let (y_plane, uv) = out.split_at_mut(w * h);
+    let (u_plane, v_plane) = uv.split_at_mut(w * h / 4);
+    for (px, y) in rgb.as_chunks::<3>().0.iter().zip(y_plane.iter_mut()) {
+        let (r, g, b) = (i32::from(px[0]), i32::from(px[1]), i32::from(px[2]));
+        *y = ((66 * r + 129 * g + 25 * b + 128) >> 8).wrapping_add(16) as u8;
+    }
+    let cw = w / 2;
+    for cy in 0..h / 2 {
+        for cx in 0..cw {
+            let (mut r, mut g, mut b) = (0, 0, 0);
+            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let p = ((2 * cy + dy) * w + 2 * cx + dx) * 3;
+                r += i32::from(rgb[p]);
+                g += i32::from(rgb[p + 1]);
+                b += i32::from(rgb[p + 2]);
+            }
+            u_plane[cy * cw + cx] = (((-38 * r - 74 * g + 112 * b + 512) >> 10) + 128) as u8;
+            v_plane[cy * cw + cx] = (((112 * r - 94 * g - 18 * b + 512) >> 10) + 128) as u8;
+        }
+    }
+}
+
 /// `[x, y, w, h]` (CSS px, viewport) of the content box from a `DOM.getBoxModel` result. A
 /// transformed element uses its quad's bounding box.
 fn content_rect(r: &Value) -> Option<[f64; 4]> {
@@ -601,27 +629,6 @@ fn content_rect(r: &Value) -> Option<[f64; 4]> {
     let min = |v: [f64; 4]| v.iter().copied().fold(f64::INFINITY, f64::min);
     let max = |v: [f64; 4]| v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     Some([min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)])
-}
-
-/// WebCodecs codec string (`avc1.PPCCLL`) from the SPS of an Annex B H.264 access unit.
-pub fn avc_codec_string(annexb: &[u8]) -> Option<String> {
-    let mut i = 0;
-    while i + 4 < annexb.len() {
-        let sc = if annexb[i..].starts_with(&[0, 0, 0, 1]) {
-            4
-        } else if annexb[i..].starts_with(&[0, 0, 1]) {
-            3
-        } else {
-            i += 1;
-            continue;
-        };
-        let nal = &annexb[i + sc..];
-        if nal.first().map(|b| b & 0x1f) == Some(7) && nal.len() >= 4 {
-            return Some(format!("avc1.{:02x}{:02x}{:02x}", nal[1], nal[2], nal[3]));
-        }
-        i += sc;
-    }
-    None
 }
 
 /// CPU-time measurement where a clock exists (natively); zero on wasm32.
@@ -738,6 +745,15 @@ mod tests {
     }
 
     #[test]
+    fn i420_is_bt601_limited_range() {
+        let mut out = vec![0u8; 6];
+        // 2x2: white, black, red, blue.
+        rgb_to_i420(&[255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 0, 255], 2, 2, &mut out);
+        assert_eq!(&out[..4], &[235, 16, 82, 41]);
+        assert_eq!((out[4], out[5]), (146, 151)); // 2x2 average (127.5, 63.75, 127.5): U 146.6, V 151.4
+    }
+
+    #[test]
     fn keyframes_and_stop() {
         let mut tc = TileCapture::new(TileOpts { fps: 1000, ..Default::default() }, Box::new(RawFactory));
         tc.set_targets(&[Target { id: 1, video: false }], None, 1.0, 0.0, 0);
@@ -748,11 +764,5 @@ mod tests {
         assert_eq!((f.len(), f[0].key, f[0].now_ms), (1, true, 50));
         let cmds = tc.set_targets(&[], None, 1.0, 0.0, 60);
         assert_eq!(cmds[0].method, "Page.stopScreencast");
-    }
-
-    #[test]
-    fn codec_string_from_sps() {
-        let au = [0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1f, 0xaa, 0, 0, 0, 1, 0x68, 0xce];
-        assert_eq!(avc_codec_string(&au).as_deref(), Some("avc1.42c01f"));
     }
 }

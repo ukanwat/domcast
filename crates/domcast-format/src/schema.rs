@@ -980,7 +980,7 @@ pub struct TileEvent {
     /// Independently decodable frame (decoding of the track restarts here).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub key: bool,
-    /// WebCodecs codec string, on `key` frames (e.g. `"avc1.42c01f"`, Annex B bitstream).
+    /// WebCodecs codec string, on `key` frames (e.g. `"vp09.00.21.08.01.06.06.06.00"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codec: Option<String>,
     /// Protected (EME) media: pixels cannot be captured; players show a placeholder.

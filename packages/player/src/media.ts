@@ -2,7 +2,7 @@
  * Pixel tiles and synced real media for the replay, loaded lazily (`media.min.js`) only for
  * recordings that contain `tile` or `media` events.
  *
- * - `tile`: each pixel-only element (canvas, MSE/blob video) has an H.264 track. It is decoded
+ * - `tile`: each pixel-only element (canvas, MSE/blob video) has a video track (VP9). It is decoded
  *   with WebCodecs from the last key frame at or before the playhead onto a surface canvas
  *   whose `captureStream()` plays in the element's own box: a replayed `<video>` plays it
  *   directly, a `<canvas>` gets a child `<video>` (the replay document runs no script, so a

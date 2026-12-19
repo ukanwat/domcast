@@ -18,6 +18,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+/// Mime of a tile access unit asset (a single coded frame; the event's `codec` names the codec).
+const TILE_MIME: &str = "video/x-dcast-tile";
+
 /// Synthetic event a transport emits when it dropped CDP events (e.g. a lagging channel).
 /// With state-based capture it is just another "something changed" trigger.
 pub const RESYNC_EVENT: &str = "Domcast.resync";
@@ -700,7 +703,7 @@ impl<S: EventSink> RecorderEngine<S> {
         for f in frames {
             let a = (!f.drm).then(|| {
                 let key = format!("tile:{}", hex::encode(&Sha256::digest(&f.bytes)[..8]));
-                self.emit_asset(key.clone(), "video/h264", f.bytes);
+                self.emit_asset(key.clone(), TILE_MIME, f.bytes);
                 key
             });
             let t = self.stamp(f.now_ms);
@@ -2681,7 +2684,7 @@ fn fetchable_video(m: &Mirror, media_src: &HashMap<u32, String>, id: u32) -> boo
 
 #[cfg(feature = "native")]
 fn native_tiles() -> Option<TileCapture> {
-    Some(TileCapture::new(Default::default(), Box::new(domcast_tiles::h264::OpenH264)))
+    Some(TileCapture::new(Default::default(), Box::new(domcast_tiles::vp9::Vp9)))
 }
 
 #[cfg(not(feature = "native"))]

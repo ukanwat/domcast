@@ -15,7 +15,7 @@ native = [
     "dep:tempfile",
     "dep:chrono",
     "dep:serde_stacker",
-    "domcast-tiles/h264",
+    "domcast-tiles/vp9",
 ]
 
 [dependencies]

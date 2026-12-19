@@ -799,7 +799,7 @@ fn ptr_element_offsets_are_optional_and_round_trip() {
 
 #[test]
 fn tile_and_media_events_round_trip_and_verify() {
-    let tile = r#"[40,"tile",{"epoch":0,"id":7,"w":960,"h":600,"box":[480.0,300.0],"a":"0011223344556677","key":true,"codec":"avc1.42c01f"}]"#;
+    let tile = r#"[40,"tile",{"epoch":0,"id":7,"w":960,"h":600,"box":[480.0,300.0],"a":"0011223344556677","key":true,"codec":"vp09.00.21.08.01.06.06.06.00"}]"#;
     let delta = r#"[73,"tile",{"epoch":0,"id":7,"w":960,"h":600,"a":"8899aabbccddeeff"}]"#;
     let drm = r#"[80,"tile",{"epoch":0,"id":9,"w":640,"h":360,"key":true,"drm":true}]"#;
     let media = r#"[90,"media",{"epoch":0,"id":11,"k":"pause","ct":2.5,"p":true,"r":1.0,"muted":true}]"#;
@@ -809,7 +809,7 @@ fn tile_and_media_events_round_trip_and_verify() {
     }
     let ev: DcastEvent = serde_json::from_str(tile).unwrap();
     let EventPayload::Tile(t) = &ev.payload else { panic!() };
-    assert_eq!((t.key, t.css_box, t.codec.as_deref()), (true, Some([480.0, 300.0]), Some("avc1.42c01f")));
+    assert_eq!((t.key, t.css_box, t.codec.as_deref()), (true, Some([480.0, 300.0]), Some("vp09.00.21.08.01.06.06.06.00")));
     // `r` defaults to 1 when omitted.
     let ev: DcastEvent = serde_json::from_str(r#"[0,"media",{"epoch":0,"id":1,"k":"time","ct":0,"p":false}]"#).unwrap();
     let EventPayload::Media(m) = &ev.payload else { panic!() };
