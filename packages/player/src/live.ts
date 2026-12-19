@@ -44,7 +44,9 @@ export type LiveInput =
   | { k: "mouse"; t: "mousePressed" | "mouseReleased" | "mouseMoved"; x: number; y: number; button?: string; buttons?: number; clicks?: number; mods?: number; id?: number; fx?: number; fy?: number }
   | { k: "wheel"; x: number; y: number; dx: number; dy: number; mods?: number }
   | { k: "key"; t: "keyDown" | "keyUp" | "rawKeyDown" | "char"; key?: string; code?: string; text?: string; vk?: number; mods?: number; location?: number; commands?: string[] }
-  | { k: "text"; text: string }
+  /** Text no key typed. `id`, `sel`: the field it goes to and what it replaces there (else: at the
+   *  page's own selection); empty: what it replaces is deleted. */
+  | { k: "text"; text: string; id?: number; sel?: [number, number] }
   | { k: "choice"; id: number; i: number; v: string; label: string }
   /** Scroller `id` (0: the document) moved natively without a wheel (a scrollbar drag). */
   | { k: "scroll"; id: number; x: number; y: number }
@@ -1080,6 +1082,9 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   const buttons = ["left", "middle", "right"];
   let inputSeq = 0;
   let editSeq = 0;
+  /** The key now down whose native edit is on its way (already sent as a key): the character it
+   *  types, or `Backspace` / `Delete`. */
+  let typed = "";
   const sentAt = new Map<number, number>();
   sentAtRef.m = sentAt;
   const sendInput = (input: LiveInput | LiveInput[]): boolean => {
@@ -1225,10 +1230,15 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     };
     on(kb, "keydown", key("keyDown"));
     on(kb, "keyup", key("keyUp"));
-    on(kb, "compositionend", (e: CompositionEvent) => {
-      if (e.data) now({ k: "text", text: e.data });
+    // Its keys and pastes are cancelled above and below: what is in it was put there otherwise
+    // (an input method, the emoji picker, dictation).
+    const typedIn = (e: Event): void => {
+      if ((e as InputEvent).isComposing) return;
+      if (hasControl && kb.value) now({ k: "text", text: kb.value });
       kb.value = "";
-    });
+    };
+    on(kb, "input", typedIn);
+    on(kb, "compositionend", typedIn);
     on(kb, "paste", (e: ClipboardEvent) => {
       const text = e.clipboardData?.getData("text/plain");
       e.preventDefault();
@@ -1376,8 +1386,24 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         local(null, false);
       });
       // Default actions that would change the replica's state: the page decides those.
-      for (const t of ["click", "auxclick", "dblclick", "contextmenu", "dragstart", "drop", "submit"])
+      for (const t of ["click", "auxclick", "dblclick", "contextmenu", "dragstart", "submit"])
         r(t, (e: Event) => hasControl && e.preventDefault(), false);
+      // Text dropped on a predicted field is inserted natively, an edit like any other; on other
+      // editable content the page inserts it, where a press puts the caret.
+      r(
+        "drop",
+        (e: DragEvent) => {
+          if (!hasControl) return;
+          const t = origin(e) as HTMLElement;
+          const text = e.dataTransfer?.getData("text/plain");
+          if (text && predictable(t)) return;
+          e.preventDefault();
+          if (!text || !t.isContentEditable) return;
+          for (const p of ["mousePressed", "mouseReleased"] as const) press(p, e, at(e));
+          now({ k: "text", text });
+        },
+        false,
+      );
       r(
         "wheel",
         (e: WheelEvent) => {
@@ -1446,77 +1472,87 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       });
       // Typing into a focused text input or textarea is predicted: the replica's own editing
       // runs natively (caret, selection, IME) and becomes an op tagged with the input's seq.
-      const before = new Map<Element, { v: string; s: number }>();
-      const snap = (el: HTMLInputElement | HTMLTextAreaElement): void => {
-        if (!before.has(el)) before.set(el, { v: el.value, s: inputSeq });
+      /** A field before an edit: its value and selection (null: a type that has none). */
+      type Field = { v: string; a: number | null; b: number | null };
+      const field = (el: HTMLInputElement | HTMLTextAreaElement): Field => ({ v: el.value, a: el.selectionStart, b: el.selectionEnd });
+      const before = new Map<Element, Field>();
+      /** What an edit did: `ins` replaced what is between the first `p` and the last `q`
+       *  characters. The caret is after it (in `aa`, only that says which `a` is new). */
+      const splice = (from: string, to: string, caret: number | null): { p: number; q: number; ins: string } => {
+        let q = to.length - (caret ?? to.length);
+        if (!from.endsWith(to.slice(to.length - q))) for (q = 0; q < from.length && q < to.length && from.at(-1 - q) === to.at(-1 - q); ) q++;
+        let p = 0;
+        while (p < from.length - q && p < to.length - q && from[p] === to[p]) p++;
+        return { p, q, ins: to.slice(p, to.length - q) };
       };
       const record = (el: HTMLInputElement | HTMLTextAreaElement, s: number, from: string): void => {
         const id = rid(el);
         const to = el.value;
         if (id === null || from === to) return;
-        let p = 0;
-        while (p < from.length && p < to.length && from[p] === to[p]) p++;
-        let q = 0;
-        while (q < from.length - p && q < to.length - p && from[from.length - 1 - q] === to[to.length - 1 - q]) q++;
-        ops.push({ k: "edit", s, id, tail: q, del: from.length - p - q, ins: to.slice(p, to.length - q), base: remoteVal.get(id) ?? from, pv: to });
+        const { p, q, ins } = splice(from, to, el.selectionEnd);
+        ops.push({ k: "edit", s, id, tail: q, del: from.length - p - q, ins, base: remoteVal.get(id) ?? from, pv: to });
         pstats.edits.made++;
         reconcile();
       };
-      const PREDICTED_INPUT = /^(insertText|insertReplacementText|insertFromPaste|insertCompositionText|deleteContentBackward|deleteContentForward)$/;
+      /** An edit no key made (emoji picker, input method, suggestion, paste, drop, autofill): the
+       *  page gets it as the text that changed. Text put in place of the selection goes to the
+       *  page's own; otherwise it says where it went (`away`: a field that may not be the
+       *  focused one). A field no `beforeinput` announced was set whole. */
+      const edit = (el: HTMLInputElement | HTMLTextAreaElement, was?: Field, away = false): void => {
+        const id = rid(el);
+        const to = el.value;
+        const from = was?.v ?? (id !== null && ops.some((o) => o.k === "edit" && o.id === id) ? predicted.get(`edit:${id}`) : remoteVal.get(id!)) ?? "";
+        if (id === null || from === to) return;
+        const { p, q } = splice(from, to, el.selectionEnd);
+        const [a, b] = was && was.a !== null && was.b !== null ? (was.b === from.length - q && was.a <= p ? [was.a, was.b] : [p, from.length - q]) : [0, from.length];
+        const text = to.slice(a, to.length - (from.length - b));
+        const own = !away && text && a === was?.a && b === was.b && deepActive(rd) === el;
+        now(own ? { k: "text", text } : { k: "text", text, id, sel: [a, b] });
+        record(el, inputSeq, from);
+      };
+      const PREDICTED_INPUT = /^(insertText|insertReplacementText|insertFromPaste|insertFromDrop|insertCompositionText|deleteContentBackward|deleteContentForward)$/;
       r(
         "beforeinput",
         (e: InputEvent) => {
           if (!hasControl) return;
           const t = origin(e);
           if (!predictable(t) || !PREDICTED_INPUT.test(e.inputType)) return e.preventDefault();
-          snap(t);
+          before.set(t, field(t));
         },
         false,
       );
       r("input", (e: Event) => {
         const t = origin(e);
         if (!hasControl || !predictable(t) || (e as InputEvent).isComposing || composingId !== null) return;
-        const b = before.get(t);
+        const was = before.get(t);
         before.delete(t);
-        // A suggestion chosen in the viewer's own list (<datalist>, autofill) replaces the
-        // text: no key typed it, so the page gets it as a select-all and the text.
-        if ((e as InputEvent).inputType === "insertReplacementText") {
-          now({ k: "key", t: "rawKeyDown", key: "a", code: "KeyA", vk: 65, mods: 2, commands: ["selectAll"] });
-          now({ k: "key", t: "keyUp", key: "a", code: "KeyA", vk: 65, mods: 2 });
-          now({ k: "text", text: t.value });
-          editSeq = inputSeq;
-        }
-        if (b) record(t, editSeq, b.v);
+        const { inputType, data } = e as InputEvent;
+        const keyed = typed && (typed.length > 1 ? /^delete/.test(inputType) : data === typed);
+        typed = "";
+        if (keyed && was) return record(t, editSeq, was.v);
+        const drop = inputType === "insertFromDrop";
+        edit(t, was, drop);
+        // (What was dropped is selected: the caret goes after it, as on the page.)
+        if (drop && t.selectionEnd !== null) t.setSelectionRange(t.selectionEnd, t.selectionEnd);
       });
-      let compFrom = "";
+      let composed: Field | undefined;
       r("compositionstart", (e: CompositionEvent) => {
         const t = origin(e);
         if (!hasControl || !predictable(t)) return;
         composingId = rid(t);
-        compFrom = before.get(t)?.v ?? t.value;
+        composed = field(t);
       });
       r("compositionend", (e: CompositionEvent) => {
         const t = origin(e);
         if (!hasControl || !predictable(t)) return;
         composingId = null;
         before.delete(t);
-        if (e.data) now({ k: "text", text: e.data });
-        record(t, inputSeq, compFrom);
+        edit(t, composed);
       });
-      r(
-        "paste",
-        (e: ClipboardEvent) => {
-          const t = origin(e);
-          if (!hasControl || !predictable(t)) return;
-          const text = e.clipboardData?.getData("text/plain");
-          if (text) now({ k: "text", text });
-          editSeq = inputSeq;
-        },
-        false,
-      );
       r(
         "keydown",
         (e: KeyboardEvent) => {
+          typed = "";
           const t = origin(e);
           if (!predictable(t) || !hasControl || e.isComposing || e.keyCode === 229) return key("keyDown")(e);
           const k = e.key.toLowerCase();
@@ -1524,13 +1560,17 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
           // Text, deletion and caret movement run natively (predicted / local); the rest is
           // the page's (Enter, Tab, cut, undo...).
           const native = cmd ? k === "a" || k === "c" : e.key.length === 1 || /^(Backspace|Delete|Arrow\w+|Home|End|PageUp|PageDown)$/.test(e.key);
-          if (cmd && k === "v") return; // the paste event sends it
+          if (cmd && k === "v") return; // sent as the edit it makes
           key("keyDown", native)(e);
           editSeq = inputSeq;
+          if (!cmd && !/^(Arrow|Home|End|Page)/.test(e.key)) typed = e.key;
         },
         false,
       );
-      r("keyup", key("keyUp") as (e: never) => void, false);
+      r("keyup", (e: KeyboardEvent) => {
+        typed = "";
+        key("keyUp")(e);
+      }, false);
     };
     // Size the remote viewport to this viewer while it holds control.
     if (typeof ResizeObserver !== "undefined") {

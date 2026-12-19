@@ -298,6 +298,13 @@ async fn handle(tcp: TcpStream, opts: Arc<ServerOpts>, hub: Arc<Mutex<Hub>>, con
                         crate::control::set_value(ctl.as_ref(), *id, v).await;
                         continue;
                     }
+                    // (No such field any more: the text goes nowhere, and the viewer's echo of it
+                    // ends with the ack.)
+                    if let Input::Text { id: Some(id), sel: Some(sel), .. } = &input
+                        && !tokio::time::timeout(Duration::from_secs(2), crate::control::place(ctl.as_ref(), *id, *sel)).await.unwrap_or(false)
+                    {
+                        continue;
+                    }
                     if let Ok((method, mut params)) = input.to_cdp() {
                         // Aimed at the node the viewer saw (layout may differ while loading).
                         if let Some(((nx, ny), (dx, dy))) = crate::control::aim(ctl.as_ref(), &input).await {

@@ -164,8 +164,16 @@ pub enum Input {
         #[serde(default)]
         location: Option<u32>,
     },
-    /// Committed text (IME/paste): `Input.insertText`.
-    Text { text: String },
+    /// Text no key typed (input method, emoji picker, paste, drop, autofill): `Input.insertText`.
+    /// With `id` and `sel` it goes to that field, in place of its characters `sel.0..sel.1` (UTF-16;
+    /// see [`place`]); empty text deletes them.
+    Text {
+        text: String,
+        #[serde(default)]
+        id: Option<u32>,
+        #[serde(default)]
+        sel: Option<(u32, u32)>,
+    },
     /// The viewer chose option `i` (value `v`, label `label`) of `<select>` `id` in its own
     /// native picker: the browser draws the picker, so it is never in the page's DOM (see
     /// [`choose`]).
@@ -250,7 +258,11 @@ impl Input {
                 }
                 ("Input.dispatchKeyEvent", p)
             }
-            Input::Text { text } => ("Input.insertText", json!({ "text": text })),
+            Input::Text { text, .. } if text.is_empty() => (
+                "Input.dispatchKeyEvent",
+                json!({ "type": "rawKeyDown", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8, "nativeVirtualKeyCode": 8 }),
+            ),
+            Input::Text { text, .. } => ("Input.insertText", json!({ "text": text })),
             Input::Dialog { accept, text } => {
                 let mut p = json!({ "accept": accept });
                 if let Some(t) = text {
@@ -333,24 +345,43 @@ pub async fn scroll_to(ctl: &dyn PageControl, id: u32, x: f64, y: f64) -> bool {
         let Some(ctx) = ctx else { return false };
         json!({ "executionContextId": ctx, "functionDeclaration": "function(x,y){document.scrollingElement.scrollTo(x,y)}", "arguments": args })
     } else {
-        let resolve = |ctx: Option<i64>| {
-            let mut p = json!({ "backendNodeId": backend, "objectGroup": "domcast" });
-            if let Some(c) = ctx {
-                p["executionContextId"] = json!(c);
-            }
-            ctl.cdp("DOM.resolveNode", p)
-        };
-        let obj = match resolve(ctx).await {
-            Ok(r) => r,
-            Err(_) => match resolve(None).await {
-                Ok(r) => r,
-                Err(_) => return false,
-            },
-        };
-        let Some(obj) = obj.pointer("/object/objectId").and_then(|o| o.as_str()) else { return false };
+        let Some(obj) = isolated_object(ctl, ctx, backend).await else { return false };
         json!({ "objectId": obj, "functionDeclaration": SCROLL_TO, "arguments": args })
     };
     ctl.cdp("Runtime.callFunctionOn", call).await.is_ok()
+}
+
+/// A node as an object of the isolated world `ctx` (one of another frame: of that frame's main
+/// world).
+async fn isolated_object(ctl: &dyn PageControl, ctx: Option<i64>, backend: Option<u64>) -> Option<String> {
+    let resolve = |ctx: Option<i64>| {
+        let mut p = json!({ "backendNodeId": backend, "objectGroup": "domcast" });
+        if let Some(c) = ctx {
+            p["executionContextId"] = json!(c);
+        }
+        ctl.cdp("DOM.resolveNode", p)
+    };
+    let obj = match resolve(ctx).await {
+        Ok(r) => r,
+        Err(_) => resolve(None).await.ok()?,
+    };
+    obj.pointer("/object/objectId").and_then(|o| o.as_str()).map(String::from)
+}
+
+/// (`select()` also works where a selection cannot be set: an email field.)
+const SELECT: &str = "function(a,b){if(a===0&&b>=this.value.length)this.select();else this.setSelectionRange(a,b)}";
+
+/// Focuses text field `id` (an engine node id) and selects its characters `a..b`: where the text
+/// that follows goes, as the viewer's browser put it there. False if there is no such field now.
+pub async fn place(ctl: &dyn PageControl, id: u32, (a, b): (u32, u32)) -> bool {
+    let Some(backend) = ctl.page_backend(id) else { return false };
+    if ctl.cdp("DOM.focus", json!({ "backendNodeId": backend })).await.is_err() {
+        return false;
+    }
+    let ctx = ctl.isolated_context().await;
+    let Some(obj) = isolated_object(ctl, ctx, Some(backend)).await else { return false };
+    let call = json!({ "objectId": obj, "functionDeclaration": SELECT, "arguments": [{ "value": a }, { "value": b }] });
+    ctl.cdp("Runtime.callFunctionOn", call).await.is_ok_and(|r| r.get("exceptionDetails").is_none())
 }
 
 /// What to type in each field of a date/time `<input>` (fields in the order the browser lays
@@ -564,6 +595,8 @@ mod tests {
         assert!(serde_json::from_str::<Input>(r#"{"k":"eval","expression":"1"}"#).is_err());
         let i: Input = serde_json::from_str(r#"{"k":"key","t":"rawKeyDown","key":"a","mods":4,"commands":["selectAll"]}"#).unwrap();
         assert_eq!(i.to_cdp().unwrap().1["commands"], json!(["selectAll"]));
+        let i: Input = serde_json::from_str(r#"{"k":"text","text":"","id":7,"sel":[1,3]}"#).unwrap();
+        assert_eq!(i.to_cdp().unwrap().1["key"], json!("Backspace"), "no text: what it replaces is deleted");
         let bad: Input = serde_json::from_str(r#"{"k":"key","t":"rawKeyDown","commands":["deleteEverything"]}"#).unwrap();
         assert!(bad.to_cdp().is_err());
     }
@@ -861,6 +894,20 @@ mod choice_tests {
         fn isolated_context(&self) -> BoxFuture<'_, Option<i64>> {
             Box::pin(async { Some(42) })
         }
+    }
+
+    #[tokio::test]
+    async fn text_is_placed_in_its_field() {
+        let i: Input = serde_json::from_str(r#"{"k":"text","text":"é","id":7,"sel":[3,4]}"#).unwrap();
+        assert_eq!(i, Input::Text { text: "é".into(), id: Some(7), sel: Some((3, 4)) });
+        assert_eq!(i.to_cdp().unwrap(), ("Input.insertText", json!({ "text": "é" })));
+        let page = Iso(Page { steps: Value::Null, sent: Mutex::new(Vec::new()) });
+        assert!(place(&page, 7, (3, 4)).await);
+        let sent = page.0.sent.into_inner().unwrap();
+        assert_eq!(sent[0], ("DOM.focus".to_string(), json!({ "backendNodeId": 107 })));
+        assert_eq!(sent[1].1, json!({ "backendNodeId": 107, "objectGroup": "domcast", "executionContextId": 42 }));
+        assert_eq!(sent[2].0, "Runtime.callFunctionOn");
+        assert_eq!(sent[2].1["arguments"], json!([{ "value": 3 }, { "value": 4 }]));
     }
 
     #[tokio::test]
