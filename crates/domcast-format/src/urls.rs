@@ -354,6 +354,102 @@ pub fn format_srcset(candidates: &[SrcsetCandidate]) -> String {
         .join(", ")
 }
 
+/// Index just past the string, comment, escape or unquoted `url()` starting at `i`, or `i`
+/// (the player's `skipToken`, sanitize.ts).
+fn skip_css_token(b: &[u8], i: usize) -> usize {
+    let c = b[i];
+    if (c == b'u' || c == b'U') && b.len() >= i + 4 && b[i..i + 4].eq_ignore_ascii_case(b"url(") {
+        let mut j = i + 4;
+        while j < b.len() && b[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j < b.len() && b[j] != b'"' && b[j] != b'\'' {
+            return b[i..].iter().position(|&x| x == b')').map_or(b.len(), |p| i + p + 1);
+        }
+    }
+    match c {
+        b'\\' => (i + 2).min(b.len()),
+        b'"' | b'\'' => {
+            let mut j = i + 1;
+            while j < b.len() && b[j] != c {
+                j += if b[j] == b'\\' { 2 } else { 1 };
+            }
+            (j + 1).min(b.len())
+        }
+        b'/' if b.get(i + 1) == Some(&b'*') => {
+            let rest = &b[i + 2..];
+            rest.windows(2).position(|w| w == b"*/").map_or(b.len(), |p| i + 2 + p + 2)
+        }
+        _ => i,
+    }
+}
+
+/// Rewrites pseudo-classes in style-rule selectors only, as the player does (SCHEMA §5): at-rule
+/// preludes, declarations, strings, comments, escapes and states after a pseudo-element are left
+/// alone. `map` gives the replacement for a pseudo-class name (lowercase, without `:`), or `None`
+/// to keep it.
+pub fn map_selector_pseudos(css: &str, map: impl Fn(&str) -> Option<String>) -> String {
+    let b = css.as_bytes();
+    let mut out = String::with_capacity(css.len());
+    let (mut start, mut i) = (0, 0);
+    while i < b.len() {
+        let j = skip_css_token(b, i);
+        if j > i {
+            i = j;
+            continue;
+        }
+        let c = b[i];
+        i += 1;
+        if matches!(c, b'{' | b';' | b'}') {
+            let seg = &css[start..i];
+            if c == b'{' && !seg.trim_start().starts_with('@') {
+                out.push_str(&map_one_selector(seg, &map));
+            } else {
+                out.push_str(seg);
+            }
+            start = i;
+        }
+    }
+    out.push_str(&css[start..]);
+    out
+}
+
+fn map_one_selector(sel: &str, map: &impl Fn(&str) -> Option<String>) -> String {
+    let b = sel.as_bytes();
+    let mut out = String::with_capacity(sel.len());
+    let (mut i, mut after_pseudo_element) = (0, false);
+    while i < b.len() {
+        let j = skip_css_token(b, i);
+        if j > i {
+            out.push_str(&sel[i..j]);
+            i = j;
+            continue;
+        }
+        let c = b[i];
+        if c.is_ascii_whitespace() || matches!(c, b',' | b'>' | b'+' | b'~') {
+            after_pseudo_element = false;
+        }
+        if c == b':' && b.get(i + 1) == Some(&b':') {
+            after_pseudo_element = true;
+            out.push_str("::");
+            i += 2;
+            continue;
+        }
+        if c == b':' {
+            let n = b[i + 1..].iter().take_while(|x| x.is_ascii_alphanumeric() || **x == b'-' || **x == b'_').count();
+            if let Some(to) = (!after_pseudo_element).then(|| map(&sel[i + 1..i + 1 + n].to_ascii_lowercase())).flatten() {
+                out.push_str(&to);
+                i += 1 + n;
+                continue;
+            }
+        }
+        let ch = sel[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

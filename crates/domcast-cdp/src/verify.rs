@@ -29,6 +29,9 @@ pub struct BrowserVerifyReport {
     pub console_errors: Vec<String>,
     pub page_errors: Vec<String>,
     pub seek_latency_ms: f64,
+    /// Seeks that could not complete their frame (`seek()` rejected): the time and the nodes.
+    #[serde(default)]
+    pub unpainted: Vec<String>,
     /// Pixel tiles: the replayed element region vs the recorded pixels (the tile track decoded
     /// natively), at sampled instants. A region that does not show its pixels fails.
     #[serde(default)]
@@ -123,14 +126,14 @@ const STATE_JS: &str = r#"async (samples, dur) => {
   };
   const settle = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
   const out = [];
-  await p.seek(0);
+  await window.__dcSeek(0);
   p.setRate(16);
   const played = [];
   for (const s of samples) { await p.playUntil(s.t); await settle(); played.push(read(s)); }
   p.setRate(1);
   for (let i = 0; i < samples.length; i++) {
     const s = samples[i];
-    await p.seek(dur); await p.seek(s.t); await settle();
+    await window.__dcSeek(dur); await window.__dcSeek(s.t); await settle();
     const seek = read(s);
     if (seek.dom !== played[i].dom) seek.bad.push('playback and seek reach different DOM at this time');
     out.push({ t: s.t, path: 'play', mismatches: played[i].bad });
@@ -222,8 +225,8 @@ const TILE_RESTORE_JS: &str = "window.__dcTileCheck && window.__dcTileCheck(), t
 /// In the page: seeks, then returns the on-screen content box (page px) of node `id`'s pixels.
 const TILE_RECT_JS: &str = r#"async (id, t) => {
   const p = window.__domcastPlayer;
-  await p.seek(t);
-  await new Promise(r => setTimeout(r, 300));
+  // Resolves once the frame is painted (or the failure is recorded).
+  await window.__dcSeek(t);
   const r = p.rect(id);
   if (!r || !r.visible) return null;
   const doc = document.querySelector('iframe').contentDocument;
@@ -287,13 +290,16 @@ html, body {{ margin: 0; padding: 0; width: {w}px; height: {h}px; overflow: hidd
 #mount {{ width: {w}px; height: {h}px; }}
 </style><script src="/player.min.js"></script></head>
 <body><div id="mount"></div><script>
-(async () => {{
-  const player = await window.domcast.createPlayer(document.getElementById('mount'), {{
+// A seek resolves once its frame is complete; one that can't complete it is recorded, not thrown.
+window.__dcUnpainted = [];
+window.__dcSeek = (t) => window.__domcastPlayer.seek(t).catch((e) => {{ window.__dcUnpainted.push(t + ' ms: ' + e.message); }});
+window.__domcastReady = (async () => {{
+  window.__domcastPlayer = await window.domcast.createPlayer(document.getElementById('mount'), {{
     src: '/recording.dcast', fit: 'contain', syncAnimations: true
   }});
-  await player.seek(0);
+  await window.__dcSeek(0);
   await document.fonts.ready;
-  window.__domcastPlayer = player;
+  return true;
 }})();
 </script></body></html>"#
     );
@@ -342,6 +348,9 @@ html, body {{ margin: 0; padding: 0; width: {w}px; height: {h}px; overflow: hidd
             };
             match ev.method.as_str() {
                 "Runtime.consoleAPICalled" => {
+                    if ev.params.pointer("/args/0/value").and_then(|v| v.as_str()) == Some(END_SENTINEL) {
+                        break;
+                    }
                     if ev.params.get("type").and_then(|t| t.as_str()) == Some("error") {
                         let text = ev
                             .params
@@ -408,42 +417,22 @@ html, body {{ margin: 0; padding: 0; width: {w}px; height: {h}px; overflow: hidd
     client.call("Page.enable", json!({})).await?;
     client.call("Runtime.enable", json!({})).await?;
     let _ = client.call("Log.enable", json!({})).await;
-    client
-        .call("Page.navigate", json!({ "url": format!("{}/", server.base_url) }))
-        .await?;
-
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    let mut ready = false;
-    while std::time::Instant::now() < deadline {
-        if let Ok(v) = client
-            .eval_json(None, "Boolean(window.__domcastPlayer)", false, Duration::from_secs(3))
-            .await
-            && v.as_bool() == Some(true)
-        {
-            ready = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(80)).await;
-    }
-
-    if !ready {
+    if let Err(e) = player_ready(&client, &server.base_url).await {
         err_task.abort();
         client.close();
         chrome.shutdown().await;
         server.shutdown();
-        return Err(VerifyBrowserError::PlayerInit("timed out waiting for player".into()));
+        return Err(e);
     }
 
     // Seek to end, then measure backward seek to 0.
     let audit_expr = format!(
         r#"(async () => {{
-            const p = window.__domcastPlayer;
-            await p.seek({duration_ms});
+            await window.__dcSeek({duration_ms});
             await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
             const t0 = performance.now();
-            await p.seek(0);
+            await window.__dcSeek(0);
             const seekLatencyMs = Math.round((performance.now() - t0) * 100) / 100;
-            await new Promise(r => setTimeout(r, 80));
 
             const iframe = document.querySelector('iframe');
             const doc = iframe && iframe.contentDocument;
@@ -451,11 +440,11 @@ html, body {{ margin: 0; padding: 0; width: {w}px; height: {h}px; overflow: hidd
             const failedFonts = [];
             if (doc) {{
                 for (const img of doc.querySelectorAll('img')) {{
+                    // Loading: it ends in load or error.
                     if (img.getAttribute('src') && !img.complete) {{
                         await new Promise(r => {{
                             img.addEventListener('load', r, {{ once: true }});
                             img.addEventListener('error', r, {{ once: true }});
-                            setTimeout(r, 1000);
                         }});
                     }}
                     if (img.getAttribute('src') && img.naturalWidth === 0) {{
@@ -568,8 +557,16 @@ html, body {{ margin: 0; padding: 0; width: {w}px; height: {h}px; overflow: hidd
             .collect()
     };
 
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    err_task.abort();
+    // Every console/page error the page logged so far is collected: the sentinel is logged after
+    // them, and events arrive in order, so the collector has seen them all when it sees it.
+    let _ = client.eval_json(None, &format!("console.debug({END_SENTINEL:?})"), false, Duration::from_secs(5)).await;
+    let drained = tokio::time::timeout(Duration::from_secs(10), err_task).await;
+    let unpainted: Vec<String> = client
+        .eval_json(None, "window.__dcUnpainted", false, Duration::from_secs(5))
+        .await
+        .ok()
+        .and_then(|v| v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()))
+        .unwrap_or_default();
 
     let broken_images: Vec<String> = audit
         .get("brokenImages")
@@ -586,14 +583,18 @@ html, body {{ margin: 0; padding: 0; width: {w}px; height: {h}px; overflow: hidd
         .and_then(|v| v.as_f64())
         .unwrap_or(0.0);
 
-    let ce = console_errors.lock().await.clone();
+    let mut ce = console_errors.lock().await.clone();
     let pe = page_errors.lock().await.clone();
+    if drained.is_err() {
+        ce.push("the page's console events did not arrive (no end sentinel)".into());
+    }
 
     client.close();
     chrome.shutdown().await;
     server.shutdown();
 
     let passed = broken_images.is_empty()
+        && unpainted.is_empty()
         && failed_fonts.is_empty()
         && ce.is_empty()
         && pe.is_empty()
@@ -606,10 +607,40 @@ html, body {{ margin: 0; padding: 0; width: {w}px; height: {h}px; overflow: hidd
         console_errors: ce,
         page_errors: pe,
         seek_latency_ms,
+        unpainted,
         tile_regions,
         state_checks,
         passed,
     })
+}
+
+/// Logged (`console.debug`) after everything else a verify page logs: the error collector stops at it.
+const END_SENTINEL: &str = "__domcast_verify_end__";
+
+/// Loads the player page at `base` and waits for its player: the load event (the page's script,
+/// which starts the player, has run), then the player's own ready promise. Either ends in the
+/// player or an error naming why; the bounds only catch a browser that stopped answering.
+async fn player_ready(client: &CdpClient, base: &str) -> Result<(), VerifyBrowserError> {
+    let mut rx = client.subscribe();
+    client.call("Page.navigate", json!({ "url": format!("{base}/") })).await?;
+    let loaded = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match rx.recv().await {
+                Ok(ev) if ev.method == "Page.loadEventFired" => return true,
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => return false,
+            }
+        }
+    })
+    .await;
+    if loaded != Ok(true) {
+        return Err(VerifyBrowserError::PlayerInit("the player page never loaded".into()));
+    }
+    client
+        .eval_json(None, "window.__domcastReady", true, Duration::from_secs(20))
+        .await
+        .map_err(|e| VerifyBrowserError::PlayerInit(e.to_string()))?;
+    Ok(())
 }
 
 /// Blink's attribute-parse diagnostics (`Error: <svg> attribute width: Expected length, "auto".`)
@@ -654,8 +685,9 @@ pub async fn layout_at(
 html, body {{ margin: 0; padding: 0; width: {w}px; height: {h}px; overflow: hidden; }}
 #mount {{ width: {w}px; height: {h}px; }}
 </style><script src="/player.min.js"></script></head><body><div id="mount"></div><script>
-(async () => {{
+window.__domcastReady = (async () => {{
   window.__domcastPlayer = await window.domcast.createPlayer(document.getElementById('mount'), {{ src: '/recording.dcast', fit: 'none' }});
+  return true;
 }})();
 </script></body></html>"#
     );
@@ -681,19 +713,8 @@ html, body {{ margin: 0; padding: 0; width: {w}px; height: {h}px; overflow: hidd
             .and_then(|t| t.web_socket_debugger_url)
             .ok_or_else(|| VerifyBrowserError::PlayerInit("no page target".into()))?;
         let client = CdpClient::connect(&ws_url).await?;
-        client.call("Page.navigate", json!({ "url": format!("{}/", server.base_url) })).await?;
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            if let Ok(v) = client.eval_json(None, "Boolean(window.__domcastPlayer)", false, Duration::from_secs(3)).await
-                && v.as_bool() == Some(true)
-            {
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err(VerifyBrowserError::PlayerInit("timed out waiting for player".into()));
-            }
-            tokio::time::sleep(Duration::from_millis(80)).await;
-        }
+        client.call("Page.enable", json!({})).await?;
+        player_ready(&client, &server.base_url).await?;
         let ids_js = serde_json::to_string(ids).unwrap_or_else(|_| "[]".into());
         let expr = format!(
             r#"(async () => {{

@@ -51,6 +51,14 @@ pub struct CdpEvent {
     pub seq: u64,
 }
 
+impl CdpEvent {
+    /// Stands in for an event that could not be read: something changed that the reader can't
+    /// say ([`crate::engine::RESYNC_EVENT`]; the recorder reads the whole state again).
+    pub fn resync(seq: u64) -> Self {
+        Self { method: crate::engine::RESYNC_EVENT.to_string(), params: Value::Object(Default::default()), session_id: None, seq }
+    }
+}
+
 /// A response and the `seq` of the last event received before it on the wire.
 type Response = (Result<Value, CdpError>, u64);
 type PendingMap = Arc<Mutex<HashMap<u64, (String, oneshot::Sender<Response>)>>>;
@@ -112,7 +120,12 @@ impl CdpClient {
                     Ok(Message::Text(t)) => t.to_string(),
                     Ok(Message::Binary(b)) => match String::from_utf8(b.to_vec()) {
                         Ok(s) => s,
-                        Err(_) => continue,
+                        // Unreadable: if it was an event, a change went missing.
+                        Err(_) => {
+                            let seq = seq_reader.fetch_add(1, Ordering::SeqCst) + 1;
+                            let _ = events_reader.send(CdpEvent::resync(seq));
+                            continue;
+                        }
                     },
                     Ok(Message::Close(frame)) => {
                         if debug {
@@ -145,8 +158,14 @@ impl CdpClient {
                                     seq_reader.load(Ordering::SeqCst),
                                 ));
                             }
-                        } else if debug {
-                            eprintln!("[domcast-cdp] dropped unparseable CDP event: {e}");
+                        } else {
+                            // An event that can't be read is a missed change: say so, as a
+                            // transport drop does (the recorder re-reads the state).
+                            if debug {
+                                eprintln!("[domcast-cdp] unparseable CDP event: {e}");
+                            }
+                            let seq = seq_reader.fetch_add(1, Ordering::SeqCst) + 1;
+                            let _ = events_reader.send(CdpEvent::resync(seq));
                         }
                         continue;
                     }
@@ -374,5 +393,29 @@ mod tests {
         let v = parse_deep(&text).expect("deep frame parses");
         assert_eq!(v["id"], 7);
         assert_eq!(frame_id(&text), Some(7));
+    }
+
+    /// An event that can't be parsed is a missed change: it surfaces as `RESYNC_EVENT`, never
+    /// dropped silently (REVIEW-V1 m8).
+    #[tokio::test]
+    async fn an_unparseable_event_raises_resync() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            // After the client's first command (it has subscribed by then).
+            let _ = ws.next().await;
+            ws.send(Message::Text(r#"{"method":"DOM.childNodeInserted","params":{"node":"#.into())).await.unwrap();
+            ws.send(Message::Text(r#"{"method":"Page.loadEventFired","params":{}}"#.into())).await.unwrap();
+            ws.send(Message::Text(r#"{"id":1,"result":{}}"#.into())).await.unwrap();
+            let _ = ws.next().await;
+        });
+        let client = CdpClient::connect(&format!("ws://{addr}")).await.unwrap();
+        let mut rx = client.subscribe();
+        client.call("Page.enable", json!({})).await.unwrap();
+        let first = rx.recv().await.unwrap();
+        assert_eq!(first.method, crate::engine::RESYNC_EVENT);
+        assert_eq!(rx.recv().await.unwrap().method, "Page.loadEventFired");
     }
 }

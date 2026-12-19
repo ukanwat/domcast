@@ -69,8 +69,9 @@ export function isForbiddenMeta(attrs?: Record<string, string>): boolean {
 
 export function isForbiddenAttr(name: string): boolean {
   const lower = name.toLowerCase();
-  // `autofocus` is page behaviour, not state (focus is recorded as ptr focus/fv).
-  return lower.startsWith("on") || lower === "srcdoc" || lower === "autofocus";
+  // `autofocus` is page behaviour, not state (focus is recorded as ptr focus/fv); `data-dc-s` is
+  // the replay's interaction state (see STATE_PSEUDOS), set only from `ptr`.
+  return lower.startsWith("on") || lower === "srcdoc" || lower === "autofocus" || lower === "data-dc-s";
 }
 
 export function isForbiddenUri(value: string): boolean {
@@ -146,16 +147,12 @@ function sanitizeSrcset(value: string, resolveUrl?: (u: string) => string): stri
   return out.join(", ");
 }
 
-/** State pseudo-classes and the recorded state they replay from (classes set by the renderer;
- *  `data-dc-undefined` marks custom elements that were not defined when recorded). */
-const STATE_PSEUDOS: Record<string, string> = {
-  hover: ".dc-hover",
-  active: ".dc-active",
-  focus: ".dc-focus",
-  "focus-visible": ".dc-focus-visible",
-  "focus-within": ".dc-focus-within",
-  defined: ":not([data-dc-undefined])",
-};
+/** State pseudo-classes and the recorded state they replay from: tokens of the renderer's
+ *  `data-dc-s` attribute, which no recording writes (`isForbiddenAttr`), so a recorded `class`
+ *  write never clears them; `data-dc-undefined` marks custom elements that were not defined when
+ *  recorded. Same specificity as the pseudo-class. */
+const STATE_PSEUDOS: Record<string, string> = { defined: ":not([data-dc-undefined])" };
+for (const k of ["hover", "active", "focus", "focus-visible", "focus-within"]) STATE_PSEUDOS[k] = `[data-dc-s~=${k}]`;
 
 /** Index just past the string, comment, escape or unquoted `url()` starting at `i`, or `i`. */
 function skipToken(css: string, i: number): number {

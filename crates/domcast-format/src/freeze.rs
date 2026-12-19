@@ -7,7 +7,7 @@
 //! blocks scripts and network for anything that slipped through.
 //!
 //! What it reproduces from the state at `t`: DOM, stylesheets (document, adopted, shadow), form
-//! state, hover/focus/active classes, canvas bitmaps, open dialogs/popovers, iframe documents
+//! state, hover/focus/active state (`data-dc-s`, as the player), canvas bitmaps, open dialogs/popovers, iframe documents
 //! (`srcdoc`), shadow roots (declarative `<template shadowrootmode>`), the document scroll
 //! position (CSS `scroll-initial-target`, no script) and the recorded color scheme, resolved in
 //! the CSS (`prefers-color-scheme` queries and `color-scheme: light dark`) so the page looks the
@@ -21,6 +21,7 @@ use crate::schema::{
     InputState, Namespace, StyleSheetRecord, TopLayerKind,
 };
 use crate::state::VirtualDom;
+use crate::urls::{map_css_urls, map_selector_pseudos};
 use base64::Engine;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -401,7 +402,7 @@ impl<'a> Ctx<'a> {
     }
 
     /// Serialized attributes of one element, with recorded state folded in: form state,
-    /// hover/focus/active classes, top-layer markers and canvas bitmaps.
+    /// hover/focus/active state (`data-dc-s`), top-layer markers and canvas bitmaps.
     fn attrs(&mut self, lower: &str, id: u32, attrs: &BTreeMap<String, String>, st: &DocState) -> String {
         let mut a: BTreeMap<String, String> = BTreeMap::new();
         for (k, v) in attrs {
@@ -447,24 +448,21 @@ impl<'a> Ctx<'a> {
         }
 
         if st.root {
-            let mut classes: Vec<&str> = Vec::new();
+            // Interaction state as the player keeps it: tokens of `data-dc-s`, outside the
+            // recorded `class` (the CSS is mapped onto them, see `css`).
+            let mut state: Vec<&str> = Vec::new();
             if self.hover.contains(&id) {
-                classes.push("dc-hover");
+                state.push("hover");
             }
             if self.focus == Some(id) {
-                classes.push("dc-focus");
+                state.push("focus");
             }
             if self.active == Some(id) {
-                classes.push("dc-active");
+                state.push("active");
             }
-            if !classes.is_empty() {
-                let cur = a.remove("class").unwrap_or_default();
-                let joined = if cur.trim().is_empty() {
-                    classes.join(" ")
-                } else {
-                    format!("{cur} {}", classes.join(" "))
-                };
-                a.insert("class".into(), joined);
+            a.remove("data-dc-s");
+            if !state.is_empty() {
+                a.insert("data-dc-s".into(), state.join(" "));
             }
             if let Some(t) = self.dom.top_layer.iter().find(|t| t.id == id) {
                 match t.kind {
@@ -562,31 +560,20 @@ impl<'a> Ctx<'a> {
     /// mapped onto the recorded state, and the color scheme resolved.
     fn css(&mut self, css: &str) -> String {
         let mut out = css.replace("</style", "<\\/style").replace("</STYLE", "<\\/STYLE");
-        out = NOT_DEFINED_RE.replace_all(&out, "[data-dc-undefined]").into_owned();
-        out = DEFINED_RE.replace_all(&out, ":not([data-dc-undefined])").into_owned();
-        out = POPOVER_OPEN_RE.replace_all(&out, "[data-dc-popover]").into_owned();
-        out = MODAL_RE.replace_all(&out, "[data-dc-modal]").into_owned();
+        // Selectors as the player maps them (SCHEMA §5), plus the top layer shown without script.
+        out = map_selector_pseudos(&out, |p| match p {
+            "hover" | "active" | "focus" | "focus-visible" | "focus-within" => Some(format!("[data-dc-s~={p}]")),
+            "defined" => Some(":not([data-dc-undefined])".into()),
+            "popover-open" => Some("[data-dc-popover]".into()),
+            "modal" => Some("[data-dc-modal]".into()),
+            _ => None,
+        });
+        // Legacy script sinks: blocked wherever they appear (over-matching only blocks more).
         out = EXPRESSION_RE.replace_all(&out, "dc-blocked(").into_owned();
         out = BINDING_RE.replace_all(&out, "/* blocked */ --dc-blocked:").into_owned();
-        out = IMPORT_RE
-            .replace_all(&out, |c: &regex::Captures| {
-                let raw = c.get(1).or_else(|| c.get(2)).map(|m| m.as_str()).unwrap_or("");
-                match self.css_url(raw) {
-                    Some(u) => format!("@import \"{u}\""),
-                    None => "/* blocked */".to_string(),
-                }
-            })
-            .into_owned();
-        out = URL_RE
-            .replace_all(&out, |c: &regex::Captures| {
-                let raw = c.get(1).or_else(|| c.get(2)).or_else(|| c.get(3)).map(|m| m.as_str()).unwrap_or("");
-                match self.css_url(raw.trim()) {
-                    Some(u) if u == raw => c[0].to_string(),
-                    Some(u) => format!("url(\"{}\")", u.replace('"', "\\\"")),
-                    None => "url(\"\")".to_string(),
-                }
-            })
-            .into_owned();
+        // One URL tokenizer (urls.rs): `url()`, `@import`, `image-set()`, `src()`; never inside
+        // comments or other strings. A URL that can't be kept requests nothing.
+        out = map_css_urls(&out, |u| Some(self.css_url(u.trim()).unwrap_or_else(|| "data:,".into())));
         resolve_color_scheme_css(&out, self.scheme)
     }
 
@@ -606,17 +593,8 @@ impl<'a> Ctx<'a> {
     }
 }
 
-static NOT_DEFINED_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i):not\(\s*:defined\s*\)").unwrap());
-static DEFINED_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i):defined\b").unwrap());
-static POPOVER_OPEN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i):popover-open\b").unwrap());
-static MODAL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i):modal\b").unwrap());
 static EXPRESSION_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)expression\s*\(").unwrap());
 static BINDING_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(-moz-binding|behavior)\s*:").unwrap());
-static IMPORT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?i)@import\s+(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)')"#).unwrap());
-static URL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)url\(\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|([^)'"]*))\s*\)"#).unwrap()
-});
 static PREFERS_SCHEME_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\(\s*prefers-color-scheme\s*:\s*(light|dark)\s*\)").unwrap());
 static COLOR_SCHEME_DECL_RE: LazyLock<Regex> =

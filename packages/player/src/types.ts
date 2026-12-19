@@ -497,6 +497,8 @@ export interface PlayerMeta {
 }
 
 export interface DomcastPlayer {
+  /** Shows time `ms`. Resolves once that frame is complete (pixels, videos and images shown,
+   *  fonts loaded); rejects with an Error whose `nodes` lists the elements that can't be shown. */
   seek(ms: number): Promise<void>;
   play(): void;
   pause(): void;

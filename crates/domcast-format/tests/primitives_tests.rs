@@ -286,12 +286,12 @@ fn freeze_restores_state() {
     );
     let assets = HashMap::from([("aaaaaaaaaaaaaaaa".to_string(), vec![0u8])]);
     let (html, report) = freeze(&doc, &assets, FreezeOpts { at: Some(1000), ..Default::default() });
-    assert!(html.contains("<input class=\"dc-focus\" id=\"name\" value=\"Ada\">"), "{html}");
+    assert!(html.contains("<input data-dc-s=\"focus\" id=\"name\" value=\"Ada\">"), "{html}");
     assert!(html.contains("<input type=\"checkbox\">"), "unchecked by recorded state");
     assert!(html.contains("<option>A</option><optgroup><option selected>B</option></optgroup>"));
     assert!(html.contains("<textarea>typed</textarea>"));
     assert!(html.contains("<x-card><template shadowrootmode=\"open\"><span class=\"b\">in shadow</span><style data-dc-adopted=\"2\">.b{color:green}</style></template></x-card>"));
-    assert!(html.contains("<button class=\"btn dc-hover\">"));
+    assert!(html.contains("<button class=\"btn\" data-dc-s=\"hover\">"), "{html}");
     assert!(html.contains("<canvas height=\"10\" style=\"background-image:url(&quot;data:application/octet-stream;base64,AA==&quot;)"));
     assert!(html.contains("<dialog data-dc-modal open>Modal</dialog>"));
     assert!(html.contains("srcdoc=\"<html><head><meta charset=&quot;utf-8&quot;>"), "{html}");
@@ -299,6 +299,33 @@ fn freeze_restores_state() {
     assert!(html.contains("id=\"dcast-scroll\"") && html.contains("top:640px") && html.contains("scroll-initial-target:nearest"));
     assert_eq!(report.scroll, [0.0, 640.0]);
     assert_eq!(report.approximations.len(), 1, "{:?}", report.approximations);
+}
+
+/// A frozen page maps selectors the way the player does (one rule, tokenizer-based, REVIEW-V1
+/// m5): interaction states onto `data-dc-s` in style-rule selectors only, and URLs through the
+/// one CSS URL tokenizer, never inside comments or other strings.
+#[test]
+fn freeze_maps_css_like_the_player() {
+    let css = r#"/* a:hover{} url(https://evil.test/c.png) */ .b:hover,.f:focus-within>i:focus{color:red}
+[title=":hover"]{color:blue} @media (hover:hover){.m{color:green}} ::-webkit-scrollbar-thumb:hover{color:red}
+.q::after{content:"url(https://evil.test/s.png)"} .x{background:url(https://evil.test/x.png)} :not(:defined){color:red}
+dialog:modal{color:red} @import "https://evil.test/i.css";"#;
+    let doc = doc_with(json!([[24, "button", {"class": "b"}, [[25, "#t", "x"]]]]), json!([{"id": 1, "css": css}]), json!([]));
+    let (html, _) = freeze(&doc, &HashMap::new(), FreezeOpts::default());
+    for want in [
+        "/* a:hover{} url(https://evil.test/c.png) */",
+        ".b[data-dc-s~=hover],.f[data-dc-s~=focus-within]>i[data-dc-s~=focus]{color:red}",
+        r#"[title=":hover"]{color:blue}"#,
+        "@media (hover:hover){.m{color:green}}",
+        "::-webkit-scrollbar-thumb:hover{color:red}",
+        r#"content:"url(https://evil.test/s.png)""#,
+        r#"background:url("data:,")"#,
+        ":not(:not([data-dc-undefined])){color:red}",
+        "dialog[data-dc-modal]{color:red}",
+        r#"@import "data:,""#,
+    ] {
+        assert!(html.contains(want), "{want} in {html}");
+    }
 }
 
 #[test]

@@ -173,6 +173,10 @@ struct RecArgs {
     /// Record Chrome's error page when the page fails to load (default: fail with exit 5)
     #[arg(long)]
     allow_error_pages: bool,
+    /// Allow a page URL that is not http(s) (file://, data:, chrome://, ...): its content (e.g.
+    /// a local file) goes into a shareable recording, so it is refused by default
+    #[arg(long)]
+    allow_any_scheme: bool,
     /// Optional command to run while recording (stops automatically when command exits)
     #[arg(last = true, allow_hyphen_values = true)]
     cmd: Vec<String>,
@@ -203,6 +207,10 @@ struct StartArgs {
     /// Enable console & network trace capture
     #[arg(long)]
     trace: bool,
+    /// Allow a page URL that is not http(s) (file://, data:, chrome://, ...): its content (e.g.
+    /// a local file) goes into a shareable recording, so it is refused by default
+    #[arg(long)]
+    allow_any_scheme: bool,
 }
 
 #[derive(Args)]
@@ -886,6 +894,30 @@ fn infer_audio_mime(path: &Path) -> &'static str {
 
 /// What `rec` records with. Built from the recording flags only: streaming (`--stream`,
 /// `--token`, `--control-token`, ...) never changes what is recorded.
+/// A page to record is a web page: http(s), `about:blank`, or a host without a scheme. Any other
+/// scheme (`file://` above all: a prompt-injected agent could put local files into a shareable
+/// recording) needs `--allow-any-scheme`, which the MCP tools never pass.
+fn check_record_url(url: Option<String>, allow_any: bool) -> Result<Option<String>, CliError> {
+    let Some(u) = url else { return Ok(None) };
+    let t = u.trim();
+    // `name:` not followed by a port number is a scheme.
+    let scheme = t.split_once(':').filter(|(s, rest)| {
+        !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c)) && !rest.starts_with(|c: char| c.is_ascii_digit())
+    });
+    let ok = match scheme {
+        None => true,
+        Some((s, _)) => matches!(s.to_ascii_lowercase().as_str(), "http" | "https") || t == "about:blank",
+    };
+    if ok || allow_any {
+        return Ok(Some(u));
+    }
+    Err(CliError::bad_args(
+        "URL_SCHEME_REFUSED",
+        format!("refusing to record '{t}': only http(s) pages are recorded by default"),
+        "Pass --allow-any-scheme to record a file:// (or other non-web) URL on purpose.",
+    ))
+}
+
 fn rec_record_opts(args: &RecArgs, cfg: &CliConfig, url: Option<String>) -> Result<RecordOpts, CliError> {
     let vp_str = args
         .viewport
@@ -955,6 +987,7 @@ async fn cmd_rec(
         Some(ref d) => Some(parse_duration_ms(d)?),
         None => None,
     };
+    let url = check_record_url(url, args.allow_any_scheme)?;
     let record_opts = rec_record_opts(&args, cfg, url)?;
 
     if !quiet && write_file {
@@ -1186,6 +1219,7 @@ async fn wait_for_shutdown_signal() {
 
 async fn cmd_start(args: StartArgs, cfg: &CliConfig, json_mode: bool) -> Result<(), CliError> {
     let (url, _) = resolve_url_and_out(&args.pos, None, "recording.dcast");
+    let url = check_record_url(url, args.allow_any_scheme)?;
     let session_id = args
         .session
         .unwrap_or_else(session::generate_session_id);
@@ -2506,9 +2540,10 @@ async fn cmd_verify(args: VerifyArgs, json_mode: bool) -> Result<(), CliError> {
             violations.len(),
             if let Some(ref br) = browser_report {
                 format!(
-                    "browser_ok={} broken_imgs={} failed_fonts={} console_errs={} page_errs={} tile_regions_bad={}/{} state_bad={}/{} seek_latency={:.2}ms",
+                    "browser_ok={} broken_imgs={} unpainted={} failed_fonts={} console_errs={} page_errs={} tile_regions_bad={}/{} state_bad={}/{} seek_latency={:.2}ms",
                     br.passed,
                     br.broken_images.len(),
+                    br.unpainted.len(),
                     br.failed_fonts.len(),
                     br.console_errors.len(),
                     br.page_errors.len(),
@@ -2531,6 +2566,9 @@ async fn cmd_verify(args: VerifyArgs, json_mode: bool) -> Result<(), CliError> {
         if let Some(br) = &browser_report {
             for e in br.console_errors.iter().chain(&br.page_errors) {
                 eprintln!("  [BROWSER_ERROR] {e}");
+            }
+            for u in &br.unpainted {
+                eprintln!("  [UNPAINTED] seek to {u}");
             }
             for c in br.state_checks.iter().filter(|c| !c.ok) {
                 for m in &c.mismatches {
@@ -2649,6 +2687,21 @@ fn cmd_skill(args: SkillArgs, json_mode: bool) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `rec`/`start` (and so MCP `record_start`) record web pages only: a `file://` or other
+    /// non-web URL needs `--allow-any-scheme` (REVIEW-V1 m7).
+    #[test]
+    fn record_urls_are_web_pages_unless_allowed() {
+        for ok in ["https://example.com/", "http://127.0.0.1:8080/x", "localhost:3000", "example.com", "about:blank"] {
+            assert_eq!(check_record_url(Some(ok.into()), false).unwrap().as_deref(), Some(ok), "{ok}");
+        }
+        for bad in ["file:///etc/hosts", "FILE:///etc/passwd", "data:text/html,hi", "chrome://settings", "javascript:alert(1)"] {
+            let e = check_record_url(Some(bad.into()), false).unwrap_err();
+            assert_eq!((e.code, e.exit_code), ("URL_SCHEME_REFUSED", 2), "{bad}");
+            assert!(check_record_url(Some(bad.into()), true).is_ok(), "{bad} with the flag");
+        }
+        assert!(check_record_url(None, false).unwrap().is_none());
+    }
 
     /// What `rec` records never depends on streaming flags (M8): the same recording options with
     /// or without `--stream`, `--token`, `--control-token`, `--allow-origin`.

@@ -252,11 +252,11 @@ describe("Zero-trust sanitizer & XSS torture suite", () => {
 describe("mapStatePseudos", () => {
   it("rewrites state pseudo-classes in style-rule selectors only", () => {
     expect(mapStatePseudos("a:hover,b:FOCUS-within>i:focus{color:red}")).toBe(
-      "a.dc-hover,b.dc-focus-within>i.dc-focus{color:red}",
+      "a[data-dc-s~=hover],b[data-dc-s~=focus-within]>i[data-dc-s~=focus]{color:red}",
     );
-    expect(mapStatePseudos(".x{&:active{color:red}a:hover{b:c}}")).toBe(".x{&.dc-active{color:red}a.dc-hover{b:c}}");
+    expect(mapStatePseudos(".x{&:active{color:red}a:hover{b:c}}")).toBe(".x{&[data-dc-s~=active]{color:red}a[data-dc-s~=hover]{b:c}}");
     expect(mapStatePseudos(":not(:defined){}x:defined{}")).toBe(":not(:not([data-dc-undefined])){}x:not([data-dc-undefined]){}");
-    expect(mapStatePseudos(":is(a:focus-visible):hover::before{}")).toBe(":is(a.dc-focus-visible).dc-hover::before{}");
+    expect(mapStatePseudos(":is(a:focus-visible):hover::before{}")).toBe(":is(a[data-dc-s~=focus-visible])[data-dc-s~=hover]::before{}");
   });
 
   it("leaves at-rules, declarations, strings, comments, escapes and pseudo-element states alone", () => {
@@ -273,8 +273,8 @@ describe("mapStatePseudos", () => {
       "color:red",
     ];
     for (const css of keep) expect(mapStatePseudos(css)).toBe(css);
-    expect(mapStatePseudos(".hover\\:u:hover{}")).toBe(".hover\\:u.dc-hover{}");
-    expect(mapStatePseudos("::-webkit-scrollbar:hover,a:hover{}")).toBe("::-webkit-scrollbar:hover,a.dc-hover{}");
+    expect(mapStatePseudos(".hover\\:u:hover{}")).toBe(".hover\\:u[data-dc-s~=hover]{}");
+    expect(mapStatePseudos("::-webkit-scrollbar:hover,a:hover{}")).toBe("::-webkit-scrollbar:hover,a[data-dc-s~=hover]{}");
   });
 });
 

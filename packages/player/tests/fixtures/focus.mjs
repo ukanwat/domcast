@@ -6,7 +6,7 @@
 // - 1000: #a focused again; 1200: a navigation (new document, the same node ids): nothing focused.
 import { dcast, makeDoc } from "../chrome/harness.mjs";
 
-const css = "input{display:block;width:200px;height:30px;margin:10px}.dc-focus-visible{outline:3px solid red}";
+const css = "input{display:block;width:200px;height:30px;margin:10px}:focus-visible{outline:3px solid red}";
 const tree = (title) => [0, "#doc", {}, [[1, "#d", "html"], [2, "html", {}, [[3, "head", {}, [[5, "style", {}, [[6, "#t", css]]], [7, "title", {}, [[8, "#t", title]]]]], [4, "body", {}, [
   [10, "input", { id: "a" }, []],
   [11, "input", { id: "b" }, []],

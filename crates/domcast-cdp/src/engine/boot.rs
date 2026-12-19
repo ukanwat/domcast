@@ -88,31 +88,38 @@ macro_rules! ser_js {
 
 /// `callFunctionOn` body: CSSOM text of `this.sheet` (owner element) or
 /// `this.adoptedStyleSheets[i]` (document / shadow root). Returns `{t, b}` (text, base URL).
+/// Part of the documented CSSOM exception (see `VERIFY_SHEET_FN`).
 pub(crate) const READ_SHEET_FN: &str = concat!(
     "function(i){try{",
     ser_js!(),
     "const s=sheetOf(this,i);if(!s)return null;return {t:ser(s.cssRules),b:baseOf(this,s)};}catch(e){return null}}"
 );
 
-/// `callFunctionOn` body: checks the sheet's source text `src` against its live CSSOM by
-/// top-level rule count (source re-parsed in the isolated world). `{ok:true}` = the source is
+/// `callFunctionOn` body: checks the sheet's source text `src` against its live CSSOM, rule by
+/// rule: the source re-parsed in the isolated world must give the same rules, each with the same
+/// `cssText` (`@import` rules aside: a constructed sheet drops them). `{ok:true}` = the source is
 /// exact; otherwise the CSSOM was changed before we saw it and `{ok:false, t, b}` carries the
 /// CSSOM text. Cross-origin sheets (unreadable `cssRules`) cannot be scripted, so their source
 /// is exact.
+///
+/// The documented exception to "the engine reads state" for stylesheet text: the engine
+/// has no read of a sheet's CSSOM as edited by script (`CSS.getStyleSheetText` is the source).
 pub(crate) const VERIFY_SHEET_FN: &str = concat!(
     "function(src,i){try{",
     ser_js!(),
     "const s=sheetOf(this,i);if(!s)return {ok:true};let rules;try{rules=s.cssRules}catch(e){return {ok:true}}\
-     let imports=0;for(const r of rules){if(r.styleSheet!==undefined&&r.href!==undefined)imports++;}\
+     const live=[...rules].filter(r=>!(r.styleSheet!==undefined&&r.href!==undefined));\
      const c=new CSSStyleSheet();try{c.replaceSync(src)}catch(e){}\
-     if(c.cssRules.length===rules.length-imports)return {ok:true};\
+     if(c.cssRules.length===live.length&&live.every((r,k)=>r.cssText===c.cssRules[k].cssText))return {ok:true};\
      return {ok:false,t:ser(rules),b:baseOf(this,s)};}catch(e){return {ok:true}}}"
 );
 
 /// `callFunctionOn` body reading one node's live values with the isolated world's native
 /// getters: `{v}` value, `{c}` checked, `{s}` selectedIndex, `{src}` currentSrc, `{x, y}`
-/// scroll offsets. The per-node counterpart of `DOMSnapshot`'s value arrays, for subtree reads.
+/// scroll offsets, and for fields `{t, ac}` their type and autocomplete as of the same instant
+/// (masking decides on them: the state's attributes may not have caught up yet). The per-node counterpart of `DOMSnapshot`'s value arrays, for subtree reads.
 pub(crate) const READ_VALUE_FN: &str = "function(){const o={x:this.scrollLeft||0,y:this.scrollTop||0};const t=this.localName;\
+ if(t==='input'||t==='textarea'){o.t=t==='input'?(this.type||''):'';o.ac=this.getAttribute('autocomplete')||''}\
  if(t==='input'){const ty=(this.type||'').toLowerCase();if(ty==='checkbox'||ty==='radio')o.c=!!this.checked;else o.v=String(this.value)}\
  else if(t==='textarea')o.v=String(this.value);else if(t==='select')o.s=this.selectedIndex;\
  else if(t==='img'||t==='video'||t==='audio')o.src=this.currentSrc||'';return o}";
@@ -127,10 +134,11 @@ const f=(n,m)=>{this.__dcShown=m.mediaTime;this.requestVideoFrameCallback(f)};th
 let ct=this.currentTime;if(this.paused&&typeof this.__dcShown==='number'&&Math.abs(this.__dcShown-ct)<0.1)ct=this.__dcShown;\
 return {ct:ct,p:this.paused,r:this.playbackRate,vol:this.volume,muted:this.muted,src:this.currentSrc||''}}";
 
-/// `callFunctionOn` body reading canvas pixels (fails for tainted canvases).
 /// In the isolated world: a CSS transition of `this` on property `name`, as the engine computed
 /// it: the property's Web Animations name, the from and to values, and the timing function.
-/// In the isolated world: the computed box styles of a `<video>` (`FrameSnapshot::vstyle`).
-pub(crate) const READ_VIDEO_STYLE_FN: &str = "function(){try{const c=getComputedStyle(this);return 'display position top right bottom left float z-index box-sizing width height min-width min-height max-width max-height margin-top margin-right margin-bottom margin-left padding-top padding-right padding-bottom padding-left border-top-width border-right-width border-bottom-width border-left-width border-top-style border-right-style border-bottom-style border-left-style border-top-color border-right-color border-bottom-color border-left-color border-top-left-radius border-top-right-radius border-bottom-right-radius border-bottom-left-radius object-fit object-position transform transform-origin opacity visibility vertical-align aspect-ratio filter box-shadow clip-path background-color outline-style outline-width outline-color'.split(' ').map(p=>p+':'+c.getPropertyValue(p)).join(';')}catch(e){return null}}";
 pub(crate) const READ_TRANSITION_FN: &str = "function(name){try{const a=this.getAnimations().filter(x=>x.transitionProperty===name).pop();if(!a)return null;const k=a.effect.getKeyframes(),f=k[0],l=k[k.length-1];const p=Object.keys(f).find(x=>!['offset','easing','composite','computedOffset'].includes(x));return p?{p,from:String(f[p]),to:String(l[p]),e:f.easing!=='linear'?f.easing:a.effect.getTiming().easing}:null}catch(e){return null}}";
+/// `callFunctionOn` body reading canvas pixels (fails for tainted canvases). The documented
+/// fallback for builds without pixel tiles (no `tiles` feature, or the WASM engine without an
+/// injected encoder): the engine's own pixels (tiles, from the compositor) are the source
+/// whenever they are available, and with them this is never called.
 pub(crate) const READ_CANVAS_FN: &str = "function(){try{if(!this.width||!this.height)return null;return {d:this.toDataURL('image/webp',0.85),w:this.width,h:this.height}}catch(e){return null}}";

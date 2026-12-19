@@ -469,11 +469,12 @@ export async function mountPlayer(
     const clamped = Math.max(0, dur() > 0 ? Math.min(ms, dur()) : ms);
     currentMs = clamped;
     renderer.seek(clamped, false);
-    await renderer.media?.settled();
+    const media = renderer.media?.settled();
     emit("time", { ms: currentMs, durationMs: dur() });
     runFrameHooks(currentMs);
-    // Resolve only when the frame is complete (canvas drawn, images decoded, fonts ready).
-    await renderer.settle();
+    // Resolve only when the frame is complete (pixels and videos shown, images decoded, fonts
+    // ready), or reject naming the nodes that can't be.
+    await Promise.all([media, renderer.settle()]);
   };
 
   const play = (): void => {
@@ -562,7 +563,8 @@ export async function mountPlayer(
   }
 
   // Render initial frame synchronously at t = 0
-  await seek(0);
+  // A first frame that can't be completed is said (console), not a player that never exists.
+  await seek(0).catch(console.error);
   if (opts.autoplay) play();
 
   return {

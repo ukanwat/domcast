@@ -245,7 +245,7 @@ export class DcastRenderer {
   readonly #tracker?: AssetTracker;
   #topLayerIds = new Set<number>();
 
-  /** Elements currently carrying each recorded-state class (`dc-hover`, `dc-focus`, ...). */
+  /** Elements currently carrying each recorded-state token of `data-dc-s` (`hover`, `focus`, ...). */
   #stateEls = new Map<string, Element[]>();
   /** Recorded scroll offset of each scroller (0 = the top document) at the current time. */
   #scrollState = new Map<number, [number, number]>();
@@ -432,7 +432,7 @@ export class DcastRenderer {
       if (kfEvent[1] === "kf") {
         this.#nowMs = kfEvent[0];
         this.#applyKeyframe(kfEvent[2].frame);
-        this.#restoreFocus(kfIdx);
+        this.#restoreState(kfIdx);
       }
       this.#currentKfIdx = kfIdx;
       this.#currentEventIdx = kfIdx + 1;
@@ -457,23 +457,29 @@ export class DcastRenderer {
 
   /**
    * Resolves once the frame of the last seek() is complete: images decoded
-   * and fonts loaded, so the next paint (any screenshot) shows exactly that frame. It does not wait
-   * for requestAnimationFrame, which never fires in hidden or frameless (headless --dump-dom) views.
+   * and fonts loaded, so the next paint (any screenshot) shows exactly that frame; rejects
+   * (`nodes`: their ids) if an image can't be shown. It does not wait for
+   * requestAnimationFrame, which never fires in hidden or frameless (headless --dump-dom) views.
    */
   async settle(): Promise<void> {
     const doc = this.getDoc();
     const waits: Promise<unknown>[] = [];
+    const bad: number[] = [];
     if (doc) {
       void doc.body?.offsetWidth; // style + layout, so the fonts the frame uses start loading
-      for (const n of this.#nodeMap.values()) {
+      for (const [id, n] of this.#nodeMap) {
         const img = n as HTMLImageElement;
-        if (n.nodeName === "IMG" && !img.complete && img.decode) waits.push(img.decode().catch(() => {}));
+        const src = img.getAttribute?.("src");
+        // In a live stream an image whose bytes are still on the way keeps its ref (the tracker
+        // shows it when they land): not a failure.
+        if (n.nodeName === "IMG" && img.decode && src && !(this.#tracker && src.startsWith("dcast:"))) waits.push(img.decode().catch(() => bad.push(id)));
       }
       if (doc.fonts) waits.push(doc.fonts.ready);
     }
     await Promise.all(waits);
     // Fonts and images change layout: offsets a shorter layout clamped now fit.
     this.#applyState();
+    if (bad[0]) throw Object.assign(Error(`domcast: images ${bad} could not be shown`), { nodes: bad });
   }
 
   #syncAudio(ms: number): void {
@@ -1350,34 +1356,48 @@ export class DcastRenderer {
     c.clicking = p.k === "c";
     if (p.k === "d" || p.k === "u") {
       c.down = p.k === "d";
-      if (!this.#localPointer) this.#setState("dc-active", this.#chain(c.down ? p.id : null));
+      this.#setPointerState(p, true);
     } else if (c.clicking && emit) this.#emitEvent?.([ms, "ptr", p]);
 
-    if (p.hover !== undefined && !this.#localPointer) {
-      this.#setState("dc-hover", p.hover.map((id) => this.#nodeMap.get(id) as Element).filter((n) => n?.nodeType === 1));
-    }
+    if (p.hover) this.#setPointerState(p, false);
     if (p.focus !== undefined) this.#setFocus(p);
+  }
+
+  /** The recorded pressed element (`k` "d"/"u") or hover chain of `p`. In live control the viewer's
+   *  own pointer shows them. */
+  #setPointerState(p: PtrPayload, active: boolean): void {
+    if (this.#localPointer) return;
+    if (!active) this.#setState("hover", p.hover!.map((id) => this.#nodeMap.get(id) as Element).filter((n) => n?.nodeType === 1));
+    else this.#setState("active", this.#chain(p.k === "d" ? p.id : null));
   }
 
   /** Focus is state: `focus` names the focused element (0 = the document: none); a ptr without it
    *  leaves the focus as it is. */
   #setFocus(p: PtrPayload): void {
     const chain = this.#chain(p.focus);
-    this.#setState("dc-focus", chain.slice(0, 1));
-    this.#setState("dc-focus-visible", p.fv ? chain.slice(0, 1) : []);
-    this.#setState("dc-focus-within", chain);
+    this.#setState("focus", chain.slice(0, 1));
+    this.#setState("focus-visible", p.fv ? chain.slice(0, 1) : []);
+    this.#setState("focus-within", chain);
   }
 
-  /** After a rebuild from keyframe `kfIdx`, the focus as of it: the last focus or blur before it
-   *  in its document (as playback has it), whether or not the recording re-states it there. */
-  #restoreFocus(kfIdx: number): void {
+  /** After a rebuild from keyframe `kfIdx`, the interaction state as of it (focus, hover chain,
+   *  pressed element): the last statement of each before it in its document, as playback has it,
+   *  whether or not the recording re-states it there. */
+  #restoreState(kfIdx: number): void {
     const events = this.#dcast.events;
     const epoch = (events[kfIdx][2] as { epoch: number }).epoch;
-    for (let i = kfIdx; i--; ) {
+    let f, h, a: PtrPayload | undefined;
+    for (let i = kfIdx; i-- && !(f && h && a); ) {
       const [, code, p] = events[i] as [number, string, PtrPayload];
-      if (p.epoch !== epoch && code === "kf") return;
-      if (p.epoch === epoch && code === "ptr" && p.focus !== undefined) return this.#setFocus(p);
+      if (p.epoch !== epoch && code === "kf") break;
+      if (p.epoch !== epoch || code !== "ptr") continue;
+      if (p.focus !== undefined) f ||= p;
+      if (p.hover) h ||= p;
+      if (p.k === "d" || p.k === "u") a ||= p;
     }
+    if (f) this.#setFocus(f);
+    if (h) this.#setPointerState(h, false);
+    if (a) this.#setPointerState(a, true);
   }
 
   /** The element and its flat-tree ancestors (`:hover`, `:active` and `:focus-within` match the whole chain). */
@@ -1390,19 +1410,26 @@ export class DcastRenderer {
     return out;
   }
 
-  /** Recorded interaction state as classes; the player maps `:hover` etc. onto them (sanitize.ts). */
-  #setState(cls: string, els: Element[]): void {
-    for (const el of this.#stateEls.get(cls) || []) el.classList.remove(cls);
-    for (const el of els) el.classList.add(cls);
-    this.#stateEls.set(cls, els);
+  /** Recorded interaction state as tokens of `data-dc-s`, an attribute the recording never writes
+   *  (so a recorded `class` write keeps it); the player maps `:hover` etc. onto it (sanitize.ts). */
+  #setState(token: string, els: Element[]): void {
+    const set = (el: Element, on: boolean): void => {
+      const t = new Set((el.getAttribute("data-dc-s") || "").split(" "));
+      t[on ? "add" : "delete"](token);
+      t.delete("");
+      el.setAttribute("data-dc-s", [...t].join(" "));
+    };
+    for (const el of this.#stateEls.get(token) || []) set(el, false);
+    for (const el of els) set(el, true);
+    this.#stateEls.set(token, els);
   }
 
   /** The viewer's own pointer (live control) is over `n`, a button down or not: the same state a
    *  recorded pointer sets, so `:hover` and `:active` follow it at once. */
   pointer(n: Node | null, down: boolean): void {
     const c = this.#chain(0, n);
-    this.#setState("dc-hover", c);
-    this.#setState("dc-active", down ? c : []);
+    this.#setState("hover", c);
+    this.#setState("active", down ? c : []);
   }
 
   #applySelection(sel: SelPayload): void {

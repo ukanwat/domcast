@@ -230,15 +230,18 @@ describe("live: a keyframe of the same document", () => {
   });
 
   it("the viewer's own pointer is :hover and :active at once, on the element and its ancestors", async () => {
+    // The same state a recorded pointer sets: tokens of data-dc-s, never a class.
+    const has = (e: Element, t: string) => (e.getAttribute("data-dc-s") || "").split(" ").includes(t);
     const p = rd().querySelector("p")!;
     p.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, composed: true, clientX: 5, clientY: 5 }));
-    expect([p, rd().body, rd().documentElement].map((e) => e.classList.contains("dc-hover"))).toEqual([true, true, true]);
-    expect(rd().querySelector("input")!.classList.contains("dc-hover")).toBe(false);
+    expect([p, rd().body, rd().documentElement].map((e) => has(e, "hover"))).toEqual([true, true, true]);
+    expect(has(rd().querySelector("input")!, "hover")).toBe(false);
     p.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, composed: true, buttons: 1 }));
-    expect(p.classList.contains("dc-active")).toBe(true);
+    expect(has(p, "active")).toBe(true);
     p.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, composed: true }));
-    expect(p.classList.contains("dc-active")).toBe(false);
+    expect(has(p, "active")).toBe(false);
     rd().documentElement.dispatchEvent(new MouseEvent("mouseout", { bubbles: true, relatedTarget: null }));
-    expect(p.classList.contains("dc-hover")).toBe(false);
+    expect(has(p, "hover")).toBe(false);
+    expect([...p.classList].some((c) => c.startsWith("dc-"))).toBe(false);
   });
 });

@@ -146,7 +146,8 @@ impl CdpTransport for WsTransport {
         loop {
             match rx.recv().await {
                 Ok(ev) => {
-                    let mine = ev.session_id.as_deref() == self.session_id.as_deref();
+                    // An unreadable event has no session to say whose it was: the page's.
+                    let mine = ev.session_id.as_deref() == self.session_id.as_deref() || ev.method == crate::engine::RESYNC_EVENT;
                     if mine || ev.session_id.is_some() {
                         self.returned.store(ev.seq, std::sync::atomic::Ordering::SeqCst);
                         let mut out = match ev.session_id {
@@ -284,9 +285,8 @@ impl CdpRecorder {
         let pumper = session.clone();
         let pump_task = tokio::spawn(async move {
             loop {
-                if pumper.pump().await == 0 {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
+                pumper.work_queued().await;
+                pumper.pump().await;
             }
         });
         let ticker = session.clone();
@@ -376,8 +376,13 @@ impl CdpRecorder {
     /// Like [`stop`](Self::stop), also returning the stop-time self-check and state-read
     /// statistics.
     pub async fn stop_with_report(mut self) -> Result<(DcastArchive, RecordReport), RecorderError> {
-        // Let in-flight events land, then stop the event loop; `finish` does a final state read.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Every event the page sent before stop is handled (a CDP round-trip barrier), then the
+        // event loop stops; `finish` does a final state read. A browser already gone sends none,
+        // and neither does a page blocked by a JS dialog (it answers nothing: its last state
+        // read stands, see `finish`).
+        if self.session.transport().dialog().0.is_none() {
+            let _ = self.session.barrier().await;
+        }
         // End on a consistent state: frames mid-navigation get (bounded) time to settle; any
         // still loading are reported, never silently counted.
         let settle = Instant::now() + Duration::from_secs(3);

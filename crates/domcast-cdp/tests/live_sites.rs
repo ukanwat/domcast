@@ -9,7 +9,12 @@
 //! at the end with the replay at the same moment using the same engine-level measures on both
 //! sides: element count (`DOM.getDocument(pierce)`, sanitizer-dropped tags excluded) and
 //! rendered words (`DOMSnapshot` layout text). Both must be >= 98%. The replay at t=0 must
-//! already show the loaded page (>= 90% of the live words). Writes
+//! already show the loaded page (>= 90% of the live words). Pixels gate too ("indistinguishable",
+//! REVIEW-V1 M13): the replay at the instant the live page was frozen against the live screenshot
+//! must reach SSIM >= 0.999, or differ (any channel > 24) in at most 0.05% of the pixels outside
+//! the regions that animate (what changes between two live shots 150 ms apart before the freeze,
+//! or between two shots of the frozen page). A site below that fails, unless it is listed in
+//! [`KNOWN_PIXEL_FAILURES`] with its reason. Writes
 //! `target/fidelity/<site>.{dcast,live.png,t0.png,end.png,side.png}` and `summary.md`.
 #![cfg(feature = "native")]
 
@@ -28,6 +33,26 @@ const PLAYER_MIN_JS: &str = include_str!("../../domcast-cli/assets/player.min.js
 const MEDIA_MIN_JS: &str = include_str!("../../domcast-cli/assets/media.min.js");
 const W: u32 = 1280;
 const H: u32 = 800;
+/// Pixel gate (see the module docs).
+const MIN_SSIM: f64 = 0.999;
+const MAX_BAD_PIXELS: f64 = 0.0005;
+const BAD_PIXEL_DIFF: u32 = 24;
+/// Sites known to miss the pixel gate, and why (root-caused). Listed, never passed silently.
+const KNOWN_PIXEL_FAILURES: &[(&str, &str)] = &[
+    (
+        "mdn-iframe",
+        "the OpenStreetMap embed is a MapLibre WebGL canvas in a cross-origin (out-of-process) iframe: it is listed `opaque`, but pixel capture (tiles and `can`) only targets the top document's canvases, so the recording has no pixels for it and the map replays blank (~3.9% of the frame)",
+    ),
+    (
+        "shoelace",
+        "the table of contents is `position: sticky`: layout is identical live and in the replay (to 0.001 px, rows at fractional offsets), but Chrome composites the sticky element into its own layer in a top-level page and not inside the replay iframe (LayerTree: 1 sticky layer live, 0 in the replay), so glyphs on fractional rows snap 1 px differently (~0.2%)",
+    ),
+    (
+        "posthog",
+        "a JS-driven demo starts a 300 ms opacity transition just before the freeze: at the frozen instant the recording puts it ~24 ms in, while the live page shows it about half done; the gap between DevTools' animation freeze and the recording's clock for compositor-run transitions is not resolved (it is not a constant offset: the marquee lines up within 1 px). The site's `verify --browser` also has an intermittent play/seek DOM difference (pre-existing)",
+    ),
+];
+
 const SANITIZED: &[&str] = &["script", "noscript", "object", "embed", "applet", "base", "frame", "frameset"];
 
 struct Site {
@@ -192,8 +217,9 @@ fn metrics_from_cdp(n: &Value, m: &mut Metrics, text_ok: bool) {
             // page's video, not a player node.
             let video = attrs.iter().any(|(k, _)| k == "data-dc-video");
             let tag = if video { "video".to_string() } else { n["localName"].as_str().unwrap_or("").to_ascii_lowercase() };
-            // Player-owned nodes (base style, scheme meta, sheet holders) are not page content.
-            let player_attr = |k: &str| k.starts_with("data-dc-") && !matches!(k, "data-dc-undefined" | "data-dc-video" | "data-dc-src");
+            // Player-owned nodes (base style, scheme meta, sheet holders) are not page content;
+            // page elements carry some player attributes (definedness, video, interaction state).
+            let player_attr = |k: &str| k.starts_with("data-dc-") && !matches!(k, "data-dc-undefined" | "data-dc-video" | "data-dc-src" | "data-dc-s");
             if SANITIZED.contains(&tag.as_str()) || attrs.iter().any(|(k, _)| player_attr(k)) {
                 return;
             }
@@ -283,6 +309,49 @@ fn heatmap(a: &Path, b: &Path, out: &Path) {
 }
 
 /// Mean SSIM over 8x8 windows of the luma channel (1.0 = identical).
+/// Pixels that change on the frozen live page between two screenshots (video, canvas, caret,
+/// compositor-driven effects), grown by 8 px: what no static comparison can hold to.
+fn animated_mask(a: &Path, b: &Path) -> Vec<bool> {
+    let (a, b) = (image::open(a).unwrap().to_rgba8(), image::open(b).unwrap().to_rgba8());
+    let (w, h) = (a.width().min(b.width()), a.height().min(b.height()));
+    let mut moving = vec![false; (w * h) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            if a.get_pixel(x, y) != b.get_pixel(x, y) {
+                for yy in y.saturating_sub(8)..(y + 9).min(h) {
+                    for xx in x.saturating_sub(8)..(x + 9).min(w) {
+                        moving[(yy * w + xx) as usize] = true;
+                    }
+                }
+            }
+        }
+    }
+    moving
+}
+
+/// Fraction of the pixels outside `mask` whose largest channel difference passes
+/// [`BAD_PIXEL_DIFF`], and the largest difference there.
+fn bad_pixels(a: &Path, b: &Path, mask: &[bool]) -> (f64, u32) {
+    let (a, b) = (image::open(a).unwrap().to_rgba8(), image::open(b).unwrap().to_rgba8());
+    let (w, h) = (a.width().min(b.width()), a.height().min(b.height()));
+    let (mut bad, mut total, mut max) = (0usize, 0usize, 0u32);
+    for y in 0..h {
+        for x in 0..w {
+            if mask.get((y * w + x) as usize).copied().unwrap_or(false) {
+                continue;
+            }
+            total += 1;
+            let (pa, pb) = (a.get_pixel(x, y), b.get_pixel(x, y));
+            let d = (0..3).map(|i| (pa[i] as i32 - pb[i] as i32).unsigned_abs()).max().unwrap_or(0);
+            max = max.max(d);
+            if d > BAD_PIXEL_DIFF {
+                bad += 1;
+            }
+        }
+    }
+    (bad as f64 / total.max(1) as f64, max)
+}
+
 fn ssim(a: &Path, b: &Path) -> f64 {
     let (a, b) = (image::open(a).unwrap().to_luma8(), image::open(b).unwrap().to_luma8());
     let (w, h) = (a.width().min(b.width()), a.height().min(b.height()));
@@ -347,6 +416,11 @@ struct SiteResult {
     /// first keyframe, e.g. lazy sections).
     t0_word_ratio: f64,
     ssim: f64,
+    /// Pixel gate: bad-pixel fraction and largest difference outside animated regions, and the
+    /// share of the frame that animates.
+    bad_px: f64,
+    max_diff: u32,
+    animated: f64,
     /// No drift, no late reads, no unreadable frame (what `rec` requires to exit 0).
     faithful: bool,
     /// `verify --browser`: no failed fonts, broken images, console or page errors.
@@ -439,14 +513,27 @@ async fn run_site(site: &Site, out: &Path) -> SiteResult {
         .and_then(|v| v["result"]["value"].as_f64())
         .unwrap_or(0.0);
 
+    // Animated regions: what moves on its own while nothing else does (the scroll has settled).
+    let pre1_png = out.join(format!("{}.pre1.png", site.name));
+    let pre2_png = out.join(format!("{}.pre2.png", site.name));
+    screenshot(&user, &pre1_png).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    screenshot(&user, &pre2_png).await;
     // Freeze the page (no script, no animation progress), so the live screenshot and the
     // recorder's final state read show the identical instant.
     user.call("Emulation.setScriptExecutionDisabled", json!({ "value": true })).await.unwrap();
     user.call("Animation.enable", json!({})).await.unwrap();
     user.call("Animation.setPlaybackRate", json!({ "playbackRate": 0 })).await.unwrap();
+    // The frozen instant on the recording's timeline: the live screenshot shows the page as of
+    // it (DevTools' global animation rate is emulation, not page state, so the recording keeps
+    // animations running after it). Pixels are compared there.
+    let frozen_t = recorder.mark("dc-live-shot", None, None, None).await.expect("mark");
     tokio::time::sleep(Duration::from_millis(300)).await;
     let live_png = out.join(format!("{}.live.png", site.name));
     screenshot(&user, &live_png).await;
+    // A second shot of the frozen page: what still changes animates on its own.
+    let live2_png = out.join(format!("{}.live2.png", site.name));
+    screenshot(&user, &live2_png).await;
     let (archive, report) = recorder.stop_with_report().await.expect("stop");
     let bytes = archive.encode().unwrap();
     std::fs::write(out.join(format!("{}.dcast", site.name)), &bytes).unwrap();
@@ -455,9 +542,10 @@ async fn run_site(site: &Site, out: &Path) -> SiteResult {
     let browser_check = match domcast_cdp::verify_in_browser(&archive, &bytes, &format!("{MEDIA_MIN_JS}\n{PLAYER_MIN_JS}")).await {
         Ok(b) if b.passed => "ok".to_string(),
         Ok(b) => format!(
-            "FAIL fonts={:?} broken={:?} console={:?} page={:?} state={:?} tiles={:?}",
+            "FAIL fonts={:?} broken={:?} unpainted={:?} console={:?} page={:?} state={:?} tiles={:?}",
             b.failed_fonts,
             b.broken_images.iter().take(3).collect::<Vec<_>>(),
+            b.unpainted.iter().take(3).collect::<Vec<_>>(),
             b.console_errors.iter().take(3).map(|c| c.chars().take(160).collect::<String>()).collect::<Vec<_>>(),
             b.page_errors.iter().take(2).collect::<Vec<_>>(),
             b.state_checks.iter().filter(|c| !c.ok).take(2).map(|c| format!("{}@{}: {:?}", c.path, c.t, c.mismatches.iter().take(2).collect::<Vec<_>>())).collect::<Vec<_>>(),
@@ -472,7 +560,7 @@ async fn run_site(site: &Site, out: &Path) -> SiteResult {
 html, body {{ margin: 0; padding: 0; width: {W}px; height: {H}px; overflow: hidden; background: #f0f; }}
 #mount {{ width: {W}px; height: {H}px; }}
 </style><script src="/player.min.js"></script></head><body><div id="mount"></div><script>
-(async () => {{
+window.__ready = (async () => {{
   window.__p = await window.domcast.createPlayer(document.getElementById('mount'), {{ src: '/r.dcast', fit: 'none' }});
 }})();
 </script></body></html>"#
@@ -492,29 +580,51 @@ html, body {{ margin: 0; padding: 0; width: {W}px; height: {H}px; overflow: hidd
     )
     .await
     .unwrap();
+    rc.call("Page.enable", json!({})).await.unwrap();
+    let mut loads = rc.subscribe();
     rc.call("Page.navigate", json!({ "url": format!("{}/", server.base_url) })).await.unwrap();
+    // The page's script (which starts the player) has run once it has loaded.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while let Ok(ev) = loads.recv().await {
+            if ev.method == "Page.loadEventFired" {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("replay page loads");
+    // A seek resolves when its frame is complete (images, pixels, fonts); a frame that can't be
+    // completed is reported, not waited out.
     let seek = |ms: u64| {
         format!(
-            "(async () => {{ for (let i = 0; i < 200 && !window.__p; i++) await new Promise(r => setTimeout(r, 50)); \
-             await window.__p.seek({ms}); const f = document.querySelector('iframe'); \
-             if (f && f.contentDocument && f.contentDocument.fonts) await f.contentDocument.fonts.ready; \
-             await new Promise(r => setTimeout(r, 400)); return true; }})()"
+            "(async () => {{ await window.__ready; try {{ await window.__p.seek({ms}); return true; }} catch (e) {{ return 'seek {ms}: ' + e.message; }} }})()"
         )
     };
-    rc.eval_json(None, &seek(0), true, Duration::from_secs(30)).await.unwrap();
+    let seek0 = rc.eval_json(None, &seek(0), true, Duration::from_secs(30)).await.unwrap();
     let t0 = measure_stable(&rc).await;
     let t0_png = out.join(format!("{}.t0.png", site.name));
     screenshot(&rc, &t0_png).await;
-    rc.eval_json(None, &seek(end_ms), true, Duration::from_secs(30)).await.unwrap();
+    let seek_end = rc.eval_json(None, &seek(end_ms), true, Duration::from_secs(30)).await.unwrap();
     let end = measure_stable(&rc).await;
     let end_png = out.join(format!("{}.end.png", site.name));
     screenshot(&rc, &end_png).await;
+    // The replay at the live screenshot's instant (see `frozen_t`).
+    let seek_shot = rc.eval_json(None, &seek(frozen_t), true, Duration::from_secs(30)).await.unwrap();
+    let shot_png = out.join(format!("{}.shot.png", site.name));
+    screenshot(&rc, &shot_png).await;
     chrome.shutdown().await;
     server.shutdown();
 
     let side_png = out.join(format!("{}.side.png", site.name));
-    side_by_side(&[live_png.clone(), t0_png, end_png.clone()], &side_png);
-    heatmap(&live_png, &end_png, &out.join(format!("{}.heat.png", site.name)));
+    side_by_side(&[live_png.clone(), t0_png, shot_png.clone()], &side_png);
+    heatmap(&live_png, &shot_png, &out.join(format!("{}.heat.png", site.name)));
+    let mask: Vec<bool> = animated_mask(&live_png, &live2_png).into_iter().zip(animated_mask(&pre1_png, &pre2_png)).map(|(a, b)| a || b).collect();
+    let animated = mask.iter().filter(|m| **m).count() as f64 / mask.len().max(1) as f64;
+    let (bad_px, max_diff) = bad_pixels(&live_png, &shot_png, &mask);
+    let browser_check = match [&seek0, &seek_end, &seek_shot].into_iter().find_map(|v| v.as_str().map(str::to_string)) {
+        Some(e) if browser_check == "ok" => format!("FAIL {e}"),
+        _ => browser_check,
+    };
 
     // Reference = the recorder's final engine state read (the instant the recording ends).
     let mut truth = Metrics::default();
@@ -581,7 +691,10 @@ html, body {{ margin: 0; padding: 0; width: {W}px; height: {H}px; overflow: hidd
             t0.word_ratio(&kf).min(t0.element_ratio(&kf))
         },
         t0_word_ratio: t0.word_ratio(&truth),
-        ssim: ssim(&live_png, &end_png),
+        ssim: ssim(&live_png, &shot_png),
+        bad_px,
+        max_diff,
+        animated,
         faithful: r.drift == 0 && r.late_reads == 0 && r.unreadable_frames == 0,
         browser: browser_check,
         self_check: check
@@ -617,14 +730,22 @@ async fn live_site_fidelity() {
     let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fidelity");
     std::fs::create_dir_all(&out).unwrap();
     let mut rows = vec![
-        "| site | final-state elements | replay elements | element ratio | word ratio (end) | t=0 vs first kf | t=0 vs final (info) | SSIM live/end | self-check | state reads | verify --browser | side-by-side | events |".to_string(),
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|".to_string(),
+        "| site | final-state elements | replay elements | element ratio | word ratio (end) | t=0 vs first kf | t=0 vs final (info) | SSIM live/end | bad px (max diff, animated) | pixel gate | self-check | state reads | verify --browser | side-by-side | events |".to_string(),
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|".to_string(),
     ];
     let mut failures = Vec::new();
+    let mut known = Vec::new();
     for site in sites() {
         let r = run_site(&site, &out).await;
+        let pixels_ok = r.ssim >= MIN_SSIM || r.bad_px <= MAX_BAD_PIXELS;
+        let pixel_gate = match (pixels_ok, KNOWN_PIXEL_FAILURES.iter().find(|k| k.0 == r.name)) {
+            (true, Some(_)) => "ok (listed as a known failure: remove it)".to_string(),
+            (true, None) => "ok".to_string(),
+            (false, Some((_, why))) => format!("KNOWN FAILURE: {why}"),
+            (false, None) => "FAIL".to_string(),
+        };
         let row = format!(
-            "| {} | {} | {} | {:.4} | {:.4} | {:.4} | {:.3} | {:.3} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {:.4} | {:.4} | {:.4} | {:.3} | {:.4} | {:.3}% ({}, {:.1}%) | {} | {} | {} | {} | {} | {} |",
             r.name,
             r.live_elements,
             r.replay_elements,
@@ -633,6 +754,10 @@ async fn live_site_fidelity() {
             r.t0_kf_ratio,
             r.t0_word_ratio,
             r.ssim,
+            r.bad_px * 100.0,
+            r.max_diff,
+            r.animated * 100.0,
+            pixel_gate,
             r.self_check,
             r.reads,
             r.browser,
@@ -641,10 +766,15 @@ async fn live_site_fidelity() {
         );
         eprintln!("{row}");
         rows.push(row);
-        if r.element_ratio < 1.0 || r.word_ratio < 1.0 || r.t0_kf_ratio < 1.0 || !r.self_check.starts_with("ok") || !r.faithful || r.browser != "ok" || !r.events_ok {
+        if r.element_ratio < 1.0 || r.word_ratio < 1.0 || r.t0_kf_ratio < 1.0 || !r.self_check.starts_with("ok") || !r.faithful || r.browser != "ok" || !r.events_ok || pixel_gate == "FAIL" {
             failures.push(r.name.clone());
         }
+        if pixel_gate.starts_with("KNOWN") {
+            known.push(format!("{}: {}", r.name, pixel_gate));
+        }
     }
+    rows.push(String::new());
+    rows.extend(known.iter().map(|k| format!("- {k}")));
     std::fs::write(out.join("summary.md"), rows.join("\n") + "\n").unwrap();
     assert!(failures.is_empty(), "fidelity below threshold for: {failures:?} (see target/fidelity/summary.md)");
 }

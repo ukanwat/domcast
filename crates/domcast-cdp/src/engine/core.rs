@@ -1,6 +1,6 @@
 use super::boot::{
     INTERACTION_BINDING, INTERACTION_JS, ISOLATED_WORLD, OBJECT_GROUP, READ_CANVAS_FN,
-    READ_MEDIA_FN, READ_SHEET_FN, READ_TRANSITION_FN, READ_VALUE_FN, READ_VIDEO_STYLE_FN, VERIFY_SHEET_FN,
+    READ_MEDIA_FN, READ_SHEET_FN, READ_TRANSITION_FN, READ_VALUE_FN, VERIFY_SHEET_FN,
 };
 use super::diff::{diff_attrs, diff_subtree_into, diff_trees, find, find_mut};
 use super::ids::{MAIN, NodeIds};
@@ -182,7 +182,6 @@ pub enum Followup {
     /// `Page.navigate` result: `errorText` = the navigation failed.
     Navigate,
     ReadyState,
-    Fonts,
     /// Full read, last step: structure (`DOM.getDocument`). Values are read just before it;
     /// anything changing after is reported by DOM events and re-read as a subtree.
     StructureA,
@@ -215,11 +214,17 @@ pub enum Followup {
     ResourceTree { session: Option<String> },
     ResourceContent { url: String, mime: String, res_type: String },
     Pointer { t: u64, k: PtrKind, x: f64, y: f64 },
+    /// Re-read of what is under a still pointer (after a scroll or mutation, or moves made while
+    /// a probe was in flight): a `ptr` with the hover chain if it changed.
+    Hover { t: u64 },
     /// Target box: element-relative offsets (`center`: also the event's coordinates).
     PointerBox { t: u64, event: Box<PtrEvent>, center: bool },
     /// Accessibility role/name of a click target (`Accessibility.getPartialAXTree`).
     PointerAx { t: u64, event: Box<PtrEvent> },
     Take { t: u64, purpose: Purpose },
+    /// `DOM.querySelector` for a marker's target (`mark`: `Purpose::Mark`), then its node.
+    MarkQuery { t: u64, mark: Purpose },
+    MarkNode { t: u64, mark: Purpose },
     /// Playback state of a media element reported by an event (then its node id).
     MediaEventState { t: u64, k: MediaKind, object: String },
     MediaNode { t: u64, k: MediaKind, state: Value },
@@ -240,13 +245,19 @@ pub enum Followup {
     TransObject { tr: Box<Transition>, name: String },
     TransRead { tr: Box<Transition> },
     /// A `<video>` in the isolated world, then its computed box styles.
-    VideoStyleObject { id: u32 },
+    /// DOM agent node ids of the document's `<head>` and its `<video>`s (`ids`), for their
+    /// computed styles.
+    VideoStyleNodes { ids: Vec<u32> },
+    /// The `<head>`'s computed style: what an element gets from no rule of its own.
+    StyleDefaults,
     VideoStyleRead { id: u32 },
     /// Subtree read, end of the structure phase (`Page.getLayoutMetrics`).
     SubtreeStructureDone,
     /// Live values of one node (`DOM.resolveNode` in the isolated world, then a property read).
     ValueObject { id: u32 },
     ValueRead { id: u32 },
+    /// One read of the live values of every node in `ids` (handles already resolved).
+    ValueBatch { ids: Vec<u32> },
     /// Which of `tags` (new custom elements seen by a subtree read) are undefined.
     DefinedTags { tags: Vec<String> },
     /// Subtree read, end of the values phase (scrollbar gutter): the diff is emitted.
@@ -455,6 +466,9 @@ impl Dirty {
 struct SubtreeRead {
     /// The read's index (`ReadStats::started` when it began).
     index: u64,
+    /// The main-frame document generation when it began: a read that a new document's commit
+    /// overtook reads (part of) that document, which only its keyframe may show.
+    doc_gen: u64,
     started: u64,
     roots: Vec<u32>,
     parts: Vec<(u32, Mirror)>,
@@ -591,8 +605,9 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
 
     /// Readiness of the current top document for its first keyframe.
     loaded: bool,
-    fonts_ok: bool,
-    fonts_polling: bool,
+    /// Font requests of the top document in flight (the network stack's events, not page JS):
+    /// its text lays out in its own fonts once none is.
+    fonts_loading: HashSet<String>,
     doc_started: u64,
 
     top_frame_id: Option<String>,
@@ -603,8 +618,15 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     same_doc_url: Option<String>,
     focus: Option<u32>,
     focus_visible: Option<bool>,
+    /// The hover chain and pressed element as last stated (re-stated after every keyframe).
+    hover: Vec<u32>,
+    pressed: Option<u32>,
     last_ptr: (f64, f64),
-    last_hover_probe: Option<u64>,
+    /// A hit test of the pointer is in flight; `hover_stale`: what is under it may have changed
+    /// since (it moved, the page scrolled or mutated), so it is read again when that one lands.
+    hover_probe: u32,
+    hover_stale: bool,
+    ptr_seen: bool,
 
     sheets: HashMap<String, Sheet>,
     sheet_by_owner: HashMap<u32, String>,
@@ -627,6 +649,10 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     canvas_inflight: usize,
     last_canvas_t: u64,
     last_release_t: u64,
+    /// The `<head>`'s computed style (see `Followup::StyleDefaults`).
+    style_defaults: HashMap<String, String>,
+    /// Isolated-world handles of value-bearing nodes (in [`OBJECT_GROUP`]; dropped with it).
+    value_objs: HashMap<u32, String>,
     tiles: Option<TileCapture>,
     tile_cmds: Vec<CdpCommand>,
 
@@ -761,15 +787,18 @@ impl<S: EventSink> RecorderEngine<S> {
             kf_due: false,
             top_dirty: true,
             loaded: false,
-            fonts_ok: false,
-            fonts_polling: false,
+            fonts_loading: HashSet::new(),
             doc_started: 0,
             top_frame_id: None,
             iso_ctx: None,
             focus: None,
             focus_visible: None,
+            hover: Vec::new(),
+            pressed: None,
             last_ptr: (0.0, 0.0),
-            last_hover_probe: None,
+            hover_probe: 0,
+            hover_stale: false,
+            ptr_seen: false,
             sheets: HashMap::new(),
             sheet_by_owner: HashMap::new(),
             sheets_reading: HashSet::new(),
@@ -785,6 +814,8 @@ impl<S: EventSink> RecorderEngine<S> {
             canvas_inflight: 0,
             last_canvas_t: 0,
             last_release_t: 0,
+            value_objs: HashMap::new(),
+            style_defaults: HashMap::new(),
             tiles,
             tile_cmds: Vec::new(),
             captured: HashSet::new(),
@@ -929,6 +960,20 @@ impl<S: EventSink> RecorderEngine<S> {
     }
 
     fn push(&mut self, t: u64, payload: EventPayload) {
+        // What is under a still pointer can change without it moving.
+        if matches!(payload, EventPayload::Mut(_) | EventPayload::Scr(_) | EventPayload::Kf(_)) {
+            self.hover_stale |= self.ptr_seen;
+        }
+        if let EventPayload::Ptr(p) = &payload {
+            if let Some(h) = &p.hover {
+                self.hover.clone_from(h);
+            }
+            match p.k {
+                PtrKind::Down => self.pressed = p.id,
+                PtrKind::Up => self.pressed = None,
+                _ => {}
+            }
+        }
         let ev = DcastEvent::new(t, payload);
         if self.read.is_some() || self.subtree.is_some() || self.scroll_t.is_some() || !self.held.is_empty() {
             // A read in flight is stamped at its start: its events go first. So is a reported
@@ -1436,6 +1481,7 @@ impl<S: EventSink> RecorderEngine<S> {
                     && self.top_frame_id.as_deref().is_none_or(|top| top == frame)
                 {
                     self.iso_ctx = ctx.get("id").and_then(|i| i.as_i64());
+                    self.value_objs.clear();
                 }
                 Vec::new()
             }
@@ -1490,6 +1536,9 @@ impl<S: EventSink> RecorderEngine<S> {
                 Vec::new()
             }
             "Network.requestWillBeSent" => {
+                if str_at(p, "/type") == "Font" && self.top_frame_id.as_deref().is_none_or(|f| f == str_at(p, "/frameId")) {
+                    self.fonts_loading.insert(str_at(p, "/requestId"));
+                }
                 if self.opts.trace {
                     self.net.insert(
                         str_at(p, "/requestId"),
@@ -1518,6 +1567,10 @@ impl<S: EventSink> RecorderEngine<S> {
             }
             "Network.loadingFinished" | "Network.loadingFailed" => {
                 let req_id = str_at(p, "/requestId");
+                // The last font of a loaded document that is not shown yet: it is ready.
+                if self.fonts_loading.remove(&req_id) && self.fonts_loading.is_empty() && self.loaded && !self.shown_current() {
+                    self.ready_kick = true;
+                }
                 if let Some(n) = self.net.remove(&req_id) {
                     let end = p.get("timestamp").and_then(|t| t.as_f64()).unwrap_or(n.start);
                     let res_bytes = p.get("encodedDataLength").and_then(|b| b.as_f64()).map(|b| b as u64);
@@ -1554,6 +1607,7 @@ impl<S: EventSink> RecorderEngine<S> {
                 if p.pointer("/frame/parentId").is_none() {
                     self.need_get_document = true;
                     self.doc_gen += 1;
+                    self.value_objs.clear();
                     self.top_frame_id = Some(str_at(p, "/frame/id"));
                     self.nav_url = str_at(p, "/frame/url");
                     self.same_doc_url = None;
@@ -1566,7 +1620,7 @@ impl<S: EventSink> RecorderEngine<S> {
                     // A document restored from the back/forward cache is the loaded document it
                     // was: no load event comes for it.
                     self.loaded = str_at(p, "/type") == "BackForwardCacheRestore";
-                    self.fonts_ok = false;
+                    self.fonts_loading.clear();
                     self.doc_started = now_ms;
                     self.trigger(now_ms);
                 } else if let Some(owner) = self.frame_owner(&str_at(p, "/frame/id")) {
@@ -1663,8 +1717,17 @@ impl<S: EventSink> RecorderEngine<S> {
     }
 
     fn resolve_sheet_node(&self, sid: &str, verify: Option<String>) -> Option<CdpCommand> {
-        let (node, index) = self.sheet_node(sid)?;
-        let (session, raw) = self.raw_target(node)?;
+        // An owned sheet is read through its owner as the browser named it: a sheet reported
+        // before the structure read that gives its owner a `.dcast` id is still verified.
+        let (session, raw, index) = match self.sheets.get(sid)?.owner_key.as_ref() {
+            Some((frame, raw)) if frame == MAIN => (None, *raw, None),
+            Some((frame, raw)) => (Some(self.child_sessions.iter().find(|(_, f)| *f == frame).map(|(s, _)| s.clone())?), *raw, None),
+            None => {
+                let (node, index) = self.sheet_node(sid)?;
+                let (session, raw) = self.raw_target(node)?;
+                (session, raw, index)
+            }
+        };
         let mut params = json!({ "backendNodeId": raw, "objectGroup": OBJECT_GROUP });
         if session.is_none()
             && let Some(ctx) = self.iso_ctx
@@ -1818,7 +1881,7 @@ impl<S: EventSink> RecorderEngine<S> {
             // Owned sheets are part of the tree: the next diff carries the new text.
             self.reserialize_owner(sheet.owner, now_ms);
         }
-        if self.awaiting_ready && !self.first_sheet_reads_pending() && self.loaded && self.fonts_ok {
+        if self.awaiting_ready && !self.first_sheet_reads_pending() && self.loaded && self.fonts_loading.is_empty() {
             self.ready_kick = true;
         }
         // Changed while it was read: the next tick reads it again. Not a follow-up here: a sheet
@@ -1858,8 +1921,11 @@ impl<S: EventSink> RecorderEngine<S> {
                 };
                 let (x, y) = (num("x"), num("y"));
                 self.last_ptr = (x, y);
-                let probe = kind != PtrKind::Move || self.last_hover_probe.is_none_or(|last| t >= last + 50);
-                if !probe {
+                self.ptr_seen = true;
+                // One hit test at a time: a move made while one is in flight is recorded now and
+                // its hover read when that one lands (never dropped, never on a timer).
+                if kind == PtrKind::Move && self.hover_probe > 0 {
+                    self.hover_stale = true;
                     let epoch = self.epoch;
                     self.push(
                         t,
@@ -1890,17 +1956,9 @@ impl<S: EventSink> RecorderEngine<S> {
                     let kb = v.get("kb").and_then(|b| b.as_u64()) == Some(1);
                     return self.take(h, t, Purpose::Ptr { k: kind, x, y, kb });
                 }
-                self.last_hover_probe = Some(t);
-                vec![CdpCommand::new(
-                    "DOM.getNodeForLocation",
-                    json!({
-                        "x": x.round() as i64,
-                        "y": y.round() as i64,
-                        "includeUserAgentShadowDOM": false,
-                        "ignorePointerEventsNone": true,
-                    }),
-                    Followup::Pointer { t, k: kind, x, y },
-                )]
+                self.hover_probe += 1;
+                self.hover_stale = false;
+                vec![self.hit_test(Followup::Pointer { t, k: kind, x, y })]
             }
             // Values come from the engine: the reported node's live values are read next.
             k @ ("s" | "i") => {
@@ -2015,20 +2073,18 @@ impl<S: EventSink> RecorderEngine<S> {
         now_ms: u64,
     ) -> (u64, Option<CdpCommand>) {
         let t = self.stamp(now_ms);
-        if let (Some(sel), Some(ctx)) = (sel, self.iso_ctx) {
-            let sel_js = serde_json::to_string(sel).unwrap_or_else(|_| "\"\"".into());
+        // The engine's own selector match, on the document as the DOM agent knows it.
+        let root = self.mirror.root.and_then(|r| self.page_backend(r));
+        let doc = root.and_then(|r| self.node_ids.iter().find(|(_, b)| Some(**b) == Some(r)).map(|(n, _)| *n));
+        if let (Some(sel), Some(doc)) = (sel, doc) {
             return (
                 t,
                 Some(CdpCommand::new(
-                    "Runtime.evaluate",
-                    json!({
-                        "expression": format!("(() => {{ try {{ return document.querySelector({sel_js}); }} catch (_) {{ return null; }} }})()"),
-                        "contextId": ctx,
-                        "objectGroup": OBJECT_GROUP,
-                    }),
-                    Followup::Take {
+                    "DOM.querySelector",
+                    json!({ "nodeId": doc, "selector": sel }),
+                    Followup::MarkQuery {
                         t,
-                        purpose: Purpose::Mark {
+                        mark: Purpose::Mark {
                             name: name.to_string(),
                             label: label.map(|s| s.to_string()),
                             sel: Some(sel.to_string()),
@@ -2040,6 +2096,13 @@ impl<S: EventSink> RecorderEngine<S> {
         }
         self.record_mark(t, name.to_string(), label.map(|s| s.to_string()), sel.map(|s| s.to_string()), None, data);
         (t, None)
+    }
+
+    fn mark_on(&mut self, t: u64, mark: Purpose, id: Option<u32>) -> Vec<CdpCommand> {
+        if let Purpose::Mark { name, label, sel, data } = mark {
+            self.record_mark(t, name, label, sel, id, data);
+        }
+        Vec::new()
     }
 
     fn record_mark(&mut self, t: u64, name: String, label: Option<String>, sel: Option<String>, id: Option<u32>, data: Option<Value>) {
@@ -2137,20 +2200,34 @@ impl<S: EventSink> RecorderEngine<S> {
         cmds
     }
 
-    /// The computed box styles of every `<video>`, read with each state read: a style rule or a
-    /// layout change elsewhere changes them without touching the element.
+    /// The computed styles of every `<video>`, read from the engine with each state read: a
+    /// style rule or a layout change elsewhere changes them without touching the element. First
+    /// the DOM agent's ids of the `<head>` (the defaults) and the videos.
     fn video_style_cmds(&self) -> Vec<CdpCommand> {
-        self.mirror
-            .elements_by_tag("video")
-            .into_iter()
-            .map(|id| {
-                let mut params = json!({ "backendNodeId": self.page_backend(id), "objectGroup": OBJECT_GROUP });
-                if let Some(ctx) = self.iso_ctx {
-                    params["executionContextId"] = json!(ctx);
-                }
-                CdpCommand::new("DOM.resolveNode", params, Followup::VideoStyleObject { id })
-            })
-            .collect()
+        let videos = self.mirror.elements_by_tag("video");
+        let Some(head) = self.mirror.elements_by_tag("head").into_iter().next().filter(|_| !videos.is_empty()) else {
+            return Vec::new();
+        };
+        // The page's backend ids of the recorded nodes (the engine owns the id space).
+        let (ids, backends): (Vec<u32>, Vec<u64>) = std::iter::once(head).chain(videos).filter_map(|id| Some((id, self.page_backend(id)?))).unzip();
+        if ids.first() != Some(&head) {
+            return Vec::new();
+        }
+        vec![CdpCommand::new("DOM.pushNodesByBackendIdsToFrontend", json!({ "backendNodeIds": backends }), Followup::VideoStyleNodes { ids })]
+    }
+
+    /// The value-bearing nodes of the state whose values no event reports: every form field
+    /// and every scrolled element.
+    fn value_set(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = self
+            .mirror
+            .nodes
+            .iter()
+            .filter(|(_, n)| matches!(&n.kind, Kind::Element { tag, .. } if is_form_value(tag)))
+            .map(|(id, _)| *id)
+            .collect();
+        ids.extend(self.values.el_scroll.keys().filter(|id| self.mirror.nodes.contains_key(id)));
+        ids
     }
 
     /// A subtree read: only what DOM events and interactions marked dirty.
@@ -2282,6 +2359,7 @@ impl<S: EventSink> RecorderEngine<S> {
         self.stats.started += 1;
         self.subtree = Some(SubtreeRead {
             index: self.stats.started,
+            doc_gen: self.doc_gen,
             started: now_ms,
             roots,
             parts: Vec::new(),
@@ -2302,6 +2380,12 @@ impl<S: EventSink> RecorderEngine<S> {
         let Some(mut read) = self.subtree.take() else {
             return Vec::new();
         };
+        if read.doc_gen != self.doc_gen {
+            // Overtaken by a commit: nothing it read enters the state (the pending full read
+            // shows the new document); it only ends.
+            self.subtree = Some(read);
+            return vec![self.scrollbar_cmd(Followup::SubtreeDone)];
+        }
         let mut removed = Vec::new();
         for (root, _) in &read.parts {
             if self.mirror.nodes.contains_key(root) {
@@ -2360,10 +2444,28 @@ impl<S: EventSink> RecorderEngine<S> {
             let tags: Vec<String> = new_tags.into_iter().collect();
             cmds.push(Self::defined_cmd(&tags, Followup::DefinedTags { tags: tags.clone() }));
         }
+        // Every form field and scroller the state knows is read with every read: values set by
+        // script raise no event (REVIEW-V1 M6). Those with a handle are read in one command.
+        value_nodes.extend(self.value_set());
         value_nodes.sort_unstable();
         value_nodes.dedup();
         value_nodes.retain(|id| self.mirror.nodes.contains_key(id));
         if let Some(ctx) = self.iso_ctx {
+            let (known, rest): (Vec<u32>, Vec<u32>) = value_nodes.into_iter().partition(|id| self.value_objs.contains_key(id));
+            value_nodes = rest;
+            if !known.is_empty() {
+                let args: Vec<Value> = known.iter().map(|id| json!({ "objectId": self.value_objs[id] })).collect();
+                cmds.push(CdpCommand::new(
+                    "Runtime.callFunctionOn",
+                    json!({
+                        "executionContextId": ctx,
+                        "functionDeclaration": format!("function(...e){{const f={READ_VALUE_FN};return e.map(n=>{{try{{return f.call(n)}}catch(_){{return null}}}})}}"),
+                        "arguments": args,
+                        "returnByValue": true,
+                    }),
+                    Followup::ValueBatch { ids: known },
+                ));
+            }
             if value_nodes.len() > VALUE_READS_PER_READ {
                 // The rest is read next time (and counted as waiting).
                 self.dirty.values.extend(value_nodes.split_off(VALUE_READS_PER_READ));
@@ -2407,6 +2509,12 @@ impl<S: EventSink> RecorderEngine<S> {
         self.stats.max_ms = self.stats.max_ms.max(cost);
         self.stats.last_ms = cost;
         let t = read.started;
+        if read.doc_gen != self.doc_gen {
+            // An event belongs to the document it came from: what this read saw belongs to the
+            // new one, whose keyframe (the full read the commit asked for) shows it.
+            self.flush_held_until(t);
+            return Vec::new();
+        }
         // Held events up to the read's start go first, or up to a reported scroll it reads,
         // whose offsets are stamped at the report.
         self.flush_held_until(t.min(self.read_scroll_t.unwrap_or(u64::MAX)));
@@ -2582,6 +2690,73 @@ impl<S: EventSink> RecorderEngine<S> {
         );
     }
 
+    /// The recorded node a `DOM.getNodeForLocation` result names.
+    fn hit(&self, result: Result<&Value, ()>) -> Option<u32> {
+        result
+            .ok()
+            .and_then(|r| r.get("backendNodeId"))
+            .and_then(|b| b.as_u64())
+            .and_then(|b| self.ids.get(MAIN, b))
+            .filter(|id| self.mirror.nodes.contains_key(id))
+    }
+
+    /// Reads what is under the pointer again if it may have changed and no read of it is in
+    /// flight (that one re-probes when it lands).
+    fn probe_hover(&mut self, t: u64) -> Vec<CdpCommand> {
+        if !self.hover_stale || self.hover_probe > 0 || !self.ptr_seen {
+            return Vec::new();
+        }
+        self.hover_stale = false;
+        self.hover_probe += 1;
+        vec![self.hit_test(Followup::Hover { t })]
+    }
+
+    /// Hit test at the pointer. The pointer is in viewport coordinates and
+    /// `DOM.getNodeForLocation` takes document ones: the window scroll as last read is added (a
+    /// scroll not read yet is, when its read stales the hover and this runs again).
+    fn hit_test(&self, followup: Followup) -> CdpCommand {
+        let (x, y) = self.last_ptr;
+        let (sx, sy) = self.win_scroll;
+        CdpCommand::new(
+            "DOM.getNodeForLocation",
+            json!({ "x": (x + sx).round() as i64, "y": (y + sy).round() as i64, "includeUserAgentShadowDOM": false, "ignorePointerEventsNone": true }),
+            followup,
+        )
+    }
+
+    /// The interaction state after a keyframe, in one pointer event: the hover chain, the pressed
+    /// element (a `d` on it) and the focus, as last stated, of nodes in the new state.
+    fn restate_pointer(&mut self, t: u64) {
+        let live = |id: &u32| self.mirror.nodes.contains_key(id);
+        let hover: Vec<u32> = self.hover.iter().copied().filter(live).collect();
+        let pressed = self.pressed.filter(live);
+        if hover.is_empty() && pressed.is_none() && self.focus.is_none() {
+            return;
+        }
+        let (x, y) = self.last_ptr;
+        let epoch = self.epoch;
+        let (focus, fv) = (self.focus, self.focus.and(self.focus_visible));
+        self.push(
+            t,
+            EventPayload::Ptr(PtrEvent {
+                epoch,
+                k: if pressed.is_some() { PtrKind::Down } else { PtrKind::Move },
+                x,
+                y,
+                id: pressed,
+                sel: None,
+                label: None,
+                hover: Some(hover),
+                focus,
+                tx: None,
+                ty: None,
+                loc: None,
+                fv,
+                extra: Default::default(),
+            }),
+        );
+    }
+
     /// Some of `changed` is not explained (at or below it) by a change that events handled so
     /// far marked: the event-driven reads would have missed it.
     fn unexplained(&self, changed: &HashSet<u32>) -> bool {
@@ -2684,6 +2859,7 @@ impl<S: EventSink> RecorderEngine<S> {
     }
 
     fn forget_values(&mut self, id: u32) {
+        self.value_objs.remove(&id);
         self.values.inputs.remove(&id);
         self.values.current_src.remove(&id);
         self.values.media_src.remove(&id);
@@ -2712,7 +2888,10 @@ impl<S: EventSink> RecorderEngine<S> {
                 } else if let Some(val) = v.get("v").and_then(|s| s.as_str())
                     && ty != "hidden"
                 {
-                    let val = if is_sensitive_field(&self.mirror, id) { MASK.to_string() } else { val.to_string() };
+                    // Sensitive by the state as known, or by what this very read saw: a script
+                    // may make a field a password and fill it before its attribute change is read.
+                    let read_sensitive = super::mirror::is_sensitive(v.get("t").and_then(|t| t.as_str()), v.get("ac").and_then(|a| a.as_str()));
+                    let val = if read_sensitive || is_sensitive_field(&self.mirror, id) { MASK.to_string() } else { val.to_string() };
                     self.values.inputs.insert(id, InputState { id, val: Some(val), chk: None, sel: None, extra: Default::default() });
                 }
             }
@@ -2753,7 +2932,7 @@ impl<S: EventSink> RecorderEngine<S> {
 
     /// Is the current document ready for its first keyframe?
     fn ready(&self, now_ms: u64) -> bool {
-        (self.loaded && self.fonts_ok && !self.first_sheet_reads_pending()) || now_ms >= self.doc_started + READY_TIMEOUT_MS
+        (self.loaded && self.fonts_loading.is_empty() && !self.first_sheet_reads_pending()) || now_ms >= self.doc_started + READY_TIMEOUT_MS
     }
 
     /// A sheet is being read for the first time (its text is not known yet). Re-reads of a sheet
@@ -2884,7 +3063,7 @@ impl<S: EventSink> RecorderEngine<S> {
         for (id, (x, y)) in scrolls {
             self.push(t, EventPayload::Scr(ScrEvent { epoch, id, x, y, extra: Default::default() }));
         }
-        // A keyframe is the full state: canvas pixels, focus and media playback are not in the
+        // A keyframe is the full state: canvas pixels, interaction state and media playback are not in the
         // tree, so they are re-stated right after it (seeking to any later time never depends on
         // older events). A canvas's pixels come from one source: its tile track when tiles are
         // on (the capture forces a key frame at this `t`), else its `can` bitmap.
@@ -2902,9 +3081,7 @@ impl<S: EventSink> RecorderEngine<S> {
         for (id, (asset, w, h)) in canvases {
             self.push(t, EventPayload::Can(domcast_format::CanEvent { epoch, id, asset, w, h, extra: Default::default() }));
         }
-        if self.focus.is_some() {
-            self.emit_focus(t);
-        }
+        self.restate_pointer(t);
         let mut media: Vec<u32> = self.media.keys().copied().filter(|id| self.is_synced_media(*id)).collect();
         media.sort_unstable();
         for id in media {
@@ -3199,6 +3376,8 @@ impl<S: EventSink> RecorderEngine<S> {
                 let t = self.stamp(now_ms);
                 let c = closed.cloned().unwrap_or(Value::Null);
                 self.sink.on_dialog(None);
+                // What is under the pointer may have changed behind the dialog.
+                self.hover_stale |= self.ptr_seen;
                 self.record_mark(t, "dialog".into(), None, None, None, Some(json!({ "closed": true, "accept": c.get("result"), "text": c.get("userInput") })));
                 self.dialog = None;
                 self.trigger(now_ms);
@@ -3215,7 +3394,7 @@ impl<S: EventSink> RecorderEngine<S> {
             "subtree": self.subtree.as_ref().map(|r| json!({ "index": r.index, "ageMs": now_ms.saturating_sub(r.started), "childQueue": r.child_queue.len() })),
             "building": self.building.as_ref().map(|(slot, _, pending)| json!({ "slot": format!("{slot:?}"), "pending": pending })),
             "paused": self.reads_paused(now_ms), "pauses": self.pauses, "dirtyFull": self.dirty.full, "awaitingReady": self.awaiting_ready,
-            "loaded": self.loaded, "fontsOk": self.fonts_ok, "sheetsReading": self.sheets_reading.len(),
+            "loaded": self.loaded, "fontsLoading": self.fonts_loading.len(), "sheetsReading": self.sheets_reading.len(),
             "started": self.stats.started, "reads": self.stats.reads, "childSessions": self.child_sessions.len(),
         })
     }
@@ -3236,14 +3415,6 @@ impl<S: EventSink> RecorderEngine<S> {
 
     pub fn tick(&mut self, now_ms: u64) -> Vec<CdpCommand> {
         let mut cmds = Vec::new();
-        if self.loaded && !self.fonts_ok && !self.fonts_polling {
-            self.fonts_polling = true;
-            let mut p = json!({ "expression": "document.fonts ? document.fonts.status : 'loaded'", "returnByValue": true });
-            if let Some(ctx) = self.iso_ctx {
-                p["contextId"] = json!(ctx);
-            }
-            cmds.push(CdpCommand::new("Runtime.evaluate", p, Followup::Fonts));
-        }
         if self.read.is_none() && self.subtree.is_none() && !self.reads_paused(now_ms) && self.dialog.is_none() {
             if self.awaiting_ready && now_ms >= self.doc_started + READY_TIMEOUT_MS {
                 self.ready_kick = true;
@@ -3260,8 +3431,13 @@ impl<S: EventSink> RecorderEngine<S> {
                 cmds.extend(self.begin_subtree(now_ms));
             } else if self.shown_current() {
                 // The heartbeat: one bounded chunk per idle tick, never a whole-page read, so a
-                // subtree read waits behind at most one chunk whatever the page size.
+                // subtree read waits behind at most one chunk whatever the page size. It checks
+                // the event-driven path (drift); between its chunks, a tick reads the values no
+                // event reports (every read does, see `value_set`).
                 cmds.extend(self.begin_heartbeat_chunk(now_ms));
+                if cmds.is_empty() && !self.value_set().is_empty() {
+                    cmds.extend(self.begin_subtree_with(Dirty::default(), now_ms, false));
+                }
             }
             self.read_requested = false;
             // No read in flight: nothing will emit what is held, so it goes out now. Nothing ever
@@ -3284,6 +3460,12 @@ impl<S: EventSink> RecorderEngine<S> {
         }
         if self.read.is_none() && self.subtree.is_none() {
             cmds.extend(self.media_reads(now_ms));
+            // After the mutations and scrolls this tick's events stated, the hover they changed
+            // (not while a JS dialog blocks the page: its close stales the hover again).
+            if self.dialog.is_none() {
+                let t = self.stamp(now_ms);
+                cmds.extend(self.probe_hover(t));
+            }
         }
         if let Some(tc) = self.tiles.as_mut() {
             let more = tc.tick(now_ms);
@@ -3311,6 +3493,7 @@ impl<S: EventSink> RecorderEngine<S> {
             && self.read.is_none()
         {
             self.last_release_t = now_ms;
+            self.value_objs.clear();
             cmds.push(CdpCommand::new(
                 "Runtime.releaseObjectGroup",
                 json!({ "objectGroup": OBJECT_GROUP }),
@@ -3378,18 +3561,6 @@ impl<S: EventSink> RecorderEngine<S> {
                 }
                 Vec::new()
             }
-            Followup::Fonts => {
-                self.fonts_polling = false;
-                let status = result.ok().and_then(|r| r.pointer("/result/value")).and_then(|v| v.as_str()).map(|s| s.to_string());
-                if status.as_deref() != Some("loading") {
-                    self.fonts_ok = true;
-                    // Readiness only gates a document's first keyframe.
-                    if !self.shown_current() {
-                        self.ready_kick = true;
-                    }
-                }
-                Vec::new()
-            }
             Followup::StructureA => match result.ok().and_then(|r| r.get("root").or_else(|| r.get("node"))) {
                 Some(root) => {
                     // A getDocument (`root`) (re)establishes the document's node ids; a describe
@@ -3437,15 +3608,39 @@ impl<S: EventSink> RecorderEngine<S> {
                 }
                 Vec::new()
             }
-            Followup::VideoStyleObject { id } => match result.ok().and_then(|r| r.pointer("/object/objectId")).and_then(|o| o.as_str()) {
-                Some(oid) => vec![Self::call_on(oid, READ_VIDEO_STYLE_FN, Vec::new(), Followup::VideoStyleRead { id })],
-                None => Vec::new(),
-            },
+            Followup::VideoStyleNodes { ids } => {
+                let nids: Vec<u64> = result
+                    .ok()
+                    .and_then(|r| r.get("nodeIds"))
+                    .and_then(|n| n.as_array())
+                    .map(|a| a.iter().map(|n| n.as_u64().unwrap_or(0)).collect())
+                    .unwrap_or_default();
+                if nids.len() != ids.len() || nids[0] == 0 {
+                    return Vec::new();
+                }
+                let style = |nid: u64, f: Followup| CdpCommand::new("CSS.getComputedStyleForNode", json!({ "nodeId": nid }), f);
+                let mut cmds = vec![style(nids[0], Followup::StyleDefaults)];
+                cmds.extend(ids.iter().zip(&nids).skip(1).filter(|(_, n)| **n != 0).map(|(id, n)| style(*n, Followup::VideoStyleRead { id: *id })));
+                cmds
+            }
+            Followup::StyleDefaults => {
+                self.style_defaults = result.ok().map(computed_style).unwrap_or_default();
+                Vec::new()
+            }
             Followup::VideoStyleRead { id } => {
-                if let Some(css) = result.ok().and_then(|r| r.pointer("/result/value")).and_then(|v| v.as_str())
-                    && self.vstyle.get(&id).map(String::as_str) != Some(css)
-                {
-                    self.vstyle.insert(id, css.to_string());
+                // Every property the engine computed that differs from the defaults (a value
+                // equal to the `<head>`'s is what the replay's element gets without it: inherited
+                // from the same parent, or the initial value). A `url()` would point outside the
+                // file, and custom properties style nothing by themselves.
+                let Some(props) = result.ok().map(computed_style) else { return Vec::new() };
+                let mut diff: Vec<(&String, &String)> = props
+                    .iter()
+                    .filter(|(k, v)| !k.starts_with("--") && !v.contains("url(") && self.style_defaults.get(*k) != Some(*v))
+                    .collect();
+                diff.sort();
+                let css = diff.iter().map(|(k, v)| format!("{k}:{v}")).collect::<Vec<_>>().join(";");
+                if self.vstyle.get(&id) != Some(&css) {
+                    self.vstyle.insert(id, css);
                     self.dirty.other = true;
                 }
                 Vec::new()
@@ -3468,9 +3663,33 @@ impl<S: EventSink> RecorderEngine<S> {
                 self.subtree_structure_done(now_ms)
             }
             Followup::ValueObject { id } => match result.ok().and_then(|r| r.pointer("/object/objectId")).and_then(|o| o.as_str()) {
-                Some(oid) => vec![Self::call_on(oid, READ_VALUE_FN, Vec::new(), Followup::ValueRead { id })],
+                Some(oid) => {
+                    if self.mirror.tag(id).is_some_and(is_form_value) {
+                        self.value_objs.insert(id, oid.to_string());
+                    }
+                    vec![Self::call_on(oid, READ_VALUE_FN, Vec::new(), Followup::ValueRead { id })]
+                }
                 None => Vec::new(),
             },
+            Followup::ValueBatch { ids } => {
+                match result.ok().and_then(|r| r.pointer("/result/value")).and_then(|v| v.as_array()) {
+                    Some(vals) if vals.len() == ids.len() => {
+                        for (id, v) in ids.into_iter().zip(vals) {
+                            if v.is_object() {
+                                self.apply_value(id, v);
+                            }
+                        }
+                    }
+                    // Handles gone (released, new context): resolved again by the next read.
+                    _ => {
+                        for id in &ids {
+                            self.value_objs.remove(id);
+                        }
+                        self.dirty.values.extend(ids);
+                    }
+                }
+                Vec::new()
+            }
             Followup::ValueRead { id } => {
                 if let Some(v) = result.ok().and_then(|r| r.pointer("/result/value")).cloned()
                     && v.is_object()
@@ -3712,13 +3931,39 @@ impl<S: EventSink> RecorderEngine<S> {
                 Vec::new()
             }
             Followup::Pointer { t, k, x, y } => {
-                let id = result
-                    .ok()
-                    .and_then(|r| r.get("backendNodeId"))
-                    .and_then(|b| b.as_u64())
-                    .and_then(|b| self.ids.get(MAIN, b))
-                    .filter(|b| self.mirror.nodes.contains_key(b));
-                self.pointer_on(t, k, x, y, id, false)
+                self.hover_probe = self.hover_probe.saturating_sub(1);
+                let id = self.hit(result);
+                let mut cmds = self.pointer_on(t, k, x, y, id, false);
+                cmds.extend(self.probe_hover(t));
+                cmds
+            }
+            Followup::Hover { t } => {
+                self.hover_probe = self.hover_probe.saturating_sub(1);
+                let hover = self.hit(result).map(|id| self.mirror.element_chain(id)).unwrap_or_default();
+                // A failed hit test says nothing about the hover.
+                if result.is_ok() && hover != self.hover {
+                    let ((x, y), epoch) = (self.last_ptr, self.epoch);
+                    self.push(
+                        t,
+                        EventPayload::Ptr(PtrEvent {
+                            epoch,
+                            k: PtrKind::Move,
+                            x,
+                            y,
+                            id: None,
+                            sel: None,
+                            label: None,
+                            hover: Some(hover),
+                            focus: None,
+                            tx: None,
+                            ty: None,
+                            loc: None,
+                            fv: None,
+                            extra: Default::default(),
+                        }),
+                    );
+                }
+                self.probe_hover(t)
             }
             Followup::PointerBox { t, mut event, center } => {
                 if center && let Some((cx, cy)) = result.ok().and_then(box_center) {
@@ -3777,6 +4022,15 @@ impl<S: EventSink> RecorderEngine<S> {
                         Vec::new()
                     }
                 }
+            }
+            Followup::MarkQuery { t, mark } => match result.ok().and_then(|r| r.get("nodeId")).and_then(|n| n.as_u64()).filter(|n| *n != 0) {
+                Some(n) => vec![CdpCommand::new("DOM.describeNode", json!({ "nodeId": n }), Followup::MarkNode { t, mark })],
+                // No match (or an invalid selector): the marker has no target.
+                None => self.mark_on(t, mark, None),
+            },
+            Followup::MarkNode { t, mark } => {
+                let id = result.ok().and_then(|r| r.pointer("/node/backendNodeId")).and_then(|b| b.as_u64()).and_then(|b| self.ids.get(MAIN, b));
+                self.mark_on(t, mark, id)
             }
             Followup::MediaEventState { t, k, object } => {
                 let Some(state) = result.ok().and_then(|r| r.pointer("/result/value")).cloned() else {
@@ -4732,6 +4986,21 @@ fn remove_stale(root: &mut DomNode, ids: &HashSet<u32>, fresh: &HashSet<u32>) ->
 }
 
 /// Elements with live values a subtree read must read (value, checked, selection, currentSrc).
+/// A `CSS.getComputedStyleForNode` result as property -> value.
+fn computed_style(r: &Value) -> HashMap<String, String> {
+    r.get("computedStyle")
+        .and_then(|c| c.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|p| Some((p.get("name")?.as_str()?.to_string(), p.get("value")?.as_str()?.to_string())))
+        .collect()
+}
+
+/// Form fields: their values change without an event when a script sets them.
+fn is_form_value(tag: &str) -> bool {
+    matches!(tag.to_ascii_lowercase().as_str(), "input" | "textarea" | "select")
+}
+
 fn is_value_bearing(tag: &str) -> bool {
     matches!(
         tag.to_ascii_lowercase().as_str(),

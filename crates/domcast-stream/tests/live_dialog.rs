@@ -120,3 +120,36 @@ async fn a_js_dialog_reaches_viewers_redacted_and_the_controller_answers_it() {
     assert_eq!(marks[0]["type"], "confirm");
     assert_eq!(marks[1]["closed"], true);
 }
+
+/// The recorder never answers a dialog, and stopping while one is open (the page answers no
+/// DOM or Runtime command) still ends on time with the state read before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recording_stops_on_time_with_a_dialog_open() {
+    if find_chrome_binary().is_err() {
+        eprintln!("skipping: Chrome binary not found");
+        return;
+    }
+    let page = r#"<!doctype html><p id="t">before</p><script>setTimeout(() => { t.textContent = "asking"; alert("hold"); }, 800);</script>"#;
+    let mut site = HashMap::new();
+    site.insert("/".to_string(), ("text/html; charset=utf-8".to_string(), page.as_bytes().to_vec()));
+    let site = EphemeralServer::start(site).await.unwrap();
+    let recorder = CdpRecorder::start(RecordOpts { url: Some(format!("{}/", site.base_url)), viewport_w: 800, viewport_h: 500, ..Default::default() })
+        .await
+        .unwrap();
+    // The alert opens 800 ms after load and stays open.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let started = Instant::now();
+    let archive = recorder.stop().await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(10), "stop took {:?}", started.elapsed());
+    let marks: Vec<Value> = archive
+        .doc
+        .events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::Mark(m) if m.name == "dialog" => m.data.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(marks.len(), 1, "opened, never answered by the recorder: {marks:?}");
+    assert_eq!(marks[0]["type"], "alert");
+}

@@ -2,12 +2,22 @@
 // the same frame in Chromium, Firefox and WebKit (Playwright's, when installed; others are
 // skipped), with no <video> in the replay document (so no engine's media controls can appear:
 // WebKit shows them on any video in a document that runs no script), each pixel element painted,
-// and the screenshots alike.
+// and the screenshots alike. A DOM/CSS fixture replays the same in each too (REVIEW-V1 M13):
+// interaction pseudo-classes (hover, focus-within) from recorded state, classic scrollbars of
+// the recorded width, and a modal dialog in the top layer.
+// CI=1 (or DOMCAST_ENGINES_REQUIRED=1): a missing engine or Playwright fails, never SKIPs.
 import fs from "node:fs";
 import http from "node:http";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { inflateSync } from "node:zlib";
+import { dcast, makeDoc } from "./harness.mjs";
+
+const REQUIRED = !!(process.env.CI || process.env.DOMCAST_ENGINES_REQUIRED);
+const missing = (what) => {
+  console.log(`${REQUIRED ? "FAIL" : "SKIP"} engines: ${what}`);
+  if (REQUIRED) process.exitCode = 1;
+};
 
 const here = path.dirname(new URL(import.meta.url).pathname);
 const dist = process.env.DIST || path.join(here, "../../dist");
@@ -17,9 +27,33 @@ let pw;
 try {
   pw = createRequire(path.join(here, "../../../playwright/package.json"))("playwright");
 } catch {
-  console.log("SKIP engines: playwright not installed");
-  process.exit(0);
+  missing("playwright not installed");
+  process.exit();
 }
+
+// The DOM/CSS fixture: hover and focus-within from a recorded ptr, a scroller with classic
+// 15 px scrollbars, a modal dialog.
+const domCss = `.h{width:100px;height:40px;background:rgb(200,0,0)}.h:hover{background:rgb(0,160,0)}
+.w{padding:10px;width:120px;background:rgb(240,240,240)}.w:focus-within{background:rgb(0,0,200)}
+input{width:80px;height:20px;border:0;outline:none}
+.s{width:200px;height:100px;overflow:scroll;background:rgb(255,255,0)}.s>div{height:400px;width:100px;background:rgb(0,200,200)}
+dialog{width:150px;height:60px;border:0;padding:0;background:rgb(120,0,120)}dialog::backdrop{background:rgba(0,0,0,.5)}`;
+const domTree = [0, "#doc", {}, [[1, "#d", "html"], [2, "html", {}, [[3, "head", {}, []], [4, "body", { style: "margin:0" }, [
+  [10, "div", { class: "h", id: "h" }, []],
+  [11, "div", { class: "w", id: "w" }, [[12, "input", { id: "i" }, []]]],
+  [13, "div", { class: "s", id: "s" }, [[14, "div", {}, []]]],
+  [15, "dialog", { id: "dlg" }, [[16, "#t", " "]]],
+]]]]]];
+const domFile = dcast(
+  makeDoc({ sheets: [{ id: 1, css: domCss }], tree: domTree, scrollbars: { gutter: 15 }, topLayer: [{ id: 15, kind: "dialog-modal" }], vp: { w: 960, h: 600, dpr: 1 } }, [
+    [100, "ptr", { epoch: 0, k: "m", x: 20, y: 20, hover: [10, 4, 2], focus: 12 }],
+  ], 1000),
+);
+const domPage = `<!doctype html><style>body{margin:0}</style><div id=m style="width:960px;height:600px"></div>
+<script src="/player.min.js"></script><script>window.ready=(async()=>{
+const p=await window.domcast.createPlayer(document.getElementById("m"),{src:"/dom.dcast"});await p.seek(500);
+const d=document.querySelector("#m iframe").contentDocument,w=d.defaultView,q=(id)=>d.getElementById(id),bg=(id)=>w.getComputedStyle(q(id)).backgroundColor;
+return {hover:bg("h"),within:bg("w"),dialog:q("dlg").open&&q("dlg").matches(":modal"),scroller:q("s").clientWidth}})();</script>`;
 
 const page = `<!doctype html><style>body{margin:0}</style><div id=m style="width:960px;height:600px"></div>
 <script src="/player.min.js"></script><script>window.ready=(async()=>{
@@ -29,6 +63,8 @@ return {videos:d.querySelectorAll("video").length,painted:[...d.querySelectorAll
 const server = http.createServer((q, r) => {
   if (q.url === "/") return r.writeHead(200, { "content-type": "text/html" }).end(page);
   if (q.url === "/f.dcast") return r.end(fs.readFileSync(file));
+  if (q.url === "/dom") return r.writeHead(200, { "content-type": "text/html" }).end(domPage);
+  if (q.url === "/dom.dcast") return r.end(domFile);
   const f = path.join(dist, path.basename(q.url));
   if (q.url.endsWith(".js") && fs.existsSync(f)) return r.writeHead(200, { "content-type": "text/javascript" }).end(fs.readFileSync(f));
   r.writeHead(404).end();
@@ -62,15 +98,16 @@ function grey(png) {
 
 const env = { ...process.env, MOZ_DISABLE_CONTENT_SANDBOX: "1", MOZ_DISABLE_GMP_SANDBOX: "1", MOZ_DISABLE_RDD_SANDBOX: "1", MOZ_DISABLE_SOCKET_PROCESS_SANDBOX: "1" };
 const shots = {};
+const domShots = {};
 let ok = true;
 for (const name of ["chromium", "firefox", "webkit"]) {
   let b;
   try {
     b = name === "chromium"
-      ? await pw.chromium.launch({ executablePath: CHROME, args: process.env.CHROME_NO_SANDBOX ? ["--no-sandbox"] : [] })
+      ? await pw.chromium.launch({ executablePath: CHROME, args: process.env.CHROME_NO_SANDBOX ? ["--no-sandbox"] : [], ignoreDefaultArgs: ["--hide-scrollbars"] })
       : await pw[name].launch({ env });
   } catch (e) {
-    console.log(`SKIP engines ${name}: ${String(e.message).split("\n")[0]}`);
+    missing(`${name}: ${String(e.message).split("\n")[0]}`);
     continue;
   }
   try {
@@ -81,6 +118,14 @@ for (const name of ["chromium", "firefox", "webkit"]) {
     const pass = r.videos === 0 && r.painted === 1;
     if (!pass) ok = false;
     console.log(`${pass ? "PASS" : "FAIL"} engines ${name} ${b.version()}: ${JSON.stringify(r)} (want no video, the tile canvas painted)`);
+    await p.goto(`http://127.0.0.1:${server.address().port}/dom`);
+    const dr = await p.evaluate("window.ready");
+    domShots[name] = grey(await p.screenshot());
+    // Firefox can't give a scrollbar a pixel width (SCHEMA §3.2): its own width stands.
+    const want = { hover: "rgb(0, 160, 0)", within: "rgb(0, 0, 200)", dialog: true, scroller: name === "firefox" ? dr.scroller : 185 };
+    const dpass = Object.keys(want).every((k) => dr[k] === want[k]);
+    if (!dpass) ok = false;
+    console.log(`${dpass ? "PASS" : "FAIL"} engines dom ${name}: ${JSON.stringify(dr)} (want ${JSON.stringify(want)})`);
   } finally {
     await b.close();
   }
@@ -94,6 +139,16 @@ for (const name of Object.keys(shots).filter((n) => n !== "chromium" && shots.ch
   const pass = mean < 8;
   if (!pass) ok = false;
   console.log(`${pass ? "PASS" : "FAIL"} engines ${name} vs chromium: mean grey difference ${mean.toFixed(2)} (< 8)`);
+}
+for (const name of Object.keys(domShots).filter((n) => n !== "chromium" && domShots.chromium)) {
+  const a = domShots.chromium, b = domShots[name];
+  let sum = 0;
+  for (let i = 0; i < a.length; i++) sum += Math.abs(a[i] - b[i]);
+  const mean = sum / a.length;
+  // Boxes, backdrop and scrollbars alike; scrollbar glyphs and the backdrop blend differ slightly.
+  const pass = mean < 4;
+  if (!pass) ok = false;
+  console.log(`${pass ? "PASS" : "FAIL"} engines dom ${name} vs chromium: mean grey difference ${mean.toFixed(2)} (< 4)`);
 }
 server.close();
 if (!ok) process.exitCode = 1;

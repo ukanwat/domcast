@@ -19,7 +19,6 @@ use wasm_bindgen_futures::{JsFuture, future_to_promise, spawn_local};
 
 /// Same cadence as the native host (`CdpRecorder`).
 const TICK_MS: i32 = 50;
-const SETTLE_MS: i32 = 100;
 
 fn global_fn(object: &str, name: &str) -> (JsValue, Function) {
     let global = js_sys::global();
@@ -133,6 +132,7 @@ struct Inner {
     session: RecordingSession<JsTransport>,
     tx: RefCell<Option<mpsc::UnboundedSender<TransportEvent>>>,
     stopping: Cell<bool>,
+    pump_waker: RefCell<Option<std::task::Waker>>,
     loops: RefCell<Vec<oneshot::Receiver<()>>>,
     navigates: bool,
 }
@@ -170,6 +170,7 @@ impl Recorder {
                 session: RecordingSession::new(transport, opts, created_at, clock),
                 tx: RefCell::new(Some(tx)),
                 stopping: Cell::new(false),
+                pump_waker: RefCell::new(None),
                 loops: RefCell::new(Vec::new()),
                 navigates,
             }),
@@ -207,13 +208,33 @@ impl Recorder {
             let (done_tx, done_rx) = oneshot::channel();
             let runner = inner.clone();
             spawn_local(async move {
+                // Ends when `stop` closes the queue, after every event queued before that.
                 while let Some(ev) = runner.session.transport().next_event().await {
-                    if runner.stopping.get() {
-                        break;
-                    }
                     runner.session.handle_event(ev).await;
                 }
                 let _ = done_tx.send(());
+            });
+            // Sheet text and asset byte reads, run as they are queued (as natively).
+            let (pump_tx, pump_rx) = oneshot::channel();
+            let pumper = inner.clone();
+            spawn_local(async move {
+                let stopped = futures_util::future::poll_fn(|cx| {
+                    if pumper.stopping.get() {
+                        return std::task::Poll::Ready(());
+                    }
+                    *pumper.pump_waker.borrow_mut() = Some(cx.waker().clone());
+                    std::task::Poll::Pending
+                });
+                futures_util::pin_mut!(stopped);
+                loop {
+                    let queued = pumper.session.work_queued();
+                    futures_util::pin_mut!(queued);
+                    if let futures_util::future::Either::Right(_) = futures_util::future::select(queued, stopped.as_mut()).await {
+                        break;
+                    }
+                    pumper.session.pump().await;
+                }
+                let _ = pump_tx.send(());
             });
             let (tick_tx, tick_rx) = oneshot::channel();
             let ticker = inner.clone();
@@ -227,7 +248,7 @@ impl Recorder {
                 }
                 let _ = tick_tx.send(());
             });
-            inner.loops.borrow_mut().extend([done_rx, tick_rx]);
+            inner.loops.borrow_mut().extend([done_rx, tick_rx, pump_rx]);
 
             inner.session.begin().await.map_err(err)?;
             let wait_ms = if inner.navigates { 15_000 } else { 5_000 };
@@ -271,9 +292,15 @@ impl Recorder {
     pub fn stop(&self) -> Promise {
         let inner = self.inner.clone();
         future_to_promise(async move {
-            // Let in-flight events land, then stop the loops; `finish` does a final state read.
-            sleep(SETTLE_MS).await;
+            // Every event the page sent before stop is queued once a no-op command's response is
+            // in (hosts deliver a connection's events before its later responses, and `pushEvent`
+            // queues synchronously): a CDP round-trip barrier. Closing the queue then ends the
+            // event loop after those; `finish` does a final state read.
+            let _ = inner.session.barrier().await;
             inner.stopping.set(true);
+            if let Some(w) = inner.pump_waker.borrow_mut().take() {
+                w.wake();
+            }
             inner.tx.borrow_mut().take();
             let loops: Vec<_> = inner.loops.borrow_mut().drain(..).collect();
             for l in loops {
