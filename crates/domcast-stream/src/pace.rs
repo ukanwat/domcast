@@ -901,6 +901,26 @@ mod tests {
         assert!(most < 80 * 1024, "{} KB in flight into the silence", most / 1024);
     }
 
+    /// A connection whose first seconds crawl (Commons run, 23 Dec: 3.6 KB/s, round trips of
+    /// 320-630 ms from the first message) or go silent, on a link that is then good: what was
+    /// measured in them never keeps the connection slow.
+    #[test]
+    fn a_crawling_start_never_keeps_the_connection_slow() {
+        for (kbps, owd) in [(800.0, 75.0), (4000.0, 75.0)] {
+            for (name, crawl, stall) in [("crawl", 3.6, None), ("silence", kbps, Some((0.0, 4500.0))), ("silence after 200 ms", kbps, Some((200.0, 4500.0)))] {
+                for batched in [false, true] {
+                    let rate = move |t: f64| if t < 5000.0 { crawl * 1.024 } else { kbps * 1.024 };
+                    // The bytes written into the crawl take their time at its rate.
+                    let r = Sim { rate: Box::new(rate), batched, stall, ..Sim::link(0.0, owd) }.run(30_000.0, 0.0);
+                    let at = |s: usize| r.delivered[s * 10..(s + 1) * 10].iter().sum::<u64>() as f64 / (kbps * 1024.0);
+                    let good = (0..29).find(|&s| at(s) > 0.8);
+                    eprintln!("{kbps} KB/s, {name}, batched {batched}: at 80% of the link from second {good:?}; last second {:.0}%", at(28) * 100.0);
+                    assert!(good.is_some_and(|s| s <= 20) && at(28) > 0.8, "{kbps} KB/s, {name}: stays slow");
+                }
+            }
+        }
+    }
+
     #[test]
     fn an_idle_viewer_does_not_lower_the_estimate_and_an_unpaced_one_is_not_held() {
         let mut p = Pacer::default();
