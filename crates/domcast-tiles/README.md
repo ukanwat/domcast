@@ -95,7 +95,7 @@ The `domcast` CLI release binary is 14.77 MB without tiles, 15.81 MB with H.264 
 - **Loud failure:** if `media.min.js` can't be loaded, or a tile can't be decoded, the player logs a `console.error`. A tile that can't be decoded shows a labelled placeholder in the element's box.
 - **Software decoding is preferred** (`hardwareAcceleration: "prefer-software"` where supported). It gives the same pixels on every machine, and hardware decoders reject some streams: Chrome's macOS VP9 path failed on a 120×40 tile.
 - **`domcast verify --browser` checks tile pixels.** It samples up to two instants (middle and last frame) for each of up to four tracks, and compares the replayed element against the recorded frame. The reference is the tile track decoded natively (libvpx), i.e. the pixels captured from the live page.
-  - Content lying over the element is hidden for the check, so only the element's own pixels count.
+  - Content lying over the element is hidden for the check, so only the element's own pixels count. Ancestor effects (`opacity`, `filter`, `mix-blend-mode`) are neutralised too: the recorded pixels already contain them, as the composited result. Otherwise a stats panel in an `opacity: 0.9` box would blend over the hidden page and fail (three.js "Littlest Tokyo": diff 18 before, 0.6 after).
   - A region passes at SSIM ≥ 0.90 and mean abs luma diff ≤ 6. An all-black replay of a mostly-dark WebGL scene measured SSIM 0.83 and diff 11; correct replays measure 0.999–1.0 and diff ≤ 0.5.
 - **`--player <player.min.js>`** verifies with the bundle a site actually ships; a `media.min.js` next to it is included.
 
