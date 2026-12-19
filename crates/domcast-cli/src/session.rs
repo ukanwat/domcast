@@ -146,9 +146,6 @@ pub async fn start_detached_session(session_id: &str, opts: &RecordOpts) -> Resu
     if opts.trace {
         cmd.arg("--trace");
     }
-    if let Some(r) = opts.rolling_ms {
-        cmd.arg("--rolling-ms").arg(r.to_string());
-    }
 
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())

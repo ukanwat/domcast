@@ -137,9 +137,6 @@ struct RecArgs {
     /// Enable console & network trace capture (auth/cookie headers stripped)
     #[arg(long)]
     trace: bool,
-    /// Retain only the last N duration (e.g. 30s)
-    #[arg(long)]
-    rolling: Option<String>,
     /// Optional audio file to attach after recording
     #[arg(long)]
     audio: Option<PathBuf>,
@@ -206,9 +203,6 @@ struct StartArgs {
     /// Enable console & network trace capture
     #[arg(long)]
     trace: bool,
-    /// Rolling buffer duration (e.g. 30s)
-    #[arg(long)]
-    rolling: Option<String>,
 }
 
 #[derive(Args)]
@@ -637,8 +631,6 @@ struct DaemonArgs {
     color_scheme: String,
     #[arg(long)]
     trace: bool,
-    #[arg(long)]
-    rolling_ms: Option<u64>,
 }
 
 /// Stack for the runtime's threads: recording, diffing and replaying walk the DOM tree, and real
@@ -774,7 +766,6 @@ async fn run(cli: Cli, cfg: CliConfig, json_mode: bool) -> Result<(), CliError> 
                     dpr: args.dpr,
                     color_scheme: scheme,
                     trace: args.trace,
-                    rolling_ms: args.rolling_ms,
                     headless: true,
                     ..Default::default()
                 },
@@ -909,10 +900,6 @@ fn rec_record_opts(args: &RecArgs, cfg: &CliConfig, url: Option<String>) -> Resu
         .or(cfg.color_scheme.as_deref())
         .unwrap_or("light");
     let color_scheme = parse_color_scheme(scheme_str)?;
-    let rolling_ms = match args.rolling {
-        Some(ref r) => Some(parse_duration_ms(r)?),
-        None => None,
-    };
     let emulate = args.cdp.is_none() && cfg.cdp.is_none()
         || args.viewport.is_some()
         || args.dpr.is_some()
@@ -936,7 +923,6 @@ fn rec_record_opts(args: &RecArgs, cfg: &CliConfig, url: Option<String>) -> Resu
         dpr,
         color_scheme,
         trace,
-        rolling_ms,
         headless: !args.headed,
         allow_error_pages: args.allow_error_pages,
         ..Default::default()
@@ -1216,10 +1202,6 @@ async fn cmd_start(args: StartArgs, cfg: &CliConfig, json_mode: bool) -> Result<
         .or(cfg.color_scheme.as_deref())
         .unwrap_or("light");
     let color_scheme = parse_color_scheme(scheme_str)?;
-    let rolling_ms = match args.rolling {
-        Some(ref r) => Some(parse_duration_ms(r)?),
-        None => None,
-    };
     // Attaching to a user's tab keeps its real viewport unless one is asked for explicitly.
     let emulate = args.cdp.is_none() && cfg.cdp.is_none()
         || args.viewport.is_some()
@@ -1247,7 +1229,6 @@ async fn cmd_start(args: StartArgs, cfg: &CliConfig, json_mode: bool) -> Result<
             dpr,
             color_scheme,
             trace,
-            rolling_ms,
             ..Default::default()
         },
     )

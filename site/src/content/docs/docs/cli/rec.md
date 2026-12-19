@@ -53,7 +53,6 @@ Options:
       --dpr <DPR>                    Device pixel ratio
       --color-scheme <COLOR_SCHEME>  Emulated color scheme: light or dark
       --trace                        Enable console & network trace capture (auth/cookie headers stripped)
-      --rolling <ROLLING>            Retain only the last N duration (e.g. 30s)
       --audio <AUDIO>                Optional audio file to attach after recording
       --opt                          Run optimization pass automatically after stopping
       --duration <DURATION>          Maximum recording duration (e.g. 10s, 1m)
@@ -78,7 +77,6 @@ Options:
       --dpr <DPR>                    Device pixel ratio
       --color-scheme <COLOR_SCHEME>  Emulated color scheme: light or dark
       --trace                        Enable console & network trace capture
-      --rolling <ROLLING>            Rolling buffer duration (e.g. 30s)
 ```
 
 ```text

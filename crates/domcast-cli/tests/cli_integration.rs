@@ -1210,3 +1210,13 @@ fn ranges_are_clamped_to_the_recording() {
     assert_eq!(code(&["inspect", src.to_str().unwrap(), "--diff", "999s..1000s", "--json"]), Some(2));
     assert_eq!(code(&["inspect", src.to_str().unwrap(), "--at", "999s", "--json"]), Some(2));
 }
+
+/// m2: `--rolling` never did anything (no engine code read it); it is gone, not silently ignored.
+#[test]
+fn rolling_is_not_an_option() {
+    for cmd in ["rec", "start"] {
+        let out = run(&[cmd, "--rolling", "30s", "--json"]);
+        assert_eq!(out.status.code(), Some(2), "{cmd}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--rolling"));
+    }
+}

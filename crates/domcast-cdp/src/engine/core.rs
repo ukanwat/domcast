@@ -88,7 +88,6 @@ pub struct RecordOpts {
     /// user sees it (the recorded viewport is then measured).
     pub emulate: bool,
     pub trace: bool,
-    pub rolling_ms: Option<u64>,
     pub keyframe_interval_ms: u64,
     pub canvas_fps: u32,
     /// Capture pixel-only elements (canvas, video without a fetchable source) as video tiles
@@ -120,7 +119,6 @@ impl Default for RecordOpts {
             color_scheme: ColorScheme::Light,
             emulate: true,
             trace: false,
-            rolling_ms: None,
             keyframe_interval_ms: 5000,
             canvas_fps: 5,
             tiles: true,
