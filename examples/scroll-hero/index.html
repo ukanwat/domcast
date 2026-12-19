@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>domcast — scroll hero</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <section class="intro">
+    <h1>Scroll to step through the product</h1>
+    <p>Every scroll pixel scrubs the live DOM recording with zero video buffering.</p>
+  </section>
+
+  <section id="story" class="story" aria-label="Scroll-driven product story">
+    <div class="sticky">
+      <div class="frame">
+        <div id="stage" class="stage"></div>
+        <div id="callout" class="callout" hidden>
+          <span id="callout-kicker" class="kicker"></span>
+          <strong id="callout-title"></strong>
+        </div>
+      </div>
+      <div class="meter"><div id="meter-fill" class="meter-fill"></div></div>
+    </div>
+  </section>
+
+  <section class="outro">
+    <h2>Sharp at every zoom level. Tiny over the wire.</h2>
+  </section>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

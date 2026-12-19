@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>domcast — guided tour</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <main class="tour">
+    <header class="tour-head">
+      <div class="progress-track" aria-hidden="true"><div id="progress-fill" class="progress-fill"></div></div>
+      <div class="tour-meta">
+        <span id="step-counter" class="counter">Step 1 of 1</span>
+        <div class="actions">
+          <button id="prev-btn" class="btn" type="button">Back</button>
+          <button id="next-btn" class="btn primary" type="button">Next</button>
+        </div>
+      </div>
+    </header>
+
+    <div id="viewport" class="viewport">
+      <div id="camera" class="camera">
+        <div id="stage" class="stage" aria-label="Interactive product walkthrough"></div>
+      </div>
+
+      <button id="beacon" class="beacon" type="button" hidden aria-label="Advance to next step"></button>
+
+      <aside id="tooltip" class="tooltip" role="dialog" aria-live="polite" hidden>
+        <p id="tooltip-title" class="tooltip-title"></p>
+        <p id="tooltip-body" class="tooltip-body"></p>
+        <div class="tooltip-foot">
+          <button id="tooltip-next" class="btn primary small" type="button">Next</button>
+        </div>
+      </aside>
+    </div>
+  </main>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

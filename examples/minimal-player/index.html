@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>domcast — minimal player</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <main class="shell">
+    <div id="stage" class="stage" aria-label="Recorded web session"></div>
+
+    <div class="bar" role="region" aria-label="Playback controls">
+      <button id="toggle" class="btn" type="button" aria-label="Play">Play</button>
+      <span id="time" class="time">0:00 / 0:00</span>
+
+      <div class="scrub-wrap">
+        <input id="scrub" class="scrub" type="range" min="0" max="1000" value="0" aria-label="Seek timeline" />
+        <div id="ticks" class="ticks" aria-hidden="true"></div>
+      </div>
+
+      <select id="rate" class="select" aria-label="Playback speed">
+        <option value="0.5">0.5×</option>
+        <option value="1" selected>1×</option>
+        <option value="1.5">1.5×</option>
+        <option value="2">2×</option>
+      </select>
+
+      <button id="copy-toggle" class="btn" type="button" aria-pressed="false">Copy text</button>
+      <button id="search-toggle" class="btn" type="button" aria-expanded="false">Search</button>
+    </div>
+
+    <form id="search-panel" class="search-panel" hidden>
+      <input id="search-input" class="search-input" type="search" placeholder="Search entire timeline (Ctrl+F)..." autocomplete="off" />
+      <span id="search-count" class="time"></span>
+      <div id="search-results" class="search-results" role="listbox" aria-label="Search matches"></div>
+    </form>
+  </main>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
