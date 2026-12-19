@@ -1,5 +1,8 @@
 # domcast architecture (one page)
 
+v1 is recording and replay. The live parts below (the stream sink and Input) are experimental, off
+unless opted into (STREAM.md), and not part of the v1 feature set.
+
 The whole system is five parts. Each part has one job and one interface, and there are no second paths.
 
 ```

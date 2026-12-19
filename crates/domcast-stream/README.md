@@ -1,14 +1,16 @@
 # domcast-stream
 
+**Experimental, not part of the v1 feature set.** The CLI starts a stream only with `--experimental` on the command or `DOMCAST_EXPERIMENTAL=1`.
+
 Live streaming for `domcast`, built on top of the core: the recording's events go out over a WebSocket as they are produced. The stream observes the recording and never changes it: `rec --stream -o f` saves the same file as `rec -o f`. The core crates don't depend on it; the CLI includes it through its `stream` cargo feature (on by default; `cargo build -p domcast-cli --no-default-features` builds without `--stream` and `domcast live`).
 
 ```sh
-domcast rec https://example.com --stream                      # ws://127.0.0.1:4174/?t=<random token>
-domcast rec https://example.com --stream 0.0.0.0:4174 --token T --control-token C -o run.dcast
-domcast play 'ws://127.0.0.1:4174/?t=T'                       # local viewer page
+domcast rec https://example.com --experimental --stream         # ws://127.0.0.1:4174/?t=<random token>
+domcast rec https://example.com --experimental --stream 0.0.0.0:4174 --token T --control-token C -o run.dcast
+domcast play --experimental 'ws://127.0.0.1:4174/?t=T'         # local viewer page
 ```
 
-`domcast live <url> [--port 8787] [--host 127.0.0.1]` runs a headless browser that you drive from a normal tab. It prints `http://127.0.0.1:8788/#t=TOKEN`; open that URL. The page has a URL bar, back/forward/reload, the player in control mode sized to the window, and a latency/bandwidth readout. The control token is random and travels in the URL fragment. The process exits after 10 min with no viewer or at a 120 min deadline. Behind a preview proxy, run it with `--host 0.0.0.0` and give the page the stream's public URL: `#t=TOKEN&ws=wss://…`.
+`domcast live <url> --experimental [--port 8787] [--host 127.0.0.1]` runs a headless browser that you drive from a normal tab. It prints `http://127.0.0.1:8788/#t=TOKEN`; open that URL. The page has a URL bar, back/forward/reload, the player in control mode sized to the window, and a latency/bandwidth readout. The control token is random and travels in the URL fragment. The process exits after 10 min with no viewer or at a 120 min deadline. Behind a preview proxy, run it with `--host 0.0.0.0` and give the page the stream's public URL: `#t=TOKEN&ws=wss://…`.
 
 In a page: `import "@domcast/player/live"`, then `createPlayer(el, { src: "ws://…" })` or `<domcast-player src="ws://…">`. `player-live.min.js` is the standalone bundle.
 

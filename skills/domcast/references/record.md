@@ -1,4 +1,4 @@
-# Recording: `rec`, `start` / `mark` / `stop`, `repair`, streaming
+# Recording: `rec`, `start` / `mark` / `stop`, `repair`, experimental live streaming
 
 ## `rec`
 
@@ -58,14 +58,17 @@ domcast repair out.dcast.journal --json
 The recovered file passes `verify`, or nothing is written. `rec` refuses to start over a leftover
 journal (exit 4) unless `--force`.
 
-## Live streaming
+## Experimental: live streaming
+
+Not part of the v1 feature set, and it may change. Without `--experimental` (or
+`DOMCAST_EXPERIMENTAL=1`) these commands exit 2 with code `EXPERIMENTAL`. No MCP tool streams.
 
 ```bash
-domcast rec https://example.com --stream                 # ws://127.0.0.1:4174/?t=<token>, printed on stderr
-domcast rec https://example.com --stream -o run.dcast    # stream and save the same recording
-domcast rec https://example.com --stream 0.0.0.0:4174 --token T --allow-origin https://viewer.example
-domcast play 'ws://127.0.0.1:4174/?t=<token>'            # watch it in the browser
-domcast live https://example.com                         # headless browser + a viewer page with a URL bar
+domcast rec https://example.com --experimental --stream  # ws://127.0.0.1:4174/?t=<token>, printed on stderr
+domcast rec https://example.com --experimental --stream -o run.dcast   # stream and save the same recording
+domcast rec https://example.com --experimental --stream 0.0.0.0:4174 --token T --allow-origin https://viewer.example
+domcast play --experimental 'ws://127.0.0.1:4174/?t=<token>'           # watch it in the browser
+domcast live https://example.com --experimental          # headless browser + a viewer page with a URL bar
 ```
 
 - A stream is the same event sequence as the file, sent as it's made. Streaming never changes

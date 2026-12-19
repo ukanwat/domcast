@@ -55,7 +55,9 @@ The repo also has small adapters built on this API: `@domcast/react` (a `useDomc
 `@domcast/remotion` (a `<Domcast>` component that follows Remotion's frame clock) and
 `@domcast/playwright` (record from a Playwright test).
 
-## Live sources
+## Live sources (experimental)
+
+Live streaming is [experimental](../streaming/) and not part of the v1 feature set.
 
 `player-live.min.js` is `player.min.js` plus live mode, so `<domcast-player src="ws://host:4174/?t=TOKEN">`
 plays a stream. In code, `createLivePlayer(el, { src: "ws://…" })` from `@domcast/player/live`

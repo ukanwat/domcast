@@ -1,9 +1,16 @@
 ---
-title: live
+title: live (experimental)
 description: Stream and drive a browser.
 sidebar:
   order: 13
+  hidden: true
 ---
+
+:::caution[Experimental]
+Live streaming is experimental and not part of the v1 feature set, which is recording and replay. It
+may change or go away. `domcast live`, `rec --stream` and `play ws://…` refuse to start (exit 2)
+unless you add `--experimental` to the command or set `DOMCAST_EXPERIMENTAL=1`.
+:::
 
 `rec --stream` sends the recording over a WebSocket as it's made: the same events as the
 file, so a saved stream is a normal recording, and `-o` saves it while streaming. Every viewer
@@ -20,18 +27,21 @@ own host (a sandbox preview URL), pass the page's origin with `--allow-origin` a
 ## Examples
 
 ```sh
-domcast rec https://example.com --stream                    # prints ws://127.0.0.1:4174/?t=<token>
-domcast rec https://example.com --stream -o run.dcast --redact rules.json
-domcast play 'ws://127.0.0.1:4174/?t=<token>'               # watch it in the browser
-domcast live https://example.com
-domcast live --host 0.0.0.0 --allow-origin https://8788-<id>.preview.example   # behind a preview proxy
+domcast rec https://example.com --experimental --stream     # prints ws://127.0.0.1:4174/?t=<token>
+domcast rec https://example.com --experimental --stream -o run.dcast --redact rules.json
+domcast play --experimental 'ws://127.0.0.1:4174/?t=<token>' # watch it in the browser
+domcast live https://example.com --experimental
+DOMCAST_EXPERIMENTAL=1 domcast live https://example.com     # the same, by environment
+domcast live --experimental --host 0.0.0.0 --allow-origin https://8788-<id>.preview.example   # behind a preview proxy
 ```
 
 ## Reference
 
 ```text
 $ domcast live --help
-Drive a headless browser from a normal tab: live stream + viewer page with a URL bar
+[experimental] Drive a headless browser from a normal tab: live stream + viewer page with a URL bar
+
+Not part of the v1 feature set: needs `--experimental` or DOMCAST_EXPERIMENTAL=1.
 
 Video and canvas play as real-time tracks at the link's rate. Sound needs a PulseAudio server for the user (or PipeWire's pulse server) with `pactl` and `parec` (Debian/Ubuntu: `apt install pulseaudio pulseaudio-utils`, then `pulseaudio --start --exit-idle-time=-1`); without one the session runs silent and says so.
 
@@ -42,6 +52,9 @@ Arguments:
           Start URL (default https://example.com)
 
 Options:
+      --experimental
+          Turn on live streaming, which is experimental and not part of the v1 feature set (or set DOMCAST_EXPERIMENTAL=1)
+
           Emit machine-readable JSON only to stdout
 
       --port <PORT>
@@ -49,28 +62,28 @@ Options:
           
           [default: 8787]
 
+          Suppress non-error progress output on stderr
+
       --host <HOST>
           Interface to bind (127.0.0.1; use 0.0.0.0 only behind a proxy such as a sandbox preview)
           
           [default: 127.0.0.1]
 
-          Suppress non-error progress output on stderr
+          Enable verbose diagnostic logging on stderr
+
+          Allow overwriting existing output files
 
       --idle-exit <IDLE_EXIT>
           Exit when no viewer has been connected for this long
           
           [default: 10m]
 
-          Enable verbose diagnostic logging on stderr
+          Explicit path to domcast TOML config file
 
       --deadline <DEADLINE>
           Exit after this long regardless
           
           [default: 120m]
-
-          Allow overwriting existing output files
-
-          Explicit path to domcast TOML config file
 
       --headed
           Show the browser window

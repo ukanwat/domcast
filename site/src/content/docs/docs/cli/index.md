@@ -12,7 +12,6 @@ compose however you like. Each command's page ends with its own `--help`, genera
 |---|---|
 | [`rec`, `start`, `mark`, `stop`](rec/) | record a page |
 | [`repair`](repair/) | recover the recording of a killed recorder from its journal |
-| [`live`](live/) | stream a recording as it's made (`rec --stream`); drive a headless browser from a tab |
 | [`play`](play/) | watch a recording (native window, or `--browser`) |
 | [`inspect`](inspect/) | summary, DOM at a time, diff, assets, traces, Playwright test |
 | [`diff`](diff/) | what changed between two recordings or two moments |
@@ -25,6 +24,12 @@ compose however you like. Each command's page ends with its own `--help`, genera
 | [`export`](export/) | html, mp4, webm, gif, markdown, or one frozen moment |
 | [`verify`](verify/) | check a file, replay it, compare with a live page |
 | [`mcp`, `skill`](mcp/) | for agents |
+
+## Experimental
+
+[`live`](live/), `rec --stream` and `play ws://…` stream a browser as it's recorded. They are
+experimental, not part of the v1 feature set, and off unless you add `--experimental` to the command
+or set `DOMCAST_EXPERIMENTAL=1`.
 
 ## Options every command takes
 

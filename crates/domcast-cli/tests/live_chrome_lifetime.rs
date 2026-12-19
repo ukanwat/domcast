@@ -33,6 +33,7 @@ fn start(url: &str) -> Option<(std::process::Child, i32)> {
     let began = Instant::now();
     let mut child = Command::new(env!("CARGO_BIN_EXE_domcast"))
         .args(["live", url, "--host", "127.0.0.1", "--port", "0"])
+        .env("DOMCAST_EXPERIMENTAL", "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

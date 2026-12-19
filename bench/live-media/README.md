@@ -2,6 +2,8 @@
 
 Self-served fixtures for `domcast live`, measured from a headless viewer through the stream.
 
+`domcast live` is experimental: start it with `--experimental`.
+
 - `mk.sh` (on the host running `domcast live`): makes `av.webm` (30 fps 640x360; a white square
   flashes for one frame at every whole second while a 1 kHz beep plays for 50 ms) and the
   MSE parts; serve the folder with `python3 -m http.server 8000 --bind 127.0.0.1`.

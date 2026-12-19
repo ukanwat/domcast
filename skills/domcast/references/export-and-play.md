@@ -29,7 +29,6 @@ domcast play run.dcast                       # native window on the OS webview; 
 domcast play a.dcast b.dcast --start 4200 --copy
 domcast play run.dcast --browser --open      # serve it to your browser on :4173
 domcast play run.dcast --browser --watch --wrapper page.html   # reload when the file or wrapper changes
-domcast play 'ws://host:4174/?t=TOKEN'       # a live stream, in the browser
 ```
 
 ## `verify`
@@ -71,7 +70,7 @@ player.meta();                    // { durationMs, viewport, pages, clicks, mark
 ```
 
 `@domcast/player/extras` adds `annotations(player)`, `retarget()` and `retargetCursor()`;
-`@domcast/player/live` adds `createLivePlayer(el, { src: "ws://…" })` with `liveStats()`.
+`@domcast/player/live` (experimental) adds `createLivePlayer(el, { src: "ws://…" })` with `liveStats()`.
 `@domcast/react` (`useDomcast`) and `@domcast/remotion` (`<Domcast>`) wrap the same API.
 
 ## Examples

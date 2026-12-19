@@ -62,10 +62,11 @@ export default defineConfig({
         },
         {
           label: "Apps",
-          items: ["docs/extension", "docs/viewer", "docs/streaming"],
+          items: ["docs/extension", "docs/viewer"],
         },
         { label: "Agents", items: ["docs/agents"] },
         { label: "Reference", items: ["docs/format", "docs/architecture", "docs/limits"] },
+        { label: "Experimental", items: ["docs/streaming", "docs/cli/live"] },
       ],
     }),
   ],

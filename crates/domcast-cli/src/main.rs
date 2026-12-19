@@ -18,7 +18,7 @@ use clap::{Args, Parser, Subcommand};
 use config::{
     CliConfig, SpeedSpec, is_json_mode, parse_color_scheme, parse_duration_ms, parse_range_ms, time_within_recording,
     within_recording,
-    parse_speed_spec, parse_viewport,
+    parse_speed_spec, parse_viewport, require_experimental,
 };
 use domcast_cdp::{
     CdpRecorder, GuideOpts, RecordOpts, RenderOpts, VideoFormat, export_markdown_guide,
@@ -101,13 +101,16 @@ enum Commands {
     Export(ExportArgs),
     /// Open recordings in a native window (OS webview), or with --browser in a local preview server
     Play(PlayArgs),
-    /// Drive a headless browser from a normal tab: live stream + viewer page with a URL bar
+    /// [experimental] Drive a headless browser from a normal tab: live stream + viewer page with a URL bar
+    ///
+    /// Not part of the v1 feature set: needs `--experimental` or DOMCAST_EXPERIMENTAL=1.
     ///
     /// Video and canvas play as real-time tracks at the link's rate. Sound needs a PulseAudio
     /// server for the user (or PipeWire's pulse server) with `pactl` and `parec` (Debian/Ubuntu:
     /// `apt install pulseaudio pulseaudio-utils`, then `pulseaudio --start --exit-idle-time=-1`);
     /// without one the session runs silent and says so.
     #[cfg(feature = "stream")]
+    #[command(display_order = 900)]
     Live(LiveCmdArgs),
     /// Verify structural invariants, sanitization, and optional live headless Chrome replay
     Verify(VerifyArgs),
@@ -157,11 +160,15 @@ struct RecArgs {
     /// Show visible browser window instead of headless
     #[arg(long)]
     headed: bool,
-    /// Stream live over WebSocket ([addr:]port; default 127.0.0.1:4174, or 0.0.0.0:4174 with
+    /// [experimental: needs --experimental] Stream live over WebSocket ([addr:]port; default 127.0.0.1:4174, or 0.0.0.0:4174 with
     /// --token). Without -o no file is written; with -o the same recording is also saved
     /// (streaming never changes what is recorded)
     #[arg(long, value_name = "ADDR", num_args = 0..=1, default_missing_value = "")]
     stream: Option<String>,
+    /// Turn on live streaming, which is experimental and not part of the v1 feature set
+    /// (or set DOMCAST_EXPERIMENTAL=1)
+    #[arg(long)]
+    experimental: bool,
     /// Viewer token for --stream (default: a random one, printed in the viewer URL). Every
     /// viewer needs it
     #[arg(long, requires = "stream")]
@@ -508,6 +515,10 @@ struct ExportArgs {
 struct LiveCmdArgs {
     /// Start URL (default https://example.com)
     url: Option<String>,
+    /// Turn on live streaming, which is experimental and not part of the v1 feature set
+    /// (or set DOMCAST_EXPERIMENTAL=1)
+    #[arg(long)]
+    experimental: bool,
     /// Stream port; the viewer page is served on the next port
     #[arg(long, default_value_t = 8787)]
     port: u16,
@@ -536,8 +547,13 @@ struct LiveCmdArgs {
 #[derive(Args)]
 struct PlayArgs {
     /// .dcast recordings, one window each (none: an empty window that accepts drag-and-drop), or
-    /// one live stream URL (ws://host:port/?t=TOKEN), which is shown in the browser
+    /// one live stream URL (ws://host:port/?t=TOKEN; experimental, needs --experimental), which is
+    /// shown in the browser
     files: Vec<PathBuf>,
+    /// Turn on live streaming, which is experimental and not part of the v1 feature set
+    /// (or set DOMCAST_EXPERIMENTAL=1)
+    #[arg(long)]
+    experimental: bool,
     /// Seek here (milliseconds) before the first frame
     #[arg(long)]
     start: Option<u64>,
@@ -758,6 +774,7 @@ async fn run(cli: Cli, cfg: CliConfig, json_mode: bool) -> Result<(), CliError> 
         Commands::Play(args) => cmd_play(args).await,
         #[cfg(feature = "stream")]
         Commands::Live(a) => {
+            require_experimental("`domcast live`", a.experimental)?;
             live::run(live::LiveArgs {
                 url: a.url,
                 host: a.host,
@@ -986,6 +1003,9 @@ async fn cmd_rec(
     quiet: bool,
     json_mode: bool,
 ) -> Result<(), CliError> {
+    if args.stream.is_some() {
+        require_experimental("`rec --stream`", args.experimental)?;
+    }
     let explicit_out = args.out.is_some() || args.pos.iter().any(|p| p.ends_with(".dcast"));
     let (url, out_path) = resolve_url_and_out(&args.pos, args.out.clone(), "recording.dcast");
     // `--stream` without an output streams only; with one, the recording is also saved.
@@ -1066,7 +1086,7 @@ async fn cmd_rec(
         }
         if !quiet {
             eprintln!("domcast streaming at {}", l.viewer_url());
-            eprintln!("  watch: domcast play '{}'", l.viewer_url());
+            eprintln!("  watch: domcast play --experimental '{}'", l.viewer_url());
         }
     }
 
@@ -2366,6 +2386,9 @@ async fn cmd_export(
 
 async fn cmd_play(args: PlayArgs) -> Result<(), CliError> {
     let live = args.is_live();
+    if live {
+        require_experimental("playing a live stream (ws://)", args.experimental)?;
+    }
     let [input] = <[PathBuf; 1]>::try_from(args.files).map_err(|_| {
         CliError::bad_args(
             "BAD_ARGS",
@@ -2740,6 +2763,7 @@ mod tests {
         let plain = opts(&[]);
         for extra in [
             &["--stream"][..],
+            &["--stream", "--experimental"],
             &["--stream", "9000", "--token", "v"],
             &["--stream", "--control-token", "c"],
             &["--stream", "--token", "v", "--control-token", "c", "--allow-origin", "https://a.example"],

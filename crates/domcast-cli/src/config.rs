@@ -273,6 +273,19 @@ fn parse_speed_factor(s: &str) -> Result<f64, CliError> {
     Ok(v)
 }
 
+/// Live streaming is experimental and not part of the v1 feature set: it starts only with
+/// `--experimental` on the command or `DOMCAST_EXPERIMENTAL=1` in the environment.
+pub fn require_experimental(feature: &str, flag: bool) -> Result<(), CliError> {
+    if flag || std::env::var_os("DOMCAST_EXPERIMENTAL").is_some_and(|v| v == "1") {
+        return Ok(());
+    }
+    Err(CliError::bad_args(
+        "EXPERIMENTAL",
+        format!("{feature} is experimental and off by default; add --experimental to the command or set DOMCAST_EXPERIMENTAL=1 to enable it"),
+        "",
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

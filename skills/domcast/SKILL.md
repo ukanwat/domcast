@@ -1,6 +1,6 @@
 ---
 name: domcast
-description: The domcast CLI and .dcast files, an open format for recording web pages as DOM, CSS and loaded assets instead of pixels. Use when a task involves a .dcast file, or recording, reading, searching, comparing, redacting, editing, exporting, verifying or live-streaming a browser session with domcast.
+description: The domcast CLI and .dcast files, an open format for recording web pages as DOM, CSS and loaded assets instead of pixels. Use when a task involves a .dcast file, or recording, reading, searching, comparing, redacting, editing, exporting or verifying a browser session with domcast.
 ---
 
 # domcast
@@ -33,7 +33,6 @@ This skill lists what each command does. How you combine them is up to the task.
 | `rec` | record a page: launch Chrome, attach with `--cdp`, or run `-- <cmd>` while recording | [record](references/record.md) |
 | `start` / `mark` / `stop` | the same recorder as a background session, with named markers | [record](references/record.md) |
 | `repair` | rebuild the `.dcast` of a killed recording from its journal | [record](references/record.md) |
-| `rec --stream`, `live` | send the recording live over a WebSocket; drive a headless browser from a tab | [record](references/record.md) |
 | `inspect` | summary; the DOM at a moment (`--at`); changes between moments (`--diff`); `--search`; assets; console/network; a Playwright test | [read](references/read.md) |
 | `diff` | two recordings, or two moments, compared element by element | [read](references/read.md) |
 | `annotate` | data-only notes, chapters and callouts on the timeline | [read](references/read.md) |
@@ -44,6 +43,9 @@ This skill lists what each command does. How you combine them is up to the task.
 | `play` | open recordings in a native window, or `--browser` | [export and play](references/export-and-play.md) |
 | `verify` | check structure and sanitization; `--browser` replays it; `--live` records a URL and compares | [export and play](references/export-and-play.md) |
 | `mcp` | the same tools over MCP (stdio) | below |
+
+Experimental, off by default and not part of v1: live streaming (`live`, `rec --stream`, `play ws://…`).
+It needs `--experimental` on the command or `DOMCAST_EXPERIMENTAL=1`; see [record](references/record.md).
 
 ## Facts that matter when reading or sharing a recording
 

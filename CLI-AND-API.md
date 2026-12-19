@@ -318,9 +318,6 @@ domcast play demo.dcast more.dcast [--start 4200] [--autoplay] [--loop] [--copy]
 # Or serve one recording to your browser; --watch reloads when the file or wrapper changes
 domcast play demo.dcast --browser [--port 4173] [--open] [--watch] [--wrapper ./page.html]
 
-# A live stream (§2.6) opens in the browser
-domcast play 'ws://127.0.0.1:4174/?t=TOKEN'
-
 # Structure and sanitization; --browser also replays it in headless Chrome
 domcast verify demo.dcast [--browser] [--player ./public/player.min.js] [--json]
 # Record a page and check that replaying the recording gives back its final DOM
@@ -347,13 +344,18 @@ domcast skill show
 The skill (`skills/domcast/`) is compiled into the binary, so `skill install` writes the copy
 that matches the CLI you run.
 
-### 2.6 Live streaming: `rec --stream`, `live`
+### 2.6 Experimental: live streaming (`rec --stream`, `live`, `play ws://…`)
+
+Experimental and not part of the v1 feature set: it may change or go away. These commands refuse to
+start (exit 2, code `EXPERIMENTAL`) unless you add `--experimental` to the command or set
+`DOMCAST_EXPERIMENTAL=1`. No MCP tool starts a stream.
 
 ```bash
-domcast rec https://example.com --stream                       # 127.0.0.1:4174; prints ws://…/?t=<token>
-domcast rec https://example.com --stream 0.0.0.0:4174 --token T -o run.dcast
-domcast rec https://example.com --stream --control-token C      # a viewer with C may take over
-domcast live https://example.com                               # a headless browser you drive from a tab
+domcast rec https://example.com --experimental --stream          # 127.0.0.1:4174; prints ws://…/?t=<token>
+domcast rec https://example.com --experimental --stream 0.0.0.0:4174 --token T -o run.dcast
+domcast rec https://example.com --experimental --stream --control-token C   # a viewer with C may take over
+domcast play --experimental 'ws://127.0.0.1:4174/?t=TOKEN'      # watch a stream in the browser
+domcast live https://example.com --experimental                # a headless browser you drive from a tab
 ```
 
 A stream is the file's event sequence sent over a WebSocket as it's produced. `-o` also saves
@@ -378,8 +380,8 @@ Attributes: `src`, `controls`, `copy-mode`, `search`, `fit` (`contain` | `cover`
 `autoplay`, `loop`, `rate`. The element exposes the API below as `element.player`. Put
 `media.min.js` next to `player.min.js`: it's loaded only for recordings with pixel tiles,
 synced media and audio tracks, recorded animations and transitions, a top layer (modal dialogs,
-popovers) or `content-visibility: auto` boxes. `player-live.min.js` is `player.min.js` plus live
-mode (`src="ws://…"`).
+popovers) or `content-visibility: auto` boxes. `player-live.min.js` is `player.min.js` plus the
+experimental live mode (`src="ws://…"`, §2.6).
 
 ### 3.2 `@domcast/player`
 
@@ -434,7 +436,7 @@ const retargeted = await createPlayer(el, { src, transform: retarget({ viewport:
 const cursor = retargetCursor(retargeted).cursor();
 ```
 
-**`@domcast/player/live`**: `createLivePlayer(el, { src: "ws://…/?t=TOKEN" })` returns the same
+**`@domcast/player/live`** (experimental, §2.6): `createLivePlayer(el, { src: "ws://…/?t=TOKEN" })` returns the same
 player plus `liveStats()` (`latencyMs`, `bytesPerSec`, `eventsPerSec`, `buffered`, `rttMs`, …).
 Once it's imported, `createPlayer` also accepts a `ws://` source.
 

@@ -1,5 +1,7 @@
 # domcast live lab
 
+Live is experimental (not part of v1): `start-remote.sh` sets `DOMCAST_EXPERIMENTAL=1`.
+
 A deterministic test site and one command that runs the same scripted session twice — in a real
 Chrome loading the site directly, and through `domcast live` — and prints a scorecard of the
 differences (latency, flicker, final pixels, missing effects). Results: `LIVE-LAB.md` (research notes).

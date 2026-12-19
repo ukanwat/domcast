@@ -134,6 +134,9 @@ fn free_port() -> u16 {
 #[allow(clippy::zombie_processes)]
 fn start_rec(args: &[&str], log: &Path, env: &[(&str, &str)]) -> (Child, Option<String>) {
     let mut cmd = domcast();
+    if args.contains(&"--stream") {
+        cmd.env("DOMCAST_EXPERIMENTAL", "1");
+    }
     cmd.args(["rec"]).args(args).stdout(Stdio::null()).stderr(std::fs::File::create(log).unwrap());
     for (k, v) in env {
         cmd.env(k, v);

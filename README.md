@@ -103,24 +103,6 @@ The same file answers `--search "review"` (every moment that text was on the pag
 included), `--diff 4s..8s`, `diff a.dcast b.dcast` (element by element, across separate recordings)
 and `--to-playwright`.
 
-## Live streaming
-
-`domcast rec <url> --stream` sends the recording over a WebSocket while it's being made. A stream is
-the file's own event sequence, sent as it's produced, so the same player shows both and `-o` saves a
-normal `.dcast` alongside. `domcast play 'ws://…'` watches it, and `domcast live` runs a headless
-browser you can drive from a normal tab. With `--control-token`, one viewer at a time can take over
-the browser.
-
-```sh
-domcast rec https://example.com --stream -o run.dcast    # prints ws://127.0.0.1:4174/?t=<token>
-```
-
-Known limits: every viewer needs the token, and browser pages may only connect from the stream's
-own host or an `--allow-origin` origin. Live redaction can't reach back (below). The viewer keeps
-everything since it joined, so very long sessions grow its memory. Browser-drawn UI with no DOM
-(date and color pickers, file choosers, the context menu, permission prompts) isn't shown to
-viewers yet. Details in [STREAM.md](STREAM.md).
-
 ## Privacy and redaction
 
 - Nothing leaves your machine: no service, no account, and the player makes no requests.
@@ -132,10 +114,7 @@ viewers yet. Details in [STREAM.md](STREAM.md).
   copies a re-render adds later), and text rules cover every field, so the keystroke prefixes of a
   typed email go too. `--verify-no-pii` fails if anything that looks like an email, JWT, API key or
   card number is left.
-- `rec --redact rules.json` applies the same rules before anything is written. A live stream applies
-  them as each event is sent, so it can't reach back: a node that only starts matching later is
-  redacted from then on, and a form value that could still become a match is masked whole while
-  typed. The saved file gets the full pass at stop.
+- `rec --redact rules.json` applies the same rules before anything is written.
 - Pixels (images, canvas tiles) can't be text-redacted. A selector rule drops them from the element.
 
 ## Format stability
@@ -174,7 +153,6 @@ The CLI is one Rust binary:
 |---|---|
 | [`rec`](site/src/content/docs/docs/cli/rec.md), `start` / `mark` / `stop` | record a page in a Chrome it launches, one you attach to (`--cdp`), or around a command (`-- cmd`) |
 | [`repair`](site/src/content/docs/docs/cli/repair.md) | recover a killed recording from its journal |
-| [`live`](site/src/content/docs/docs/cli/live.md), `rec --stream` | stream a recording as it's made; drive a headless browser from a tab |
 | [`play`](site/src/content/docs/docs/cli/play.md) | open recordings in a native window on the OS webview (`--browser`: a local preview server) |
 | [`inspect`](site/src/content/docs/docs/cli/inspect.md) | summary, DOM at a moment (`--at`), diff between moments, [search](site/src/content/docs/docs/cli/search.md), assets, console/network traces, a Playwright test |
 | [`diff`](site/src/content/docs/docs/cli/diff.md) | what changed between two recordings or two moments, matched by element identity |
@@ -211,13 +189,37 @@ WebAssembly, behind any CDP connection; `@domcast/playwright` and the Chrome ext
   [scroll-hero](examples/scroll-hero/) and [remotion-demo](examples/remotion-demo/) are small pages
   built on the player API.
 
+## Experimental: live streaming
+
+Live streaming is an experiment and not part of the v1 feature set. v1 is recording and replay. The
+live commands are off by default, may change or go away, and carry none of v1's stability promises.
+To try them, add `--experimental` to the command or set `DOMCAST_EXPERIMENTAL=1`:
+
+```sh
+domcast live https://example.com --experimental                        # drive a headless browser from a normal tab
+domcast rec https://example.com --stream -o run.dcast --experimental   # prints ws://127.0.0.1:4174/?t=<token>
+domcast play --experimental 'ws://127.0.0.1:4174/?t=<token>'           # watch that stream in the browser
+```
+
+A stream is the file's own event sequence, sent over a WebSocket as it's produced, so `-o` saves a
+normal `.dcast` alongside. With `--control-token`, one viewer at a time can take over the browser.
+
+Known limits: every viewer needs the token, and browser pages may only connect from the stream's
+own host or an `--allow-origin` origin. Redaction is applied as each event is sent, so it can't reach
+back: a node that only starts matching later is redacted from then on, and a form value that could
+still become a match is masked whole while typed. The viewer keeps everything since it joined, so
+very long sessions grow its memory. Browser-drawn UI with no DOM (date and color pickers, file
+choosers, the context menu, permission prompts) isn't shown to viewers yet. Details in
+[STREAM.md](STREAM.md) and the [`live` page](site/src/content/docs/docs/cli/live.md).
+
 ## Docs
 
 The docs live at [utkarshkanwat.com/domcast/docs](https://utkarshkanwat.com/domcast/docs/) (source in
 [site/src/content/docs](site/src/content/docs/docs/)): getting started, one page per command, the
-[player](site/src/content/docs/docs/player.mdx), agents, streaming and limits. The format is
+[player](site/src/content/docs/docs/player.mdx), agents and limits. The format is
 [SCHEMA.md](SCHEMA.md), the design is [DESIGN.md](DESIGN.md) and [ARCHITECTURE.md](ARCHITECTURE.md),
-the CLI and JS API are [CLI-AND-API.md](CLI-AND-API.md), and streaming is [STREAM.md](STREAM.md).
+the CLI and JS API are [CLI-AND-API.md](CLI-AND-API.md), and the experimental live streaming is
+[STREAM.md](STREAM.md).
 
 ## License
 

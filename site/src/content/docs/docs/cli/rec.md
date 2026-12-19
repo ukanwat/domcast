@@ -19,7 +19,7 @@ into the file. Three ways to point it at a page:
 hold a process open (an agent, a script) can start, do its thing, and stop. When a recording
 finishes, domcast replays it against the engine's final DOM and reports the result as
 `self_check`. While it records, `rec -o` keeps a journal next to the output, so a killed
-recording can be recovered with [repair](../repair/). To watch it live, see [live](../live/).
+recording can be recovered with [repair](../repair/).
 
 ## Examples
 
@@ -58,7 +58,8 @@ Options:
       --opt                            Run optimization pass automatically after stopping
       --duration <DURATION>            Maximum recording duration (e.g. 10s, 1m)
       --headed                         Show visible browser window instead of headless
-      --stream [<ADDR>]                Stream live over WebSocket ([addr:]port; default 127.0.0.1:4174, or 0.0.0.0:4174 with --token). Without -o no file is written; with -o the same recording is also saved (streaming never changes what is recorded)
+      --stream [<ADDR>]                [experimental: needs --experimental] Stream live over WebSocket ([addr:]port; default 127.0.0.1:4174, or 0.0.0.0:4174 with --token). Without -o no file is written; with -o the same recording is also saved (streaming never changes what is recorded)
+      --experimental                   Turn on live streaming, which is experimental and not part of the v1 feature set (or set DOMCAST_EXPERIMENTAL=1)
       --token <TOKEN>                  Viewer token for --stream (default: a random one, printed in the viewer URL). Every viewer needs it
       --control-token <CONTROL_TOKEN>  Token for the control scope of --stream (takeover), different from the viewer token; without it takeover is off
       --allow-origin <ORIGIN>          A browser origin (scheme://host[:port]) whose pages may connect to --stream, besides pages on the stream's own host (repeatable)

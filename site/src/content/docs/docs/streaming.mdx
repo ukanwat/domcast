@@ -1,17 +1,23 @@
 ---
-title: Live streaming and takeover
-description: The same events as a file, sent as they're produced. Watch a browser live and take over.
+title: Live streaming (experimental)
+description: Experimental, not part of v1. The same events as a file, sent as they're produced. Watch a browser live and take over.
 ---
+
+:::caution[Experimental]
+Live streaming is experimental and not part of the v1 feature set, which is recording and replay. It
+may change or go away. The commands below refuse to start unless you add `--experimental` or set
+`DOMCAST_EXPERIMENTAL=1`.
+:::
 
 A stream is the file's event sequence sent over a WebSocket as it's produced, so a saved stream is
 a normal recording and the same player shows both. It's built on top of the recorder, without a
 second capture path, and streaming never changes the saved file.
 
 ```sh
-domcast rec https://example.com --stream                       # 127.0.0.1:4174, no file; prints ws://…/?t=<token>
-domcast rec https://example.com --stream 0.0.0.0:4174 --token T -o run.dcast
-domcast play "ws://host:4174/?t=T"                              # watch it in the browser
-domcast live                                                    # drive a headless browser from a tab
+domcast rec https://example.com --experimental --stream         # 127.0.0.1:4174, no file; prints ws://…/?t=<token>
+domcast rec https://example.com --experimental --stream 0.0.0.0:4174 --token T -o run.dcast
+domcast play --experimental "ws://host:4174/?t=T"               # watch it in the browser
+domcast live --experimental                                     # drive a headless browser from a tab
 ```
 
 - **Late join and resume.** A viewer that connects mid-session gets the current state as a
@@ -25,7 +31,7 @@ domcast live                                                    # drive a headle
   different hosts, so allow the page's origin and tell the page where the stream is:
 
   ```sh
-  domcast live --host 0.0.0.0 --allow-origin https://8788-<id>.preview.example
+  domcast live --experimental --host 0.0.0.0 --allow-origin https://8788-<id>.preview.example
   # open https://8788-<id>.preview.example/#t=<control token>&ws=wss://8787-<id>.preview.example/
   ```
 - **Takeover.** With `--control-token` (a second, different token), one viewer at a time can take

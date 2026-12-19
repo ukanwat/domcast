@@ -453,6 +453,19 @@ mod tests {
         assert!(argv_in(tool("diff"), &json!({ "a": "x.dcast", "b": "/etc/hosts" }), &root).is_err());
     }
 
+    /// Live streaming is experimental and not in the MCP surface: no tool maps to it.
+    #[test]
+    fn no_tool_starts_live_streaming() {
+        for t in TOOLS {
+            assert!(!t.subcommand.contains(&"live"), "{}", t.name);
+            for (name, _, _, arg, _) in t.params {
+                if let Arg::Opt(f) | Arg::Flag(f) | Arg::Many(f) | Arg::Json(f) = arg {
+                    assert!(!matches!(*f, "--stream" | "--live" | "--experimental"), "{}.{name}", t.name);
+                }
+            }
+        }
+    }
+
     /// M16: tool arguments can never become flags or reach outside the workspace.
     #[test]
     fn tool_arguments_are_data_and_paths_stay_in_the_workspace() {

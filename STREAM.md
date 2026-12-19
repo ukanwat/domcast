@@ -1,4 +1,7 @@
-# domcast live streaming
+# domcast live streaming (experimental)
+
+**Experimental, and not part of the v1 feature set** (24 Dec 2026: v1 is recording and replay). The
+commands below refuse to start unless you add `--experimental` to the command or set `DOMCAST_EXPERIMENTAL=1`.
 
 This is the design and its log, kept in the order it was built (21–23 Dec). The commands are
 `domcast rec <url> --stream` and `domcast live` (CLI-AND-API.md §2.6).

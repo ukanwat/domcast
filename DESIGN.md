@@ -3,7 +3,8 @@
 domcast is an open format for recording the web (`.dcast`), a Rust toolchain that records and
 edits it, and a small JS player. This page is the design: what domcast owns, how a recording is
 made and played, and what it promises. The byte-level format is [SCHEMA.md](SCHEMA.md), the
-commands are [CLI-AND-API.md](CLI-AND-API.md), streaming is [STREAM.md](STREAM.md), and the
+commands are [CLI-AND-API.md](CLI-AND-API.md), the experimental live streaming (not part of v1) is
+[STREAM.md](STREAM.md), and the
 five parts and their invariants are on one page in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## 1. Primitives, not workflows
@@ -14,7 +15,8 @@ whoever uses them (a person, a script, an agent).
 - **Inside domcast:** what needs the format or the browser engine. Record (`rec`, `start`/`mark`/`stop`),
   read (`inspect`, `diff`, `search`), change (`patch`, `edit`, `concat`, `opt`, `annotate`),
   export (`export` to HTML, MP4/WebM/GIF, Markdown, or one frozen moment), check (`verify`),
-  watch (`play`, the player), and stream (`rec --stream`, `live`).
+  and watch (`play`, the player). Live streaming (`rec --stream`, `live`) is experimental, off
+  unless opted into, and not part of the v1 feature set.
 - **Outside domcast:** window chrome, backdrops, zooms, tooltips, tour logic, titles, music,
   layouts. The player exposes what those need (`seek`, `rect`, `cursor`, `injectCSS`, `onFrame`,
   `search`, events), and `examples/` has a few pages built only on that API.
@@ -82,7 +84,7 @@ CDP session or `chrome.debugger` in the extension.
 `@domcast/player` decodes the file, mounts the recording in an `<iframe sandbox="allow-same-origin">`
 (never `allow-scripts`) with a `default-src 'none'` CSP, and applies events to it. Scripts from the
 page never run and the replay makes no network requests; links are reported to the embedder
-instead of navigating. The same renderer plays files and live streams.
+instead of navigating. The same renderer plays files and (experimental) live streams.
 
 `player.min.js` is at most 16,384 B gzipped (a build gate). Pixel tiles, synced media and
 audio tracks, recorded animations and transitions, and state few pages have (a top layer,
@@ -102,7 +104,7 @@ use them.
   `--verify-no-pii` fails if anything that looks like an email, JWT, API key or card number is
   left. `rec --redact` applies the same rules to the file at stop, to the journal, and to a stream
   as each event is sent.
-- **Live streams need a token**, always, and accept browser connections only from their own host
+- **Live streams (experimental) need a token**, always, and accept browser connections only from their own host
   or an allowed origin.
 
 ## 6. Known limits
@@ -125,13 +127,13 @@ crates/
   domcast-opt/       opt, patch/redact, edit, concat
   domcast-cdp/       the recording engine (sans-IO core + native CDP host), export rendering
   domcast-tiles/     pixel tiles: compositor capture encoded as per-element VP9
-  domcast-stream/    live streaming: WebSocket server, late join, pacing, takeover
+  domcast-stream/    live streaming (experimental): WebSocket server, late join, pacing, takeover
   domcast-cli/       the `domcast` binary
   domcast-viewer/    native viewer window (wry + tao), used by `domcast play`
   domcast-wasm/      domcast-format + domcast-opt in WebAssembly (@domcast/core)
   domcast-cdp-wasm/  the recording engine in WebAssembly (@domcast/engine)
 packages/
-  player/            @domcast/player: <domcast-player>, createPlayer, extras, live
+  player/            @domcast/player: <domcast-player>, createPlayer, extras, live (experimental)
   core/              @domcast/core
   engine/            @domcast/engine
   playwright/        @domcast/playwright: attachDomcast(page)

@@ -50,7 +50,7 @@ into the file. Three ways to point it at a page:
 hold a process open (an agent, a script) can start, do its thing, and stop. When a recording
 finishes, domcast replays it against the engine's final DOM and reports the result as
 `self_check`. While it records, `rec -o` keeps a journal next to the output, so a killed
-recording can be recovered with [repair](../repair/). To watch it live, see [live](../live/).""",
+recording can be recovered with [repair](../repair/).""",
         examples="""```sh
 domcast rec demo.dcast https://news.ycombinator.com --headed      # Ctrl+C to stop
 domcast rec demo.dcast https://example.com --duration 10s --json
@@ -268,8 +268,16 @@ domcast repair out.dcast.journal -o recovered.dcast
         cmds=[("repair",)],
     ),
     "live": dict(
-        title="live: stream and drive a browser",
-        intro="""`rec --stream` sends the recording over a WebSocket as it's made: the same events as the
+        title="live (experimental): stream and drive a browser",
+        # Listed in the sidebar's Experimental group instead (astro.config.mjs).
+        hidden=True,
+        intro=""":::caution[Experimental]
+Live streaming is experimental and not part of the v1 feature set, which is recording and replay. It
+may change or go away. `domcast live`, `rec --stream` and `play ws://…` refuse to start (exit 2)
+unless you add `--experimental` to the command or set `DOMCAST_EXPERIMENTAL=1`.
+:::
+
+`rec --stream` sends the recording over a WebSocket as it's made: the same events as the
 file, so a saved stream is a normal recording, and `-o` saves it while streaming. Every viewer
 needs the token (random and printed unless `--token`), and browser pages may connect only from the
 stream's own host or an `--allow-origin` origin. With `--control-token` (a second token) one viewer
@@ -281,11 +289,12 @@ browser from a normal tab. It exits when no viewer has been connected for `--idl
 own host (a sandbox preview URL), pass the page's origin with `--allow-origin` and add
 `&ws=wss://<stream host>/` to the page URL's `#t=…` fragment.""",
         examples="""```sh
-domcast rec https://example.com --stream                    # prints ws://127.0.0.1:4174/?t=<token>
-domcast rec https://example.com --stream -o run.dcast --redact rules.json
-domcast play 'ws://127.0.0.1:4174/?t=<token>'               # watch it in the browser
-domcast live https://example.com
-domcast live --host 0.0.0.0 --allow-origin https://8788-<id>.preview.example   # behind a preview proxy
+domcast rec https://example.com --experimental --stream     # prints ws://127.0.0.1:4174/?t=<token>
+domcast rec https://example.com --experimental --stream -o run.dcast --redact rules.json
+domcast play --experimental 'ws://127.0.0.1:4174/?t=<token>' # watch it in the browser
+domcast live https://example.com --experimental
+DOMCAST_EXPERIMENTAL=1 domcast live https://example.com     # the same, by environment
+domcast live --experimental --host 0.0.0.0 --allow-origin https://8788-<id>.preview.example   # behind a preview proxy
 ```""",
         cmds=[("live",)],
     ),
@@ -349,7 +358,6 @@ compose however you like. Each command's page ends with its own `--help`, genera
 |---|---|
 | [`rec`, `start`, `mark`, `stop`](rec/) | record a page |
 | [`repair`](repair/) | recover the recording of a killed recorder from its journal |
-| [`live`](live/) | stream a recording as it's made (`rec --stream`); drive a headless browser from a tab |
 | [`play`](play/) | watch a recording (native window, or `--browser`) |
 | [`inspect`](inspect/) | summary, DOM at a time, diff, assets, traces, Playwright test |
 | [`diff`](diff/) | what changed between two recordings or two moments |
@@ -362,6 +370,12 @@ compose however you like. Each command's page ends with its own `--help`, genera
 | [`export`](export/) | html, mp4, webm, gif, markdown, or one frozen moment |
 | [`verify`](verify/) | check a file, replay it, compare with a live page |
 | [`mcp`, `skill`](mcp/) | for agents |
+
+## Experimental
+
+[`live`](live/), `rec --stream` and `play ws://…` stream a browser as it's recorded. They are
+experimental, not part of the v1 feature set, and off unless you add `--experimental` to the command
+or set `DOMCAST_EXPERIMENTAL=1`.
 
 ## Options every command takes
 
@@ -382,7 +396,8 @@ error, `6` a policy check failed (`--verify-no-pii`). Errors under `--json` look
 
 def render(order, name, p):
     title, _, desc = p["title"].partition(": ")
-    front = f"---\ntitle: {title}\ndescription: {desc[:1].upper() + desc[1:]}.\nsidebar:\n  order: {order}\n---\n"
+    hidden = "  hidden: true\n" if p.get("hidden") else ""
+    front = f"---\ntitle: {title}\ndescription: {desc[:1].upper() + desc[1:]}.\nsidebar:\n  order: {order}\n{hidden}---\n"
     parts = [front + "\n" + p["intro"]]
     if p.get("todo"):
         parts.append(p["todo"])
