@@ -547,6 +547,7 @@ name = "domcast-opt"
 version = "1.0.0"
 dependencies = [
  "domcast-format",
+ "flate2",
  "hex",
  "image",
  "regex",

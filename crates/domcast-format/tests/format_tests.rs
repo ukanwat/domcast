@@ -362,7 +362,16 @@ fn binary_roundtrip_and_asset_offsets() {
     assert_eq!(flags & FLAG_SANITIZED, FLAG_SANITIZED);
     // RFC 1952 gzip header magic bytes.
     assert_eq!(&bytes[16..18], &[0x1f, 0x8b]);
-    assert_eq!(bytes.len(), 16 + meta_len + img_a.len() + img_b.len());
+    // The pack holds the images and each distinct stylesheet text once (`text/css` assets).
+    let mut texts = std::collections::BTreeSet::new();
+    for_each_sheet_text(&mut archive.doc.clone(), |v| {
+        if !v.is_empty() {
+            texts.insert(v.clone());
+        }
+    });
+    let css_len: usize = texts.iter().map(String::len).sum();
+    assert!(css_len > 0);
+    assert_eq!(bytes.len(), 16 + meta_len + img_a.len() + img_b.len() + css_len);
 
     let decoded = DcastArchive::decode(&bytes).expect("decode");
     assert_eq!(decoded.doc.events.len(), archive.doc.events.len());

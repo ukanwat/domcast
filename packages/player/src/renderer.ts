@@ -5,11 +5,12 @@ import {
   isForbiddenMeta,
   isForbiddenNode,
   isForbiddenTag,
-  resolveAssetUrl,
   sanitizeAttrValue,
   sanitizeCss,
+  sheetTextRef,
 } from "./sanitize";
 import type {
+  AssetTracker,
   AudioTrack,
   CanPayload,
   CssPayload,
@@ -45,6 +46,10 @@ export interface InternalCursor {
 export interface RendererOptions {
   doc: DcastDocument;
   assetUrls: Map<string, string>;
+  /** Text of the `text/css` assets, by hash (stylesheet text is stored as assets). */
+  cssTexts?: Map<string, string>;
+  /** Records writes that use assets not here yet (a live stream's arrive later). */
+  tracker?: AssetTracker;
   copyMode: boolean;
   syncAnimations: boolean;
   muted?: boolean;
@@ -179,6 +184,11 @@ export class DcastRenderer {
   private frameDocs = new Map<number, Document>();
   private sheetMap = new Map<number, CSSStyleSheet | HTMLStyleElement>();
   private sheetCssText = new Map<number, string>();
+  /** `<style>` elements: their text children's ids and recorded values, in order. */
+  private styleTexts = new Map<Element, Array<[number, string]>>();
+  private styleOfText = new Map<number, Element>();
+  private readonly cssTexts: Map<string, string>;
+  private readonly tracker?: AssetTracker;
   private topLayerIds = new Set<number>();
   private canvasOverlays = new Map<number, HTMLImageElement>();
 
@@ -217,7 +227,17 @@ export class DcastRenderer {
     this.muted = opts.muted ?? false;
     this.onViewportChange = opts.onViewportChange;
     this.onEmitEvent = opts.onEmitEvent;
-    this.resolveUrl = (u: string) => resolveAssetUrl(u, this.assetUrls);
+    this.cssTexts = opts.cssTexts ?? new Map();
+    this.tracker = opts.tracker;
+    this.resolveUrl = (u: string) => {
+      const t = u.trim();
+      if (!t.startsWith("dcast://a/")) return u;
+      const hash = t.slice(10);
+      const url = this.assetUrls.get(hash);
+      if (url !== undefined) return url;
+      this.tracker?.miss(hash);
+      return t;
+    };
 
     this.viewport = { ...opts.doc.meta.viewport };
     this.colorScheme = opts.doc.meta.colorScheme || "light";
@@ -467,6 +487,9 @@ export class DcastRenderer {
     this.frameDocs.clear();
     this.sheetMap.clear();
     this.sheetCssText.clear();
+    this.styleTexts.clear();
+    this.styleOfText.clear();
+    this.tracker?.reset();
     this.topLayerIds.clear();
     this.canvasOverlays.clear();
     this.hoverIds.clear();
@@ -614,16 +637,15 @@ export class DcastRenderer {
     if (isRoot) {
       for (const [sid, rec] of adoptedMap) {
         if (!this.sheetMap.has(sid)) {
-          const clean = sanitizeCss(rec.css, this.resolveUrl);
           if (supportsAdoptedSheets(doc)) {
             const sheet = new (sheetCtor(doc)!)();
-            sheet.replaceSync(clean);
+            const clean = this.setSheetText(sheet, rec.css);
             this.sheetMap.set(sid, sheet);
             this.sheetCssText.set(sid, clean);
           } else {
             const el = doc.createElement("style");
             el.setAttribute("data-dc-adopted", String(sid));
-            el.textContent = clean;
+            const clean = this.setSheetText(el, rec.css);
             this.sheetMap.set(sid, el);
             this.sheetCssText.set(sid, clean);
           }
@@ -703,7 +725,7 @@ export class DcastRenderer {
     if (isRoot) this.registerNode(id, doc.documentElement);
     if (rawAttrs) {
       for (const [k, v] of Object.entries(rawAttrs)) {
-        setElementAttr(doc.documentElement, "html", k, v, this.resolveUrl);
+        this.setAttr(doc.documentElement, "html", k, v);
       }
     }
     if (!rawChildren) return;
@@ -719,7 +741,7 @@ export class DcastRenderer {
         if (isRoot) this.registerNode(hid, head);
         if (hAttrs) {
           for (const [k, v] of Object.entries(hAttrs)) {
-            setElementAttr(head, "head", k, v, this.resolveUrl);
+            this.setAttr(head, "head", k, v);
           }
         }
         if (hChildren) {
@@ -738,7 +760,7 @@ export class DcastRenderer {
         if (isRoot) this.registerNode(bid, body);
         if (bAttrs) {
           for (const [k, v] of Object.entries(bAttrs)) {
-            setElementAttr(body, "body", k, v, this.resolveUrl);
+            this.setAttr(body, "body", k, v);
           }
         }
         if (bChildren) {
@@ -823,7 +845,7 @@ export class DcastRenderer {
     if (attrs) {
       for (const [k, v] of Object.entries(attrs)) {
         if (isForbiddenAttr(k)) continue;
-        setElementAttr(el, tag, k, v, this.resolveUrl);
+        this.setAttr(el, tag, k, v);
       }
     }
 
@@ -834,13 +856,13 @@ export class DcastRenderer {
 
     // Reconstruct <style> contents with CSS sanitizer
     if (lowerTag === "style") {
-      let cssText = "";
-      if (children) {
-        for (const ch of children) {
-          if (ch[1] === "#t") cssText += ch[2];
-        }
+      const texts: Array<[number, string]> = [];
+      for (const ch of children ?? []) if (ch[1] === "#t") texts.push([ch[0], ch[2] as string]);
+      if (isRoot) {
+        this.styleTexts.set(el, texts);
+        for (const [tid] of texts) this.styleOfText.set(tid, el);
       }
-      el.textContent = sanitizeCss(cssText, this.resolveUrl);
+      this.setStyleText(el, texts);
       return el;
     }
 
@@ -899,7 +921,7 @@ export class DcastRenderer {
     const el = doc.createElement("style");
     el.setAttribute("data-dc-sheet", String(sheet.id));
     if (sheet.media) el.setAttribute("media", sheet.media);
-    el.textContent = sanitizeCss(sheet.css, this.resolveUrl);
+    this.setSheetText(el, sheet.css);
     if (sheet.disabled) {
       el.setAttribute("data-dc-disabled", "1");
       if (el.sheet) el.sheet.disabled = true;
@@ -925,9 +947,8 @@ export class DcastRenderer {
         }
         const rec = adoptedMap.get(sid);
         if (!rec) continue;
-        const clean = sanitizeCss(rec.css, this.resolveUrl);
         const sheet = new (sheetCtor(doc)!)();
-        sheet.replaceSync(clean);
+        const clean = this.setSheetText(sheet, rec.css);
         if (isRoot) {
           this.sheetMap.set(sid, sheet);
           this.sheetCssText.set(sid, clean);
@@ -941,11 +962,11 @@ export class DcastRenderer {
     // Fallback for environments without constructable stylesheets (e.g., jsdom)
     for (const sid of sheetIds) {
       const rec = adoptedMap.get(sid);
-      const css = rec ? sanitizeCss(rec.css, this.resolveUrl) : this.sheetCssText.get(sid);
+      const css = rec ? rec.css : this.sheetCssText.get(sid);
       if (css === undefined) continue;
       const el = doc.createElement("style");
       el.setAttribute("data-dc-adopted", String(sid));
-      el.textContent = css;
+      const clean = this.setSheetText(el, css);
       if (fallbackParent !== doc) {
         fallbackParent.appendChild(el);
       } else if (doc.head) {
@@ -953,7 +974,7 @@ export class DcastRenderer {
       }
       if (isRoot) {
         this.sheetMap.set(sid, el);
-        this.sheetCssText.set(sid, css);
+        this.sheetCssText.set(sid, clean);
       }
     }
   }
@@ -1014,6 +1035,14 @@ export class DcastRenderer {
 
     if (m.rem) {
       for (const id of m.rem) {
+        const style = this.styleOfText.get(id);
+        if (style) {
+          const texts = this.styleTexts.get(style)!.filter((t) => t[0] !== id);
+          this.styleTexts.set(style, texts);
+          this.styleOfText.delete(id);
+          this.setStyleText(style, texts);
+          continue;
+        }
         const node = this.nodeMap.get(id);
         if (node) {
           this.unregisterSubtree(node);
@@ -1065,6 +1094,16 @@ export class DcastRenderer {
           continue;
         }
 
+        const styleTexts = this.styleTexts.get(parent as Element);
+        if (styleTexts && n[1] === "#t") {
+          // Text of a <style>: the element's text is the concatenation of its text children.
+          const at = entry.prev == null ? 0 : styleTexts.findIndex((t) => t[0] === entry.prev) + 1;
+          styleTexts.splice(at > 0 ? at : entry.prev == null ? 0 : styleTexts.length, 0, [n[0], n[2] as string]);
+          this.styleOfText.set(n[0], parent as Element);
+          this.setStyleText(parent as Element, styleTexts);
+          continue;
+        }
+
         const parentEl = parent.nodeType === 1 ? (parent as Element) : null;
         const pNs = parentEl?.namespaceURI === SVG_NS && parentEl.tagName.toLowerCase() !== "foreignobject"
           ? "svg"
@@ -1108,14 +1147,16 @@ export class DcastRenderer {
 
     if (m.txt) {
       for (const [id, text] of m.txt) {
+        const style = this.styleOfText.get(id);
+        if (style) {
+          const texts = this.styleTexts.get(style)!;
+          for (const t of texts) if (t[0] === id) t[1] = text;
+          this.setStyleText(style, texts);
+          continue;
+        }
+        // (`<style>` text is handled above.)
         const node = this.nodeMap.get(id);
-        if (!node) continue;
-        const parentTag = node.parentNode && node.parentNode.nodeType === 1
-          ? (node.parentNode as Element).tagName.toLowerCase()
-          : "";
-        node.nodeValue = parentTag === "style"
-          ? sanitizeCss(text, this.resolveUrl)
-          : text;
+        if (node) node.nodeValue = text;
       }
     }
 
@@ -1129,6 +1170,7 @@ export class DcastRenderer {
 
         if (val === null) {
           if (tag === "iframe" && lowerName === "sandbox") continue;
+          if (this.tracker) this.tracker.track(this.tracker.key(el, name), () => {});
           el.removeAttribute(name);
           continue;
         }
@@ -1139,7 +1181,7 @@ export class DcastRenderer {
           el.remove();
           continue;
         }
-        setElementAttr(el, tag, name, val, this.resolveUrl);
+        this.setAttr(el, tag, name, val);
       }
     }
 
@@ -1153,10 +1195,9 @@ export class DcastRenderer {
     if (!doc) return;
 
     if (c.op === "add" && c.sheetId !== undefined) {
-      const clean = sanitizeCss(c.css || "", this.resolveUrl);
       const el = doc.createElement("style");
       el.setAttribute("data-dc-sheet", String(c.sheetId));
-      el.textContent = clean;
+      const clean = this.setSheetText(el, c.css || "");
       doc.head?.appendChild(el);
       this.sheetMap.set(c.sheetId, el);
       this.sheetCssText.set(c.sheetId, clean);
@@ -1166,22 +1207,17 @@ export class DcastRenderer {
     }
 
     if (c.op === "replace" && c.sheetId !== undefined) {
-      const clean = sanitizeCss(c.css || "", this.resolveUrl);
-      this.sheetCssText.set(c.sheetId, clean);
       const target = this.sheetMap.get(c.sheetId);
-      if (isConstructedSheet(target)) {
-        target.replaceSync(clean);
-      } else if (target) {
-        target.textContent = clean;
-      }
+      this.sheetCssText.set(c.sheetId, target ? this.setSheetText(target, c.css || "") : "");
       return;
     }
 
     if (c.op === "insert" && c.sheetId !== undefined && c.rule) {
-      const cleanRule = sanitizeCss(c.rule, this.resolveUrl);
       const target = this.sheetMap.get(c.sheetId);
+      const cleanRule = target ? this.ruleCss(target, c.rule) : "";
       const live = liveSheet(target);
       if (live) {
+        if (target) this.tracker?.edited(target);
         try {
           live.insertRule(cleanRule, c.idx ?? live.cssRules.length);
         } catch {
@@ -1197,8 +1233,10 @@ export class DcastRenderer {
     }
 
     if (c.op === "delete" && c.sheetId !== undefined && c.idx !== undefined) {
-      const live = liveSheet(this.sheetMap.get(c.sheetId));
+      const target = this.sheetMap.get(c.sheetId);
+      const live = liveSheet(target);
       if (live) {
+        if (target) this.tracker?.edited(target);
         try {
           live.deleteRule(c.idx);
         } catch {
@@ -1521,6 +1559,57 @@ export class DcastRenderer {
         // Ignore audio seek errors before metadata loads
       }
     }
+  }
+
+  // ---- Writes that use assets ------------------------------------------------------------
+  // A file has every asset up front. A live stream's may land after the state that uses them:
+  // its `tracker` records such writes and does them again on arrival (see live-assets.ts).
+
+  private track(target: object, write: () => void, again?: () => void, sheet?: object): void {
+    if (this.tracker) this.tracker.track(target, write, again, sheet);
+    else write();
+  }
+
+  /** A rule inserted into `sheet` (its late urls are swapped in place when they land). */
+  private ruleCss(sheet: object, rule: string): string {
+    let out = "";
+    this.track({}, () => (out = sanitizeCss(rule, this.resolveUrl)), undefined, sheet);
+    return out;
+  }
+
+  /** The text of a recorded stylesheet value, sanitized: inline text, or a `text/css` asset's. */
+  private cssOf(v: string): string {
+    const h = sheetTextRef(v);
+    if (h === null) return sanitizeCss(v, this.resolveUrl);
+    const text = this.cssTexts.get(h);
+    if (text !== undefined) return sanitizeCss(text, this.resolveUrl);
+    this.tracker?.miss(h, true);
+    return "";
+  }
+
+  /** Sets a stylesheet's text from its recorded value; returns the CSS applied. */
+  private setSheetText(target: HTMLStyleElement | CSSStyleSheet, v: string): string {
+    let out = "";
+    this.track(target, () => {
+      out = this.cssOf(v);
+      if (isConstructedSheet(target)) target.replaceSync(out);
+      else target.textContent = out;
+    }, () => this.setSheetText(target, v), target);
+    return out;
+  }
+
+  /** A `<style>` element's text: its text children's values (inline or `text/css` assets). */
+  private setStyleText(el: Element, texts: Array<[number, string]>): void {
+    const vals = texts.map((t) => t[1]);
+    this.track(el, () => {
+      el.textContent = vals.map((v) => this.cssOf(v)).join("");
+    });
+  }
+
+  private setAttr(el: Element, tag: string, name: string, v: string): void {
+    const write = (): void => setElementAttr(el, tag, name, v, this.resolveUrl);
+    if (this.tracker && v.includes("dcast://a/")) this.track(this.tracker.key(el, name), write);
+    else write();
   }
 
   private registerNode(id: number, node: Node): void {

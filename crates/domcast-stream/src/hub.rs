@@ -6,7 +6,7 @@ use crate::frame::{self, Resume};
 use crate::pace::Pacer;
 use domcast_cdp::engine::diff_trees;
 use domcast_format::{
-    CanEvent, DcastEvent, EventPayload, FrameSnapshot, InpEvent, KfEvent, PtrEvent, PtrKind, ScrEvent, VirtualDom,
+    CSS_MIME, CanEvent, DcastArchive, DcastEvent, SheetTexts, EventPayload, FrameSnapshot, InpEvent, KfEvent, PtrEvent, PtrKind, ScrEvent, VirtualDom,
 };
 use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -74,6 +74,8 @@ struct Lanes {
     /// Clock origin for the pacer.
     t0: Option<Instant>,
     asset_off: usize,
+    /// Assets set aside part-sent (a stylesheet went ahead): where each resumes.
+    paused: HashMap<String, usize>,
     /// Hashes the viewer has (sent on this connection, or announced with HAVE).
     sent: HashSet<String>,
     queued: HashSet<String>,
@@ -124,6 +126,11 @@ impl Lanes {
             return None;
         }
         let a = self.assets.front().cloned()?;
+        if self.asset_off == 0
+            && let Some(off) = self.paused.remove(&a.hash)
+        {
+            self.asset_off = off;
+        }
         let off = self.asset_off;
         let piece = self.pacer.piece();
         let chunk = frame::asset_chunk_sized(0, &a.hash, &a.mime, &a.bytes, off, piece);
@@ -333,6 +340,26 @@ pub struct Hub {
     ended: bool,
     controller: Option<u64>,
     stats: HubStats,
+    /// `<style>` text nodes of the published stream, to find their text updates.
+    sheet_texts: SheetTexts,
+}
+
+/// The events as sent: stylesheet text as `text/css` assets (SCHEMA.md §3.1), the same
+/// references a file of the session has. `put` stores a text and returns its hash, or `None`
+/// to leave it inline.
+fn on_the_wire(events: &[DcastEvent], texts: &mut SheetTexts, mut put: impl FnMut(&str) -> Option<String>) -> Vec<DcastEvent> {
+    let mut out = events.to_vec();
+    for ev in &mut out {
+        texts.visit_event(ev, &mut |v: &mut String| {
+            if !v.is_empty()
+                && domcast_format::sheet_text_ref(v).is_none()
+                && let Some(h) = put(v)
+            {
+                *v = DcastArchive::asset_url(&h);
+            }
+        });
+    }
+    out
 }
 
 impl Hub {
@@ -350,6 +377,7 @@ impl Hub {
             ended: false,
             controller: None,
             stats: HubStats::default(),
+            sheet_texts: SheetTexts::default(),
         }
     }
 
@@ -473,13 +501,19 @@ impl Hub {
 
     fn emit(&mut self, ty: u8, events: &[DcastEvent]) {
         self.seq += 1;
+        let assets = &mut self.assets;
+        let wire = on_the_wire(events, &mut self.sheet_texts, |text| {
+            let hash = DcastArchive::asset_hash(text.as_bytes());
+            assets.entry(hash.clone()).or_insert_with(|| Asset { hash: hash.clone(), mime: CSS_MIME.into(), bytes: Arc::new(text.as_bytes().to_vec()) });
+            Some(hash)
+        });
         let json = if ty == frame::KF {
-            serde_json::to_string(&events[0])
+            serde_json::to_string(&wire[0])
         } else {
-            serde_json::to_string(events)
+            serde_json::to_string(&wire)
         }
         .unwrap_or_default();
-        let needs = self.needs(&json, events);
+        let needs = self.needs(&json, &wire);
         let bytes = Bytes::from(frame::encode_json_bytes(ty, self.seq, json.as_bytes()));
         self.stats.bytes_published += bytes.len() as u64;
         // A new document: assets still queued for the old one are stale work. Drop them (the
@@ -584,6 +618,9 @@ impl Hub {
         }
     }
 
+    /// Queues the assets a frame uses. Stylesheet texts go first among bulk bytes (after
+    /// earlier stylesheets; a part-sent image or font is set aside and resumes where it was):
+    /// they block the page's first paint, as in a browser; images and fonts follow.
     fn queue_assets(&self, l: &mut Lanes, needs: &[String]) {
         for h in needs {
             if !l.sent.contains(h)
@@ -591,7 +628,17 @@ impl Hub {
                 && let Some(a) = self.assets.get(h)
             {
                 l.queued.insert(h.clone());
-                l.assets.push_back(a.clone());
+                if a.mime == CSS_MIME {
+                    if l.asset_off > 0 && l.assets.front().is_some_and(|f| f.mime != CSS_MIME) {
+                        let (hash, off) = (l.assets[0].hash.clone(), l.asset_off);
+                        l.paused.insert(hash, off);
+                        l.asset_off = 0;
+                    }
+                    let at = l.assets.iter().take_while(|q| q.mime == CSS_MIME).count();
+                    l.assets.insert(at, a.clone());
+                } else {
+                    l.assets.push_back(a.clone());
+                }
             }
         }
     }
@@ -650,9 +697,14 @@ impl Hub {
         let mut l = c.lanes.lock().unwrap();
         // Visible first, as for a new document: a small keyframe, then the rest as adds. All
         // at the head seq (they are one state).
+        // Its stylesheet texts were all published before: their assets are in the store.
+        let mut texts = SheetTexts::default();
         for (i, part) in crate::split::split_keyframe(&kf).iter().enumerate() {
-            let json = if i == 0 { serde_json::to_string(&part[0]) } else { serde_json::to_string(part) }.unwrap_or_default();
-            let needs = self.needs(&json, part);
+            let part = on_the_wire(part, &mut texts, |text| {
+                Some(DcastArchive::asset_hash(text.as_bytes())).filter(|h| self.assets.contains_key(h))
+            });
+            let json = if i == 0 { serde_json::to_string(&part[0]) } else { serde_json::to_string(&part) }.unwrap_or_default();
+            let needs = self.needs(&json, &part);
             self.queue_assets(&mut l, &needs);
             let ty = if i == 0 { frame::KF } else { frame::EVENTS };
             let bytes = Bytes::from(frame::encode_json_bytes(ty, self.seq, json.as_bytes()));
@@ -1143,5 +1195,55 @@ mod tests {
         let acks: Vec<serde_json::Value> = got.iter().filter(|f| f.0 == frame::ACK).map(|f| decode_json(&f.2).unwrap()).collect();
         assert_eq!(acks.last().map(|a| a["s"].clone()), Some(json!(7)), "the catch-up carries the dropped ack: {:?}", types(&got));
         assert_eq!(types(&got).last(), Some(&frame::KF));
+    }
+
+    /// Stylesheet text goes on the wire as `text/css` assets (the hashes a file has), first
+    /// among bulk bytes: a page's stylesheets block its first paint, its images do not. The
+    /// hub's state keeps the text inline; a late joiner's keyframe has the same references.
+    #[test]
+    fn stylesheet_text_is_sent_as_an_asset_ahead_of_images() {
+        let (mut hub, c) = joined_hub();
+        drain(&c);
+        c.got(0);
+        let img = "00000000000000aa";
+        hub.add_asset(img.into(), "image/png".into(), vec![7; 300 * 1024]);
+        hub.publish(&[kf(0, mk_frame(page(&format!("dcast://a/{img}")), vec![], vec![]))]);
+        let css = format!("h1{{color:red}}/*{}*/", "x".repeat(200 * 1024));
+        let css_hash = DcastArchive::asset_hash(css.as_bytes());
+        let style = MutAdd { p: 2, prev: None, n: el(20, "style", &[], vec![DomNode::text(21, css.clone())]) };
+        let mut order: Vec<String> = Vec::new();
+        let mut acked = 0usize;
+        let mut frames = Vec::new();
+        let mut step = |c: &Client, order: &mut Vec<String>, frames: &mut Vec<Vec<u8>>| {
+            for f in drain(c) {
+                acked += f.2.len() + 5;
+                if f.0 == frame::ASSET {
+                    let (h, _) = decode_asset(&f.2).unwrap();
+                    if order.last() != Some(&h.hash) {
+                        order.push(h.hash.clone());
+                    }
+                } else {
+                    frames.push(f.2.clone());
+                }
+            }
+            c.got(acked);
+        };
+        step(&c, &mut order, &mut frames);
+        assert_eq!(order, vec![img.to_string()], "the image started");
+        hub.publish(&[DcastEvent::new(5, EventPayload::Mut(MutEvent { epoch: 1, add: vec![style], ..Default::default() }))]);
+        for _ in 0..400 {
+            step(&c, &mut order, &mut frames);
+        }
+        assert_eq!(order, vec![img.to_string(), css_hash.clone(), img.to_string()], "the stylesheet goes ahead of the rest of the image");
+        let sent = String::from_utf8(crate::frame::json_text(frames.last().unwrap()).unwrap()).unwrap();
+        assert!(sent.contains(&format!("dcast://a/{css_hash}")) && !sent.contains("color:red"), "the frame references the text");
+        let state = serde_json::to_string(&hub.head().1.unwrap()).unwrap();
+        assert!(state.contains("h1{color:red}"), "the hub's state keeps the text");
+        // A late joiner's keyframe references it too.
+        let late = hub.connect(false);
+        hub.join(&late, Resume { last_seq: None, have: vec![img.into(), css_hash.clone()] });
+        let got = drain(&late);
+        let kf_json = String::from_utf8(crate::frame::json_text(&got[1].2).unwrap()).unwrap();
+        assert!(kf_json.contains(&format!("dcast://a/{css_hash}")) && !kf_json.contains("color:red"));
     }
 }

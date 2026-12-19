@@ -257,6 +257,24 @@ async fn pump(mut r: tokio::net::tcp::OwnedReadHalf, mut w: tokio::net::tcp::Own
 
 type Frames = Arc<Mutex<Vec<(u8, u32, Vec<DcastEvent>)>>>;
 
+/// Assets received by raw clients, by hash (content-addressed: shared by all of them).
+static ASSETS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, Vec<u8>>>> = std::sync::LazyLock::new(Default::default);
+
+/// Events as a reader applies them: stylesheet text references resolved (SCHEMA.md §3.1).
+fn resolved(evs: &[DcastEvent]) -> Vec<DcastEvent> {
+    let assets = ASSETS.lock().unwrap();
+    let mut out = evs.to_vec();
+    let mut texts = domcast_format::SheetTexts::default();
+    for e in &mut out {
+        texts.visit_event(e, &mut |v: &mut String| {
+            if let Some(text) = domcast_format::sheet_text_ref(v).and_then(|h| assets.get(h)) {
+                *v = String::from_utf8(text.clone()).unwrap();
+            }
+        });
+    }
+    out
+}
+
 /// A raw stream client from the very start: every frame, decoded.
 async fn raw_client(url: String) -> (Frames, tokio::task::JoinHandle<()>) {
     let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
@@ -276,6 +294,16 @@ async fn raw_client(url: String) -> (Frames, tokio::task::JoinHandle<()>) {
                     f.lock().unwrap().push((ty, seq, Vec::new()));
                     break;
                 }
+                frame::ASSET => {
+                    let (h, data) = frame::decode_asset(p).unwrap();
+                    let mut assets = ASSETS.lock().unwrap();
+                    let buf = assets.entry(format!("part:{}", h.hash)).or_insert_with(|| vec![0; h.total]);
+                    buf[h.off..h.off + data.len()].copy_from_slice(data);
+                    if h.off + data.len() == h.total {
+                        let whole = assets.remove(&format!("part:{}", h.hash)).unwrap();
+                        assets.insert(h.hash.clone(), whole);
+                    }
+                }
                 _ => {}
             }
         }
@@ -286,9 +314,9 @@ async fn raw_client(url: String) -> (Frames, tokio::task::JoinHandle<()>) {
 /// The state after applying every frame with seq <= `seq`.
 fn state_at(frames: &Frames, seq: u32) -> FrameSnapshot {
     let mut vd: Option<VirtualDom> = None;
-    for (_, s, evs) in frames.lock().unwrap().iter().filter(|f| f.1 <= seq && f.0 != frame::END) {
-        let _ = s;
-        for e in evs {
+    let evs: Vec<DcastEvent> = frames.lock().unwrap().iter().filter(|f| f.1 <= seq && f.0 != frame::END).flat_map(|f| f.2.clone()).collect();
+    {
+        for e in &resolved(&evs) {
             match (&mut vd, &e.payload) {
                 (None, EventPayload::Kf(k)) => vd = Some(VirtualDom::from_frame(k.epoch, &k.frame)),
                 (Some(v), _) => v.apply_event(e),
@@ -560,6 +588,7 @@ async fn live_stream_end_to_end() {
         .filter(|f| f.0 != frame::END)
         .flat_map(|f| f.2.clone())
         .collect();
+    let streamed = resolved(&streamed);
     assert_eq!(frames.lock().unwrap().last().map(|f| f.0), Some(frame::END), "END received");
     let seqs: Vec<u32> = frames.lock().unwrap().iter().filter(|f| f.0 != frame::END).map(|f| f.1).collect();
     assert_eq!(seqs, (1..=seqs.len() as u32).collect::<Vec<_>>(), "every seq, in order, from the start");

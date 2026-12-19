@@ -6,6 +6,7 @@ pub mod codec;
 pub mod sanitize;
 pub mod schema;
 pub mod selector;
+pub mod sheet_text;
 pub mod state;
 pub mod urls;
 
@@ -25,6 +26,7 @@ pub use schema::{
     NetEvent, PageEntry, PtrEvent, PtrKind, ScrEvent, SelEvent, ShadowMode, StyleSheetRecord,
     TopLayerKind, TopLayerState, Viewport, VpEvent,
 };
+pub use sheet_text::{CSS_MIME, SheetTexts, for_each_sheet_text, sheet_text_ref};
 pub use selector::{AttrMatcher, AttrOp, Combinator, ComplexSelector, CompoundSelector, ElementView, SelectorList};
 pub use state::{
     ClickSummary, ConsoleErrorSummary, CursorState, FailedNetSummary, InputDiff, InspectAtOpts,

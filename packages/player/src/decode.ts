@@ -92,7 +92,9 @@ export async function decodeDcastBuffer(
 
   const assetPack = bytes.subarray(HEADER_SIZE + metaLen);
   const assetUrls = new Map<string, string>();
+  const cssTexts = new Map<string, string>();
   const revokeList: string[] = [];
+  const utf8 = new TextDecoder();
 
   for (const [hash, entry] of Object.entries(doc.assets)) {
     if (
@@ -105,6 +107,7 @@ export async function decodeDcastBuffer(
       throw new Error(`Invalid .dcast asset bounds for "${hash}"`);
     }
     const slice = assetPack.subarray(entry.off, entry.off + entry.len);
+    if (entry.mime?.startsWith("text/css")) cssTexts.set(hash, utf8.decode(slice));
     const blob = new Blob([slice as BlobPart], { type: entry.mime || "application/octet-stream" });
     const url = URL.createObjectURL(blob);
     assetUrls.set(hash, url);
@@ -116,6 +119,7 @@ export async function decodeDcastBuffer(
     doc,
     flags,
     assetUrls,
+    cssTexts,
     dispose() {
       if (disposed) return;
       disposed = true;

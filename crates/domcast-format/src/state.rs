@@ -1860,6 +1860,21 @@ pub fn verify_invariants(archive: &DcastArchive) -> Vec<InvariantViolation> {
         }
     }
 
+    // Stylesheet text is resolved when the archive is decoded: a reference left is one whose
+    // `text/css` asset is missing or not UTF-8.
+    let mut dangling = Vec::new();
+    crate::sheet_text::for_each_sheet_text(&mut doc.clone(), |v| {
+        if let Some(h) = crate::sheet_text::sheet_text_ref(v) {
+            dangling.push(h.to_owned());
+        }
+    });
+    for h in dangling {
+        violations.push(InvariantViolation::new(
+            "DANGLING_STYLESHEET_TEXT",
+            format!("stylesheet text references asset '{h}', which is missing or not UTF-8 text"),
+        ));
+    }
+
     // Walk events for security & offline subresource invariants.
     let mut elements = crate::urls::ElementIndex::default();
     for ev in &doc.events {

@@ -81,7 +81,7 @@ These need no reconciliation, because the remote page never has to agree with th
 - *Stream.* A slow viewer gets one fresh keyframe instead of its backlog. That's unchanged.
 
 **Pages appear at once.**
-- Frames never wait for assets. A reference whose bytes are still on the way stays `dcast://a/<hash>` in the replica (its CSP blocks it), and the live module points it at the bytes when they land, once per animation frame. It's the same content-addressed ref, so there are no wire events and no fix-ups.
+- Frames never wait for assets. A write that uses an asset still on the way (an attribute, a stylesheet's `url()`, a stylesheet's text) is indexed by the asset's hash in the renderer and done again when the asset lands, before the next paint. It's the same content-addressed ref, so there are no wire events and no fix-ups, and the cost is proportional to the writes waiting, not to the document.
 - After each frame that references missing assets, the viewer sends `0x12 WANT {want}` in this order: fonts first (they reflow text), then assets of elements in its viewport from top to bottom, then other stylesheet assets. The server moves those to the front of that viewer's asset lane. Frames and asset chunks alternate on the socket, so neither starves the other.
 
 **Refresh keyframes arrive as diffs.** The engine's periodic keyframe of the document viewers already show reaches them as the events that turn the current state into it. The hub checks that those events reproduce the keyframe exactly; if they don't, it sends the keyframe. So the replica is updated in place, and local hover, selection and scroll survive. Joining viewers still get a keyframe, and the file keeps the engine's keyframes.
@@ -213,3 +213,13 @@ Hover, menu, typing, backspace and scroll use 15 reps; navigation uses 8, with 1
   - `real_big_pages_end_equal_after_the_batch` on YouTube, GitHub and Wikipedia (`DOMCAST_REAL_SITES=1`).
 - The file keeps the engine's keyframe. Joining viewers get the current state the same way.
 - Assets referenced by the first frame are queued first, and the viewer's `WANT` still puts visible ones ahead.
+
+### Stylesheet text as assets (22 Dec, third pass)
+
+The first frame of a page was mostly CSS: YouTube 836 of 890 KB gzip, GitHub 546 of 610 KB, Wikipedia 102 of 184 KB. Stylesheet text is now a `text/css` asset referenced by hash (SCHEMA.md §3.1), in files and streams alike.
+- **The hub** sends events with their stylesheet text as references (the same hashes a file of the session has) and keeps its state inline. Viewers cache assets by hash and announce them with `HAVE`, so CSS already seen costs nothing on later pages and sessions.
+- **Stylesheets are render-blocking, as in a browser.** A stylesheet text goes first among a viewer's bulk bytes, after earlier stylesheets. A part-sent image or font is set aside and resumes where it stopped. The viewer shows a new document once the stylesheet texts it uses are here, and until then the replica stays hidden. There is no time limit: on one ordered socket they always arrive, and after a reconnect `HAVE`/`WANT` asks again. `WANT` lists stylesheet texts first, then the other missing assets in document order.
+- **Tested:**
+  - `stylesheet_text_is_sent_as_an_asset_ahead_of_images` (hub).
+  - The player's `live-style-gate` test: 400 KB of CSS at 100 KB/s takes 4.3 s, and no animation frame shows the page unstyled.
+  - `sheet-text` tests: a file replays identically whether its text is inline or assets; a late text is applied when it lands; a newer write cancels the wait for an older one.

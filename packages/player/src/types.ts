@@ -235,6 +235,8 @@ export interface DecodedDcast {
   doc: DcastDocument;
   flags: number;
   assetUrls: Map<string, string>;
+  /** Text of the `text/css` assets (stylesheet text), by hash. */
+  cssTexts?: Map<string, string>;
   dispose: () => void;
 }
 
@@ -261,6 +263,26 @@ export interface PlayerOptions {
    *  the replica, and recorded hover/active/selection are not applied (set by
    *  `@domcast/player/live`; files replay the recorded states). */
   localPointer?: boolean;
+  /** Records writes that use assets not here yet (`@domcast/player/live`: a stream's assets
+   *  may land after the state that uses them). */
+  tracker?: AssetTracker;
+}
+
+/** Writes that use assets not here yet are recorded and done again when the assets land. */
+export interface AssetTracker {
+  /** Runs `write` (which applies `target`'s recorded value). If it used assets not here yet,
+   *  `again` runs when they land (for a stylesheet `sheet` with rules edited since, or no
+   *  `again`: its rules that use them are swapped in place). A target waits for its latest
+   *  write only. */
+  track(target: object, write: () => void, again?: () => void, sheet?: object): void;
+  /** The running write uses an asset that is not here (`text`: a stylesheet's text). */
+  miss(hash: string, text?: boolean): void;
+  /** Rules of `sheet` were inserted or deleted. */
+  edited(sheet: object): void;
+  /** A stable target for an element's attribute. */
+  key(el: Element, name: string): object;
+  /** A new document: forget every write. */
+  reset(): void;
 }
 
 export interface ScreenBox {

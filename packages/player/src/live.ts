@@ -1,4 +1,5 @@
-import { createPlayer, mountPlayer } from "./player";
+import { LateAssets } from "./live-assets";
+import { type LiveHooks, createPlayer, mountPlayer } from "./player";
 import type { DcastDocument, DcastEvent, DecodedDcast, DomcastPlayer, PlayerOptions } from "./types";
 
 // Frame types (crates/domcast-stream/src/frame.rs).
@@ -169,10 +170,13 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     events: [],
   };
   const assetUrls = new Map<string, string>();
+  const cssTexts = new Map<string, string>();
+  const assets = new LateAssets(assetUrls);
   const decoded: DecodedDcast = {
     doc,
     flags: 0,
     assetUrls,
+    cssTexts,
     dispose: () => {
       for (const u of assetUrls.values()) URL.revokeObjectURL(u);
     },
@@ -217,7 +221,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   const partial = new Map<string, { mime: string; buf: Uint8Array; got: number }>();
   const controlFns = new Set<(s: { holder: number | null; you: boolean }) => void>();
   let chain: Promise<void> = Promise.resolve();
-  let player: (DomcastPlayer & { refresh(): void }) | null = null;
+  let player: (DomcastPlayer & LiveHooks) | null = null;
   let afterApply: () => void = () => {};
   let firstState: () => void = () => {};
   const gotState = new Promise<void>((ok) => (firstState = ok));
@@ -227,105 +231,38 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   };
   const head = (): number => (doc.events.length ? doc.events[doc.events.length - 1][0] : 0);
 
-  const addAsset = (hash: string, blob: Blob): void => {
+  // Frames never wait for their assets. A write that uses an asset still on the way is done
+  // again when it lands (the renderer indexes those writes by hash). A stylesheet's text is a
+  // `text/css` asset like any other.
+  const addAsset = async (hash: string, blob: Blob, bytes?: Uint8Array): Promise<void> => {
     if (assetUrls.has(hash)) return;
     assetUrls.set(hash, URL.createObjectURL(blob));
-    lateRefs.add(hash);
-    if (!lateRaf) lateRaf = requestAnimationFrame(resolveLate);
+    if (blob.type.startsWith("text/css")) cssTexts.set(hash, bytes ? new TextDecoder().decode(bytes) : await blob.text());
+    assets.arrived(hash);
+    if (gated) requestAnimationFrame(styleGate);
   };
 
-  // Frames never wait for their assets: a reference whose bytes are still on the way stays
-  // `dcast://a/<hash>` in the replica (blocked by its CSP) and is pointed at the bytes when they
-  // land, once per animation frame. The same content-addressed ref, so no events are needed.
-  const lateRefs = new Set<string>();
-  let lateRaf = 0;
-  const replicaDocs = (): Document[] => {
-    const out: Document[] = [];
-    const visit = (d: Document | null | undefined): void => {
-      if (!d || out.includes(d)) return;
-      out.push(d);
-      for (const f of d.querySelectorAll("iframe")) visit((f as HTMLIFrameElement).contentDocument);
-    };
-    visit(mountEl.querySelector("iframe")?.contentDocument);
-    return out;
-  };
-  const roots = (d: Document): Array<Document | ShadowRoot> => {
-    const out: Array<Document | ShadowRoot> = [d];
-    for (const el of d.querySelectorAll("*")) if (el.shadowRoot) out.push(el.shadowRoot);
-    return out;
-  };
-  const swapRefs = (v: string): string => v.replace(REF, (m, h: string) => assetUrls.get(h) ?? m);
-  function resolveLate(): void {
-    lateRaf = 0;
-    if (!lateRefs.size) return;
-    lateRefs.clear();
-    for (const d of replicaDocs()) {
-      for (const root of roots(d)) {
-        for (const el of root.querySelectorAll("*")) {
-          for (const a of el.attributes) if (a.value.includes("dcast://a/")) el.setAttribute(a.name, swapRefs(a.value));
-        }
-        const sheets = [...((root as Document).styleSheets ?? []), ...(root.adoptedStyleSheets ?? [])];
-        for (const sh of sheets) {
-          let rules: CSSRuleList;
-          try {
-            rules = sh.cssRules;
-          } catch {
-            continue;
-          }
-          for (let i = 0; i < rules.length; i++) {
-            const text = rules[i].cssText;
-            if (!text.includes("dcast://a/")) continue;
-            const next = swapRefs(text);
-            if (next === text) continue;
-            try {
-              sh.deleteRule(i);
-              sh.insertRule(next, i);
-            } catch {
-              /* a rule the engine cannot re-insert keeps its old text */
-            }
-          }
-        }
-      }
-    }
-  }
-
-  // Tells the server which missing assets to send first: fonts (they reflow text), then the
-  // ones for elements in the viewport (top to bottom), then other stylesheet ones.
+  // Tells the server which missing assets the shown state uses, stylesheet texts first, then
+  // in document order. Once per animation frame, only when the list changed.
   let wantRaf = 0;
-  const askVisibleFirst = (): void => {
+  let asked = "";
+  const askWant = (): void => {
     wantRaf = 0;
-    const missing = (v: string): string[] => [...v.matchAll(REF)].map((m) => m[1]).filter((h) => !assetUrls.has(h));
-    const fonts: string[] = [];
-    const sheetRefs: string[] = [];
-    const visible: Array<[number, string]> = [];
-    for (const d of replicaDocs()) {
-      const vh = d.documentElement?.clientHeight ?? 0;
-      for (const root of roots(d)) {
-        const sheets = [...((root as Document).styleSheets ?? []), ...(root.adoptedStyleSheets ?? [])];
-        for (const sh of sheets) {
-          let rules: CSSRuleList;
-          try {
-            rules = sh.cssRules;
-          } catch {
-            continue;
-          }
-          for (const r of rules) {
-            const hs = missing(r.cssText);
-            if (hs.length) (r.cssText.startsWith("@font-face") ? fonts : sheetRefs).push(...hs);
-          }
-        }
-        for (const el of root.querySelectorAll("*")) {
-          for (const a of el.attributes) {
-            if (!a.value.includes("dcast://a/")) continue;
-            const r = el.getBoundingClientRect();
-            if (r.bottom >= 0 && r.top <= vh) for (const h of missing(a.value)) visible.push([r.top, h]);
-          }
-        }
-      }
-    }
-    visible.sort((a, b) => a[0] - b[0]);
-    const want = [...new Set([...fonts, ...visible.map((v) => v[1]), ...sheetRefs])];
-    if (want.length) send(enc(WANT, { want: want.slice(0, 512) }));
+    const want = assets.missing().slice(0, 512);
+    const key = want.join();
+    if (want.length && key !== asked) send(enc(WANT, { want }));
+    asked = key;
+  };
+
+  // A new document is shown once its stylesheets are here, as in a browser (stylesheets are
+  // render-blocking). The server sends a frame's stylesheet assets first among its bulk bytes,
+  // on the one ordered socket, so they always come; after a reconnect HAVE/WANT asks again.
+  let gated = false;
+  const styleGate = (): void => {
+    const f = mountEl.querySelector("iframe");
+    if (!f || !player) return;
+    gated = assets.pendingTexts() > 0;
+    f.style.visibility = gated ? "hidden" : "";
   };
 
   // Assets the server skipped because we announced them: load from the cache before applying.
@@ -339,7 +276,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         .filter((h) => !assetUrls.has(h) && cached.has(h))
         .map(async (h) => {
           const v = (await req(store(db, "readonly").get(h)).catch(() => undefined)) as Blob | undefined;
-          if (v) addAsset(h, v);
+          if (v) await addAsset(h, v);
         }),
     );
   };
@@ -516,6 +453,8 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     if (!player) return;
     player.refresh();
     if (live) void player.seek(head());
+    if (gated || evs.some((e) => e[1] === "kf")) styleGate();
+    if (!wantRaf) wantRaf = requestAnimationFrame(askWant);
     afterApply();
     // The page's values just landed: apply an ack that names this frame, then re-apply the
     // ops still pending on top of them (atomically, before the next paint).
@@ -540,7 +479,10 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       const h = JSON.parse(new TextDecoder().decode(p.subarray(4, 4 + n))) as { hash: string; mime: string; off: number; total: number };
       const data = p.subarray(4 + n);
       if (!assetFirst.has(h.hash)) assetFirst.set(h.hash, arrived);
+      // Pieces of different assets may interleave (a stylesheet goes ahead of a part-sent
+      // image); an asset restarted from 0 (a new connection) starts over.
       let a = partial.get(h.hash);
+      if (a && h.off === 0) a = undefined;
       if (!a) partial.set(h.hash, (a = { mime: h.mime, buf: new Uint8Array(h.total), got: 0 }));
       a.buf.set(data, h.off);
       a.got += data.length;
@@ -549,7 +491,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         trace.assets.push({ hash: h.hash, bytes: h.total, first: assetFirst.get(h.hash) ?? arrived, done: arrived });
         if (trace.assets.length > 300) trace.assets.shift();
         const blob = new Blob([a.buf as BlobPart], { type: a.mime });
-        addAsset(h.hash, blob);
+        await addAsset(h.hash, blob, a.buf);
         if (db && !cached.has(h.hash)) {
           cached.add(h.hash);
           try {
@@ -581,7 +523,6 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       case EVENTS: {
         const evs: DcastEvent[] = type === KF ? [v] : v;
         await ensureAssets(text, evs);
-        if (!wantRaf && [...text.matchAll(REF)].some((m) => !assetUrls.has(m[1]))) wantRaf = requestAnimationFrame(askVisibleFirst);
         if (t0 === null && type === KF) t0 = wallNow() + offset - evs[0][0];
         append(evs, seq, b.length, type === EVENTS && seq > joinSeq);
         if (t0 !== null) {
@@ -706,9 +647,15 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
 
   // Mount once the first state (or the end) arrived, so the iframe gets the right viewport.
   await Promise.race([gotState, new Promise((ok) => setTimeout(ok, 5000))]);
-  const base = await mountPlayer(mountEl, { ...opts, src: doc, localPointer: true }, decoded);
+  // Not shown before the stylesheet gate has looked at the first state.
+  const shown = mountEl.style.visibility;
+  mountEl.style.visibility = "hidden";
+  const base = await mountPlayer(mountEl, { ...opts, src: doc, localPointer: true, tracker: assets }, decoded);
   player = base;
   if (doc.events.length) await base.seek(head());
+  styleGate();
+  askWant();
+  mountEl.style.visibility = shown;
 
   // Takeover. The replica takes the viewer's real pointer, so the OS cursor (with the shape the
   // page's CSS gives it), `:hover`/`:active` and the selection highlight are native and local.

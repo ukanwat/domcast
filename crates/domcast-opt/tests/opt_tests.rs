@@ -706,3 +706,60 @@ fn optimize_is_idempotent() {
     assert_eq!(serde_json::to_string(&twice.doc).unwrap(), serde_json::to_string(&once.doc).unwrap());
     assert!(twice.encode().unwrap().len() <= once.encode().unwrap().len());
 }
+
+/// Stylesheet text is stored as `text/css` assets; redaction still sees it (sheet records,
+/// `<style>` text, `css` events), including `url()` values, and the file keeps no old text.
+#[test]
+fn redaction_rewrites_css_urls_in_stylesheet_text_stored_as_assets() {
+    let leak = "https://cdn.example.com/u/alice-8f3a.png";
+    let css = format!(".avatar{{background:url({leak})}}");
+    let tree = DomNode::Element {
+        id: 0,
+        tag: "#doc".into(),
+        attrs: BTreeMap::new(),
+        children: vec![DomNode::Element {
+            id: 1,
+            tag: "style".into(),
+            attrs: BTreeMap::new(),
+            children: vec![DomNode::Text { id: 2, text: css.clone() }],
+            ns: None,
+        }],
+        ns: None,
+    };
+    let sheet = StyleSheetRecord { id: 7, css: css.clone(), media: None, disabled: None, adopted: None };
+    let mut archive = base_archive(tree, vec![sheet]);
+    let css_ev = |op, css: Option<String>, rule: Option<String>| {
+        EventPayload::Css(CssEvent { epoch: 0, op, sheet_id: Some(7), css, idx: rule.as_ref().map(|_| 0), rule, owner_id: None, sheet_ids: None })
+    };
+    archive.doc.events.push(DcastEvent::new(1000, css_ev(CssOp::Replace, Some(format!("{css}p{{}}")), None)));
+    archive.doc.events.push(DcastEvent::new(2000, css_ev(CssOp::Insert, None, Some(css.clone()))));
+
+    // As a file: stylesheet text on disk is assets.
+    let bytes = archive.encode().unwrap();
+    let mut archive = DcastArchive::decode(&bytes).unwrap();
+    let spec = PatchSpec {
+        ops: vec![PatchOp::Redact {
+            selector: None,
+            pattern: Some("re:/u/alice-[0-9a-f]+\\.png/".into()),
+            placeholder: Some("redacted.png".into()),
+            blur_class: None,
+            range: None,
+        }],
+    };
+    let report = patch(&mut archive, &spec, &PatchOpts::default()).unwrap();
+    assert_eq!(report.total_matches, 4, "sheet record, <style> text, replaced sheet, inserted rule");
+
+    let out = archive.encode().unwrap();
+    let back = DcastArchive::decode(&out).unwrap();
+    let mut texts = Vec::new();
+    for_each_sheet_text(&mut back.doc.clone(), |v| texts.push(v.clone()));
+    assert_eq!(texts.len(), 3);
+    assert!(texts.iter().all(|t| t.contains("cdn.example.com/redacted.png") && !t.contains("alice")), "{texts:?}");
+    // Nothing of the old text anywhere in the file: not in the document, not in the assets.
+    let meta_len = u32::from_le_bytes(out[8..12].try_into().unwrap()) as usize;
+    let mut json = String::new();
+    std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(&out[HEADER_LEN..HEADER_LEN + meta_len]), &mut json).unwrap();
+    assert!(!json.contains("alice"));
+    assert!(!out[HEADER_LEN + meta_len..].windows(5).any(|w| w == b"alice"));
+    assert!(back.doc.assets.is_empty(), "in memory the text is inline");
+}

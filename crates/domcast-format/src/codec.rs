@@ -6,7 +6,8 @@ use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use crate::sheet_text::{CSS_MIME, externalize, for_each_sheet_text, sheet_text_ref};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -46,6 +47,9 @@ pub enum DcastError {
 pub type Result<T> = std::result::Result<T, DcastError>;
 
 /// In-memory representation of a decoded `.dcast` v1 archive.
+///
+/// Stylesheet text is inline here; in the encoded bytes it is `text/css` assets referenced by
+/// hash ([`crate::sheet_text`]): `encode` makes the references, `decode` resolves them.
 #[derive(Debug, Clone)]
 pub struct DcastArchive {
     pub doc: DcastDocument,
@@ -155,22 +159,29 @@ impl DcastArchive {
     }
 
     fn pack_assets_internal(&self) -> Result<(Vec<u8>, std::collections::BTreeMap<String, AssetEntry>)> {
-        let mut table = self.doc.assets.clone();
+        Self::pack(self.doc.assets.clone(), &self.assets, &BTreeMap::new())
+    }
+
+    /// Packs the assets of `table` from `assets` (or `extra`) in table order.
+    fn pack(
+        mut table: BTreeMap<String, AssetEntry>,
+        assets: &HashMap<String, Vec<u8>>,
+        extra: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<(Vec<u8>, BTreeMap<String, AssetEntry>)> {
+        let get = |key: &String| {
+            assets
+                .get(key)
+                .or_else(|| extra.get(key))
+                .ok_or_else(|| DcastError::MissingAsset { key: key.clone() })
+        };
         let mut total_len = 0usize;
         for key in table.keys() {
-            let data = self
-                .assets
-                .get(key)
-                .ok_or_else(|| DcastError::MissingAsset { key: key.clone() })?;
-            total_len = total_len.saturating_add(data.len());
+            total_len = total_len.saturating_add(get(key)?.len());
         }
         let mut pack = Vec::with_capacity(total_len);
         let mut offset: u64 = 0;
         for (key, entry) in table.iter_mut() {
-            let data = self
-                .assets
-                .get(key)
-                .ok_or_else(|| DcastError::MissingAsset { key: key.clone() })?;
+            let data = get(key)?;
             entry.off = offset;
             entry.len = data.len() as u64;
             pack.extend_from_slice(data);
@@ -181,8 +192,24 @@ impl DcastArchive {
 
     /// Encodes the archive into the exact `.dcast` v1 2-section binary container.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let (pack, table) = self.pack_assets_internal()?;
         let mut doc_clone = self.doc.clone();
+        let mut css = BTreeMap::new();
+        for_each_sheet_text(&mut doc_clone, |v| {
+            externalize(v, &mut |text| {
+                let hash = Self::asset_hash(text.as_bytes());
+                css.entry(hash.clone()).or_insert_with(|| text.as_bytes().to_vec());
+                hash
+            })
+        });
+        for (hash, bytes) in &css {
+            doc_clone.assets.entry(hash.clone()).or_insert_with(|| AssetEntry {
+                off: 0,
+                len: bytes.len() as u64,
+                mime: CSS_MIME.into(),
+                orig_url: None,
+            });
+        }
+        let (pack, table) = Self::pack(std::mem::take(&mut doc_clone.assets), &self.assets, &css)?;
         doc_clone.v = FORMAT_VERSION;
         doc_clone.assets = table;
 
@@ -239,7 +266,7 @@ impl DcastArchive {
         let mut json_bytes = Vec::new();
         decoder.read_to_end(&mut json_bytes)?;
         // Deep DOMs nest two JSON levels per DOM level: no recursion limit.
-        let doc: DcastDocument = {
+        let mut doc: DcastDocument = {
             use serde::Deserialize;
             let mut de = serde_json::Deserializer::from_slice(&json_bytes);
             de.disable_recursion_limit();
@@ -282,6 +309,7 @@ impl DcastArchive {
             }
             assets.insert(key.clone(), asset_pack[start_usize..end_usize].to_vec());
         }
+        inline_sheet_texts(&mut doc, &mut assets, &json_bytes);
 
         Ok(Self { doc, assets, flags })
     }
@@ -312,5 +340,39 @@ impl DcastArchive {
     /// Total raw byte size of all binary assets in memory.
     pub fn total_asset_bytes(&self) -> usize {
         self.assets.values().map(|v| v.len()).sum()
+    }
+}
+
+/// Resolves stylesheet text references to their text. The assets used only that way leave the
+/// archive (`encode` makes them again from the text, which edits may have changed); a missing
+/// or non-UTF-8 asset leaves its reference in place (`verify` reports it).
+fn inline_sheet_texts(doc: &mut DcastDocument, assets: &mut HashMap<String, Vec<u8>>, json: &[u8]) {
+    let mut uses: HashMap<String, usize> = HashMap::new();
+    for_each_sheet_text(doc, |v| {
+        let Some(hash) = sheet_text_ref(v).map(str::to_owned) else { return };
+        if let Some(text) = assets.get(&hash).and_then(|b| std::str::from_utf8(b).ok()) {
+            *v = text.to_owned();
+            *uses.entry(hash).or_default() += 1;
+        }
+    });
+    if uses.is_empty() {
+        return;
+    }
+    // Every `dcast://a/<hash>` in the document as read: an asset referenced only as stylesheet
+    // text has as many of them as it had uses above.
+    let prefix = ASSET_URL_PREFIX.as_bytes();
+    let mut refs: HashMap<&[u8], usize> = HashMap::new();
+    let mut i = 0;
+    while let Some(at) = json[i..].windows(prefix.len()).position(|w| w == prefix) {
+        let start = i + at + prefix.len();
+        let end = start + json[start..].iter().take_while(|b| b.is_ascii_hexdigit()).count();
+        *refs.entry(&json[start..end]).or_default() += 1;
+        i = end;
+    }
+    for (hash, n) in uses {
+        if refs.get(hash.as_bytes()).copied().unwrap_or(0) == n {
+            assets.remove(&hash);
+            doc.assets.remove(&hash);
+        }
     }
 }

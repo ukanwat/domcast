@@ -92,6 +92,13 @@ export function isForbiddenNode(node: DomNode): boolean {
   return false;
 }
 
+/** The `text/css` asset a stylesheet text value refers to, if the whole value is
+ *  `dcast://a/<hash>` (SCHEMA.md §3.1). */
+export function sheetTextRef(v: string): string | null {
+  const m = /^dcast:\/\/a\/([0-9a-f]{16,64})$/.exec(v);
+  return m ? m[1] : null;
+}
+
 /** Resolve `dcast://a/<hash>` to its `blob:` URL if present in the asset map. */
 export function resolveAssetUrl(url: string, assets: Map<string, string>): string {
   const trimmed = url.trim();

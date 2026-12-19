@@ -1,0 +1,150 @@
+//! Stylesheet text is stored as `text/css` assets (SCHEMA.md §3.1).
+
+use domcast_format::*;
+use flate2::read::GzDecoder;
+use std::collections::BTreeMap;
+use std::io::Read;
+
+fn el(id: u32, tag: &str, children: Vec<DomNode>) -> DomNode {
+    DomNode::Element { id, tag: tag.into(), attrs: BTreeMap::new(), children, ns: None }
+}
+
+fn text(id: u32, t: &str) -> DomNode {
+    DomNode::Text { id, text: t.into() }
+}
+
+const SHARED: &str = "body{margin:0;background:url(dcast://a/00000000000000aa)}";
+
+fn archive() -> DcastArchive {
+    let tree = el(0, "#doc", vec![el(1, "html", vec![
+        el(2, "head", vec![el(3, "style", vec![text(4, "h1{color:red}")]), el(5, "style", vec![text(6, SHARED)])]),
+        el(7, "body", vec![el(8, "h1", vec![text(9, "Hi")])]),
+    ])]);
+    let frame = FrameSnapshot {
+        url: "https://example.com/".into(),
+        title: "t".into(),
+        vp: Viewport { w: 800, h: 600, dpr: 1.0 },
+        color_scheme: None,
+        scroll: [0.0, 0.0],
+        sheets: vec![
+            StyleSheetRecord { id: 1, css: SHARED.into(), media: None, disabled: None, adopted: Some(true) },
+            StyleSheetRecord { id: 2, css: String::new(), media: None, disabled: None, adopted: Some(true) },
+        ],
+        adopted_sheets: vec![1, 2],
+        tree,
+        inputs: vec![],
+        top_layer: vec![],
+        scrollbar: None,
+        opaque: vec![],
+    };
+    let css = |op, sheet_id, css: Option<&str>, rule: Option<&str>| {
+        EventPayload::Css(CssEvent { epoch: 0, op, sheet_id: Some(sheet_id), css: css.map(Into::into), idx: rule.map(|_| 0), rule: rule.map(Into::into), owner_id: None, sheet_ids: None })
+    };
+    let doc = DcastDocument {
+        v: 1,
+        meta: DcastMeta {
+            created_at: "2026-12-22T00:00:00Z".into(),
+            generator: "test".into(),
+            title: "t".into(),
+            url: "https://example.com/".into(),
+            viewport: Viewport { w: 800, h: 600, dpr: 1.0 },
+            color_scheme: ColorScheme::Light,
+            duration_ms: 400,
+            pages: vec![],
+            markers: vec![],
+        },
+        assets: BTreeMap::new(),
+        audio: vec![],
+        events: vec![
+            DcastEvent::new(0, EventPayload::Kf(KfEvent { epoch: 0, frame })),
+            // A style element added with its text, then its text changed.
+            DcastEvent::new(100, EventPayload::Mut(MutEvent { epoch: 0, add: vec![MutAdd { p: 2, prev: Some(5), n: el(10, "style", vec![text(11, "p{x:1}")]) }], ..Default::default() })),
+            DcastEvent::new(150, EventPayload::Mut(MutEvent { epoch: 0, add: vec![MutAdd { p: 10, prev: Some(11), n: text(12, "p{y:2}") }], ..Default::default() })),
+            DcastEvent::new(200, EventPayload::Mut(MutEvent { epoch: 0, txt: vec![(11, "p{x:3}".into()), (9, "Hello".into())], ..Default::default() })),
+            DcastEvent::new(300, css(CssOp::Replace, 1, Some("a{b:c}"), None)),
+            DcastEvent::new(400, css(CssOp::Insert, 1, None, Some("i{j:k}"))),
+        ],
+    };
+    let mut a = DcastArchive::new(doc);
+    // An image the shared sheet uses: a referenced asset that is not stylesheet text.
+    a.assets.insert("00000000000000aa".into(), b"png".to_vec());
+    a.doc.assets.insert("00000000000000aa".into(), AssetEntry { off: 0, len: 3, mime: "image/png".into(), orig_url: None });
+    a
+}
+
+fn stored_json(bytes: &[u8]) -> serde_json::Value {
+    let meta_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let mut s = String::new();
+    GzDecoder::new(&bytes[HEADER_LEN..HEADER_LEN + meta_len]).read_to_string(&mut s).unwrap();
+    serde_json::from_str(&s).unwrap()
+}
+
+#[test]
+fn every_stylesheet_text_is_stored_as_a_css_asset_and_the_file_round_trips() {
+    let a = archive();
+    let bytes = a.encode().unwrap();
+    let stored = stored_json(&bytes);
+    let refs = |v: &serde_json::Value| v.as_str().and_then(sheet_text_ref).map(str::to_owned);
+    let ev = &stored["events"];
+    let kf = &ev[0][2]["frame"];
+    let sheet1 = refs(&kf["sheets"][0]["css"]).expect("sheet record text is a reference");
+    assert_eq!(kf["sheets"][1]["css"], "", "an empty text has nothing to reference");
+    let head = &kf["tree"][3][0][3][0][3];
+    assert!(refs(&head[0][3][0][2]).is_some(), "<style> text is a reference");
+    assert_eq!(refs(&head[1][3][0][2]), Some(sheet1.clone()), "the same text is one asset");
+    assert!(refs(&ev[1][2]["add"][0]["n"][3][0][2]).is_some(), "added <style> text");
+    assert!(refs(&ev[2][2]["add"][0]["n"][2]).is_some(), "text added to a <style>");
+    assert!(refs(&ev[3][2]["txt"][0][1]).is_some(), "<style> text update");
+    assert_eq!(ev[3][2]["txt"][1][1], "Hello", "other text is text");
+    assert!(refs(&ev[4][2]["css"]).is_some(), "replaced sheet text");
+    assert_eq!(ev[5][2]["rule"], "i{j:k}", "one inserted rule stays inline");
+    let assets = stored["assets"].as_object().unwrap();
+    assert_eq!(assets[&sheet1]["mime"], CSS_MIME);
+    assert_eq!(assets.values().filter(|e| e["mime"] == CSS_MIME).count(), 6, "6 distinct texts");
+
+    // Decoding gives back the same archive (the text inline, the css assets gone) ...
+    let back = DcastArchive::decode(&bytes).unwrap();
+    assert_eq!(back.doc, a.doc);
+    assert_eq!(back.assets, a.assets);
+    assert!(verify_invariants(&back).is_empty(), "{:?}", verify_invariants(&back));
+    // ... so it replays identically, and encodes to the same bytes.
+    for t in [0, 100, 150, 200, 300, 400] {
+        let want = reconstruct_at(&a.doc, t).unwrap().to_frame_snapshot();
+        let got = reconstruct_at(&back.doc, t).unwrap().to_frame_snapshot();
+        assert_eq!(serde_json::to_value(&got).unwrap(), serde_json::to_value(&want).unwrap(), "state at {t} ms");
+    }
+    assert_eq!(back.encode().unwrap(), bytes);
+}
+
+#[test]
+fn an_edited_text_is_stored_anew_and_the_old_text_leaves_the_file() {
+    let bytes = archive().encode().unwrap();
+    let mut a = DcastArchive::decode(&bytes).unwrap();
+    for_each_sheet_text(&mut a.doc, |v| *v = v.replace("color:red", "color:blue"));
+    let again = a.encode().unwrap();
+    let stored = stored_json(&again);
+    let pack = &again[again.len() - stored["assets"].as_object().unwrap().values().map(|e| e["len"].as_u64().unwrap()).sum::<u64>() as usize..];
+    assert!(!pack.windows(9).any(|w| w == b"color:red"), "the old text is not in the file");
+    assert!(pack.windows(10).any(|w| w == b"color:blue"));
+}
+
+#[test]
+fn a_missing_css_asset_is_reported_by_verify() {
+    let mut bytes = archive().encode().unwrap();
+    // Point the first sheet's reference at an asset that is not there.
+    let mut stored = stored_json(&bytes);
+    stored["events"][0][2]["frame"]["sheets"][0]["css"] = "dcast://a/ffffffffffffffff".into();
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut gz, serde_json::to_string(&stored).unwrap().as_bytes()).unwrap();
+    let meta = gz.finish().unwrap();
+    let old_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let pack = bytes.split_off(HEADER_LEN + old_len);
+    bytes.truncate(8);
+    bytes.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&meta);
+    bytes.extend_from_slice(&pack);
+    let back = DcastArchive::decode(&bytes).unwrap();
+    let v = verify_invariants(&back);
+    assert!(v.iter().any(|v| v.code == "DANGLING_STYLESHEET_TEXT"), "{v:?}");
+}

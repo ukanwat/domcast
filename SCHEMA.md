@@ -110,7 +110,7 @@ export type DomNode =
 
 export interface StyleSheetRecord {
   id: number;                  // unique sheet ID within epoch
-  css: string;                 // resolved CSS text (with dcast://a/<hash> URLs and .dc-hover/.dc-focus/.dc-active rules)
+  css: string;                 // CSS text (with dcast://a/<hash> URLs and .dc-hover/.dc-focus/.dc-active rules); stored as a text/css asset reference, §3.1
   media?: string;
   disabled?: boolean;
   adopted?: boolean;           // true if constructable adoptedStyleSheet
@@ -143,6 +143,20 @@ export interface FrameSnapshot {
   opaque?: number[];           // node ids whose content is pixels, not DOM (canvas, video without a fetchable src)
 }
 ```
+
+### 3.1 Stylesheet text is a `text/css` asset
+
+Every stylesheet text value is stored as an asset with mime `text/css` (its UTF-8 bytes, keyed by hash like any asset), and the value is exactly `dcast://a/<hash>`. One rule, no size threshold, in files and streams alike. The values are:
+
+- a sheet record's `css` (§3);
+- a `css` event's `css` (§4);
+- the text of a `<style>` element: its `#t` children in a keyframe tree and in `mut` adds, and `mut` `txt` updates of those text nodes.
+
+A `css` event's `rule` (one rule inserted into a sheet) is an edit of a sheet, not a sheet's text, and stays inline. An empty text stays `""`. A value that is not exactly `dcast://a/<hash>` is literal CSS text (files written before this rule stay valid).
+
+Readers resolve a reference to the asset's text before applying it. Writers store the text, so the same stylesheet costs its bytes once per file (and once per viewer cache for streams, which already skip assets a viewer has). The Rust codec does both: `DcastArchive::encode` stores the text as assets and `decode` resolves it, so in memory (`domcast-opt`, `verify`, `patch`) stylesheet text is inline and every tool sees and rewrites it as text. Assets referenced only as stylesheet text leave the in-memory archive and are re-made on encode, so an edited or redacted text never leaves its old bytes in the file.
+
+`verify` reports a reference whose asset is missing or not UTF-8 (`DANGLING_STYLESHEET_TEXT`).
 
 ---
 

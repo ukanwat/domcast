@@ -1,0 +1,148 @@
+import type { AssetTracker } from "./types";
+
+const REF = /dcast:\/\/a\/[0-9a-f]{16,64}/g;
+
+/**
+ * Assets that land after the state that uses them (live streams). A write that used assets not
+ * here yet is indexed by their hashes; when one lands, the writes waiting for it run again,
+ * once each, before the next paint. The cost is proportional to the writes waiting, never to
+ * the document.
+ */
+export class LateAssets implements AssetTracker {
+  /** Asset hash -> target -> do it again. */
+  private waiting = new Map<string, Map<object, () => void>>();
+  private waitingOf = new Map<object, string[]>();
+  /** Stylesheet texts still to come, oldest first. */
+  private texts = new Set<string>();
+  private misses: string[] | null = null;
+  private textMissed = false;
+  private due = new Map<object, () => void>();
+  private raf = 0;
+  private keys = new WeakMap<Element, Map<string, object>>();
+  /** Sheets with rules inserted or deleted since their text was set. */
+  private edits = new WeakSet<object>();
+
+  /** `assetUrls`: blob URLs of the assets here, by hash. */
+  constructor(private readonly assetUrls: Map<string, string>) {}
+
+  track(target: object, write: () => void, again?: () => void, sheet?: object): void {
+    const outer = this.misses;
+    const outerText = this.textMissed;
+    const misses: string[] = [];
+    this.misses = misses;
+    this.textMissed = false;
+    if (sheet && again) this.edits.delete(sheet);
+    try {
+      write();
+    } finally {
+      const textMissed = this.textMissed;
+      this.misses = outer;
+      this.textMissed = outerText || textMissed;
+      outer?.push(...misses);
+      // A sheet whose text is here keeps the rules edited since: late urls are swapped in them.
+      const redo = sheet && !textMissed ? () => (again && !this.edits.has(sheet) ? again() : this.swap(target, sheet)) : again ?? write;
+      this.wait(target, misses, redo);
+    }
+  }
+
+  miss(hash: string, text?: boolean): void {
+    this.misses?.push(hash);
+    if (text) {
+      this.texts.add(hash);
+      this.textMissed = true;
+    }
+  }
+
+  edited(sheet: object): void {
+    this.edits.add(sheet);
+  }
+
+  key(el: Element, name: string): object {
+    let m = this.keys.get(el);
+    if (!m) this.keys.set(el, (m = new Map()));
+    let k = m.get(name);
+    if (!k) m.set(name, (k = {}));
+    return k;
+  }
+
+  reset(): void {
+    this.waiting.clear();
+    this.waitingOf.clear();
+    this.texts.clear();
+    this.due.clear();
+  }
+
+  private wait(target: object, hashes: string[], again: () => void): void {
+    for (const h of this.waitingOf.get(target) ?? []) {
+      const m = this.waiting.get(h);
+      m?.delete(target);
+      if (m && !m.size) {
+        this.waiting.delete(h);
+        this.texts.delete(h);
+      }
+    }
+    if (!hashes.length) {
+      this.waitingOf.delete(target);
+      return;
+    }
+    this.waitingOf.set(target, hashes);
+    for (const h of hashes) {
+      let m = this.waiting.get(h);
+      if (!m) this.waiting.set(h, (m = new Map()));
+      m.set(target, again);
+    }
+  }
+
+  /** Points the rules of a sheet that use late assets at them (its other rules untouched). */
+  private swap(target: object, owner: object): void {
+    const sheet = (owner as HTMLStyleElement).sheet ?? (owner as CSSStyleSheet);
+    if (!sheet?.cssRules) return;
+    this.track(target, () => {
+      const rules = sheet.cssRules;
+      for (let i = 0; i < rules.length; i++) {
+        const text = rules[i].cssText;
+        if (!text.includes("dcast://a/")) continue;
+        const next = text.replace(REF, (m) => {
+          const url = this.assetUrls.get(m.slice(10));
+          if (url === undefined) this.miss(m.slice(10));
+          return url ?? m;
+        });
+        if (next === text) continue;
+        try {
+          sheet.deleteRule(i);
+          sheet.insertRule(next, i);
+        } catch {
+          /* a rule the engine cannot re-insert keeps its old text */
+        }
+      }
+    }, () => this.swap(target, owner));
+  }
+
+  /** An asset landed (the renderer's asset maps hold it). */
+  arrived(hash: string): void {
+    const m = this.waiting.get(hash);
+    if (!m) return;
+    this.waiting.delete(hash);
+    this.texts.delete(hash);
+    for (const [t, again] of m) this.due.set(t, again);
+    if (!this.raf) {
+      this.raf = requestAnimationFrame(() => {
+        this.raf = 0;
+        const due = [...this.due.values()];
+        this.due.clear();
+        for (const again of due) again();
+      });
+    }
+  }
+
+  /** Assets the shown state uses that are not here: stylesheet texts first, then the rest in
+   *  the order the state uses them (document order). */
+  missing(): string[] {
+    return [...this.texts, ...[...this.waiting.keys()].filter((h) => !this.texts.has(h))];
+  }
+
+  /** Stylesheet texts the shown state uses that are not here. */
+  pendingTexts(): number {
+    return this.texts.size;
+  }
+}

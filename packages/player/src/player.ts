@@ -198,13 +198,19 @@ export async function createPlayer(
   return mountPlayer(mountEl, opts, await decodeDcast(opts.src));
 }
 
+/** What a live stream needs beyond the player API. */
+export interface LiveHooks {
+  /** Events were appended to the document. */
+  refresh(): void;
+}
+
 /** Mounts a player on a decoded recording. A live stream keeps appending to `decoded.doc`
  *  and calls `refresh()` after each append. */
 export async function mountPlayer(
   mountEl: HTMLElement,
   opts: PlayerOptions,
   decoded: DecodedDcast,
-): Promise<DomcastPlayer & { refresh(): void }> {
+): Promise<DomcastPlayer & LiveHooks> {
   const { doc, assetUrls } = decoded;
 
   const fit: FitMode = opts.fit ?? "contain";
@@ -321,10 +327,12 @@ export async function mountPlayer(
   const renderer = new DcastRenderer(stageEl, {
     doc,
     assetUrls,
+    cssTexts: decoded.cssTexts,
     copyMode,
     syncAnimations,
     muted: opts.muted,
     localPointer: opts.localPointer,
+    tracker: opts.tracker,
     onViewportChange: () => updateLayout(),
     onEmitEvent: handleTimelineEvent,
   });
@@ -551,6 +559,7 @@ export async function mountPlayer(
       renderer.reindex();
       cachedSearchIndex = null;
     },
+
     seek,
     play,
     pause,

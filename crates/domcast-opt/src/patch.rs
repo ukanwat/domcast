@@ -349,6 +349,12 @@ fn replace_event(
                 }
             }
         }
+        // Stylesheet text (`<style>` text is a text node, above).
+        EventPayload::Css(c) if scoped.is_none() => {
+            for v in [&mut c.css, &mut c.rule].into_iter().flatten() {
+                count += replace_in_str(v, matcher, with);
+            }
+        }
         EventPayload::Mark(mark) if scoped.is_none() => {
             if let Some(lbl) = mark.label.as_mut() {
                 let (new_l, n) = matcher.replace_in(lbl, with);
@@ -392,6 +398,9 @@ fn replace_in_meta(meta: &mut DcastMeta, matcher: &TextMatcher, with: &str) -> u
 
 fn replace_in_frame_all(frame: &mut FrameSnapshot, matcher: &TextMatcher, with: &str) -> usize {
     let mut count = replace_in_node_all(&mut frame.tree, matcher, with);
+    for sheet in &mut frame.sheets {
+        count += replace_in_str(&mut sheet.css, matcher, with);
+    }
     for inp in &mut frame.inputs {
         if let Some(val) = inp.val.as_mut() {
             let (nv, n) = matcher.replace_in(val, with);
@@ -402,6 +411,14 @@ fn replace_in_frame_all(frame: &mut FrameSnapshot, matcher: &TextMatcher, with: 
         }
     }
     count
+}
+
+fn replace_in_str(v: &mut String, matcher: &TextMatcher, with: &str) -> usize {
+    let (nv, n) = matcher.replace_in(v, with);
+    if n > 0 {
+        *v = nv;
+    }
+    n
 }
 
 fn replace_in_node_all(node: &mut DomNode, matcher: &TextMatcher, with: &str) -> usize {
