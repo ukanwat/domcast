@@ -1,120 +1,142 @@
-# `domcast` — CLI & SDK/API Design Spec (Agent-Native + Dev-First)
+# `domcast` CLI and JS API
 
-> Designed jointly from `clig.dev`, `asciinema` 3.0, `playwright-cli` (token-efficient snapshot/ref ergonomics), and 2026 agent-friendly CLI standards (pristine `stdout`, semantic exit codes, self-correcting errors, non-blocking sessions).
+What the `domcast` binary and the JS packages do, and the rules every command follows. Each
+command's flags are listed by `domcast <command> --help`; the site's CLI pages include that
+output verbatim (`site/scripts/gen-docs.py`), and `crates/domcast-cli/tests/doc_flags.rs` fails
+if any doc in the repo names a command or flag the binary doesn't have.
 
 ---
 
-## 1. Universal CLI Contract (Why Both Humans & Agents Love It)
+## 1. Rules every command follows
 
-1. **Pristine `stdout` / `stderr` separation:**
-   - `stdout`: **data only** (clean summary in TTY; strict valid JSON with `--json` or `DOMCAST_FORMAT=json`). Never print spinners, banners, or ANSI color codes when non-TTY or `--json`.
-   - `stderr`: progress bars, warnings, truncation notices, live session logs.
-2. **Semantic exit codes (deterministic agent control flow):**
-   - `0` — Success
-   - `2` — Invalid arguments / bad CSS selector / bad timestamp range (agent fixes flags)
-   - `3` — Input file, node ID, or selector match not found (agent queries `inspect`)
-   - `4` — Output file exists without `--force` (prevents silent overwrite)
-   - `5` — Browser / CDP connection failed or timed out (retryable)
-   - `6` — Policy gate failed (e.g., `--verify-no-pii` detected residual secret in output)
-3. **Self-correcting JSON errors:**
+1. **stdout is data, stderr is progress.** With `--json` (or `DOMCAST_FORMAT=json`, or
+   `format = "json"` in the config) stdout is one JSON document and nothing else. Progress,
+   warnings and truncation notices go to stderr.
+2. **Fixed exit codes:**
+   - `0` success
+   - `2` bad arguments: a flag value, CSS selector or timestamp range
+   - `3` not found: input file, node id, selector match, session
+   - `4` the output exists (pass `--force`, a new `-o`, or `--in-place`)
+   - `5` browser/CDP failure or timeout (retryable)
+   - `6` a policy check failed (`--verify-no-pii`)
+3. **Errors say what to do next.** Under `--json`:
    ```json
    {
+     "ok": false,
      "error": {
        "code": "SELECTOR_NOT_FOUND",
-       "message": "Selector '#submit' matched 0 nodes across demo.dcast",
-       "hint": "Inspect interactive elements at a timestamp to find valid selectors or node IDs.",
-       "next_commands": [
-         "domcast inspect demo.dcast --json",
-         "domcast inspect demo.dcast --at 2.0s --boxes"
-       ]
+       "message": "Selector '#nope' matched 0 nodes at 4.20s in todo.dcast",
+       "hint": "Inspect the full tree without --selector to find valid elements.",
+       "next_commands": ["domcast inspect todo.dcast --at 4.2s"],
+       "retryable": false
      }
    }
    ```
-4. **Zero blocking prompts & token-budget safety:**
-   - Never block on `[y/N]` when stdin is non-TTY; require `--force` / `--in-place` explicitly and support `--dry-run` on every mutating command.
-   - Never dump 50k-token raw HTML by default: `inspect` defaults to ~400 tokens; `--at` defaults to a compact Playwright-style semantic tree (`--depth 6`, `--max-chars 8000`) with an explicit `stderr` truncation notice and drill-down flags (`--selector`, `--around n42`, `--raw-html`).
-5. **Deterministic config precedence:** CLI flags > `DOMCAST_*` env vars > `~/.config/domcast/config.toml` > defaults.
+   `next_commands` is there when there is an obvious next command.
+4. **No prompts, no silent overwrites.** Commands that write a `.dcast` take `-o out.dcast` or
+   `--in-place` and refuse to replace an existing file without `--force`. `opt`, `patch`, `edit`
+   and `annotate` have `--dry-run`.
+5. **Output sized for a context window.** `inspect` prints a short summary by default, and `--at`
+   prints a compact accessibility-style tree (`--depth 6`, `--max-chars 8000`) with a stderr
+   notice when it truncates. `--selector`, `--around n42` and `--raw-html` drill down.
+6. **Config.** Flags win over the config file. The file is `--config <path>`, else
+   `./domcast.toml`, else `domcast/config.toml` in the user config directory
+   (`~/.config` on Linux, `~/Library/Application Support` on macOS). Keys: `viewport`, `dpr`,
+   `color_scheme`, `format`, `webp_quality`, `keyframe_every`, `cdp`, `trace`.
 
 ---
 
-## 2. Complete Command Tree (10 Orthogonal Commands)
+## 2. Commands
 
-### 2.1 Capture
+### 2.1 Record: `rec`, `start`, `mark`, `stop`, `repair`
+
 ```bash
-# 1) Interactive human recording (opens Chrome, multi-page, Ctrl+C stops & optimizes)
-domcast rec demo.dcast https://myapp.com --size 1280x800 [--audio mic|tab] [--trace] [--redact-preset pii]
+# Launch Chrome (headless unless --headed) and record until Ctrl+C or --duration
+domcast rec demo.dcast https://example.com --viewport 1280x800 [--trace] [--duration 30s] [--headed]
 
-# 2) Attach to an existing Chrome / BrowserOS / Playwright CDP endpoint
-domcast rec demo.dcast --cdp 9222          # auto-resolves http://127.0.0.1:9222/json/version
-domcast rec demo.dcast --cdp ws://...
+# Attach to a browser that's already running (Playwright, BrowserOS, your own Chrome)
+domcast rec demo.dcast --cdp 9222 [--target "localhost:3000"]
+domcast rec demo.dcast --cdp ws://127.0.0.1:9222/devtools/browser/...
 
-# 3) Wrap any script/test command (like `asciinema rec -c` — sets DOMCAST_CDP_URL, auto-stops on exit)
-domcast rec demo.dcast -- node scripts/demo-flow.mjs
+# Record while a command runs; it gets DOMCAST_CDP_URL and the recording stops when it exits
+domcast rec demo.dcast http://localhost:3000 -- node drive.mjs
 ```
 
-**Non-blocking session commands (built specifically for AI coding agents driving BrowserOS/Playwright):**
+`--trace` adds console and network events (authorization and cookie headers stripped).
+`--opt` runs `opt` at stop. `--audio <file>` attaches an audio track. `--redact rules.json`
+applies `patch --spec` rules to the file (and to a stream, §2.6). A page that fails to load is
+exit 5 unless `--allow-error-pages`. A URL that isn't http(s) (`file://`, `data:`, ...) is
+refused unless `--allow-any-scheme`, because its content would go into a shareable file.
+
+When a recording stops, domcast replays it against the browser's final DOM and reports the
+result as `self_check` (`expected_nodes`, `replayed_nodes`, `structure_match`, `text_match`).
+
+**Background sessions**, for callers that can't hold a process open:
 ```bash
-# Start recording in background & return immediately with JSON session handle
-domcast start demo.dcast --cdp 9222 [--trace] [--json]
-# -> { "session": "s1", "pid": 48210, "out": "demo.dcast" }
-
-# Drop named chapter / step markers while the agent drives the browser
-domcast mark "create-project" --label "Create a new workspace" [--selector "#new-btn"]
-
-# Stop cleanly, flush final keyframe, optimize, and return compact stats
-domcast stop [--session s1] [--json]
-# -> { "file": "demo.dcast", "bytes": 148220, "duration_ms": 14200, "pages": 3, "clicks": 6 }
+domcast start https://example.com --json          # {"ok":true,"session":"s1","pid":…,"control_port":…}
+domcast mark top --label "Front page" --json      # {"ok":true,"name":"top","t_ms":3089}
+domcast stop -o example.dcast --json              # {"ok":true,"file":…,"bytes":…,"duration_ms":…,"pages":…,"clicks":…,"markers":…,"assets":…}
 ```
-*Why this matters for agents:* Agents don't have to juggle background subshells, `SIGINT`, or timing races — just `start` → drive browser → `mark` → `stop`.
+`start` takes the same `--cdp`/`--target`/`--viewport`/`--trace` flags as `rec`. `mark` takes
+`--label`, `--selector` and `--data <json>`. `stop` takes `-o`, `--opt` and `--verify`. All
+three take `--session <id>` when more than one session runs.
 
-**A killed recorder loses at most its last moments.** While it records, `rec -o demo.dcast` journals
-the recording to `demo.dcast.journal` (a background session: `<sessions dir>/<id>.dcast.journal`):
-the events and assets as a live stream would send them, already redacted with the `--redact` rules.
-A normal stop writes `demo.dcast` and removes the journal. After a kill (`SIGKILL`, an agent's
-timeout, a crash), recover it:
+**A killed recorder loses at most its last moments.** While it records, `rec -o demo.dcast`
+journals the recording to `demo.dcast.journal` (a background session: `<sessions dir>/<id>.dcast.journal`):
+the events and assets as a live stream would send them, already redacted with the `--redact`
+rules. A normal stop writes `demo.dcast` and removes the journal. After a kill (`SIGKILL`, an
+agent's timeout, a crash), recover it:
 ```bash
 domcast repair demo.dcast.journal [-o demo.dcast] [--json]
 # -> { "ok": true, "file": "demo.dcast", "recovered": { "complete": false, "events": 412, "end_ms": 9870, ... } }
 ```
-The recovered file passes `domcast verify` (or nothing is written); its redaction is the stream's
-(each event as it was made), not the whole-recording pass a normal stop runs. `rec` refuses to start
-over a journal left at its output (`OUTPUT_EXISTS`, exit 4) unless `--force`.
+The recovered file passes `domcast verify` (or nothing is written). Its redaction is the
+stream's (each event as it was made), not the whole-recording pass a normal stop runs. `rec`
+refuses to start over a journal left at its output (`OUTPUT_EXISTS`, exit 4) unless `--force`.
 
----
+### 2.2 Change the file: `opt`, `patch`, `edit`, `concat`
 
-### 2.2 Transform (Pure File-Level `.dcast` → `.dcast`)
-Immutable by default (`-o out.dcast`, or `--in-place`; all support `--dry-run --json`).
+These write a new file (`-o`) or `--in-place`. `opt`, `patch` and `edit` take `--dry-run --json`.
 
 ```bash
-# Optimize: SHA-256 asset dedup, WebP transcode, unused CSS/font pruning, native Rust font subsetting
-domcast opt raw.dcast -o demo.dcast [--webp-quality 82] [--keyframe-every 5s] [--no-subset-fonts]
-# opt never makes a file bigger: a size-only transform (keyframes, packing data: URLs) is kept only
-# when the file is smaller with it; if nothing helps, the input is written byte for byte ("kept_input").
-# Fonts are subset only when no table that affects rendering (GSUB/GPOS/kern, variations) would be lost.
-# PNGs become lossless WebP only when opaque and plain sRGB (identical pixels in Chrome); JPEGs stay.
+# Dedupe assets, PNG -> WebP where it's lossless-safe, subset fonts, rebalance keyframes
+domcast opt raw.dcast -o demo.dcast [--webp-quality 82] [--keyframe-every 5s] [--no-fonts] [--no-webp] [--strip-provenance]
 
-# One general, non-opinionated DOM rewrite primitive (permanently modifies every keyframe, mutation, input, & trace)
+# Rewrite or redact content at every point in the timeline
 domcast patch raw.dcast -o clean.dcast \
-  --replace "real@corp.com=alex@acme.dev" \
-  --replace "re:/sk-[A-Za-z0-9]{20,}/=sk-demo-redacted" \
+  --replace "real@corp.com=alex@example.com" \
+  --replace "re:/sk-[A-Za-z0-9]{20,}/=sk-redacted" \
   --redact ".api-key,[data-pii]" \
   --remove ".intercom-launcher,.cookie-banner" \
-  --set ".pricing-card@data-featured=true" \
-  [--from 2.0s --to 6.5s] \
-  [--spec patches.json] \
-  [--verify-no-pii]          # exits 6 if residual email/JWT/API key/card pattern remains!
+  --set-attr ".pricing-card@data-featured=true" \
+  --from 2.0s --to 6.5s \
+  --verify-no-pii
+# --verify-no-pii: exit 6 if an email, JWT, API key or card number is left
 
-# Timeline surgery (non-destructive, zero pixel re-encode)
+# Timeline edits; nothing is re-encoded
 domcast edit demo.dcast -o tight.dcast \
   --trim 0.8s..16.0s \
   --cut 4.0s..6.2s \
-  --compress-idle 1.5s       # auto-squashes dead pauses >1.5s down to 0.5s
+  --compress-idle 1.5s \
   --speed 1.25x \
   --speed 8.0s..11.0s=2.5x
 
-# Stitch multiple recordings (e.g. multi-tab or multi-take flows)
+# Join recordings in order
 domcast concat part1.dcast part2.dcast -o full.dcast
 ```
+
+**`opt`** never makes a file bigger: a size-only transform (keyframes, packing `data:` URLs) is
+kept only when the file is smaller with it; if nothing helps, the input is written byte for
+byte (`kept_input`). Fonts are subset only when no table that affects rendering
+(GSUB/GPOS/kern, variations) would be lost. PNGs become lossless WebP only when opaque and plain
+sRGB (identical pixels in Chrome); JPEGs stay.
+
+**`edit`**: `--compress-idle T` shortens every pause longer than T to a third of T, at most
+0.5 s. `--audio <file> [--audio-offset 1s]` adds a track and `--mute` strips them.
+
+**`patch`** ops: `--replace` (plain or `re:/pattern/flags`), `--set-text "sel=value"`,
+`--set-attr "sel@attr=value"`, `--remove`, `--redact`, `--blur`, `--redact-regex`. Limit them in
+time with `--range`/`--from`/`--to`, or list them in a JSON file with `--spec`.
 
 Selectors support tag, `#id`, `.class` (escape a literal colon as `\:`), `[attr]`,
 `[attr=v]`, `^=`, `$=`, `*=`, `~=`, descendant and `>` combinators, and lists. Anything else
@@ -150,7 +172,7 @@ fragment of URL-shaped values. `--verify-no-pii` fails (exit 6) if any normalise
 string in the file matches an email, JWT, API key or card number, or one of the run's own text
 patterns.
 
-**Declarative `patches.json` (for reproducible CI & agent edits):**
+**`patches.json`** (`patch --spec`, and `rec --redact`):
 ```json
 {
   "ops": [
@@ -162,35 +184,35 @@ patterns.
 }
 ```
 
----
+### 2.3 Read the file: `inspect`, `diff`, `annotate`
 
-### 2.3 Inspect (Agent-First 3-Level Drill-Down)
 ```bash
-# Level 1 (~400 tokens): Executive timeline (pages, clicks w/ node IDs & selectors, console errors, failed API calls, markers)
-domcast inspect bug.dcast [--json] [--fields meta,clicks,errors]
+# Summary: pages, clicks with node ids, selectors and accessible names, console errors, failed requests, markers
+domcast inspect bug.dcast [--json] [--fields meta,pages,clicks,errors,network,markers,stats]
 
-# Level 2 (~600-1500 tokens): Semantic Playwright-style DOM snapshot at exact ms
-domcast inspect bug.dcast --at 4.2s [--selector "#modal"] [--around n42] [--depth 6] [--boxes] [--styles] [--raw-html]
-# Example output:
-#   @4.20s https://app.local/settings (1280x800)
-#   - dialog "Create API Key" [node=n184 box=390,210,500,320]
-#     - textbox "Key name" value="prod-sync" [node=n190 box=414,290,452,38]
-#     - button "Generate" [node=n195 box=740,468,126,38]
-#     - alert "500 Internal Server Error" [node=n201 box=414,344,452,32]
+# The DOM at a moment, as an accessibility-style tree with node ids
+domcast inspect bug.dcast --at 4.2s [--selector "#modal"] [--around n42] [--depth 6] [--max-chars 8000] [--boxes] [--styles] [--raw-html]
+# Example output (the todo app):
+#   @7.00s http://127.0.0.1:8731/ (1000x640)
+#   - main "todos A tiny local app, recorded with domcast. …" [node=n24]
+#     - heading "todos" [node=n26]
+#     - form "Add" [node=n2]
+#       - textbox "What needs doing?" value="" [node=n3]
+#       - button "Add" [node=n40]
 
-# Level 3: Exact semantic DOM + style + network diff between two timestamps
+# What changed between two moments
 domcast inspect bug.dcast --diff 3.9s..4.3s [--json]
 
-# Timeline Ctrl+F across every recorded DOM state
+# Text search across every state in the timeline
 domcast inspect bug.dcast --search "Internal Server Error" [--json]
 
-# Asset size audit (exact bytes for timeline, fonts, images, canvas, audio)
+# Asset table, recorded console/network (rec --trace), a Playwright test of the recorded interactions
 domcast inspect bug.dcast --assets [--json]
-
-# Generate a runnable Playwright reproduction test directly from the recording
+domcast inspect bug.dcast --console [--json]
+domcast inspect bug.dcast --network [--json]
 domcast inspect bug.dcast --to-playwright [-o repro.spec.ts]
 
-# Semantic diff between TWO recordings (or two moments of one): final states by default
+# Two recordings (or two moments of one), element by element; final states by default
 domcast diff before.dcast after.dcast [--at-a 3s] [--at-b 4.5s] [--max-changes 200] [--json]
 # Example output:
 #   diff A@12.30s -> B@10.00s: 1 added, 1 removed, 1 changed, 1 text, 1 assets, 0 stylesheets
@@ -220,22 +242,43 @@ Exit `0` whether or not the states differ (read `identical`); `2` for a timestam
 recording; `3` for a missing file or a timestamp before the first keyframe.
 
 ```bash
-# Data-only annotations track (immutable by default: -o out.dcast or --in-place; --dry-run)
+# Data-only annotations (-o out.dcast or --in-place; --dry-run)
 domcast annotate demo.dcast add --at 3.2s [--dur 2s] [--kind note|chapter|callout] --text "Click Save" \
-  [--target n42 | --selector "#save"] [--id step-2] [--meta '{"step":2}'] (-o out.dcast | --in-place)
+  [--target n42 | --selector "#save"] [--id step-2] [--meta '{"step":2}'] --in-place
 domcast annotate demo.dcast list [--kind chapter] [--range 1s..5s] [--json]   # -> { "annotations": [...] }
-domcast annotate demo.dcast rm a1 a3 (-o out.dcast | --in-place)
+domcast annotate demo.dcast rm a1 a3 --in-place
 # `inspect` lists annotations in its summary. Exit 2: bad kind/time/selector/--meta JSON,
 # duplicate id, or neither -o nor --in-place; 3: --target node not present at --at, unknown id; 4: -o exists.
 ```
 
----
+### 2.4 Export, play, check: `export`, `play`, `verify`
 
-### 2.4 Export, Preview & Agent Skill
+```bash
+# Picked by the output extension, or --to html|mp4|webm|gif|md
+domcast export demo.dcast -o demo.html [--title "Demo"] [--autoplay] [--loop] [--copy-mode] [--wrapper ./page.html]
+domcast export demo.dcast -o demo.mp4 [--fps 60] [--size 1280x720] [--dpr 2] [--wrapper ./scene.html]
+domcast export demo.dcast -o demo.gif --fps 12 --size 800x512
+domcast export demo.dcast -o steps.md [--crop-pad 48]
 
-`domcast mcp` serves these commands as MCP tools over stdio (`record_start`, `record_mark`,
-`record_stop`, `inspect`, `diff`, `annotate`, `search`, `patch`, `export`). Each tool result is
-the CLI's `--json` output.
+# One moment as a standalone, offline, script-free HTML page (the DOM itself, not a player)
+domcast export demo.dcast --at 3.2s -o page.html [--json]
+# -> { "t_ms": 3200, "viewport": [1280, 800], "scroll": [0, 640], "assets_inlined": 12, "approximations": [...] }
+
+# EXPERIMENTAL: replay at another viewport / color scheme (html export only)
+domcast export demo.dcast -o demo.html --viewport 390x844 --theme dark
+domcast export demo.dcast --at 3.2s -o page.html --viewport 390x844 --theme dark
+```
+
+**Markdown** (`.md`) is a page of steps, one per navigation and recorded click, each with a PNG
+in `<name>_assets/`, cropped around the clicked element (`--crop-pad`).
+
+**Video and GIF** are rendered frame by frame in headless Chrome (`seek(ms)` at `t = 0, 1000/fps,
+2000/fps, …`) and piped to `ffmpeg`, which must be on `PATH` (MP4: H.264 CRF 20; WebM: VP9
+CRF 30). `--wrapper <page.html>` renders your own page around the player instead: domcast calls
+`window.__domcastRender(ms)` if the page defines it, otherwise it seeks the page's
+`<domcast-player>`. For `.html` export, the wrapper becomes the page, with the player and the
+recording injected (`{{DOMCAST_SRC}}` and `{{DOMCAST_TITLE}}` are substituted). Files the
+wrapper links to are not inlined.
 
 **Frozen pages (`export --at`).** Same guarantees as replay (`SCHEMA.md` §5): sanitized, every
 asset inlined as a `data:` URL, remote subresource URLs dropped (hyperlinks kept), iframes
@@ -260,148 +303,137 @@ scroll offsets are applied as-is (the content at that offset differs after reflo
 follows its target element through the `ptr` event's `tx`/`ty` element-relative coordinates where
 recorded (`retargetCursor(player)`; `player.cursor()` itself stays at the raw recorded `x`/`y`); canvas/video bitmaps keep their recorded pixels.
 Not available for mp4/webm/gif/md export.
+
 ```bash
-# Auto-inferred export by extension (or --to html|mp4|webm|gif|guide)
-domcast export demo.dcast -o demo.html [--template minimal|tour|./my-wrapper.html]
-domcast export demo.dcast -o launch.mp4 [--fps 60] [--scale 2] [--wrapper ./my-scene.html]
-domcast export demo.dcast -o guide.md   [--crop-pad 48]    # Markdown + crisp element-cropped PNGs
+# A native window on the OS webview, one per file (no server, no network)
+domcast play demo.dcast more.dcast [--start 4200] [--autoplay] [--loop] [--copy] [--size 1280x800]
 
-# Freeze one moment as a standalone, offline, script-free HTML page (the DOM itself, not a player)
-domcast export demo.dcast --at 3.2s -o page.html [--json]
-# -> { "t_ms": 3200, "viewport": [1280, 800], "scroll": [0, 640], "assets_inlined": 12, "approximations": [...] }
+# Or serve one recording to your browser; --watch reloads when the file or wrapper changes
+domcast play demo.dcast --browser [--port 4173] [--open] [--watch] [--wrapper ./page.html]
 
-# EXPERIMENTAL: replay at another viewport / color scheme (html export only)
-domcast export demo.dcast -o demo.html --viewport 390x844 --theme dark          # player bundle
-domcast export demo.dcast --at 3.2s -o page.html --viewport 390x844 --theme dark # frozen page
+# A live stream (§2.6) opens in the browser
+domcast play 'ws://127.0.0.1:4174/?t=TOKEN'
 
-# Local live preview server (auto-reloads on file change while iterating on `patch` or custom wrapper HTML!)
-domcast play demo.dcast [--wrapper ./my-scene.html] [--port 4173]
+# Structure and sanitization; --browser also replays it in headless Chrome
+domcast verify demo.dcast [--browser] [--player ./public/player.min.js] [--json]
+# Record a page and check that replaying the recording gives back its final DOM
+domcast verify --live https://example.com [--duration 3s] [--json]
+```
 
-# Install or print the broad agent skill (SKILL.md + references/)
-domcast skill install [--target claude|codex|cursor|all]
+`play --browser` serves the wrapper (or a default page) at `/`, the player at `/player.min.js`
+and `/media.min.js`, and the recording at `/recording.dcast`, and nothing else. Builds without
+the `viewer` cargo feature always use `--browser`.
+
+### 2.5 Agents: `mcp`, `skill`
+
+`domcast mcp` serves these commands as MCP tools over stdio: `record_start`, `record_mark`,
+`record_stop`, `inspect`, `diff`, `annotate`, `search`, `patch`, `export`. Each tool result is
+the CLI's `--json` output. Arguments are data, never flags (a value may not start with `-`),
+and file paths stay inside `DOMCAST_MCP_ROOT` (default: the server's working directory).
+
+```bash
+domcast skill install [--agent claude|codex|cursor|agy|all] [--dir <path>]
 domcast skill show
 ```
 
+The skill (`skills/domcast/`) is compiled into the binary, so `skill install` writes the copy
+that matches the CLI you run.
+
+### 2.6 Live streaming: `rec --stream`, `live`
+
+```bash
+domcast rec https://example.com --stream                       # 127.0.0.1:4174; prints ws://…/?t=<token>
+domcast rec https://example.com --stream 0.0.0.0:4174 --token T -o run.dcast
+domcast rec https://example.com --stream --control-token C      # a viewer with C may take over
+domcast live https://example.com                               # a headless browser you drive from a tab
+```
+
+A stream is the file's event sequence sent over a WebSocket as it's produced. `-o` also saves
+the recording, and the file is the same as without `--stream`. Every viewer needs the token
+(random and printed unless `--token`). A browser page may connect only from the stream's own
+host or from an origin passed with `--allow-origin`. STREAM.md has the protocol and its limits.
+
 ---
 
-## 3. JavaScript / TypeScript API Design
+## 3. JavaScript packages
 
-### 3.1 Layer 1 — Zero-Config Web Component (`<domcast-player>`)
-For 1-line embeds in docs, blogs, and READMEs:
+### 3.1 `<domcast-player>`
+
 ```html
-<script type="module" src="https://utkarshkanwat.com/domcast/player.js"></script>
+<script src="player.min.js"></script>
 <domcast-player src="demo.dcast" controls copy-mode search></domcast-player>
 ```
 
-### 3.2 Layer 2 — Headless Core (`@domcast/player`, ≤16 KB gzip, 0 deps)
-Full programmatic control with zero visual opinion:
+Attributes: `src`, `controls`, `copy-mode`, `search`, `fit` (`contain` | `cover` | `none`),
+`autoplay`, `loop`, `rate`. The element exposes the API below as `element.player`. Put
+`media.min.js` next to `player.min.js`: it's loaded only for recordings with pixel tiles or
+synced media. `player-live.min.js` is `player.min.js` plus live mode (`src="ws://…"`).
+
+### 3.2 `@domcast/player`
+
+`player.min.js` is at most 16,384 B gzipped (the build fails above that). On its own it plays
+DOM-only recordings; recordings with canvas/WebGL/MSE tiles or synced media also load
+`media.min.js`.
+
 ```ts
 import { createPlayer } from "@domcast/player";
 
 const player = await createPlayer(mountEl, {
-  src: "/demo.dcast",       // URL | ArrayBuffer | Uint8Array | Blob
+  src: "/demo.dcast",       // URL | ArrayBuffer | Uint8Array | Blob | decoded document
   fit: "contain",           // "contain" | "cover" | "none"
-  copyMode: true,           // real DOM text selection & copy when paused
-  syncAnimations: true,     // deterministic doc.getAnimations() scrubbing on seek()
+  copyMode: true,           // selectable text when paused
+  syncAnimations: true,     // CSS animations follow seek()
 });
 
-// Playback & deterministic seeking
 await player.seek(4200);
 player.play();
 player.pause();
 await player.playUntil(8500);
 player.setRate(1.5);
 
-// Spatial queries — returns BOTH recorded viewport coords AND scaled screen coords relative to mountEl!
+// Boxes in recorded viewport coordinates, plus `screen` relative to mountEl
 const btn = player.rect("#create-btn");   // { x, y, w, h, visible, screen: { x, y, w, h } } | null
-const node = player.rect(42);             // by numeric nodeId too
-const cur = player.cursor();              // { x, y, screen: { x, y }, down, clicking, targetId, selector }
+const node = player.rect(42);             // by node id
+const cur = player.cursor();              // { x, y, screen: { x, y }, down, … }
 
-// In-page styling & per-frame DOM hooks (script-free, sandboxed)
-const disposeCss = player.injectCSS(`
-  .pricing-card[data-selected] { transition: transform 350ms cubic-bezier(.2,.8,.2,1); transform: scale(1.04); }
-`);
+const disposeCss = player.injectCSS(".card { outline: 2px solid red }");
 const disposeHook = player.onFrame((ms, ctx) => {
   // ctx: { ms, doc, byId(id), query(sel), rect(selOrId), cursor() }
 });
 
-// Timeline Ctrl+F & structured event stream
 const hits = player.search("webhook");    // [{ ms, nodeId, snippet, rect }]
-player.on("click",    (e) => { /* ms, nodeId, selector, label, rect */ });
-player.on("navigate", (e) => { /* ms, url, title */ });
-player.on("marker",   (e) => { /* ms, name, label, data */ });
-player.on("console",  (e) => { /* ms, level, text */ });
-player.on("network",  (e) => { /* ms, method, url, status, durMs */ });
-
-const meta = player.meta();               // { durationMs, viewport, pages, clicks, markers, hasAudio }
-
+player.on("click", (e) => {});            // also: link, navigate, marker, console, network, state, time
+const meta = player.meta();               // { durationMs, viewport, colorScheme, title, url, pages, clicks, markers, … }
 const doc = player.doc();                 // the decoded (and transformed) document, read-only
-// createPlayer(el, { src, transform: (doc) => doc }) rewrites the document before it renders;
-// "time" events from playback carry `from` (the time playback advanced from; absent on seek).
+// createPlayer(el, { src, transform: (doc) => doc }) rewrites the document before it renders.
 player.destroy();
 ```
 
-**Optional add-ons (`@domcast/player/extras`, ~0.65 KB gzip; core pays nothing).** They attach
-through the general hooks above (`doc()`, `on("time")`, `rect()`, `transform`):
+**`@domcast/player/extras`** (the core pays nothing for it) attaches through the hooks above:
 ```ts
 import { annotations, retarget, retargetCursor } from "@domcast/player/extras";
 
-// Annotations track (data only; nothing is painted)
 const track = annotations(player);
 track.list();                             // [{ id, t, dur?, kind, text, target?, meta? }] sorted by t
 track.on((a) => { /* once when playback passes a.t (not on seek) */ });
 
-// EXPERIMENTAL: replay at another viewport / color scheme (layout reflows live; see §2.4)
+// EXPERIMENTAL: replay at another viewport / color scheme (see §2.4)
 const retargeted = await createPlayer(el, { src, transform: retarget({ viewport: { w: 390, h: 844 }, colorScheme: "dark" }) });
-const cursor = retargetCursor(retargeted).cursor(); // follows the target element via ptr tx/ty
+const cursor = retargetCursor(retargeted).cursor();
 ```
-**Why `rect().screen` + `cursor().screen` matter:** Developers and agents can position any React/Tailwind tooltip, pulsing hotspot, spotlight mask, or cursor follower directly over a responsively resized player with **zero scale/offset math**.
 
-### 3.3 Layer 3 — Thin Ecosystem Adapters (15–30 Lines Each)
-1. **Remotion (`@domcast/remotion`):**
-   ```tsx
-   import { Domcast } from "@domcast/remotion";
-   // Automatically binds useCurrentFrame() + delayRender()/continueRender() + doc.fonts.ready -> player.seek(ms)
-   <Domcast src={staticFile("app.dcast")} injectCSS={...} onFrame={(ms, ctx) => ...} />
-   ```
-   Eliminates Remotion's #1 gotcha (blank frames or fallback-font flicker during headless render).
-2. **Playwright (`@domcast/playwright`):**
-   ```ts
-   import { attachDomcast } from "@domcast/playwright";
-   const cast = await attachDomcast(page, { trace: true });
-   // ... drive normal multi-page Playwright actions ...
-   await cast.mark("checkout-complete");
-   await cast.save("checkout.dcast");
-   ```
-3. **React (`@domcast/react`):**
-   `useDomcast(src)` hook exposing reactive `{ ref, ms, playing, meta, cursor, activeMarker, play, pause, seek, playUntil, rect }`.
+**`@domcast/player/live`**: `createLivePlayer(el, { src: "ws://…/?t=TOKEN" })` returns the same
+player plus `liveStats()` (`latencyMs`, `bytesPerSec`, `eventsPerSec`, `buffered`, `rttMs`, …).
+Once it's imported, `createPlayer` also accepts a `ws://` source.
 
----
+### 3.3 Other packages
 
-## 4. `domcast render` Protocol (Rendering ANY Custom Wrapper to 60fps MP4)
-
-Any user HTML/React/Tailwind/GSAP/Remotion page can render cleanly to deterministic 60fps 4K MP4 with `domcast export demo.dcast -o out.mp4 --wrapper scene.html --fps 60`:
-- `domcast` loads `scene.html` in headless Chrome and calls a single standard window hook if present:
-  ```js
-  window.__domcastRender = async (ms) => {
-    await player.seek(ms);
-    // update your own camera zoom, spotlight, tooltip, 3D tilt, titles for timestamp `ms`!
-  };
-  ```
-- If no custom hook is defined, `domcast` drives the `<domcast-player>` on the page directly via `seek(ms)`.
-- Headless Chrome captures exact lossless frames at `t = 0, 1000/fps, 2000/fps, ...` and pipes straight into `ffmpeg` (plus muxes the optional Opus audio track cleanly). Zero dropped frames, zero real-time jitter, works for **both** vanilla HTML wrappers and complex animated launch videos!
-
----
-
-## 5. Broad Agent Skill (`skills/domcast/`)
-
-Installed via `domcast skill install` (or `npx skills add ukanwat/domcast`):
-```
-skills/domcast/
-├── SKILL.md                      # Concise decision tree, CLI cheatsheet, exit codes, token-saving rules
-└── references/
-    ├── interactive-demos.md      # Multi-page recording + patch/redact + custom guided-tour HTML/React
-    ├── animated-videos.md        # Custom camera zoom, in-page injectCSS animations, Remotion/cinetic, 60fps MP4 render
-    ├── docs-and-guides.md        # Standalone .html embeds, copyable/Ctrl+F players, Markdown SOP generation
-    └── agent-debugging.md        # Inspecting user bug .dcast files (summary -> --at -> --diff -> --to-playwright) & recording UI proof
-```
+- **`@domcast/core`**: the CLI's Rust code compiled to WebAssembly (inspect, search, diff,
+  patch, edit, concat, verify, opt), with the same output as `domcast … --json`.
+- **`@domcast/engine`**: the recorder compiled to WebAssembly, behind any CDP transport.
+- **`@domcast/playwright`**: `attachDomcast(page, { trace })` → `mark(name)`, `stop()`,
+  `save(path)`. It records a Playwright page through `@domcast/engine`.
+- **`@domcast/react`**: `useDomcast(src, opts)` → `{ ref, player, ready, ms, playing, meta, cursor, activeMarker, play, pause, seek, playUntil, rect, … }`, and a `<DomcastPlayer>` component.
+- **`@domcast/remotion`**: `<Domcast src={…} />`, which seeks the player to Remotion's current frame.
+- **`packages/extension`**: a Chrome extension that records through `chrome.debugger` and the
+  same engine. **`packages/editor`**: a static page that trims and redacts a file with `@domcast/core`.

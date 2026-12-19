@@ -513,10 +513,9 @@ fn opt_patch_pii_gate_edit_concat_inspect_export_verify_skill() {
     let out = run(&["skill", "install", "--dir", skill_dir.to_str().unwrap(), "--json"]);
     assert_eq!(out.status.code(), Some(0));
     assert!(skill_dir.join("SKILL.md").is_file());
-    assert!(skill_dir.join("references/interactive-demos.md").is_file());
-    assert!(skill_dir.join("references/animated-videos.md").is_file());
-    assert!(skill_dir.join("references/docs-and-guides.md").is_file());
-    assert!(skill_dir.join("references/agent-debugging.md").is_file());
+    for name in ["record.md", "read.md", "change.md", "export-and-play.md"] {
+        assert!(skill_dir.join("references").join(name).is_file(), "{name}");
+    }
 }
 
 #[tokio::test]

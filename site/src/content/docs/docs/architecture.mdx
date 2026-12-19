@@ -3,7 +3,7 @@ title: Architecture
 description: Five parts, one job each, and the invariants the tests check.
 ---
 
-{/* Mirrors ARCHITECTURE.md (repo root on the integration branch). TODO(merge): generate this page from it once it lands here. */}
+{/* Mirrors ARCHITECTURE.md at the repo root; keep the two in step. */}
 
 The whole system is five parts. Each part has one job and one interface, and there are no second paths.
 
@@ -29,8 +29,9 @@ The whole system is five parts. Each part has one job and one interface, and the
    machine. A slow consumer gets the newest state, never a queue.
 4. **Player** (`@domcast/player`). Applies events to a sandboxed iframe; the same code plays files and
    live streams. Replays are closed documents: no scripts, no network, inert links.
-5. **Input** (live control only). The viewer is a remote keyboard, mouse, touch screen and file picker.
-   All input goes through Chrome's own Input, Page and Browser domains, as an OS would deliver it.
+5. **Input** (live control only). The viewer is a remote keyboard, mouse and wheel, plus navigation and
+   viewport size. All input goes through Chrome's own Input, Page and Browser domains, as an OS would
+   deliver it. `<select>` pickers and JS dialogs are drawn by the viewer and sent back as input.
 
 **Invariants (tested):** a recording verifies itself against the engine's final state; replay matches
-live (elements, words, pixels); a stream equals the file; nothing in a recording points outside it.
+live (elements and words in every recording's self-check, pixels in the opt-in live-sites test); a stream equals the file; nothing in a recording points outside it.

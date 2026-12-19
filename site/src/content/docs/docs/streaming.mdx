@@ -3,34 +3,42 @@ title: Live streaming and takeover
 description: The same events as a file, sent as they're produced. Watch a browser live and take over.
 ---
 
-{/* TODO(merge): lands from w25-stream / w4-stream-feel (crates/domcast-stream, `rec --stream`, `domcast live`). Re-check flags against --help after merging. */}
-
-:::caution[Not on the main branch yet]
-Streaming is being merged. Flags below are from the streaming branch's `--help`.
-:::
-
 A stream is the file's event sequence sent over a WebSocket as it's produced, so a saved stream is
 a normal recording and the same player shows both. It's built on top of the recorder, without a
-second capture path.
+second capture path, and streaming never changes the saved file.
 
 ```sh
 domcast rec https://example.com --stream                       # 127.0.0.1:4174, no file; prints ws://…/?t=<token>
 domcast rec https://example.com --stream 0.0.0.0:4174 --token T -o run.dcast
-domcast play "ws://host:4174/?t=T"                              # watch it
+domcast play "ws://host:4174/?t=T"                              # watch it in the browser
 domcast live                                                    # drive a headless browser from a tab
 ```
 
-- **Late join and resume.** A viewer that connects mid-session gets the latest keyframe and the
-  assets it needs, then the live tail. A slow viewer gets the newest state rather than a growing queue.
-- **Access.** Every viewer needs the token (random unless you pass `--token`). A web page may connect
-  only from the stream's own host or an origin you allow with `--allow-origin`.
-- **Takeover.** With `--control-token` (a second, different token), one viewer at a time can take control: pointer, keyboard,
-  wheel, text, navigation and viewport size are sent back and applied through Chrome's own input
-  domains. Viewers without the control token only watch.
+- **Late join and resume.** A viewer that connects mid-session gets the current state as a
+  keyframe plus the assets it needs, then the live tail. After a reconnect it resumes from the last
+  frame it saw if the server still has it. A slow viewer gets the newest state rather than a
+  growing queue.
+- **Access.** Every viewer needs the token (random unless you pass `--token`). A web page may
+  connect only from the stream's own host or an origin you allow with `--allow-origin`.
+- **Takeover.** With `--control-token` (a second, different token), one viewer at a time can take
+  control: pointer, keyboard, wheel, text, navigation and viewport size are sent back and applied
+  through Chrome's own input domains. Viewers without the control token only watch.
 - **Redaction before it leaves the machine.** `--redact rules.json` (the same rules as `patch --spec`)
   is applied to the stream as each event is sent and to the file at stop. The file can reach back
   (a node that matches later is redacted from the start); the stream can't, so while a form value
-  could still become a match it is masked whole. Streaming never changes the saved file.
+  could still become a match it is masked whole.
+- **In the browser.** `<domcast-player src="ws://…">` with `player-live.min.js`, or
+  `createLivePlayer` from `@domcast/player/live` ([player](../player/)).
 
-The branch's first long-distance run (Frankfurt to India, about 160 ms round trip) measured
-p50 74 ms / p95 86 ms latency on a steady page.
+## Known limits
+
+- The live player keeps every event since it joined, so a very long session grows the viewer's memory.
+- While a viewer holds control, the agent driving the page isn't paused; the CLI prints the change.
+- Browser-drawn UI with no DOM isn't shown to viewers yet: date, time and color pickers, `<datalist>`
+  suggestions, file choosers, the context menu, permission prompts and HTTP auth dialogs. `<select>`
+  pickers and JS dialogs (`alert`, `confirm`, `prompt`) are.
+- `domcast play ws://…` shows the stream in your browser, not in the native window.
+
+The first long-distance run (a Frankfurt sandbox to a Mac in India, about 160 ms round trip)
+measured p50 74 ms / p95 86 ms latency on a steady page. [STREAM.md](https://github.com/ukanwat/domcast/blob/main/STREAM.md)
+has the protocol, the measurements and the design log.

@@ -11,6 +11,8 @@ compose however you like. Each command's page ends with its own `--help`, genera
 | Command | What it does |
 |---|---|
 | [`rec`, `start`, `mark`, `stop`](rec/) | record a page |
+| [`repair`](repair/) | recover the recording of a killed recorder from its journal |
+| [`live`](live/) | stream a recording as it's made (`rec --stream`); drive a headless browser from a tab |
 | [`play`](play/) | watch a recording (native window, or `--browser`) |
 | [`inspect`](inspect/) | summary, DOM at a time, diff, assets, traces, Playwright test |
 | [`diff`](diff/) | what changed between two recordings or two moments |
@@ -23,8 +25,6 @@ compose however you like. Each command's page ends with its own `--help`, genera
 | [`export`](export/) | html, mp4, webm, gif, markdown, or one frozen moment |
 | [`verify`](verify/) | check a file, replay it, compare with a live page |
 | [`mcp`, `skill`](mcp/) | for agents |
-
-<!-- TODO(merge): add the `live` row (w25-stream) after merging, then re-run the generator. -->
 
 ## Options every command takes
 

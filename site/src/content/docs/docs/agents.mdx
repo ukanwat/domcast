@@ -5,7 +5,7 @@ description: The same tools over MCP, plus an installable SKILL.md.
 
 Agents are the main users of domcast: they drive the browser, record, inspect and edit, and people
 watch and share the result. Every CLI command has `--json` output and fixed exit codes, and
-`domcast mcp` serves the core of it as MCP tools over stdio.
+`domcast mcp` serves most of it as MCP tools over stdio.
 
 ## MCP server
 
@@ -23,11 +23,14 @@ Or with Claude Code: `claude mcp add domcast -- domcast mcp`.
 |---|---|
 | `record_start`, `record_mark`, `record_stop` | `domcast start` / `mark` / `stop` |
 | `inspect` | `domcast inspect` (summary, `at`, `diff`, `console`, `network`, `to_playwright`) |
+| `diff` | `domcast diff` |
+| `annotate` | `domcast annotate` |
 | `search` | `domcast inspect --search` |
 | `patch` | `domcast patch` |
 | `export` | `domcast export` |
 
-Tool results are the CLI's `--json` output.
+Tool results are the CLI's `--json` output. Arguments are data, never flags, and file paths stay
+inside `DOMCAST_MCP_ROOT` (default: the server's working directory).
 
 ## Skill
 
@@ -37,7 +40,9 @@ domcast skill install --agent claude
 domcast skill show
 ```
 
-The skill is a cheatsheet of commands, flags, exit codes and how to read recordings without
-flooding the context window. It's compiled into the binary, so it always matches the CLI you have.
+The skill says what each command does, the conventions they share (`--json`, exit codes, errors),
+and what's in a recording, with neutral examples in four references (record, read, change, export
+and play). It doesn't prescribe workflows. It's compiled into the binary, so it always matches the
+CLI you have.
 
 See [`mcp` and `skill`](../cli/mcp/) for the full reference.

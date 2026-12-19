@@ -84,7 +84,7 @@ session.setup(); session.begin(); ... session.end() / finish()
 
 ### `EventSink`: where the recording goes
 
-`on_event` receives finished `.dcast` events in timeline order: `t` is ms since the first keyframe and never decreases, and the first event is a `kf` at `t=0`. `on_asset` receives the exact bytes Chrome loaded, keyed by URL (or by `tile:<hash>` for the access units of `tile` events). `on_end` receives the final `DcastMeta`. URLs in events are original page URLs. Packing them into `dcast://a/<hash>`, inlining `@import`, sanitizing and setting flags is `ArchiveSink`/`PendingArchive::finalize`'s job. A live sink (`rec --live`) would stream the same calls and resolve assets itself.
+`on_event` receives finished `.dcast` events in timeline order: `t` is ms since the first keyframe and never decreases, and the first event is a `kf` at `t=0`. `on_asset` receives the exact bytes Chrome loaded, keyed by URL (or by `tile:<hash>` for the access units of `tile` events). `on_end` receives the final `DcastMeta`. URLs in events are original page URLs. Packing them into `dcast://a/<hash>`, inlining `@import`, sanitizing and setting flags is `ArchiveSink`/`PendingArchive::finalize`'s job. The live stream (`rec --stream`, `domcast-stream`) observes the same calls through a `Tap` and resolves assets itself.
 
 ## Engine-first capture: who provides what
 
@@ -119,7 +119,7 @@ contributes only interaction signals.
 - Scroll positions of elements inside closed shadow roots; the reporter sees the retargeted host.
 - Audio of MSE/blob videos (only their pixels are tiled), and pixels of protected (EME) video, which get a placeholder.
 - Tiles of pixel elements inside out-of-process iframes, and parts of a tile covered by other content are baked into it.
-- A recording lives in memory until stop: a killed recorder leaves no file (its Chrome is ended by a watchdog).
+- `ArchiveSink` keeps the recording in memory until stop. The CLI also journals it to disk while it records (`<out>.dcast.journal`, recovered by `domcast repair`); a killed recorder's Chrome is ended by a watchdog.
 
 ## Engine notes (verified against Chrome 158)
 

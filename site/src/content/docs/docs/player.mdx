@@ -4,7 +4,9 @@ description: "@domcast/player: the <domcast-player> element and the headless JS 
 ---
 
 `@domcast/player` plays `.dcast` files in the browser. It has no dependencies; the standalone
-bundle (`player.min.js`) is under 16 KB gzipped and the build fails if it grows past that. The
+bundle (`player.min.js`) is 16,216 B gzipped at v1, and the build fails above 16,384 B. That
+covers DOM-only recordings; recordings with pixel tiles or synced media also load `media.min.js`
+(4,919 B gzipped). The
 recording is mounted in a sandboxed iframe with a strict CSP: scripts from the recording don't
 run and it can't make network requests.
 
@@ -54,4 +56,9 @@ The repo also has small adapters built on this API: `@domcast/react` (a `useDomc
 `@domcast/remotion` (a `<Domcast>` component that follows Remotion's frame clock) and
 `@domcast/playwright` (record from a Playwright test).
 
-{/* TODO(merge): live sources (`src="ws://…"`, `player.liveStats()`) land with w25-stream; document here after merging. */}
+## Live sources
+
+`player-live.min.js` is `player.min.js` plus live mode, so `<domcast-player src="ws://host:4174/?t=TOKEN">`
+plays a stream. In code, `createLivePlayer(el, { src: "ws://…" })` from `@domcast/player/live`
+returns the same player plus `liveStats()` (`latencyMs` p50/p95, `bytesPerSec`, `eventsPerSec`,
+`buffered`, `rttMs`, …). See [streaming](../streaming/).

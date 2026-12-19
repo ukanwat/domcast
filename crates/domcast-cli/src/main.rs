@@ -105,7 +105,7 @@ enum Commands {
     Verify(VerifyArgs),
     /// Install or print the embedded domcast agent skill (SKILL.md + references/)
     Skill(SkillArgs),
-    /// Serve the domcast tools over MCP on stdio (record_start/mark/stop, inspect, search, patch, export)
+    /// Serve the domcast tools over MCP on stdio (record_start/mark/stop, inspect, diff, annotate, search, patch, export)
     Mcp,
     /// Internal detached daemon subprocess for `start`/`mark`/`stop`
     #[command(name = "__daemon", hide = true)]

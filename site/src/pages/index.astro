@@ -55,7 +55,7 @@ const faq = [
   ["Which browsers record, and which play?", `Recording needs Chromium: Chrome, Edge, Brave, or anything that exposes the DevTools protocol. Playback is plain browser JavaScript, tested in the Chromium, Firefox and WebKit (Safari's engine) builds that Playwright ships, including WebGL tiles.`],
   ["Can agents read it?", `Yes, without a vision model. domcast inspect prints pages, clicks with selectors and accessible names, marks, failed requests and the DOM at any moment, as text or JSON. domcast mcp serves recording, inspecting, searching, patching and exporting as MCP tools.`],
   ["What about canvas, WebGL and video?", `Pixel-only elements (canvas, WebGL, MSE video) are stored as pixel tiles cut from Chrome's compositor and drawn by an optional small module, media.min.js. A video with a real file plays that file, in sync. DRM video can't be captured; the player shows a labelled placeholder.`],
-  ["What about cross-origin iframes?", `They're recorded as real DOM: the recorder attaches to each out-of-process frame through the DevTools protocol, so embedded cross-site content replays as a document, not a picture.`],
+  ["What about cross-origin iframes?", `They're recorded as real DOM: the recorder attaches to each out-of-process frame through the DevTools protocol, so embedded cross-site content replays as a document, not a picture. The exception is a canvas or WebGL inside such a frame: its pixels aren't captured yet, so it replays blank.`],
   ["What's the license? Can I implement the format?", `The spec and all the code are MIT. Spec v1 documents the binary layout and every event type, and domcast verify --browser checks a file from any recorder.`],
 ];
 ---

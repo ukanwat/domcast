@@ -16,7 +16,7 @@ each moment, so a half-typed word shows up as a separate hit.
 ```sh
 domcast inspect demo.dcast --search "Internal Server Error"
 domcast inspect demo.dcast --search "review" --json
-# [{"t_ms": 5698, "node_id": 3, "snippet": "Ask a friend to review"}, …]
+# [{"t_ms": 7401, "node_id": 31, "snippet": "Ask a friend to review"}, …]
 ```
 
 ```js

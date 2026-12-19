@@ -6,19 +6,27 @@ description: What domcast can't do, and answers to common questions.
 ## Limits
 
 - **Recording is Chromium-only.** domcast reads pages through the Chrome DevTools protocol, so it records
-  in Chrome, Chromium, or anything that exposes CDP. Playback is plain browser JavaScript.
-  {/* TODO(verify): test playback in Firefox and Safari and say so here. */}
+  in Chrome, Chromium, or anything that exposes CDP. Playback is plain browser JavaScript; the test
+  suite replays a DOM fixture (hover, top layer, scrollers) and a pixel-tile fixture in Playwright's
+  Chromium, Firefox and WebKit builds.
 - **Some elements are pixels.** Canvas, WebGL and video without a file (MSE, `blob:`) have no DOM to
   record, so the CLI stores them as VP9 video tiles cut from Chrome's own compositor, and the player
   decodes them with WebCodecs (`media.min.js`, loaded only when a recording has them). Video with a
   real file plays the file itself, in sync. Builds without the `tiles` feature, and the WebAssembly
-  engine, store canvases as WebP snapshots instead.
+  engine, store canvases as WebP snapshots instead. The sound of MSE/`blob:` video isn't recorded.
+- **Canvas inside cross-origin iframes is blank.** Out-of-process iframes are recorded as real DOM,
+  but pixel capture only covers the top document's canvases, so a WebGL map embedded from another
+  site replays empty.
 - **DRM video can't be captured.** Its pixels are protected, so the player shows a labelled
   placeholder in its box.
 - **A replay is a document, not the app.** Page scripts don't run, so you can't click into a recording
   and keep using it.
 - **Only what loaded is in the file.** An image the page never fetched (say, lazy-loaded below the fold)
   isn't in the recording.
+- **Not always smaller than a video.** A `.dcast` grows with the page's own images, fonts and CSS,
+  not with its length or resolution. A 15 s recording of a small local app is 8 KB (its MP4 is
+  74 KB); a 13 s run on Stripe's docs is 1.03 MB, two thirds of it two PNGs the page loaded (its MP4
+  is 668 KB).
 
 ## FAQ
 
@@ -33,7 +41,12 @@ needs nothing added to the page.
 
 **Is it safe to open someone else's recording?** The player strips scripts, event handlers and
 dangerous URLs, and mounts the document in a sandboxed iframe with a CSP that blocks network access.
-`domcast verify` checks a file for the same things.
+Decoding is bounded, so a malformed file fails instead of using up memory. `domcast verify` checks a
+file for the same things.
 
 **Can I record pages that need a login?** Yes. Attach to a browser you're already signed into with
-`domcast rec --cdp 9222`. Check the result with `inspect --search` and `patch --verify-no-pii` before sharing.
+`domcast rec --cdp 9222`. Password, card and one-time-code fields are masked while recording; check the
+rest with `inspect --search` and `patch --verify-no-pii` before sharing.
+
+**What if the recorder is killed?** `rec -o` journals the recording while it runs, and
+`domcast repair out.dcast.journal` recovers it up to the kill.

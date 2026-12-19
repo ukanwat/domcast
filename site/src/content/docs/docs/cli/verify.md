@@ -2,7 +2,7 @@
 title: verify
 description: Check a recording.
 sidebar:
-  order: 12
+  order: 14
 ---
 
 Checks a file's structure and sanitization (no scripts or event handlers survive).

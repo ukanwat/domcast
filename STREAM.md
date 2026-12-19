@@ -1,11 +1,30 @@
-# domcast live streaming — v1 design (draft, 21 Dec)
+# domcast live streaming
+
+This is the design and its log, kept in the order it was built (21–23 Dec). The commands are
+`domcast rec <url> --stream` and `domcast live` (CLI-AND-API.md §2.6).
+
+**Known limits at v1:**
+- A browser page may connect only from the stream's own host or an `--allow-origin` origin, and
+  every viewer needs the token.
+- Live redaction can't reach back: a node that starts matching a selector rule after viewers saw
+  it is redacted from then on, and a form value that could still become a text match is masked
+  whole while it is typed (over-masking with broad patterns). The saved file gets the full
+  redaction at stop.
+- The live player keeps every event since it joined (no buffer trimming), so a very long session
+  grows the viewer's memory.
+- During takeover the agent driving the page isn't paused; the CLI prints the change to stderr.
+- Browser-drawn UI that has no DOM isn't shown to viewers yet: date/time/color pickers,
+  `<datalist>` suggestions, file choosers, the context menu, permission prompts, HTTP auth
+  dialogs, and pickers inside out-of-process iframes.
+- `domcast play ws://…` shows the stream in your browser, not in the native window.
+
 
 Goal: watch a browser that runs anywhere (local, CI, a remote sandbox) live in the domcast player, at low latency and low bandwidth, over long distances, with no hosted relay. Same events as a `.dcast` file, so a saved stream is a normal recording.
 
 ## Transport
 - WebSocket (RFC 6455), binary frames. Works through proxies and preview URLs, and from browsers, Node and Rust.
 - Server side: the recorder hosts it (`domcast rec <url> --stream [addr:port] [--token T]`), as a `Tap` beside the file sink. `--stream` can be combined with `-o file.dcast`; the file is the same as without `--stream` (the stream observes the recording and never changes it).
-- Client side: `domcast play ws://host:port/?t=T` (native viewer), `<domcast-player src="ws://...">`, and `createPlayer(el, { src: "ws://..." })`.
+- Client side: `domcast play ws://host:port/?t=T` (serves a local page with the live player and opens it in the browser), `<domcast-player src="ws://...">` with `player-live.min.js`, and `createLivePlayer(el, { src: "ws://..." })` from `@domcast/player/live`.
 - Auth: a bearer token in the query string, `Sec-WebSocket-Protocol` or `Authorization: Bearer`, always required, on loopback too: without `--token` a random one (OS CSPRNG; no randomness = refuse to start) is printed in the viewer URL. The control scope has its own token (`--control-token`, different from the viewer token). A browser page may connect only from the stream's own host (its `Origin` host equals the `Host` it connected to; `play` and `live` serve their pages on other ports of that host) or from an origin given with `--allow-origin`, so a website the person has open can't watch even with a leaked token. Clients without `Origin` (CLI, Node, Rust) aren't browser pages.
 
 ## Framing
@@ -53,12 +72,12 @@ Every frame is `[u8 type][u32 seq LE][payload]`. Payload is gzip JSON (events/me
 - **No coalescing timer.** An `EVENTS` frame carries one engine emission. The engine already coalesces a state read into one `mut`, so a timer would only add latency.
 - **Backpressure drops the backlog first.** A viewer over 4 MB queued, or whose oldest sendable frame is more than 2 s old, drops its backlog. Once its socket drains, it gets one keyframe of the then-current state, so it never gets a keyframe per frame while it's slow. Assets travel in their own lane, in chunks of 256 KB or less, and frames that don't need them can pass.
 - **Late assets.** Bytes often arrive after the event that references them, for example an `<img>` inserted and then loaded. Such references are pending until the bytes arrive; then a fix-up `mut`/`css` event points them at `dcast://a/<hash>`. The file packs the same engine events at stop, with every byte known; both end in the same state (checked in the e2e).
-- **Redaction: the same rules and code as `patch`, over the same events; only the moment differs.** A text rule rewrites every string of an event (one visitor over the JSON) and the bytes of every text asset; `verify --no-pii` scans the same. The file is redacted at stop, when the whole recording is known: a field that ever matched is rewritten at every moment, a node that only matches later is redacted from the start. The stream is redacted as each event is sent (`domcast_opt::LivePatch`), so it can't reach back; two rules make that safe. A form value that contains a match *or could still become one* (some suffix is the start of a match) is masked whole, so no prefix of a secret being typed is sent; this over-masks with broad patterns (`\d{4,}` masks any value ending in a digit while it is typed) and never leaks. A node that starts matching a selector after viewers saw it is redacted from then on: what was on screen before the rule applied was shown. Text typed into `contenteditable` is page text, judged per string as it is sent.
+- **Redaction: the same rules and code as `patch`, over the same events; only the moment differs.** A text rule rewrites every string of an event (one visitor over the JSON) and the bytes of every text asset; `patch --verify-no-pii` scans the same. The file is redacted at stop, when the whole recording is known: a field that ever matched is rewritten at every moment, a node that only matches later is redacted from the start. The stream is redacted as each event is sent (`domcast_opt::LivePatch`), so it can't reach back; two rules make that safe. A form value that contains a match *or could still become one* (some suffix is the start of a match) is masked whole, so no prefix of a secret being typed is sent; this over-masks with broad patterns (`\d{4,}` masks any value ending in a digit while it is typed) and never leaks. A node that starts matching a selector after viewers saw it is redacted from then on: what was on screen before the rule applied was shown. Text typed into `contenteditable` is page text, judged per string as it is sent.
 - **Sensitive inputs are masked in one place, the engine.** That means any `<input>` with `type=password`, or an `autocomplete` of `cc-*`, `current-password`, `new-password` or `one-time-code`: the `value` attribute and the live value, for files and streams alike. The publisher has no second copy.
-- **Nothing unredacted reaches disk.** The file sink keeps events in memory and the CLI writes the file once redacted; a launched browser runs with an off-the-record profile (`--incognito`), so a SIGKILLed recorder leaves no copy of the page (tested). Persisting while recording (a journal) must write events already redacted, as the stream does.
+- **Nothing unredacted reaches disk.** The CLI writes the file once redacted, and a launched browser runs with an off-the-record profile (`--incognito`). While it records, `rec -o` keeps a journal (`<out>.dcast.journal`) of the events as the stream publishes them, already redacted with the live rules, so a SIGKILLed recorder leaves only redacted data, which `domcast repair` turns into a file (tested in `privacy.rs` and `journal.rs`).
 - **Control frames.** `0x21 CONTROL_REQUEST`, `0x22 CONTROL_GRANT {holder, you}` (sent to everyone on change) and `0x23 CONTROL_RELEASE`. Controller changes are recorded as `mark` events named `control`. The "agent is paused" part isn't done: the CLI only prints the change to stderr.
 - **Clock.** `t0` is the server wall time at timeline `t = 0`. It's taken as the earliest emit observed and sent in HELLO and every PING. `liveStats().latencyMs` is engine timestamp → applied in the viewer: the stream's own share. Glass-to-glass latency (page JS change → viewer DOM, same machine clock) is measured in the e2e. On localhost it was p50 59–66 ms and p95 77–82 ms. Through a 50 ms each-way delay proxy it was p50 109–120 ms and p95 126–133 ms. The stream's share was about 1–3 ms (about 52 ms with the delay), so most of the localhost figure is the engine's read cadence, not the stream.
-- **Not done yet:** trimming the player's buffer (it keeps everything since it joined), a native viewer (`domcast play ws://` serves a local page with the live player instead), and long-distance tests (Daytona, which comes last).
+- **Not done yet:** trimming the player's buffer (it keeps everything since it joined) and a native viewer (`domcast play ws://` serves a local page with the live player instead). Long-distance tests followed (below).
 - **Navigation, viewport and `domcast live`.** `0x24 NAV` and `0x25 VIEWPORT` come from the controller. The engine's new `set_viewport` applies the viewer's size and records a `vp` event. `domcast live` runs a headless browser that you drive from a tab.
 - **First long-distance run (Daytona eu-central-fra-1 → Mac in India, RTT 155–178 ms, 22 Dec).**
   - **Steady state.** On a clock page, `liveStats` latency was p50 74 ms and p95 86 ms, about one-way network time.
@@ -240,7 +259,7 @@ The first frame of a page was mostly CSS: YouTube 836 of 890 KB gzip, GitHub 546
 
 ### Player: file-format support (core) and live-only parts
 
-For the core/optional split at merge. `player.min.js` here is 14,967 B gzip after the renderer's private members became ES `#private` fields, which esbuild minifies.
+For the core/optional split at merge. `player.min.js` was 14,967 B gzip on this branch; at v1 (`bb841f8`) it is 16,216 B of the 16,384 B gate, with `media.min.js` 4,919 B and `player-live.min.js` 27,960 B.
 
 **Core** (`renderer.ts`, `decode.ts`, `sanitize.ts`; every file needs these):
 - Stylesheet text as `text/css` assets: `cssOf`, `setSheetText`, and `<style>` text children (`styleTexts`, `styleOfText`, mut add/txt/rem).

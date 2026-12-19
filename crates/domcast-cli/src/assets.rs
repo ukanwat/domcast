@@ -20,19 +20,19 @@ pub const SKILL_MD: &str = include_str!("../../../skills/domcast/SKILL.md");
 
 pub const SKILL_REFERENCES: &[(&str, &str)] = &[
     (
-        "interactive-demos.md",
-        include_str!("../../../skills/domcast/references/interactive-demos.md"),
+        "record.md",
+        include_str!("../../../skills/domcast/references/record.md"),
     ),
     (
-        "animated-videos.md",
-        include_str!("../../../skills/domcast/references/animated-videos.md"),
+        "read.md",
+        include_str!("../../../skills/domcast/references/read.md"),
     ),
     (
-        "docs-and-guides.md",
-        include_str!("../../../skills/domcast/references/docs-and-guides.md"),
+        "change.md",
+        include_str!("../../../skills/domcast/references/change.md"),
     ),
     (
-        "agent-debugging.md",
-        include_str!("../../../skills/domcast/references/agent-debugging.md"),
+        "export-and-play.md",
+        include_str!("../../../skills/domcast/references/export-and-play.md"),
     ),
 ];

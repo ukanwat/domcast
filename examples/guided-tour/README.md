@@ -1,6 +1,6 @@
 # guided-tour
 
-A ~120-line Supademo-style interactive click-through walkthrough built purely on `@domcast/player`'s headless API (`createPlayer()`, `player.rect().screen`, `player.playUntil()`).
+A ~120-line click-through page built only on `@domcast/player`'s headless API (`createPlayer()`, `player.rect().screen`, `player.playUntil()`).
 
 ## Features
 - Auto-derives steps from recorded `markers` (or falls back to recorded `clicks` or custom `STEPS`)
@@ -10,14 +10,12 @@ A ~120-line Supademo-style interactive click-through walkthrough built purely on
 - Step progress bar with Back, Next, and Replay controls (`ArrowLeft` / `ArrowRight`)
 
 ## Run Locally
-```bash
-domcast play demo.dcast --wrapper ./examples/guided-tour/index.html --port 4173
-```
+`app.js` imports `@domcast/player` by its package name, so serve this folder with a dev server or
+bundler that resolves npm packages (Vite, esbuild, …). It loads `./demo.dcast`, or the recording
+named by `?src=`.
 
-## Export as a Single Offline HTML Tour
-```bash
-domcast export demo.dcast -o tour.html --template ./examples/guided-tour/index.html
-```
+`domcast play --browser --wrapper` serves only the wrapper HTML, the player and the recording, not
+the files next to the wrapper, so it doesn't run this example as is.
 
 ## Customize
 Edit `CUSTOM_STEPS` in `app.js` to set your own copy, selectors, and `zoom` levels, or drop markers during capture with `domcast mark "step-name" --label "..." --selector "#el"`.

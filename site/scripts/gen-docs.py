@@ -49,14 +49,15 @@ into the file. Three ways to point it at a page:
 `start` / `mark` / `stop` are the same recorder as a background session, so a caller that can't
 hold a process open (an agent, a script) can start, do its thing, and stop. When a recording
 finishes, domcast replays it against the engine's final DOM and reports the result as
-`self_check`.""",
+`self_check`. While it records, `rec -o` keeps a journal next to the output, so a killed
+recording can be recovered with [repair](../repair/). To watch it live, see [live](../live/).""",
         examples="""```sh
 domcast rec demo.dcast https://news.ycombinator.com --headed      # Ctrl+C to stop
 domcast rec demo.dcast https://example.com --duration 10s --json
 domcast rec demo.dcast --cdp 9222 --target "localhost:3000"
 domcast rec demo.dcast http://localhost:3000 -- node drive.js    # stops when drive.js exits
 
-domcast start https://text.npr.org --json         # {"session":"s1","pid":…,"ok":true}
+domcast start https://text.npr.org --json         # {"ok":true,"session":"s1","pid":…,"control_port":…}
 domcast mark top --label "Front page"
 domcast stop -o npr.dcast --json                  # {"file":…,"bytes":…,"duration_ms":…}
 ```""",
@@ -107,15 +108,16 @@ domcast inspect demo.dcast --to-playwright -o repro.spec.ts
 Example `--at` output (from the todo recording on the project page):
 
 ```text
-@7.00s http://127.0.0.1:8731/ (1000x640)
-- main "todos A tiny local app, recorded with domcast. …" [node=n24]
-  - heading "todos" [node=n26]
-  - form "Add" [node=n2]
-    - textbox "What needs doing?" value="" [node=n3]
-    - button "Add" [node=n40]
-  - list "…" [node=n44]
-    - listitem "Ship the player" [node=n121]
-      - checkbox checked=false [node=n122]
+@9.50s http://127.0.0.1:8731/ (1000x640)
+- main "todos A tiny local app, recorded with domcast. Add Write the format spec docs R…" [node=n19]
+  - heading "todos" [node=n21]
+  - paragraph "A tiny local app, recorded with domcast." [node=n24]
+  - form "Add" [node=n29]
+    - textbox "What needs doing?" value="" [node=n31]
+    - button "Add" [node=n34]
+  - list "Write the format spec docs Record a real site rec Ship the player Ask a friend …" [node=n38]
+    - listitem "Write the format spec docs" [node=n112]
+      - checkbox checked=true [node=n113]
 ```""",
         cmds=[("inspect",)],
     ),
@@ -157,7 +159,7 @@ each moment, so a half-typed word shows up as a separate hit.""",
         examples="""```sh
 domcast inspect demo.dcast --search "Internal Server Error"
 domcast inspect demo.dcast --search "review" --json
-# [{"t_ms": 5698, "node_id": 3, "snippet": "Ask a friend to review"}, …]
+# [{"t_ms": 7401, "node_id": 31, "snippet": "Ask a friend to review"}, …]
 ```
 
 ```js
@@ -245,6 +247,40 @@ domcast export demo.dcast -o guide.md
 ```""",
         cmds=[("export",)],
     ),
+    "repair": dict(
+        title="repair: recover a killed recording",
+        intro="""While `rec -o out.dcast` records, it journals the events and assets to
+`out.dcast.journal` (a background session keeps its journal in the sessions directory), already
+redacted with the `--redact` rules. A normal stop writes the `.dcast` and deletes the journal.
+If the recorder is killed (SIGKILL, an agent's timeout, a crash), `repair` turns the journal into a
+`.dcast` up to the moment of the kill. The result passes `verify`, or nothing is written.
+`recovered.complete` says whether the journal reached a normal end.""",
+        examples="""```sh
+domcast repair out.dcast.journal --json
+# {"ok": true, "file": "out.dcast", "recovered": {"complete": false, "events": 412, "end_ms": 9870, …}}
+domcast repair out.dcast.journal -o recovered.dcast
+```""",
+        cmds=[("repair",)],
+    ),
+    "live": dict(
+        title="live: stream and drive a browser",
+        intro="""`rec --stream` sends the recording over a WebSocket as it's made: the same events as the
+file, so a saved stream is a normal recording, and `-o` saves it while streaming. Every viewer
+needs the token (random and printed unless `--token`), and browser pages may connect only from the
+stream's own host or an `--allow-origin` origin. With `--control-token` (a second token) one viewer
+at a time can take over the browser. See [streaming](../../streaming/) for what it does and its limits.
+
+`domcast live` runs a headless browser and serves a viewer page with a URL bar, so you can drive the
+browser from a normal tab. It exits when no viewer has been connected for `--idle-exit`, or after
+`--deadline`.""",
+        examples="""```sh
+domcast rec https://example.com --stream                    # prints ws://127.0.0.1:4174/?t=<token>
+domcast rec https://example.com --stream -o run.dcast --redact rules.json
+domcast play 'ws://127.0.0.1:4174/?t=<token>'               # watch it in the browser
+domcast live https://example.com
+```""",
+        cmds=[("live",)],
+    ),
     "verify": dict(
         title="verify: check a recording",
         intro="""Checks a file's structure and sanitization (no scripts or event handlers survive).
@@ -264,12 +300,13 @@ domcast verify --live https://text.npr.org --duration 3s --json
     "mcp": dict(
         title="mcp and skill: the same tools for agents",
         intro="""`domcast mcp` serves the CLI as MCP tools over stdio. Tool results are the CLI's `--json` output.
-Tools: `record_start`, `record_mark`, `record_stop`, `inspect`, `diff`, `annotate`, `search`, `patch`,
-`export`. Arguments are data, never flags, and file paths stay inside the server's working
-directory (or `DOMCAST_MCP_ROOT`).
+Its tools are `record_start`, `record_mark`, `record_stop`, `inspect`, `diff`, `annotate`, `search`,
+`patch` and `export`. Arguments are data, never flags, and file paths stay inside the server's
+working directory (or `DOMCAST_MCP_ROOT`).
 
-`domcast skill install` writes the bundled SKILL.md (a cheatsheet of commands, flags and exit codes)
-into an agent's skill folder; `domcast skill show` prints it.""",
+`domcast skill install` writes the bundled skill (SKILL.md, what each command does, plus
+references with examples) into an agent's skill folder; `domcast skill show` prints SKILL.md.
+It's compiled into the binary, so it matches the CLI you run.""",
         examples="""MCP client config (Claude Code, Cursor, and others use this shape):
 
 ```json
@@ -303,6 +340,8 @@ compose however you like. Each command's page ends with its own `--help`, genera
 | Command | What it does |
 |---|---|
 | [`rec`, `start`, `mark`, `stop`](rec/) | record a page |
+| [`repair`](repair/) | recover the recording of a killed recorder from its journal |
+| [`live`](live/) | stream a recording as it's made (`rec --stream`); drive a headless browser from a tab |
 | [`play`](play/) | watch a recording (native window, or `--browser`) |
 | [`inspect`](inspect/) | summary, DOM at a time, diff, assets, traces, Playwright test |
 | [`diff`](diff/) | what changed between two recordings or two moments |
@@ -315,8 +354,6 @@ compose however you like. Each command's page ends with its own `--help`, genera
 | [`export`](export/) | html, mp4, webm, gif, markdown, or one frozen moment |
 | [`verify`](verify/) | check a file, replay it, compare with a live page |
 | [`mcp`, `skill`](mcp/) | for agents |
-
-<!-- TODO(merge): add the `live` row (w25-stream) after merging, then re-run the generator. -->
 
 ## Options every command takes
 

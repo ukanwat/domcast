@@ -32,15 +32,16 @@ domcast inspect demo.dcast --to-playwright -o repro.spec.ts
 Example `--at` output (from the todo recording on the project page):
 
 ```text
-@7.00s http://127.0.0.1:8731/ (1000x640)
-- main "todos A tiny local app, recorded with domcast. …" [node=n24]
-  - heading "todos" [node=n26]
-  - form "Add" [node=n2]
-    - textbox "What needs doing?" value="" [node=n3]
-    - button "Add" [node=n40]
-  - list "…" [node=n44]
-    - listitem "Ship the player" [node=n121]
-      - checkbox checked=false [node=n122]
+@9.50s http://127.0.0.1:8731/ (1000x640)
+- main "todos A tiny local app, recorded with domcast. Add Write the format spec docs R…" [node=n19]
+  - heading "todos" [node=n21]
+  - paragraph "A tiny local app, recorded with domcast." [node=n24]
+  - form "Add" [node=n29]
+    - textbox "What needs doing?" value="" [node=n31]
+    - button "Add" [node=n34]
+  - list "Write the format spec docs Record a real site rec Ship the player Ask a friend …" [node=n38]
+    - listitem "Write the format spec docs" [node=n112]
+      - checkbox checked=true [node=n113]
 ```
 
 ## Reference

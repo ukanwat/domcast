@@ -1,6 +1,8 @@
 # Contributing to domcast
 
 Read DESIGN.md, SCHEMA.md and ARCHITECTURE.md first. Every mechanism follows the principles there.
+domcast ships primitives: if something can be done with the existing commands, it belongs in the
+skill or an example, not in a new command.
 
 ## Checks
 
@@ -16,6 +18,15 @@ pnpm --filter @domcast/player test:chrome         # real-Chrome player checks
 
 Opt-in harnesses (network or long): `DOMCAST_LIVE_SITES=1 cargo test -p domcast-cdp --release
 --test live_sites`, `DOMCAST_TILES=1 cargo test -p domcast-cdp --release --test tiles`.
+
+## Docs
+
+- Every `domcast <command> --flag` written in a Markdown, MDX or Astro file must exist:
+  `cargo test -p domcast-cli --test doc_flags` checks them against the binary's `--help`.
+- The site's CLI pages and format page are generated: after changing the CLI or SCHEMA.md, run
+  `python3 site/scripts/gen-docs.py` (with a release build at `target/release/domcast`);
+  `python3 site/scripts/gen-docs.py --check` fails if they're out of date.
+- Any size or speed you write down is measured on the commit it ships with.
 
 ## Rust toolchain and WebAssembly
 
