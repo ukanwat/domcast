@@ -23,13 +23,14 @@
 //!   estimate grows 2.885 × bare / loaded round trip per round. With the former 2 × on a path
 //!   whose loaded round trip is about twice the bare one, each round delivered about what the
 //!   last one did: a new viewer stayed at 9-90 KB/s for seconds.
-//! - **Then the cap** = 1.25 × rate × round trip + the ack aggregation the path shows (at least
-//!   `MIN_CAP` and two pieces); one × for the first round trip after the pipe ran empty, so a
-//!   restart never writes a round trip of queue. Bulk in flight cannot be recalled: a frame
-//!   written behind it (a new page's keyframe) waits for it. So the cap is what keeps the link
-//!   busy (one bandwidth-delay product, plus the bytes acknowledgements arrive in bursts of),
-//!   with a quarter more to find a faster link: the estimate climbs 25% per round trip after a
-//!   slow spell, and at most a quarter of a round trip of bulk sits in a queue.
+//! - **Then the cap** = 1.25 × rate × round trip (at least `MIN_CAP` and two pieces); one × for
+//!   the first round trip after the pipe ran empty, so a restart never writes a round trip of
+//!   queue. Bulk in flight cannot be recalled: a frame written behind it (a new page's
+//!   keyframe) waits for it. So the cap is what keeps the link busy (one bandwidth-delay
+//!   product), with a quarter more to find a faster link: the estimate climbs 25% per round
+//!   trip after a slow spell, and about a quarter of a round trip of bulk sits in a queue (2 ×
+//!   queued a whole round trip; a cap with BBR's ack-aggregation term measured about one BDP
+//!   of it on the Daytona preview path and queued as much: 220 KB ahead of new keyframes).
 
 use std::collections::VecDeque;
 
@@ -105,10 +106,6 @@ pub struct Pacer {
     /// The estimate at the last growth of at least `FULL_BW_GROWTH`, and rounds since.
     full_bw: f64,
     full_bw_rounds: u32,
-    /// Ack aggregation (BBR's extra_acked): the epoch's start and bytes acknowledged in it, and
-    /// `(busy time, bytes acknowledged beyond what the rate explains)` samples (max-filtered).
-    ack_epoch: (f64, u64),
-    extra: VecDeque<(f64, f64)>,
     /// The latest time seen.
     now: f64,
 }
@@ -133,8 +130,6 @@ impl Default for Pacer {
             round_end: 0,
             full_bw: 0.0,
             full_bw_rounds: 0,
-            ack_epoch: (0.0, 0),
-            extra: VecDeque::new(),
             now: 0.0,
         }
     }
@@ -222,7 +217,6 @@ impl Pacer {
         if n <= self.got {
             return;
         }
-        let acked = n.min(self.sent) - self.got;
         self.got = n.min(self.sent);
         // Only a write with nothing in flight ahead of it measures the link's round trip
         // exactly (any other includes the queue the pacer allowed).
@@ -271,15 +265,15 @@ impl Pacer {
             }
             self.first_sent_at = w.at;
             if !w.app_limited {
-                self.on_acked(acked, now, window);
+                self.on_round();
             }
         }
         self.delivered_at = now;
     }
 
-    /// Startup's end, and ack aggregation, for `acked` bytes acknowledged while the
-    /// sender was not application-limited.
-    fn on_acked(&mut self, acked: u64, now: f64, window: f64) {
+    /// Startup's end, checked once per round on acknowledgements taken while the sender was
+    /// not application-limited.
+    fn on_round(&mut self) {
         if self.got >= self.round_end {
             self.round_end = self.sent;
             let bw = self.btl_bw();
@@ -293,22 +287,6 @@ impl Pacer {
                 }
             }
         }
-        // Bytes acknowledged beyond what the rate explains since the epoch began: the path
-        // delivers acknowledgements in bursts that big, and the cap must cover them to keep the
-        // link busy between bursts. A new epoch begins whenever the rate explains them all.
-        let bw = self.btl_bw();
-        let expected = bw * (now - self.ack_epoch.0);
-        if self.ack_epoch.1 as f64 <= expected {
-            self.ack_epoch = (now, 0);
-        }
-        self.ack_epoch.1 += acked;
-        let extra = (self.ack_epoch.1 as f64 - bw * (now - self.ack_epoch.0)).clamp(0.0, self.bdp());
-        self.extra.push_back((self.busy, extra));
-        expire(&mut self.extra, self.busy, window);
-    }
-
-    fn extra_acked(&self) -> f64 {
-        self.extra.iter().map(|&(_, x)| x).fold(0.0, f64::max)
     }
 
     /// A probe holds bulk for at most a round trip (200 ms at least), as BBR's ProbeRTT: frames
