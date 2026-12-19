@@ -4,6 +4,7 @@
 
 pub mod annotate;
 pub mod codec;
+pub mod depth;
 pub mod freeze;
 pub mod ops;
 pub mod retarget;
@@ -17,7 +18,8 @@ pub mod urls;
 
 pub use annotate::{add_annotation, list_annotations, remove_annotations, retime_annotations};
 pub use urls::{drop_dead_font_faces, inert_in_replay, CssUrl, ElementIndex, SrcsetCandidate, css_urls, map_css_urls, UrlAttr, format_srcset, is_self_contained_url, parse_srcset, subresource_attr};
-pub use codec::{DcastArchive, DcastError, HEADER_LEN, MAX_INFLATE_RATIO, MAX_JSON_BYTES, Result};
+pub use depth::{CLIPPED_ATTR, DepthClamp, MAX_DOM_DEPTH, clip_tree, tree_height};
+pub use codec::{DcastArchive, DcastError, HEADER_LEN, MAX_INFLATE_RATIO, MAX_JSON_BYTES, MAX_JSON_DEPTH, Result, parse_document};
 pub use freeze::{FreezeOpts, FreezeReport, freeze_html, resolve_color_scheme_css};
 pub use retarget::retarget_document;
 pub use ops::{OpError, OpErrorKind, OpResult, state_at};
@@ -47,5 +49,5 @@ pub use state::{
     InspectAtResult, InvariantViolation, SearchHit, SizeStats, TimelineDiff, TimelineSummary,
     VNode, VerifyReport, VirtualDom, filter_summary_fields, format_diff, format_summary,
     generate_playwright_test, inspect_at, inspect_diff, inspect_summary, reconstruct_at,
-    search_timeline, verify_archive, verify_invariants, verify_mutation_consistency,
+    search_timeline, verify_archive, verify_invariants, verify_mutation_consistency, verify_warnings,
 };

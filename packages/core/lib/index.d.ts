@@ -179,8 +179,8 @@ export interface EditOptions {
 export interface EditReport { duration_ms: number; }
 export interface ConcatReport { inputs: number; duration_ms: number; pages: number; }
 export interface InvariantViolation { code: string; message: string; }
-/** `domcast verify --json` without `--browser`. */
-export interface VerifyReport { ok: boolean; sanitized: boolean; violations: InvariantViolation[]; }
+/** `domcast verify --json` without `--browser`. `warnings` never affect `ok` (e.g. `DOM_DEPTH_CLIPPED`: parts of the page deeper than the format's limit were left out). */
+export interface VerifyReport { ok: boolean; sanitized: boolean; violations: InvariantViolation[]; warnings: InvariantViolation[]; }
 
 // ---------------------------------------------------------------------------
 // API

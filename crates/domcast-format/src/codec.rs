@@ -17,6 +17,10 @@ pub const HEADER_LEN: usize = 16;
 /// Default inflate cap for a whole file (SCHEMA.md §1): the JSON section and every gzip asset
 /// together inflate to at most 512 MiB.
 pub const MAX_JSON_BYTES: u64 = 512 * 1024 * 1024;
+/// The JSON section nests at most this many arrays/objects (SCHEMA.md §1): the document's own
+/// structure plus two levels per DOM level, for a DOM [`crate::MAX_DOM_DEPTH`] levels deep. Deeper text is
+/// rejected before parsing, so the recursive parse and the tree walks after it fit their stack.
+pub const MAX_JSON_DEPTH: usize = 64 + 2 * crate::depth::MAX_DOM_DEPTH;
 /// A gzip member (the JSON section or one asset) may inflate to at most this multiple of its
 /// compressed size (real recordings: < 10×).
 pub const MAX_INFLATE_RATIO: u64 = 64;
@@ -46,6 +50,8 @@ pub enum DcastError {
     InflateLimit { declared: u64, limit: u64 },
     #[error("asset '{key}' inflates to {declared} bytes, over its {limit}-byte limit (64 × stored, within the file's inflate cap)")]
     AssetInflateLimit { key: String, declared: u64, limit: u64 },
+    #[error("JSON section nests deeper than {limit} levels (a DOM deeper than 1,024)")]
+    JsonTooDeep { limit: usize },
     #[error("asset '{key}' (off={off}, len={len}) overlaps asset '{other}' in the asset pack")]
     AssetRangeOverlap { key: String, other: String, off: u64, len: u64 },
     #[error("gzip error: {0}")]
@@ -60,11 +66,12 @@ pub enum DcastError {
 
 impl DcastError {
     /// Stable error code for the CLI's `--json` output and the wasm core (the player throws the
-    /// same): a malformed asset table has its own, any other unreadable file is `INVALID_DCAST`.
+    /// same): a malformed asset table and a too-deep JSON have their own, any other unreadable file is `INVALID_DCAST`.
     pub fn code(&self) -> &'static str {
         match self {
             Self::AssetOutOfBounds { .. } => "ASSET_OUT_OF_BOUNDS",
             Self::AssetRangeOverlap { .. } => "ASSET_RANGE_OVERLAP",
+            Self::JsonTooDeep { .. } => "JSON_TOO_DEEP",
             _ => "INVALID_DCAST",
         }
     }
@@ -258,7 +265,11 @@ impl DcastArchive {
         doc_clone.meta.markers = doc_clone.markers();
         doc_clone.assets = table;
 
+        // A DOM deeper than the format's limit is clipped, never refused (SCHEMA.md §1).
+        crate::depth::DepthClamp::events(&mut doc_clone.events);
         let json_bytes = serde_json::to_vec(&doc_clone)?;
+        // Write nothing a reader would reject.
+        check_json_depth(&json_bytes)?;
         let mut gz = GzEncoder::new(Vec::new(), Compression::default());
         gz.write_all(&json_bytes)?;
         let meta_gz = gz.finish()?;
@@ -318,13 +329,7 @@ impl DcastArchive {
 
         let json_bytes = inflate(gz_slice, max_inflate_bytes, |declared, limit| DcastError::InflateLimit { declared, limit })?;
         let mut budget = max_inflate_bytes - json_bytes.len() as u64;
-        // Deep DOMs nest two JSON levels per DOM level: no recursion limit.
-        let mut doc: DcastDocument = {
-            use serde::Deserialize;
-            let mut de = serde_json::Deserializer::from_slice(&json_bytes);
-            de.disable_recursion_limit();
-            DcastDocument::deserialize(&mut de)?
-        };
+        let mut doc = parse_document(&json_bytes)?;
         if doc.v != FORMAT_VERSION {
             return Err(DcastError::UnsupportedVersion(doc.v));
         }
@@ -419,6 +424,52 @@ fn referenced_closure(
 /// Asset keys are content hashes (16 or 64 lowercase hex digits); any other key is kept as is.
 fn is_hash_key(k: &str) -> bool {
     (k.len() == 16 || k.len() == 64) && k.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Parses a document's JSON text. Deep DOMs nest two JSON levels per DOM level, so serde_json's
+/// recursion limit (128) is too low; the depth is bounded by [`MAX_JSON_DEPTH`] instead, checked
+/// before the recursive parse. The parse needs over 2 KB of stack per DOM level natively, so it
+/// runs on a growable stack there (any thread can read any valid file); WebAssembly can't grow
+/// its stack, and the depth limit is what keeps it in bounds.
+pub fn parse_document(json: &[u8]) -> Result<DcastDocument> {
+    use serde::Deserialize;
+    check_json_depth(json)?;
+    let mut de = serde_json::Deserializer::from_slice(json);
+    de.disable_recursion_limit();
+    #[cfg(not(target_arch = "wasm32"))]
+    let doc = DcastDocument::deserialize(serde_stacker::Deserializer::new(&mut de))?;
+    #[cfg(target_arch = "wasm32")]
+    let doc = DcastDocument::deserialize(&mut de)?;
+    Ok(doc)
+}
+
+/// Rejects JSON text that nests arrays/objects deeper than [`MAX_JSON_DEPTH`] (one pass, no
+/// recursion; brackets inside strings don't count).
+fn check_json_depth(json: &[u8]) -> Result<()> {
+    let (mut depth, mut in_str, mut esc) = (0usize, false, false);
+    for &b in json {
+        if in_str {
+            match b {
+                _ if esc => esc = false,
+                b'\\' => esc = true,
+                b'"' => in_str = false,
+                _ => {}
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'[' | b'{' => {
+                depth += 1;
+                if depth > MAX_JSON_DEPTH {
+                    return Err(DcastError::JsonTooDeep { limit: MAX_JSON_DEPTH });
+                }
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Inflates one gzip member to at most `min(cap, 64 × compressed)` bytes. The trailer's ISIZE
