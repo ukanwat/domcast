@@ -667,7 +667,8 @@ mod tests {
         let ok = judge(&good()).unwrap();
         assert_eq!((&ok["ok"], &ok["bytes"], &ok["unresolved_refs"]), (&json!(true), &json!(7), &json!(1)));
 
-        let cases: [(&str, fn(&mut RecordReport)); 6] = [
+        type Spoil = fn(&mut RecordReport);
+        let cases: [(&str, Spoil); 6] = [
             ("self_check ok=false", |r| r.self_check = Some(SelfCheck::default())),
             ("self_check ok=false", |r| r.self_check = None),
             ("late_reads=2", |r| r.reads.late_reads = 2),

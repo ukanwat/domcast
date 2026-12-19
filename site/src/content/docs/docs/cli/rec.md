@@ -18,7 +18,8 @@ into the file. Three ways to point it at a page:
 `start` / `mark` / `stop` are the same recorder as a background session, so a caller that can't
 hold a process open (an agent, a script) can start, do its thing, and stop. When a recording
 finishes, domcast replays it against the engine's final DOM and reports the result as
-`self_check`. While it records, `rec -o` keeps a journal next to the output, so a killed
+`self_check`. A recording that isn't what the page showed is saved, but `rec` and `stop` exit 6
+(`CAPTURE_NOT_FAITHFUL`) and say why. While it records, `rec -o` keeps a journal next to the output, so a killed
 recording can be recovered with [repair](../repair/).
 
 ## Examples
