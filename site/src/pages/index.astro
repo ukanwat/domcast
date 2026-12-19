@@ -1,7 +1,6 @@
 ---
 import "../styles/fonts.css";
 import "../styles/landing.css";
-import mark from "../assets/mark.svg?raw";
 
 const base = import.meta.env.BASE_URL; // "/domcast/"
 const canonical = new URL(base, Astro.site).href;
@@ -11,6 +10,7 @@ const install = "cargo install --git https://github.com/ukanwat/domcast domcast-
 const title = "domcast: screen recordings you can edit like code";
 const description =
   "domcast records web pages as DOM, not pixels: one small self-contained file you can scrub, search, inspect, edit and export. Open source, MIT.";
+const copyIcons = `<svg class="cp" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 3.5v-.5A1.5 1.5 0 0 0 9 1.5H3A1.5 1.5 0 0 0 1.5 3v6A1.5 1.5 0 0 0 3 10.5h.5"/></svg><span class="cp">Copy</span><span class="ok">Copied</span>`;
 ---
 
 <!doctype html>
@@ -39,263 +39,210 @@ const description =
   <body data-base={base}>
     <header class="nav">
       <div class="wrap nav-in">
-        <a class="brand" href={base}><span class="mark" set:html={mark} />domcast</a>
-        <nav>
-          <a href="#features">Features</a>
-          <a href="#compare">Compare</a>
+        <a class="wordmark" href={base} aria-label="domcast home">dom<i aria-hidden="true"></i>cast</a>
+        <nav aria-label="Main">
           <a href={docs}>Docs</a>
-          <a href={repo} aria-label="GitHub">GitHub</a>
-          <button class="theme" type="button" aria-label="Toggle light and dark">
-            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M12 3a9 9 0 1 0 9 9 7 7 0 0 1-9-9z" /></svg>
+          <a href={repo}>GitHub</a>
+          <button class="icon-btn theme" type="button" aria-label="Switch between light and dark">
+            <svg class="i-moon" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M6.2 1.6a6.5 6.5 0 1 0 8.2 8.2A5.5 5.5 0 0 1 6.2 1.6z" /></svg>
+            <svg class="i-sun" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="3" /><path d="M8 1v1.5M8 13.5V15M1 8h1.5M13.5 8H15M3 3l1 1M12 12l1 1M3 13l1-1M12 4l1-1" /></svg>
           </button>
         </nav>
       </div>
+      <div class="nav-progress" aria-hidden="true"></div>
     </header>
 
-    <main>
+    <main class="frame">
       <section class="hero">
         <div class="wrap">
-          <p class="pill"><span>v1.0</span> Open source · MIT</p>
-          <h1>Screen recordings you can <em>edit like code</em>.</h1>
-          <p class="sub">
-            domcast records a web page as the page itself (DOM, CSS, fonts, images), not as pixels. One small,
-            self-contained <code>.dcast</code> file you can scrub, search, inspect, patch and export, from the
-            command line, from code, or from an agent.
-          </p>
+          <h1>Screen recordings you can edit like code.</h1>
+          <p class="lead">domcast records the page itself, not pixels. Try it on the recording below.</p>
           <div class="actions">
             <div class="cmd" data-copy={install}>
-              <span class="prompt">$</span><code>{install}</code>
-              <button type="button" class="copy" aria-label="Copy install command">Copy</button>
+              <span class="pr">$</span><code>{install}</code>
+              <button type="button" class="copy" aria-label="Copy install command" set:html={copyIcons} />
             </div>
             {/* TODO(release): swap for binaries / crates.io once published */}
-            <div class="buttons">
-              <a class="btn primary" href={`${docs}getting-started/`}>Get started</a>
-              <a class="btn" href={repo}>GitHub</a>
-            </div>
+            <a class="btn solid" href={`${docs}getting-started/`}>Get started <span class="arr">→</span></a>
           </div>
 
-          <figure class="window hero-window">
-            <div class="chrome">
-              <span class="dots"><i></i><i></i><i></i></span>
-              <span class="file">todo.dcast · <b data-size-of="rec/todo.dcast">6 KB</b></span>
-              <span class="hint">pause · scrub · select · search</span>
+          <div class="bench" id="bench" data-autoplay data-start="7000" data-pin="li:last-child label">
+            <div class="bench-bar">
+              <span class="rec-dot" aria-hidden="true"></span>
+              <span class="file">todo.dcast</span><span class="file-meta"><span data-size-of="rec/todo.dcast">6.2 KB</span> · live replay, not a video</span>
+              <span class="sep"></span>
+              <div class="modes" role="group" aria-label="What the pointer does">
+                <button type="button" data-mode="inspect" aria-pressed="true">Inspect <kbd>I</kbd></button>
+                <button type="button" data-mode="select" aria-pressed="false">Select text <kbd>S</kbd></button>
+                <button type="button" data-mode="edit" aria-pressed="false">Edit <kbd>E</kbd></button>
+              </div>
+              <label class="find">
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="7" cy="7" r="4.5" /><path d="m10.5 10.5 3 3" stroke-linecap="round" /></svg>
+                <input type="search" placeholder="Search, e.g. review" aria-label="Search the recording's text" />
+                <span class="count" aria-live="polite"></span>
+              </label>
             </div>
-            <div class="pwrap" style="--r: 0.64">
-              <domcast-player id="hero" class="player" data-src="rec/todo.dcast" controls copy-mode search autoplay loop></domcast-player>
+            <div class="bench-body">
+              <div class="stage" data-mode="inspect">
+                <domcast-player data-src="rec/todo.dcast" copy-mode></domcast-player>
+              </div>
+              <aside class="insp" aria-label="The replay's DOM, live">
+                <div class="insp-h"><span><b>DOM</b> at <span data-at>00:00.00</span></span><span data-nodes></span></div>
+                <div class="tree" tabindex="0"></div>
+                <div class="insp-f"></div>
+              </aside>
             </div>
-          </figure>
-          <p class="note">
-            That's a real recording of a small local app, playing live in your browser. It isn't a video: select the
-            text, or search for “review”.
-          </p>
+            <div class="tl">
+              <button class="play" type="button" aria-label="Play" aria-pressed="false">
+                <svg class="i-play" viewBox="0 0 12 12" aria-hidden="true"><path fill="currentColor" d="M3 1.8v8.4L10 6z" /></svg>
+                <svg class="i-pause" viewBox="0 0 12 12" aria-hidden="true"><path fill="currentColor" d="M2.5 1.5h2.5v9H2.5zM7 1.5h2.5v9H7z" /></svg>
+              </button>
+              <div class="ruler" role="slider" tabindex="0" aria-label="Recording time" aria-valuemin="0" aria-valuemax="11631" aria-valuenow="0"></div>
+              <span class="time"><b>00:00.00</b><span class="dur"> / 00:11.63</span></span>
+            </div>
+          </div>
         </div>
       </section>
 
-      <section class="stats">
-        <div class="wrap grid4">
-          <div><b data-size-of="rec/todo.dcast">6 KB</b><span>the 11.6 s recording above</span></div>
-          <div><b>14 KB</b><span>player, gzipped, no dependencies</span></div>
-          <div><b>0</b><span>scripts or network requests on replay</span></div>
-          <div><b>&lt;1 ms</b><span>seek in this recording, by <code>verify --browser</code></span></div>
-        </div>
-      </section>
-
-      <section id="features" class="features">
+      <section class="sec" id="inspect">
         <div class="wrap">
-          <p class="eyebrow">What you can do with it</p>
-          <h2>A recording is a document. Treat it like one.</h2>
-        </div>
-
-        <article class="feature wrap">
-          <div class="copy-col">
-            <p class="eyebrow">Inspect</p>
-            <h3>Read it without watching it</h3>
-            <p>
-              <code>domcast inspect</code> prints what happened as text or JSON: pages, clicks with selectors, the DOM at
-              any moment, every time a word appeared. It's sized for a model's context window, so an agent can check a
-              recording without a vision model.
-            </p>
-            <p class="small">The output on the right is real, for the recording on the left. Click a time to seek.</p>
+          <div class="mark-row"><span><span class="ts">01</span>inspect</span></div>
+          <div class="sec-head">
+            <h2>Read it without watching it.</h2>
+            <p><code>domcast inspect</code> prints a recording as text or JSON, so an agent can check it.</p>
           </div>
-          <div class="demo">
-            <div class="pwrap" style="--r: 0.64">
-              <domcast-player id="inspect-player" class="player" data-src="rec/todo.dcast" controls></domcast-player>
-            </div>
-            <div class="panel">
-              <div class="tabs" role="tablist">
-                <button role="tab" aria-selected="true" data-tab="summary">inspect --json</button>
-                <button role="tab" aria-selected="false" data-tab="at">--at 7.0s</button>
-                <button role="tab" aria-selected="false" data-tab="search">--search review</button>
+          <div class="split">
+            <div class="panel fit">
+              <div class="panel-h">
+                <span class="prompt">$ domcast inspect todo.dcast</span><span class="sp"></span>
+                <div class="tabs" role="tablist" aria-label="inspect flags">
+                  <button role="tab" aria-selected="true" data-tab="at">--at 7s</button>
+                  <button role="tab" aria-selected="false" data-tab="search">--search review</button>
+                  <button role="tab" aria-selected="false" data-tab="diff">--diff 6s..8s</button>
+                  <button role="tab" aria-selected="false" data-tab="summary">--json</button>
+                </div>
               </div>
               <pre class="out" id="inspect-out" tabindex="0">loading…</pre>
-              <div class="jumps" id="inspect-jump"></div>
-            </div>
-          </div>
-        </article>
-
-        <article class="feature wrap">
-          <div class="copy-col">
-            <p class="eyebrow">Edit and redact</p>
-            <h3>Change it after the fact</h3>
-            <p>
-              <code>domcast patch</code> rewrites the file itself, in every keyframe and change, so the original text is
-              gone rather than covered up. Or restyle it live in the page with <code>player.injectCSS</code>.
-              <code>domcast edit</code> trims, cuts and speeds up the timeline without re-encoding anything.
-            </p>
-            {/* TODO(patch): show --redact here once it also covers nodes added by later mutations. */}
-          </div>
-          <div class="demo">
-            <div class="pwrap" style="--r: 0.64">
-              <domcast-player id="editor" class="player" data-src="rec/todo.dcast" controls></domcast-player>
+              <div class="seeks" id="inspect-jump" aria-label="Show these moments in the replay"></div>
             </div>
             <div class="panel">
-              <div class="seg" role="radiogroup" aria-label="Variant">
-                <label><input type="radio" name="variant" value="original" checked /> original</label>
-                <label><input type="radio" name="variant" value="css" /> injectCSS</label>
-                <label><input type="radio" name="variant" value="patch" /> patched file</label>
+              <div class="panel-h"><b>todo.dcast</b><span class="sp"></span><span data-clock="inspect-player">00:07.00</span></div>
+              <div class="mini"><domcast-player id="inspect-player" data-src="rec/todo.dcast" data-at="7000"></domcast-player></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="sec" id="edit">
+        <div class="wrap">
+          <div class="mark-row"><span><span class="ts">02</span>edit</span></div>
+          <div class="sec-head">
+            <h2>Change it after recording.</h2>
+            <p>Restyle a replay live, or rewrite the file so the old text is gone for good.</p>
+            {/* TODO(patch): show --redact here once it also covers nodes added by later mutations. */}
+          </div>
+          <div class="split">
+            <div class="panel">
+              <div class="panel-h">
+                <div class="tabs" role="tablist" aria-label="Version">
+                  <button role="tab" aria-selected="true" data-variant="original">original</button>
+                  <button role="tab" aria-selected="false" data-variant="css">restyled</button>
+                  <button role="tab" aria-selected="false" data-variant="patch">patched</button>
+                </div>
               </div>
+              <div class="mini"><domcast-player id="editor" data-src="rec/todo.dcast"></domcast-player></div>
+            </div>
+            <div class="panel fit">
+              <div class="panel-h"><b id="edit-file">todo.dcast</b></div>
               <pre class="out" id="edit-code"></pre>
             </div>
           </div>
-        </article>
-
-        <article class="feature wrap">
-          <div class="copy-col">
-            <p class="eyebrow">Diff</p>
-            <h3>See exactly what changed</h3>
-            <p>
-              Compare two moments of a recording as elements and text, not pixels. Here: the list before and after the
-              “Active” filter was clicked.
-            </p>
-            {/* TODO(merge): `domcast diff a.dcast b.dcast` (two recordings) lands from w3-primitives. */}
-          </div>
-          <div class="demo">
-            <div class="pair">
-              <figure><div class="pwrap" style="--r: 0.64"><domcast-player class="player still" data-src="rec/todo.dcast" data-at="6000"></domcast-player></div><figcaption>6.0 s</figcaption></figure>
-              <figure><div class="pwrap" style="--r: 0.64"><domcast-player class="player still" data-src="rec/todo.dcast" data-at="8000"></domcast-player></div><figcaption>8.0 s</figcaption></figure>
-            </div>
-            <div class="panel">
-              <div class="panel-title"><code>domcast inspect todo.dcast --diff 6.0s..8.0s</code></div>
-              <pre class="out diff" id="diff-out">loading…</pre>
-            </div>
-          </div>
-        </article>
-
-        <div class="wrap cards">
-          <article class="card">
-            <p class="eyebrow">Freeze <span class="chip">next release</span></p>
-            <h3>One moment as a static page</h3>
-            <p>Export a single instant as a plain, script-free HTML file, for docs or bug reports.</p>
-            <pre class="out small">domcast export demo.dcast --at 3.2s -o moment.html</pre>
-            {/* TODO(merge): export --at lands from w3-primitives. */}
-          </article>
-          <article class="card">
-            <p class="eyebrow">Agents</p>
-            <h3>MCP server and a skill</h3>
-            <p>Every command has <code>--json</code> and fixed exit codes. <code>domcast mcp</code> serves record, inspect, search, patch and export as MCP tools.</p>
-            <pre class="out small">{`{ "mcpServers": { "domcast":
-  { "command": "domcast", "args": ["mcp"] } } }`}</pre>
-          </article>
-          <article class="card">
-            <p class="eyebrow">Live <span class="chip">next release</span></p>
-            <h3>Stream it, then take over</h3>
-            <p>A stream is the file's events sent as they happen. Watch a browser running anywhere and take control with a token. First long-distance run: p50 74 ms latency.</p>
-            <pre class="out small">domcast rec URL --stream --token T --control-token C</pre>
-            {/* TODO(merge): rec --stream / domcast live land from w25-stream. */}
-          </article>
-          <article class="card">
-            <p class="eyebrow">Viewer <span class="chip">next release</span></p>
-            <h3>Double-click a .dcast</h3>
-            <p>A native window on the OS webview (WKWebView, WebView2, WebKitGTK). No Electron, no server, no network.</p>
-            <pre class="out small">domcast-viewer demo.dcast</pre>
-            {/* TODO(merge): native viewer lands from w2-viewer. */}
-          </article>
         </div>
+      </section>
 
+      <section class="sec" id="real">
         <div class="wrap">
-          <p class="eyebrow">Real pages</p>
-          <h3 class="h3-wide">Recorded from live sites, unedited</h3>
-          <div class="gallery">
-            <figure class="shot" data-src="rec/hn.dcast" data-ratio="0.6545">
-              <div class="shot-stage"><button type="button" class="load">▶ Hacker News</button></div>
-              <figcaption>Front page, scroll, into a thread · <span data-size-of="rec/hn.dcast"></span></figcaption>
-            </figure>
-            <figure class="shot" data-src="rec/npr.dcast" data-ratio="0.64">
-              <div class="shot-stage"><button type="button" class="load">▶ text.npr.org</button></div>
-              <figcaption>The text-only site · <span data-size-of="rec/npr.dcast"></span></figcaption>
-            </figure>
-            <figure class="shot" data-src="rec/danluu.dcast" data-ratio="0.64">
-              <div class="shot-stage"><button type="button" class="load">▶ danluu.com</button></div>
-              <figcaption>A long list of essays · <span data-size-of="rec/danluu.dcast"></span></figcaption>
-            </figure>
+          <div class="mark-row"><span><span class="ts">03</span>real sites</span></div>
+          <div class="sec-head">
+            <h2>Works on the real web.</h2>
+            <p>Three recordings of live sites, unedited. Press play.</p>
+          </div>
+          <div class="gal">
+            {[
+              { src: "rec/hn.dcast", name: "news.ycombinator.com" },
+              { src: "rec/npr.dcast", name: "text.npr.org" },
+              { src: "rec/danluu.dcast", name: "danluu.com" },
+            ].map((s) => (
+              <figure class="panel shot" data-src={s.src}>
+                <div class="panel-h"><b>{s.name}</b><span class="sp"></span><span data-size-of={s.src}></span></div>
+                <div class="mini">
+                  <button type="button" class="load"><svg viewBox="0 0 10 10" aria-hidden="true"><path fill="currentColor" d="M2 1v8l7-4z" /></svg>Play</button>
+                </div>
+              </figure>
+            ))}
           </div>
         </div>
       </section>
 
-      <section id="compare" class="compare">
+      <section class="sec" id="compare">
         <div class="wrap">
-          <p class="eyebrow">Compare</p>
-          <h2>Why not a video, or rrweb?</h2>
-          <p class="lead">
-            Video is right when you need pixels, and domcast exports it. rrweb is right for recording your own users in
-            production. domcast is for recording any page from the outside and working with the result.
-          </p>
-          <div class="table">
-            <table>
+          <div class="mark-row"><span><span class="ts">04</span>compare</span></div>
+          <div class="sec-head">
+            <h2>Why not just a video?</h2>
+            <p>Use video when you need pixels; domcast exports to MP4 too.</p>
+          </div>
+          <div class="table-scroll">
+            <table class="cmp">
               <thead>
-                <tr><th></th><th>.dcast</th><th>Screen video</th><th>rrweb</th></tr>
+                <tr><th></th><th class="us">.dcast</th><th>Screen video</th><th>rrweb</th></tr>
               </thead>
               <tbody>
-                <tr><td>Select and search the text</td><td class="y">yes</td><td class="n">no</td><td>DOM replay; no search tool</td></tr>
-                <tr><td>Inspect from a CLI / agent</td><td class="y">yes, text or JSON</td><td class="n">vision model</td><td class="n">raw event JSON</td></tr>
-                <tr><td>Edit or redact after recording</td><td class="y">yes, whole file</td><td class="n">re-record or blur</td><td class="n">by hand</td></tr>
-                <tr><td>Records pages you don't control</td><td class="y">yes, via DevTools protocol</td><td class="y">yes</td><td class="n">needs a script in the page</td></tr>
-                <tr><td>Where the DOM comes from</td><td>the browser engine</td><td>n/a</td><td>JS in the page</td></tr>
-                <tr><td>One self-contained file</td><td class="y">yes, assets inside</td><td class="y">yes</td><td>styles inlined; images optional</td></tr>
-                <tr><td>Size of the recording above</td><td class="y">6 KB</td><td>70 KB as MP4</td><td>n/a</td></tr>
-                <tr><td>Canvas, WebGL, DRM video</td><td>image snapshots; no DRM</td><td class="y">yes</td><td>optional snapshots; no DRM</td></tr>
-                <tr><td>Plays anywhere</td><td>browser + 14 KB player</td><td class="y">any video player</td><td>browser + player</td></tr>
+                <tr><td>Select and search the text</td><td class="us">yes</td><td>no</td><td>no search</td></tr>
+                <tr><td>Readable by an agent</td><td class="us">text or JSON</td><td>vision model</td><td>raw events</td></tr>
+                <tr><td>Edit after recording</td><td class="us">yes</td><td>re-record</td><td>by hand</td></tr>
+                <tr><td>Records any site</td><td class="us">yes</td><td>yes</td><td>only your own</td></tr>
+                <tr><td>Size of the recording above</td><td class="us" data-size-of="rec/todo.dcast">6.2 KB</td><td>70 KB</td><td>n/a</td></tr>
               </tbody>
             </table>
           </div>
-          <p class="small">MP4 size: the same recording exported by <code>domcast export</code> at 1000×640, 24 fps.</p>
         </div>
       </section>
 
-      <section class="start">
+      <section class="sec" id="start">
         <div class="wrap">
-          <p class="eyebrow">Quickstart</p>
-          <h2>Three commands</h2>
-          <ol class="steps">
-            <li><span>Install</span><pre class="out small">{install}</pre></li>
-            <li><span>Record (Ctrl+C to stop)</span><pre class="out small">domcast rec demo.dcast https://news.ycombinator.com --headed</pre></li>
-            <li><span>Share one file</span><pre class="out small">domcast export demo.dcast -o demo.html</pre></li>
-          </ol>
-          <p class="small">Recording needs Chrome or Chromium. See the <a href={`${docs}limits/`}>limits</a>.</p>
-        </div>
-      </section>
-
-      <section class="docs-links">
-        <div class="wrap">
-          <p class="eyebrow">Docs</p>
-          <div class="links">
-            <a href={`${docs}getting-started/`}><b>Getting started</b><span>Install, record, play, share</span></a>
-            <a href={`${docs}cli/`}><b>CLI reference</b><span>Every command, with its real --help</span></a>
-            <a href={`${docs}player/`}><b>Player API</b><span>&lt;domcast-player&gt; and JS</span></a>
-            <a href={`${docs}agents/`}><b>Agents</b><span>MCP server and skill</span></a>
-            <a href={`${docs}format/`}><b>Format</b><span>The .dcast container</span></a>
-            <a href={`${docs}architecture/`}><b>Architecture</b><span>Five parts, tested invariants</span></a>
+          <div class="mark-row"><span><span class="ts">05</span>start</span></div>
+          <div class="sec-head">
+            <h2>Three commands.</h2>
+            <p>Recording needs Chrome. Playback needs only a browser.</p>
           </div>
+          <ol class="steps">
+            {[
+              ["install", install],
+              ["record", "domcast rec demo.dcast https://news.ycombinator.com --headed"],
+              ["share", "domcast export demo.dcast -o demo.html"],
+            ].map(([k, c], i) => (
+              <li>
+                <span class="lab"><b>{`0${i + 1}`}</b>{k}</span>
+                <div class="cmd" data-copy={c}><span class="pr">$</span><code>{c}</code><button type="button" class="copy" aria-label={`Copy ${k} command`} set:html={copyIcons} /></div>
+              </li>
+            ))}
+          </ol>
+          <nav class="docs" aria-label="Docs">
+            <a href={`${docs}getting-started/`}>Getting started <span>→</span></a>
+            <a href={`${docs}cli/`}>CLI reference <span>→</span></a>
+            <a href={`${docs}player/`}>Player API <span>→</span></a>
+            <a href={`${docs}agents/`}>MCP and agents <span>→</span></a>
+            <a href={`${docs}format/`}>File format <span>→</span></a>
+            <a href={`${docs}limits/`}>Limits <span>→</span></a>
+          </nav>
         </div>
       </section>
     </main>
 
     <footer class="foot">
       <div class="wrap foot-in">
-        <span><span class="mark" set:html={mark} /> domcast is open source under the MIT license.</span>
-        <span>
-          <a href={repo}>Source</a> · <a href={docs}>Docs</a> · a project by <a href="https://utkarshkanwat.com/">Utkarsh Kanwat</a>
-        </span>
+        <span><a class="wordmark" href={base}>dom<i aria-hidden="true"></i>cast</a>&ensp;open source, MIT</span>
+        <span><a href={repo}>GitHub</a> · <a href={docs}>Docs</a> · by <a href="https://utkarshkanwat.com/">Utkarsh Kanwat</a></span>
       </div>
     </footer>
 
