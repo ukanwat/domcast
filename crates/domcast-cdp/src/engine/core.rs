@@ -67,9 +67,6 @@ const VALUE_READS_PER_READ: usize = 64;
 /// converter has a nesting limit), so deeper subtrees are read in further chunks and grafted.
 const READ_DEPTH: u32 = 100;
 
-/// Longest a new document's first keyframe waits for load + fonts + stylesheets.
-const READY_TIMEOUT_MS: u64 = 10_000;
-
 /// Recording options shared by every host. `cdp_endpoint`, `target` and `headless` are only
 /// read by the native launcher/attacher; the engine ignores them.
 #[derive(Debug, Clone)]
@@ -182,8 +179,8 @@ pub enum Followup {
     FrameTree,
     /// `Page.navigate` result: `errorText` = the navigation failed.
     Navigate,
-    ReadyState,
-    Fonts,
+    /// Attaching to a page as it is: has it painted already?
+    Painted,
     /// Full read, last step: structure (`DOM.getDocument`). Values are read just before it;
     /// anything changing after is reported by DOM events and re-read as a subtree.
     StructureA,
@@ -598,11 +595,13 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     kf_due: bool,
     top_dirty: bool,
 
-    /// Readiness of the current top document for its first keyframe.
-    loaded: bool,
-    fonts_ok: bool,
-    fonts_polling: bool,
-    doc_started: u64,
+    /// The remote browser has painted the current top document (`firstPaint` or
+    /// `firstContentfulPaint`, or it stopped loading without one): it is ready for its first
+    /// keyframe, as a browser shows it. Stylesheets and fonts follow as assets; the player
+    /// holds the frame until its render-blocking closure is there.
+    painted: bool,
+    /// The top document's loader, so a late lifecycle event of the previous one is not taken.
+    top_loader: String,
 
     top_frame_id: Option<String>,
     iso_ctx: Option<i64>,
@@ -768,10 +767,8 @@ impl<S: EventSink> RecorderEngine<S> {
             muts_since_kf: 0,
             kf_due: false,
             top_dirty: true,
-            loaded: false,
-            fonts_ok: false,
-            fonts_polling: false,
-            doc_started: 0,
+            painted: false,
+            top_loader: String::new(),
             top_frame_id: None,
             iso_ctx: None,
             focus: None,
@@ -831,6 +828,8 @@ impl<S: EventSink> RecorderEngine<S> {
         let o = &self.opts;
         let mut cmds = vec![
             CdpCommand::new("Page.enable", json!({}), Followup::Ignore).required(),
+            // `firstPaint` / `firstContentfulPaint`: when a new document is ready to show.
+            CdpCommand::new("Page.setLifecycleEventsEnabled", json!({ "enabled": true }), Followup::Ignore),
             CdpCommand::new("Runtime.enable", json!({}), Followup::Ignore).required(),
             CdpCommand::new(
                 "Network.enable",
@@ -885,11 +884,11 @@ impl<S: EventSink> RecorderEngine<S> {
         cmds.push(CdpCommand::new("Target.setAutoAttach", auto_attach_params(), Followup::Ignore));
         cmds.push(CdpCommand::new("Page.getFrameTree", json!({}), Followup::FrameTree));
         if o.url.is_none() {
-            // Attaching to a page that may already be loaded.
+            // Attaching to a page that may already be painted (the browser's own paint timing).
             cmds.push(CdpCommand::new(
                 "Runtime.evaluate",
-                json!({ "expression": "document.readyState", "returnByValue": true }),
-                Followup::ReadyState,
+                json!({ "expression": "performance.getEntriesByType('paint').length > 0 || document.readyState === 'complete'", "returnByValue": true }),
+                Followup::Painted,
             ));
         }
         cmds
@@ -1556,11 +1555,10 @@ impl<S: EventSink> RecorderEngine<S> {
                         let what = if unreachable.is_empty() { self.nav_url.clone() } else { unreachable };
                         self.nav_error.get_or_insert(format!("{what} (the browser shows its error page)"));
                     }
-                    // A document restored from the back/forward cache is the loaded document it
-                    // was: no load event comes for it.
-                    self.loaded = str_at(p, "/type") == "BackForwardCacheRestore";
-                    self.fonts_ok = false;
-                    self.doc_started = now_ms;
+                    // A document restored from the back/forward cache is the painted document it
+                    // was: no paint event comes for it.
+                    self.painted = str_at(p, "/type") == "BackForwardCacheRestore";
+                    self.top_loader = str_at(p, "/frame/loaderId");
                     self.trigger(now_ms);
                 } else if let Some(owner) = self.frame_owner(&str_at(p, "/frame/id")) {
                     // A child frame's commit changes only what its owner shows: read that
@@ -1576,13 +1574,21 @@ impl<S: EventSink> RecorderEngine<S> {
                 Vec::new()
             }
             "Page.frameStoppedLoading" => {
-                self.loading_frames.remove(&str_at(p, "/frameId"));
+                let frame = str_at(p, "/frameId");
+                self.loading_frames.remove(&frame);
+                // Loaded without a paint (an empty document, a failed load): show what is there.
+                if self.top_frame_id.as_deref() == Some(frame.as_str()) {
+                    self.on_painted();
+                }
                 Vec::new()
             }
-            "Page.loadEventFired" => {
-                self.loaded = true;
-                if !self.shown_current() {
-                    self.ready_kick = true;
+            "Page.lifecycleEvent" => {
+                let name = str_at(p, "/name");
+                if (name == "firstPaint" || name == "firstContentfulPaint")
+                    && self.top_frame_id.as_deref() == Some(str_at(p, "/frameId").as_str())
+                    && (self.top_loader.is_empty() || self.top_loader == str_at(p, "/loaderId"))
+                {
+                    self.on_painted();
                 }
                 Vec::new()
             }
@@ -1762,7 +1768,7 @@ impl<S: EventSink> RecorderEngine<S> {
             // Owned sheets are part of the tree: the next diff carries the new text.
             self.reserialize_owner(sheet.owner, now_ms);
         }
-        if self.awaiting_ready && !self.first_sheet_reads_pending() && self.loaded && self.fonts_ok {
+        if self.awaiting_ready && !self.first_sheet_reads_pending() && self.painted {
             self.ready_kick = true;
         }
         // Changed while it was read: the next tick reads it again. Not a follow-up here: a sheet
@@ -2686,9 +2692,22 @@ impl<S: EventSink> RecorderEngine<S> {
         }
     }
 
-    /// Is the current document ready for its first keyframe?
-    fn ready(&self, now_ms: u64) -> bool {
-        (self.loaded && self.fonts_ok && !self.first_sheet_reads_pending()) || now_ms >= self.doc_started + READY_TIMEOUT_MS
+    /// Is the current document ready for its first keyframe? When the remote browser has
+    /// painted it, with the texts of the stylesheets it has (engine reads on the same machine,
+    /// milliseconds): a keyframe without them would hold empty `<style>`s the player cannot
+    /// gate on.
+    fn ready(&self) -> bool {
+        self.painted && !self.first_sheet_reads_pending()
+    }
+
+    fn on_painted(&mut self) {
+        if self.painted {
+            return;
+        }
+        self.painted = true;
+        if !self.shown_current() {
+            self.ready_kick = true;
+        }
     }
 
     /// A sheet is being read for the first time (its text is not known yet). Re-reads of a sheet
@@ -2743,9 +2762,9 @@ impl<S: EventSink> RecorderEngine<S> {
         let doc_gen = self.accepting_gen;
         let new_doc = self.shown.as_ref().is_none_or(|s| s.root != root || s.doc_gen != doc_gen);
         if new_doc {
-            if !self.ready(now_ms) {
-                // Nothing partial is recorded: the readiness signals (load, fonts, sheets, the
-                // timeout) bring the next read.
+            if !self.ready() {
+                // Nothing partial is recorded: the readiness signals (the paint, the sheets)
+                // bring the next read.
                 self.awaiting_ready = true;
                 return cmds;
             }
@@ -3145,7 +3164,7 @@ impl<S: EventSink> RecorderEngine<S> {
             "subtree": self.subtree.as_ref().map(|r| json!({ "index": r.index, "ageMs": now_ms.saturating_sub(r.started), "childQueue": r.child_queue.len() })),
             "building": self.building.as_ref().map(|(slot, _, pending)| json!({ "slot": format!("{slot:?}"), "pending": pending })),
             "paused": self.reads_paused(now_ms), "pauses": self.pauses, "dirtyFull": self.dirty.full, "awaitingReady": self.awaiting_ready,
-            "loaded": self.loaded, "fontsOk": self.fonts_ok, "sheetsReading": self.sheets_reading.len(),
+            "painted": self.painted, "sheetsReading": self.sheets_reading.len(),
             "started": self.stats.started, "reads": self.stats.reads, "childSessions": self.child_sessions.len(),
         })
     }
@@ -3166,18 +3185,7 @@ impl<S: EventSink> RecorderEngine<S> {
 
     pub fn tick(&mut self, now_ms: u64) -> Vec<CdpCommand> {
         let mut cmds = Vec::new();
-        if self.loaded && !self.fonts_ok && !self.fonts_polling {
-            self.fonts_polling = true;
-            let mut p = json!({ "expression": "document.fonts ? document.fonts.status : 'loaded'", "returnByValue": true });
-            if let Some(ctx) = self.iso_ctx {
-                p["contextId"] = json!(ctx);
-            }
-            cmds.push(CdpCommand::new("Runtime.evaluate", p, Followup::Fonts));
-        }
         if self.read.is_none() && self.subtree.is_none() && !self.reads_paused(now_ms) && self.dialog.is_none() {
-            if self.awaiting_ready && now_ms >= self.doc_started + READY_TIMEOUT_MS {
-                self.ready_kick = true;
-            }
             // Held events go out now, unless a reported scroll is about to be read: then they go
             // out when this tick's read completes (every read emits what it held), after the
             // scroll offsets stamped at the report. If no read starts, they go out below.
@@ -3299,24 +3307,14 @@ impl<S: EventSink> RecorderEngine<S> {
             Followup::Navigate => {
                 if let Some(err) = result.ok().and_then(|r| r.get("errorText")).and_then(|e| e.as_str()).filter(|e| !e.is_empty()) {
                     self.nav_error = Some(format!("{} ({err})", self.nav_url));
+                    // A failed navigation paints nothing new: the failure path shows what is there.
+                    self.on_painted();
                 }
                 Vec::new()
             }
-            Followup::ReadyState => {
-                if result.ok().and_then(|r| r.pointer("/result/value")).and_then(|v| v.as_str()) == Some("complete") {
-                    self.loaded = true;
-                }
-                Vec::new()
-            }
-            Followup::Fonts => {
-                self.fonts_polling = false;
-                let status = result.ok().and_then(|r| r.pointer("/result/value")).and_then(|v| v.as_str()).map(|s| s.to_string());
-                if status.as_deref() != Some("loading") {
-                    self.fonts_ok = true;
-                    // Readiness only gates a document's first keyframe.
-                    if !self.shown_current() {
-                        self.ready_kick = true;
-                    }
+            Followup::Painted => {
+                if result.ok().and_then(|r| r.pointer("/result/value")).and_then(|v| v.as_bool()) == Some(true) {
+                    self.on_painted();
                 }
                 Vec::new()
             }
