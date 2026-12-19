@@ -297,10 +297,12 @@ async fn raw_client(url: String) -> (Frames, tokio::task::JoinHandle<()>) {
                 frame::ASSET => {
                     let (h, data) = frame::decode_asset(p).unwrap();
                     let mut assets = ASSETS.lock().unwrap();
-                    let buf = assets.entry(format!("part:{}", h.hash)).or_insert_with(|| vec![0; h.total]);
+                    // (A font's subsets come under the whole file's hash.)
+                    let part = format!("part:{}#{:?}", h.hash, h.sub);
+                    let buf = assets.entry(part.clone()).or_insert_with(|| vec![0; h.total]);
                     buf[h.off..h.off + data.len()].copy_from_slice(data);
                     if h.off + data.len() == h.total {
-                        let mut whole = assets.remove(&format!("part:{}", h.hash)).unwrap();
+                        let mut whole = assets.remove(&part).unwrap();
                         if h.enc.as_deref() == Some("gzip") {
                             let mut raw = Vec::new();
                             std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&whole[..]), &mut raw).unwrap();

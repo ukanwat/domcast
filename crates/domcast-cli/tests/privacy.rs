@@ -94,13 +94,14 @@ fn viewer_text(frames: &[Vec<u8>]) -> String {
         }
     }
     whole.extend(parts.into_values());
+    // (A font's subsets come under the whole file's hash.)
     let mut assets: HashMap<String, (Option<String>, Vec<u8>)> = HashMap::new();
     let mut out = String::new();
     for f in &whole {
         let Ok((ty, _, p)) = frame::decode(f) else { continue };
         if ty == frame::ASSET {
             let (h, bytes) = frame::decode_asset(p).unwrap();
-            let e = assets.entry(h.hash.clone()).or_insert_with(|| (h.enc.clone(), vec![0; h.total]));
+            let e = assets.entry(format!("{}#{:?}", h.hash, h.sub)).or_insert_with(|| (h.enc.clone(), vec![0; h.total]));
             let end = (h.off + bytes.len()).min(e.1.len());
             e.1[h.off..end].copy_from_slice(&bytes[..end - h.off]);
         } else {
