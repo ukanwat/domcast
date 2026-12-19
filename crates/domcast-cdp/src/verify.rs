@@ -1,6 +1,7 @@
 use crate::chrome::{ChromeLaunchOpts, launch_chrome};
 use crate::client::CdpClient;
 use crate::server::EphemeralServer;
+use base64::Engine as _;
 use domcast_format::DcastArchive;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -28,14 +29,112 @@ pub struct BrowserVerifyReport {
     pub console_errors: Vec<String>,
     pub page_errors: Vec<String>,
     pub seek_latency_ms: f64,
+    /// Pixel tiles: the replayed element region vs the recorded pixels (the tile track decoded
+    /// natively), at sampled instants. A region that does not show its pixels fails.
+    #[serde(default)]
+    pub tile_regions: Vec<TileRegionCheck>,
     pub passed: bool,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TileRegionCheck {
+    pub id: u32,
+    pub t: u64,
+    /// SSIM / mean abs luma diff vs the recorded frame; `None` when it could not be measured.
+    pub ssim: Option<f64>,
+    pub mad: Option<f64>,
+    pub ok: bool,
+    pub note: Option<String>,
+}
+
+/// One instant of a tile track to check: the decode run (key frame .. sampled frame).
+struct TileSample {
+    id: u32,
+    t: u64,
+    run: Vec<Vec<u8>>,
+}
+
+/// Up to 2 instants (middle and last frame) for each of up to 4 tracks, in the last epoch
+/// a track appears in. Only VP9 tracks (the recorder's codec) are decodable here.
+fn tile_samples(archive: &DcastArchive) -> (Vec<TileSample>, Vec<TileRegionCheck>) {
+    use domcast_format::EventPayload;
+    let mut tracks: std::collections::BTreeMap<(u32, u32), Vec<(u64, &domcast_format::TileEvent)>> = Default::default();
+    for e in &archive.doc.events {
+        if let EventPayload::Tile(t) = &e.payload {
+            tracks.entry((t.epoch, t.id)).or_default().push((e.t, t));
+        }
+    }
+    let (mut samples, mut skipped) = (Vec::new(), Vec::new());
+    for ((_, id), frames) in tracks.into_iter().rev().take(4) {
+        if frames.iter().any(|(_, t)| t.drm) {
+            continue; // a placeholder by design
+        }
+        let n = frames.len();
+        let mut idxs = vec![n - 1];
+        if n > 2 {
+            idxs.push(n / 2);
+        }
+        for i in idxs {
+            let k = (0..=i).rev().find(|&k| frames[k].1.key).unwrap_or(0);
+            let codec = frames[k].1.codec.clone().unwrap_or_default();
+            if !codec.starts_with("vp09.") {
+                skipped.push(TileRegionCheck { id, t: frames[i].0, ssim: None, mad: None, ok: true, note: Some(format!("codec {codec} not checked")) });
+                continue;
+            }
+            let run = frames[k..=i]
+                .iter()
+                .filter_map(|(_, t)| t.a.as_ref().and_then(|a| archive.assets.get(a)).cloned())
+                .collect();
+            samples.push(TileSample { id, t: frames[i].0, run });
+        }
+    }
+    (samples, skipped)
+}
+
+const TILE_RESTORE_JS: &str = "window.__dcTileCheck && window.__dcTileCheck(), true";
+
+/// In the page: seeks, then returns the on-screen content box (page px) of node `id`'s pixels.
+const TILE_RECT_JS: &str = r#"async (id, t) => {
+  const p = window.__domcastPlayer;
+  await p.seek(t);
+  await new Promise(r => setTimeout(r, 300));
+  const r = p.rect(id);
+  if (!r || !r.visible) return null;
+  const doc = document.querySelector('iframe').contentDocument;
+  // The node is the canvas/video whose box is exactly the player's rect for it (not a hit
+  // test: other content may lie on top of it).
+  const near = (a, b) => Math.abs(a - b) < 0.5;
+  const el = [...doc.querySelectorAll('canvas, video:not([data-dc-tile])')].find((e) => {
+    const b = e.getBoundingClientRect();
+    return near(b.left, r.x) && near(b.top, r.y) && near(b.width, r.w) && near(b.height, r.h);
+  });
+  if (!el) return null;
+  const tile = el.matches('canvas') ? el.querySelector('video[data-dc-tile]') : null;
+  // Only the element's own pixels: everything else is hidden (layout kept) for the screenshot,
+  // so content lying over it in the page does not count. Undone by TILE_RESTORE_JS.
+  const hide = doc.createElement('style');
+  hide.textContent = '*{visibility:hidden!important}';
+  doc.head.appendChild(hide);
+  for (const e of [el, tile]) if (e) e.style.setProperty('visibility', 'visible', 'important');
+  window.__dcTileCheck = () => { hide.remove(); for (const e of [el, tile]) if (e) e.style.removeProperty('visibility'); };
+  await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+  const box = (tile || el).getBoundingClientRect();
+  const cs = doc.defaultView.getComputedStyle(tile || el);
+  const px = (k) => parseFloat(cs[k]) || 0;
+  const x = box.left + px('borderLeftWidth') + px('paddingLeft'), y = box.top + px('borderTopWidth') + px('paddingTop');
+  const w = box.width - px('borderLeftWidth') - px('borderRightWidth') - px('paddingLeft') - px('paddingRight');
+  const h = box.height - px('borderTopWidth') - px('borderBottomWidth') - px('paddingTop') - px('paddingBottom');
+  // The replay iframe's own page rect already includes the fit transform's offset.
+  const s = r.screen.w / r.w, f = document.querySelector('iframe').getBoundingClientRect();
+  return { x: f.left + x * s, y: f.top + y * s, w: w * s, h: h * s };
+}"#;
 
 /// Replays a `.dcast` archive in headless Chrome via `player.min.js` and verifies:
 /// - 0 broken `<img>` (`naturalWidth === 0`)
 /// - 0 failed web fonts (`document.fonts`)
 /// - 0 console/CSP/page errors
 /// - backward `seek()` latency (ms)
+/// - pixel tiles: each sampled tile region of the replay matches the recorded pixels
 pub async fn verify_in_browser(
     archive: &DcastArchive,
     dcast_bytes: &[u8],
@@ -164,6 +263,11 @@ html, body {{ margin: 0; padding: 0; width: {w}px; height: {h}px; overflow: hidd
         }
     });
 
+    // The window size does not fix the page viewport in new headless mode: pin it, so the
+    // replay is laid out (and screenshotted) at the recorded size.
+    client
+        .call("Emulation.setDeviceMetricsOverride", json!({ "width": w, "height": h, "deviceScaleFactor": 1, "mobile": false }))
+        .await?;
     client.call("Page.enable", json!({})).await?;
     client.call("Runtime.enable", json!({})).await?;
     let _ = client.call("Log.enable", json!({})).await;
@@ -238,6 +342,50 @@ html, body {{ margin: 0; padding: 0; width: {w}px; height: {h}px; overflow: hidd
         .eval_json(None, &audit_expr, true, Duration::from_secs(15))
         .await?;
 
+    // Pixel tiles: every sampled region must show the recorded pixels.
+    let (samples, mut tile_regions) = tile_samples(archive);
+    for s in samples {
+        let mut check = TileRegionCheck { id: s.id, t: s.t, ssim: None, mad: None, ok: false, note: None };
+        let runs: Vec<&[u8]> = s.run.iter().map(|v| v.as_slice()).collect();
+        let reference = domcast_tiles::vp9::decode_rgb(&runs);
+        let rect = client
+            .eval_json(None, &format!("({TILE_RECT_JS})({}, {})", s.id, s.t), true, Duration::from_secs(15))
+            .await
+            .ok()
+            .filter(|v| !v.is_null());
+        match (reference, rect) {
+            (None, _) => check.note = Some("recorded tile frames do not decode".into()),
+            (_, None) => check.note = Some("element not visible in the replay".into()),
+            (Some((rw, rh, rgb)), Some(r)) => {
+                let shot = client.call("Page.captureScreenshot", json!({ "format": "png" })).await;
+                let _ = client.eval_json(None, TILE_RESTORE_JS, false, Duration::from_secs(5)).await;
+                let shot = shot?;
+                let img = shot["data"]
+                    .as_str()
+                    .and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok())
+                    .and_then(|b| image::load_from_memory(&b).ok())
+                    .map(|i| i.into_rgb8());
+                let num = |k: &str| r.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0).round().max(0.0) as u32;
+                if let Some(img) = img {
+                    let (x, y) = (num("x").min(img.width()), num("y").min(img.height()));
+                    let (w, h) = (num("w").min(img.width() - x), num("h").min(img.height() - y));
+                    if w >= 8 && h >= 8 {
+                        let crop = image::imageops::crop_imm(&img, x, y, w, h).to_image();
+                        if let Some(m) = domcast_tiles::compare_region(&rgb, rw, rh, crop.as_raw(), w, h) {
+                            check.ssim = Some((m.ssim * 10_000.0).round() / 10_000.0);
+                            check.mad = Some((m.mad * 100.0).round() / 100.0);
+                            check.ok = m.ok();
+                        }
+                    } else {
+                        check.note = Some("region too small to compare".into());
+                        check.ok = true;
+                    }
+                }
+            }
+        }
+        tile_regions.push(check);
+    }
+
     tokio::time::sleep(Duration::from_millis(80)).await;
     err_task.abort();
 
@@ -263,8 +411,11 @@ html, body {{ margin: 0; padding: 0; width: {w}px; height: {h}px; overflow: hidd
     chrome.shutdown().await;
     server.shutdown();
 
-    let passed =
-        broken_images.is_empty() && failed_fonts.is_empty() && ce.is_empty() && pe.is_empty();
+    let passed = broken_images.is_empty()
+        && failed_fonts.is_empty()
+        && ce.is_empty()
+        && pe.is_empty()
+        && tile_regions.iter().all(|c| c.ok);
 
     Ok(BrowserVerifyReport {
         broken_images,
@@ -272,6 +423,7 @@ html, body {{ margin: 0; padding: 0; width: {w}px; height: {h}px; overflow: hidd
         console_errors: ce,
         page_errors: pe,
         seek_latency_ms,
+        tile_regions,
         passed,
     })
 }

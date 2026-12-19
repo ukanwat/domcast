@@ -459,6 +459,10 @@ struct VerifyArgs {
     /// Also replay in headless Chrome to check images, fonts, console/CSP errors, and seek latency
     #[arg(long)]
     browser: bool,
+    /// With --browser: replay with this player bundle (the one you ship) instead of the built-in
+    /// one; a `media.min.js` next to it is served too, as a site would
+    #[arg(long, value_name = "PLAYER_JS", requires = "browser")]
+    player: Option<PathBuf>,
     /// Record URL (or the attached --cdp tab when URL is omitted) for --duration and check that
     /// replaying the recording reproduces the page's final DOM (node count, structure, text)
     #[arg(long, value_name = "URL", num_args = 0..=1, default_missing_value = "")]
@@ -2034,8 +2038,19 @@ async fn cmd_verify(args: VerifyArgs, json_mode: bool) -> Result<(), CliError> {
         let bytes = archive.encode().map_err(|e| {
             CliError::bad_args("ENCODE_FAILED", e.to_string(), "")
         })?;
+        let player_js = match &args.player {
+            None => player_with_media(),
+            Some(p) => {
+                let core = std::fs::read_to_string(p).map_err(|e| CliError::not_found("PLAYER_NOT_FOUND", format!("{}: {e}", p.display()), ""))?;
+                let media = p.parent().map(|d| d.join("media.min.js")).and_then(|m| std::fs::read_to_string(m).ok());
+                match media {
+                    Some(m) => format!("{m}\n{core}"),
+                    None => core,
+                }
+            }
+        };
         Some(
-            verify_in_browser(&archive, &bytes, &player_with_media())
+            verify_in_browser(&archive, &bytes, &player_js)
                 .await
                 .map_err(|e| {
                     CliError::browser(
@@ -2071,12 +2086,14 @@ async fn cmd_verify(args: VerifyArgs, json_mode: bool) -> Result<(), CliError> {
             violations.len(),
             if let Some(ref br) = browser_report {
                 format!(
-                    "browser_ok={} broken_imgs={} failed_fonts={} console_errs={} page_errs={} seek_latency={:.2}ms",
+                    "browser_ok={} broken_imgs={} failed_fonts={} console_errs={} page_errs={} tile_regions_bad={}/{} seek_latency={:.2}ms",
                     br.passed,
                     br.broken_images.len(),
                     br.failed_fonts.len(),
                     br.console_errors.len(),
                     br.page_errors.len(),
+                    br.tile_regions.iter().filter(|c| !c.ok).count(),
+                    br.tile_regions.len(),
                     br.seek_latency_ms
                 )
             } else {
@@ -2085,6 +2102,21 @@ async fn cmd_verify(args: VerifyArgs, json_mode: bool) -> Result<(), CliError> {
         );
         for v in &violations {
             eprintln!("  [{}] {}", v.code, v.message);
+        }
+        if let Some(br) = &browser_report {
+            for e in br.console_errors.iter().chain(&br.page_errors) {
+                eprintln!("  [BROWSER_ERROR] {e}");
+            }
+            for c in br.tile_regions.iter().filter(|c| !c.ok) {
+                eprintln!(
+                    "  [TILE_PIXELS] node {} @{:.2}s does not show its recorded pixels (ssim {:?}, mean abs diff {:?}){}",
+                    c.id,
+                    c.t as f64 / 1000.0,
+                    c.ssim,
+                    c.mad,
+                    c.note.as_deref().map(|n| format!(": {n}")).unwrap_or_default()
+                );
+            }
         }
     }
 

@@ -16,6 +16,7 @@ native = [
     "dep:chrono",
     "dep:serde_stacker",
     "domcast-tiles/vp9",
+    "dep:image",
 ]
 
 [dependencies]
@@ -37,6 +38,7 @@ reqwest = { workspace = true, optional = true }
 chrono = { workspace = true, optional = true }
 serde_stacker = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
