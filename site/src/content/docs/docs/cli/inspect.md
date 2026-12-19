@@ -14,7 +14,8 @@ Prints what's in a recording as text or JSON, sized for reading by a model:
 - `--diff t1..t2`: what changed between two moments;
 - `--search <text>`: see [search](../search/);
 - `--assets`, `--console`, `--network`: the asset table and recorded traces (`rec --trace`);
-- `--to-playwright`: a Playwright test that repeats the recorded interactions.
+- `--to-playwright`: a Playwright test that repeats what the user did (clicks, and the values typed
+  or chosen in the focused field; changes the page made itself are left out).
 
 To compare two recordings (or two moments of one) element by element, use [diff](../diff/).
 

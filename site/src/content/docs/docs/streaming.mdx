@@ -20,9 +20,22 @@ domcast live                                                    # drive a headle
   growing queue.
 - **Access.** Every viewer needs the token (random unless you pass `--token`). A web page may
   connect only from the stream's own host or an origin you allow with `--allow-origin`.
+- **Behind a preview proxy.** `domcast live` serves its viewer page on the stream port + 1. A proxy
+  that gives each port its own host (a sandbox preview URL) puts the page and the stream on
+  different hosts, so allow the page's origin and tell the page where the stream is:
+
+  ```sh
+  domcast live --host 0.0.0.0 --allow-origin https://8788-<id>.preview.example
+  # open https://8788-<id>.preview.example/#t=<control token>&ws=wss://8787-<id>.preview.example/
+  ```
 - **Takeover.** With `--control-token` (a second, different token), one viewer at a time can take
   control: pointer, keyboard, wheel, text, navigation and viewport size are sent back and applied
   through Chrome's own input domains. Viewers without the control token only watch.
+- **Scrolling is local first.** The scroller you scroll moves at once in your tab, natively (your
+  OS's deltas and momentum), and the page follows. While you scroll, it is held: no frame from the
+  page moves it until the page has applied every input aimed at it and your scroll has ended; then
+  it takes the page's offset. A wheel goes to the page as a wheel; a scroll without one (dragging
+  the scrollbar, touch) goes as a `scroll {id, x, y}` input that sets that scroller's offset.
 - **Redaction before it leaves the machine.** `--redact rules.json` (the same rules as `patch --spec`)
   is applied to the stream as each event is sent and to the file at stop. The file can reach back
   (a node that matches later is redacted from the start); the stream can't, so while a form value

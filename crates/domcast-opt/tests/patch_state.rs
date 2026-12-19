@@ -17,6 +17,7 @@ fn redact(sel: &str) -> PatchSpec {
             pattern: None,
             placeholder: Some(PH.into()),
             blur_class: None,
+            blur: false,
             range: None,
         }],
     }
@@ -390,7 +391,7 @@ fn a_range_includes_the_state_at_its_start() {
         json!([[3000, "mut", {"epoch": 0, "rem": [10]}]]),
     );
     let spec = PatchSpec {
-        ops: vec![PatchOp::Redact { selector: Some(".secret".into()), pattern: None, placeholder: Some(PH.into()), blur_class: None, range: Some([2000, 4000]) }],
+        ops: vec![PatchOp::Redact { selector: Some(".secret".into()), pattern: None, placeholder: Some(PH.into()), blur_class: None, blur: false, range: Some([2000, 4000]) }],
     };
     patch(&mut a, &spec, &PatchOpts::default()).unwrap();
     assert_eq!(reconstruct_at(&a.doc, 2500).unwrap().text_content(10), PH);
@@ -469,7 +470,7 @@ fn text_rules(patterns: &[&str]) -> PatchSpec {
     PatchSpec {
         ops: patterns
             .iter()
-            .map(|p| PatchOp::Redact { selector: None, pattern: Some((*p).into()), placeholder: Some("[REDACTED]".into()), blur_class: None, range: None })
+            .map(|p| PatchOp::Redact { selector: None, pattern: Some((*p).into()), placeholder: Some("[REDACTED]".into()), blur_class: None, blur: false, range: None })
             .collect(),
     }
 }
@@ -545,4 +546,42 @@ fn encoded_copies_in_urls_are_matched_redacted_and_verified() {
     assert_eq!(dom.text_content(20), "Sign in");
     let VNode::Element { attrs, .. } = &dom.nodes[&20] else { panic!() };
     assert_eq!(attrs.get("class").map(String::as_str), Some("nav"));
+}
+
+#[test]
+fn blur_puts_a_blur_filter_on_every_matching_element_at_every_moment() {
+    let spec: PatchSpec = serde_json::from_value(json!({"ops": [{"op": "redact", "selector": ".card", "blur": true}]})).unwrap();
+    let mut a = doc(
+        json!([[10, "div", {"class": "card", "style": "color: red;"}, [[11, "#t", "secret one"]]], [12, "p", {}, [[13, "#t", "public"]]]]),
+        json!([
+            [100, "mut", {"epoch": 0, "attr": [[10, "style", "color: blue"]]}],
+            [200, "mut", {"epoch": 0, "attr": [[10, "style", null]]}],
+            [300, "mut", {"epoch": 0, "add": [{"p": 4, "prev": 12, "n": [20, "div", {"class": "card"}, [[21, "#t", "secret two"]]]}]}],
+            [400, "mut", {"epoch": 0, "attr": [[12, "class", "card"]]}]
+        ]),
+    );
+    patch(&mut a, &spec, &PatchOpts::default()).unwrap();
+    for t in moments(&a.doc) {
+        let dom = reconstruct_at(&a.doc, t).unwrap();
+        let cards = dom.query_selector_all(".card").unwrap();
+        assert!(!cards.is_empty());
+        for id in cards {
+            let Some(VNode::Element { attrs, .. }) = dom.nodes.get(&id) else { panic!() };
+            let style = attrs.get("style").map(String::as_str).unwrap_or("");
+            assert!(style.contains("filter: blur(6px) !important"), "at {t}ms #{id} style {style:?}");
+        }
+        for c in content_inside(&dom, ".card") {
+            assert_ne!(c, "secret one");
+            assert_ne!(c, "secret two");
+        }
+    }
+    // The page's own declarations stay beside the blur.
+    let at_100 = reconstruct_at(&a.doc, 100).unwrap();
+    let Some(VNode::Element { attrs, .. }) = at_100.nodes.get(&10) else { panic!() };
+    assert_eq!(attrs.get("style").map(String::as_str), Some("color: blue; filter: blur(6px) !important"));
+    // `--redact` alone adds no filter.
+    let mut b = doc(json!([[10, "div", {"class": "card"}, [[11, "#t", "x"]]]]), json!([]));
+    patch(&mut b, &redact(".card"), &PatchOpts::default()).unwrap();
+    let Some(VNode::Element { attrs, .. }) = reconstruct_at(&b.doc, 0).unwrap().nodes.get(&10).cloned() else { panic!() };
+    assert!(!attrs.contains_key("style"));
 }

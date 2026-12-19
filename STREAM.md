@@ -5,7 +5,9 @@ This is the design and its log, kept in the order it was built (21–23 Dec). Th
 
 **Known limits at v1:**
 - A browser page may connect only from the stream's own host or an `--allow-origin` origin, and
-  every viewer needs the token.
+  every viewer needs the token. Behind a proxy that gives each port its own host (a sandbox
+  preview URL), `domcast live`'s viewer page is on a different host from its stream, so `live`
+  needs `--allow-origin` with the viewer page's origin (see Transport).
 - Live redaction can't reach back: a node that starts matching a selector rule after viewers saw
   it is redacted from then on, and a form value that could still become a text match is masked
   whole while it is typed (over-masking with broad patterns). The saved file gets the full
@@ -26,6 +28,7 @@ Goal: watch a browser that runs anywhere (local, CI, a remote sandbox) live in t
 - Server side: the recorder hosts it (`domcast rec <url> --stream [addr:port] [--token T]`), as a `Tap` beside the file sink. `--stream` can be combined with `-o file.dcast`; the file is the same as without `--stream` (the stream observes the recording and never changes it).
 - Client side: `domcast play ws://host:port/?t=T` (serves a local page with the live player and opens it in the browser), `<domcast-player src="ws://...">` with `player-live.min.js`, and `createLivePlayer(el, { src: "ws://..." })` from `@domcast/player/live`.
 - Auth: a bearer token in the query string, `Sec-WebSocket-Protocol` or `Authorization: Bearer`, always required, on loopback too: without `--token` a random one (OS CSPRNG; no randomness = refuse to start) is printed in the viewer URL. The control scope has its own token (`--control-token`, different from the viewer token). A browser page may connect only from the stream's own host (its `Origin` host equals the `Host` it connected to; `play` and `live` serve their pages on other ports of that host) or from an origin given with `--allow-origin`, so a website the person has open can't watch even with a leaked token. Clients without `Origin` (CLI, Node, Rust) aren't browser pages.
+- Behind a preview proxy: `domcast live` serves its viewer page on the stream port + 1. A proxy that gives each port its own host (`https://8787-<id>.preview.example` and `https://8788-<id>.preview.example`) puts the page and the stream on different hosts, so the stream refuses the page until its origin is allowed, and the page has to be told where the stream is: run `domcast live --host 0.0.0.0 --allow-origin https://8788-<id>.preview.example` and open `https://8788-<id>.preview.example/#t=<control token>&ws=wss://8787-<id>.preview.example/`. The same holds for `rec --stream` with a viewer page on another host.
 
 ## Framing
 Every frame is `[u8 type][u32 seq LE][payload]`. Payload is gzip JSON (events/meta) or raw bytes (assets).
@@ -61,7 +64,7 @@ Every frame is `[u8 type][u32 seq LE][payload]`. Payload is gzip JSON (events/me
 - **ONE path, no fast/slow split (his 23:22 'no random logic ... simple and solid'):** a stream is exactly the file's event sequence, sent as it's produced. Latency comes from making state reads cheap, not from a second mechanism: DOM events only mark DIRTY subtrees (*where*), and the engine re-reads just those subtrees from the engine (*what*) and diffs them. Full reads happen only for keyframes/heartbeat. Rule: events say where, reads say what.
 - **Content-addressed asset cache:** the viewer keeps assets by hash (IndexedDB/OPFS in the browser, a disk cache in the native viewer). On join, the client sends `HAVE` with known hashes (or a bloom filter), so the server skips them. Rejoins and same-site pages are near-instant.
 - **Live redaction:** password inputs are masked by default, and `--redact rules.json` (same rules as `patch`) applies in the sink BEFORE frames leave the machine.
-- **Takeover (v1):** an authenticated controller role (token scope `control`) sends `0x20 INPUT` frames (pointer/key/wheel/text) that the server replays with CDP `Input.dispatch*`. There's a single controller with explicit `0x21 CONTROL_REQUEST/GRANT/RELEASE`, and the agent is paused/notified while a human holds control. Viewers are unlimited.
+- **Takeover (v1):** an authenticated controller role (token scope `control`) sends `0x20 INPUT` frames (pointer/key/wheel/text, and `scroll {id, x, y}` for a native scroll of the replica without a wheel: a scrollbar drag, touch, autoscroll) that the server replays with CDP `Input.dispatch*`. There's a single controller with explicit `0x21 CONTROL_REQUEST/GRANT/RELEASE`, and the agent is paused/notified while a human holds control. Viewers are unlimited.
 - **Video/canvas (v1, his 23:20 'tiles fine if no other way, best way possible, default works great'):** automatic per-element ladder, no flags needed. (1) `<video>`/`<audio>` with a fetchable src → pack the real media bytes + media state events, so the original plays in sync. (2) Only when pixels are the sole source of truth (canvas 2D/WebGL, MSE/blob video; NOT cross-origin iframes, which the engine captures as real DOM via Target.setAutoAttach flatten) → hardware-encoded video tile of that element's rect from the engine screencast, composited by node id. Tiles are applies to live streams and files alike. DRM → placeholder. Never record canvas draw calls via page JS (violates engine-first).
 - **Scope note:** browser only. Terminal/IDE streams are a separate asciinema-style text stream (out of scope).
 

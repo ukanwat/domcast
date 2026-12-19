@@ -1,6 +1,6 @@
 # scroll-hero
 
-A ~70-line page that maps its scroll position to the recording's time, built only on `@domcast/player`.
+A ~70-line page that maps its scroll position to the recording's time, built only on the `@domcast/player` API.
 
 ## Features
 - Maps vertical scroll progress straight to `player.seek(ms)` with `requestAnimationFrame` throttling
@@ -9,12 +9,13 @@ A ~70-line page that maps its scroll position to the recording's time, built onl
 - Includes `window.__domcastRender(ms)` so the hero can also be exported to MP4
 
 ## Run Locally
-`app.js` imports `@domcast/player` by its package name, so serve this folder with a dev server or
-bundler that resolves npm packages (Vite, esbuild, …). It loads `./demo.dcast`, or the recording
-named by `?src=`.
-
-`domcast play --browser --wrapper` serves only the wrapper HTML, the player and the recording, not
-the files next to the wrapper, so it doesn't run this example as is.
+```sh
+domcast play demo.dcast --browser --wrapper examples/scroll-hero/index.html --open
+domcast export demo.dcast -o scroll-hero.html --wrapper examples/scroll-hero/index.html   # one self-contained file
+```
+`play --browser` serves the page with the files next to it, the player build (`/player.min.js`)
+and the recording (`/recording.dcast`); `export` inlines the same files into one `.html`. `?src=`
+loads another recording.
 
 ## Customize
 Edit `CALLOUTS` in `app.js` to match the timestamps (`from`/`to`) and selectors in your recording.

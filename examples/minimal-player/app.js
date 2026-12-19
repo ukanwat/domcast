@@ -1,4 +1,6 @@
-import { createPlayer } from "@domcast/player";
+// The player build domcast serves beside this page (`play --browser --wrapper`) and inlines
+// (`export --wrapper`): /player.min.js, loaded by index.html, defines window.domcast.
+const { createPlayer } = window.domcast;
 
 const $ = (id) => document.getElementById(id);
 const fmt = (ms) => {
@@ -6,7 +8,7 @@ const fmt = (ms) => {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 };
 
-const src = new URLSearchParams(location.search).get("src") || "./demo.dcast";
+const src = new URLSearchParams(location.search).get("src") || window.__DOMCAST_DATA_URL__ || "/recording.dcast";
 const player = await createPlayer($("stage"), {
   src,
   fit: "contain",

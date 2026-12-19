@@ -12,7 +12,7 @@ content is gone from the file (not hidden).
 | `--replace` | `"old=new"` or `"re:/pattern/flags=new"` | text replacement in every field |
 | `--redact-regex` | `"pattern"` | matches become a placeholder |
 | `--redact` | `"css selector"` | matching elements keep their box and lose their content |
-| `--blur` | `"css selector"` | like `--redact`, plus a `dc-blur` class on the element (nothing styles it by default; `injectCSS` can) |
+| `--blur` | `"css selector"` | like `--redact`, plus `filter: blur(6px) !important` in the element's inline style, so every player and export shows it blurred |
 | `--remove` | `"css selector"` | matching elements are dropped |
 | `--set-text` | `"selector=text"` | replace the text inside matching elements |
 | `--set-attr` | `"selector@attr=value"` | set an attribute on matching elements |

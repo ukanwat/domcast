@@ -10,12 +10,13 @@ A ~120-line click-through page built only on `@domcast/player`'s headless API (`
 - Step progress bar with Back, Next, and Replay controls (`ArrowLeft` / `ArrowRight`)
 
 ## Run Locally
-`app.js` imports `@domcast/player` by its package name, so serve this folder with a dev server or
-bundler that resolves npm packages (Vite, esbuild, …). It loads `./demo.dcast`, or the recording
-named by `?src=`.
-
-`domcast play --browser --wrapper` serves only the wrapper HTML, the player and the recording, not
-the files next to the wrapper, so it doesn't run this example as is.
+```sh
+domcast play demo.dcast --browser --wrapper examples/guided-tour/index.html --open
+domcast export demo.dcast -o guided-tour.html --wrapper examples/guided-tour/index.html   # one self-contained file
+```
+`play --browser` serves the page with the files next to it, the player build (`/player.min.js`)
+and the recording (`/recording.dcast`); `export` inlines the same files into one `.html`. `?src=`
+loads another recording.
 
 ## Customize
 Edit `CUSTOM_STEPS` in `app.js` to set your own copy, selectors, and `zoom` levels, or drop markers during capture with `domcast mark "step-name" --label "..." --selector "#el"`.

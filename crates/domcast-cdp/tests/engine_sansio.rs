@@ -1192,3 +1192,30 @@ fn a_read_racing_a_navigation_never_adds_to_the_old_epoch() {
     let kfs: Vec<u32> = sink.events.iter().filter_map(|e| match &e.payload { EventPayload::Kf(k) => Some(k.epoch), _ => None }).collect();
     assert!(kfs.len() >= 2 && kfs.last() != Some(&old_epoch), "the new document has its own keyframe: {kfs:?}");
 }
+
+/// `rec <url>`: the first read can start on the tab's empty document and be answered after the
+/// requested page committed, with that page. The commit's own read must not make it a second
+/// document: one load is one page.
+#[test]
+fn a_first_read_overtaken_by_the_commit_does_not_make_two_pages() {
+    let mut page = Page { body: vec![(10, "p", "todo".into())], input_value: String::new() };
+    let opts = RecordOpts { url: Some("https://app.test/".into()), canvas_fps: 0, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    let setup = engine.setup_commands();
+    answer(&mut engine, &mut page, setup, 0);
+    let in_flight = engine.tick(8);
+    assert!(engine.read_in_flight(), "the first read is in flight");
+    engine.handle_event("Page.frameNavigated", &json!({ "frame": { "id": "main", "url": "https://app.test/", "loaderId": "L1" } }), 9);
+    engine.handle_event("Page.lifecycleEvent", &json!({ "frameId": "main", "loaderId": "L1", "name": "firstPaint" }), 11);
+    answer(&mut engine, &mut page, in_flight, 12);
+    for t in [20u64, 60, 200, 400] {
+        tick(&mut engine, &mut page, t);
+    }
+    let fin = engine.finalize_commands(500);
+    answer(&mut engine, &mut page, fin, 500);
+    engine.end(500);
+    let sink = engine.sink();
+    let kfs = sink.events.iter().filter(|e| matches!(e.payload, EventPayload::Kf(_))).count();
+    let navs = sink.events.iter().filter(|e| matches!(e.payload, EventPayload::Nav(_))).count();
+    assert_eq!((kfs, navs), (1, 0), "one keyframe, no second document");
+}

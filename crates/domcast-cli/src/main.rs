@@ -6,6 +6,7 @@ mod mcp;
 mod play;
 mod primitives;
 mod stream;
+mod wrapper;
 #[cfg(feature = "stream")]
 mod live;
 mod session;
@@ -293,7 +294,7 @@ struct PatchArgs {
     /// Redact regex pattern matches across DOM/inputs/traces
     #[arg(long)]
     redact_regex: Vec<String>,
-    /// Blur + redact matching CSS selector(s)
+    /// Redact matching CSS selector(s) and blur them (a blur filter in their inline style)
     #[arg(long)]
     blur: Vec<String>,
     /// Remove matching CSS selector(s)
@@ -462,12 +463,12 @@ struct ExportArgs {
     /// Enable text selection/copy mode in exported HTML player
     #[arg(long)]
     copy_mode: bool,
-    /// Show playback controls in exported HTML player (default true)
-    #[arg(long, default_value_t = true)]
-    controls: bool,
-    /// Enable timeline search in exported HTML player (default true)
-    #[arg(long, default_value_t = true)]
-    search: bool,
+    /// Hide the playback controls in the exported HTML player (shown by default)
+    #[arg(long)]
+    no_controls: bool,
+    /// Turn off timeline search in the exported HTML player (on by default)
+    #[arg(long)]
+    no_search: bool,
     /// Autoplay in exported HTML player
     #[arg(long)]
     autoplay: bool,
@@ -1491,6 +1492,7 @@ fn cmd_patch(
             pattern: None,
             placeholder: Some("••••-••••".into()),
             blur_class: None,
+            blur: false,
             range,
         });
     }
@@ -1505,6 +1507,7 @@ fn cmd_patch(
             pattern: Some(pat),
             placeholder: Some("[REDACTED]".into()),
             blur_class: None,
+            blur: false,
             range,
         });
     }
@@ -1513,7 +1516,8 @@ fn cmd_patch(
             selector: Some(sel),
             pattern: None,
             placeholder: Some("••••••".into()),
-            blur_class: Some("dc-blur".into()),
+            blur_class: None,
+            blur: true,
             range,
         });
     }
@@ -1536,6 +1540,7 @@ fn cmd_patch(
             pattern: None,
             placeholder: Some(val.to_string()),
             blur_class: None,
+            blur: false,
             range,
         });
     }
@@ -2152,13 +2157,15 @@ async fn cmd_export(
     let wrapper_html = match args.wrapper {
         Some(ref wp) => {
             if wp.is_file() {
-                Some(std::fs::read_to_string(wp).map_err(|e| {
+                let html = std::fs::read_to_string(wp).map_err(|e| {
                     CliError::not_found(
                         "WRAPPER_NOT_FOUND",
                         format!("Failed to read wrapper '{}': {e}", wp.display()),
                         "Check the --wrapper path.",
                     )
-                })?)
+                })?;
+                // The export carries the wrapper's local scripts and styles with it.
+                Some(wrapper::inline_local(&html, wp.parent().unwrap_or(Path::new(".")))?)
             } else {
                 return Err(CliError::not_found(
                     "WRAPPER_NOT_FOUND",
@@ -2188,8 +2195,8 @@ async fn cmd_export(
                 &HtmlBundleOpts {
                     title,
                     copy_mode: args.copy_mode,
-                    controls: args.controls,
-                    search: args.search,
+                    controls: !args.no_controls,
+                    search: !args.no_search,
                     autoplay: args.autoplay,
                     loop_playback: args.r#loop,
                     wrapper_html,

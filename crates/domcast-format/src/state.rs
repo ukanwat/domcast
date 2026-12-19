@@ -1798,6 +1798,27 @@ pub fn generate_playwright_test(doc: &DcastDocument) -> String {
     let mut pending_input: Option<PendingInput> = None;
     let mut current_url = doc.meta.url.clone();
 
+    // Only what the user did. Form values are state: a value is the user's when it changes on
+    // the focused element (a re-render's new inputs and values the page sets elsewhere are not),
+    // and a checkbox the user's click toggled is that click. Until a document states its focus
+    // (older files), every value counts.
+    let mut focused: Option<(u32, u32)> = None;
+    let mut focus_known: Option<u32> = None;
+    // A click's own effect on the focused field (a form that clears its input on submit): the
+    // first value change of a field other than the click's target after that click.
+    let mut click_effect = false;
+    // The last click, and whether a press came after it: one press is one click, so a click at
+    // the same point right after it without a press is its activation (a label clicking its
+    // control), not another user action.
+    struct Click {
+        t: u64,
+        x: f64,
+        y: f64,
+        target: Option<(u32, u32)>,
+    }
+    let mut last_click: Option<Click> = None;
+    let mut pressed_since_click = false;
+
     let flush_input =
         |lines: &mut Vec<String>, pending: &mut Option<PendingInput>, doc: &DcastDocument, t_ms: u64| {
             if let Some(p) = pending.take() {
@@ -1821,6 +1842,16 @@ pub fn generate_playwright_test(doc: &DcastDocument) -> String {
     for ev in &doc.events {
         match &ev.payload {
             EventPayload::Inp(inp) => {
+                if focus_known == Some(inp.epoch) && focused != Some((inp.epoch, inp.id)) {
+                    continue;
+                }
+                if inp.val.is_some() && std::mem::take(&mut click_effect) && last_click.as_ref().is_some_and(|c| c.target != Some((inp.epoch, inp.id))) {
+                    continue;
+                }
+                let by_click = last_click.as_ref().is_some_and(|c| c.target == Some((inp.epoch, inp.id)) && ev.t.saturating_sub(c.t) <= 1000);
+                if inp.val.is_none() && inp.sel.is_none() && inp.chk.is_some() && by_click {
+                    continue;
+                }
                 if let Some(ref mut p) = pending_input
                     && p.epoch == inp.epoch
                     && p.node_id == inp.id
@@ -1845,7 +1876,29 @@ pub fn generate_playwright_test(doc: &DcastDocument) -> String {
                     sel_idx: inp.sel,
                 });
             }
+            EventPayload::Ptr(ptr) if ptr.k != PtrKind::Click => {
+                if let Some(f) = ptr.focus {
+                    focused = (f != 0).then_some((ptr.epoch, f));
+                    focus_known = Some(ptr.epoch);
+                }
+                pressed_since_click |= ptr.k == PtrKind::Down;
+            }
             EventPayload::Ptr(ptr) if ptr.k == PtrKind::Click => {
+                if let Some(f) = ptr.focus {
+                    focused = (f != 0).then_some((ptr.epoch, f));
+                    focus_known = Some(ptr.epoch);
+                }
+                let target = ptr.id.map(|id| (ptr.epoch, id));
+                let activation = !pressed_since_click
+                    && last_click.as_ref().is_some_and(|c| ev.t.saturating_sub(c.t) <= 50 && (c.x - ptr.x).abs() < 1.0 && (c.y - ptr.y).abs() < 1.0);
+                if !activation {
+                    click_effect = true;
+                }
+                last_click = Some(Click { t: ev.t, x: ptr.x, y: ptr.y, target });
+                pressed_since_click = false;
+                if activation {
+                    continue;
+                }
                 flush_input(&mut lines, &mut pending_input, doc, ev.t);
                 if let Some(sel) = &ptr.sel
                     && !sel.trim().is_empty()

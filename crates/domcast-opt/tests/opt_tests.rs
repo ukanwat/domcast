@@ -407,6 +407,7 @@ fn patch_pii_redaction_remove_set_dry_run_and_verify_no_pii() {
                 pattern: None,
                 placeholder: Some("••••-••••".into()),
                 blur_class: Some("dc-redacted".into()),
+                blur: false,
                 range: None,
             },
             PatchOp::Replace {
@@ -432,6 +433,7 @@ fn patch_pii_redaction_remove_set_dry_run_and_verify_no_pii() {
                 pattern: Some("re:/4532[ -]?0151[ -]?1283[ -]?0366/".into()),
                 placeholder: Some("•••• •••• •••• 0000".into()),
                 blur_class: None,
+                blur: false,
                 range: None,
             },
             PatchOp::Remove {
@@ -466,6 +468,7 @@ fn patch_pii_redaction_remove_set_dry_run_and_verify_no_pii() {
             pattern: None,
             placeholder: Some("[email]".into()),
             blur_class: None,
+            blur: false,
             range: None,
         }],
     };
@@ -868,6 +871,7 @@ fn redaction_rewrites_css_urls_in_stylesheet_text_stored_as_assets() {
             pattern: Some("re:/u/alice-[0-9a-f]+\\.png/".into()),
             placeholder: Some("redacted.png".into()),
             blur_class: None,
+            blur: false,
             range: None,
         }],
     };

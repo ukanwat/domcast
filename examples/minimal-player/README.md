@@ -1,6 +1,6 @@
 # minimal-player
 
-An ~80-line set of player controls built only on `@domcast/player`.
+An ~80-line set of player controls built only on the `@domcast/player` API.
 
 ## Features
 - Play / pause (`Space`)
@@ -10,12 +10,13 @@ An ~80-line set of player controls built only on `@domcast/player`.
 - Full-timeline `Ctrl+F` / `Cmd+F` search via `player.search()`, jumping straight to matching timestamps
 
 ## Run Locally
-`app.js` imports `@domcast/player` by its package name, so serve this folder with a dev server or
-bundler that resolves npm packages (Vite, esbuild, …). It loads `./demo.dcast`, or the recording
-named by `?src=`.
-
-`domcast play --browser --wrapper` serves only the wrapper HTML, the player and the recording, not
-the files next to the wrapper, so it doesn't run this example as is.
+```sh
+domcast play demo.dcast --browser --wrapper examples/minimal-player/index.html --open
+domcast export demo.dcast -o minimal-player.html --wrapper examples/minimal-player/index.html   # one self-contained file
+```
+`play --browser` serves the page with the files next to it, the player build (`/player.min.js`)
+and the recording (`/recording.dcast`); `export` inlines the same files into one `.html`. `?src=`
+loads another recording.
 
 ## Customize
 Edit `app.js` and `style.css` freely — replace the `src` URL (or `?src=` query param) to load any `.dcast` recording.

@@ -2,7 +2,7 @@ use crate::assets::{MEDIA_MIN_JS, PLAYER_LIVE_MIN_JS, PLAYER_MIN_JS};
 use crate::error::CliError;
 use axum::Router;
 use axum::extract::State;
-use axum::http::{StatusCode, header};
+use axum::http::{StatusCode, Uri, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
@@ -65,6 +65,8 @@ pub async fn run_play_server(
         .route("/media.min.js", get(serve_media_js))
         .route("/recording.dcast", get(serve_dcast))
         .route("/events", get(serve_sse))
+        // The wrapper's own files (scripts, styles, images) are served from its directory.
+        .fallback(get(serve_wrapper_file))
         .with_state(state);
 
     let bind_addr = format!("127.0.0.1:{port}");
@@ -152,6 +154,35 @@ try {
 </html>"#
         );
         Html(html).into_response()
+    }
+}
+
+async fn serve_wrapper_file(State(state): State<Arc<PlayState>>, uri: Uri) -> Response {
+    let dir = state.wrapper_path.as_deref().and_then(|w| w.parent()).map(|d| if d.as_os_str().is_empty() { std::path::Path::new(".") } else { d });
+    let path = dir.and_then(|d| crate::wrapper::local_file(d, uri.path()));
+    let Some(path) = path else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => ([(header::CONTENT_TYPE, content_type(&path)), (header::CACHE_CONTROL, "no-store")], bytes).into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "not found").into_response(),
+    }
+}
+
+fn content_type(path: &std::path::Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("js" | "mjs") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json") => "application/json",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        _ => "application/octet-stream",
     }
 }
 

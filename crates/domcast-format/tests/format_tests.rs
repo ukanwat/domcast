@@ -1134,3 +1134,31 @@ fn verify_flags_a_corrupted_document_element() {
     assert!(v.iter().any(|x| x.code == "BAD_DOCUMENT_ELEMENT" && x.message.contains("<meta>")), "{v:?}");
     assert!(v.iter().any(|x| x.code == "BAD_DOCUMENT_ELEMENT" && x.message.contains("text")), "{v:?}");
 }
+
+/// `--to-playwright` writes what the user did, not the state the page changed: in the site's
+/// todo recording (two items added, one label clicked, three filters), the re-rendered list's
+/// checkboxes and the input the page clears after each add are not actions, and the label's
+/// click on its checkbox is part of the label click.
+#[test]
+fn playwright_export_has_only_user_actions() {
+    let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/todo-actions.dcast")).unwrap();
+    let doc = domcast_format::DcastArchive::decode(&bytes).unwrap().doc;
+    let pw = generate_playwright_test(&doc);
+    let actions: Vec<&str> = pw.lines().map(str::trim).filter(|l| l.starts_with("await page.locator")).collect();
+    assert_eq!(
+        actions,
+        [
+            "await page.locator('#new').click();",
+            "await page.locator('#new').fill('Ship the player');",
+            "await page.locator('#add > button').click();",
+            "await page.locator('#new').click();",
+            "await page.locator('#new').fill('Ask a friend to review');",
+            "await page.locator('#add > button').click();",
+            "await page.locator('#list > li:nth-of-type(2) > label').click();",
+            "await page.locator('main > div > footer > span:nth-of-type(2) > a:nth-of-type(2)').click();",
+            "await page.locator('main > div > footer > span:nth-of-type(2) > a:nth-of-type(3)').click();",
+            "await page.locator('main > div > footer > span:nth-of-type(2) > a:nth-of-type(1)').click();",
+        ],
+        "{pw}"
+    );
+}

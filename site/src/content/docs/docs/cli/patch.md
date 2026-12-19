@@ -9,7 +9,8 @@ Changes the recording itself: every keyframe, mutation, input value and trace, s
 holds at every point in the timeline and the original text is no longer in the file. Ops:
 `--replace` (plain or `re:/pattern/flags`), `--set-text`, `--set-attr`, `--remove`, `--redact`,
 `--blur`, `--redact-regex`; limit them in time with `--range`/`--from`/`--to`; or put them in a
-JSON file with `--spec`. `--dry-run` reports match counts per op. `--verify-no-pii` exits 6 if
+JSON file with `--spec`. `--blur` redacts and also writes a blur filter into the element's inline
+style, so it shows blurred in every player and export. `--dry-run` reports match counts per op. `--verify-no-pii` exits 6 if
 the output still contains something that looks like an email, JWT, API key or card number.
 
 Selector rules follow the page's state: an element that matches at any moment is redacted
@@ -45,7 +46,7 @@ Options:
       --in-place                     Modify the input file in place
       --redact <REDACT>              Redact matching CSS selector(s)
       --redact-regex <REDACT_REGEX>  Redact regex pattern matches across DOM/inputs/traces
-      --blur <BLUR>                  Blur + redact matching CSS selector(s)
+      --blur <BLUR>                  Redact matching CSS selector(s) and blur them (a blur filter in their inline style)
       --remove <REMOVE>              Remove matching CSS selector(s)
       --set-text <SET_TEXT>          Replace text inside selector (`selector=value`)
       --set-attr <SET_ATTR>          Set attribute on selector (`selector@attr=value`)

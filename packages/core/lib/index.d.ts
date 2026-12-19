@@ -139,7 +139,7 @@ export type Range = [start: number, end: number];
 
 export type PatchOp =
   | { op: "replace"; match: Match; with: string; selector?: string; range?: Range }
-  | { op: "redact"; selector?: string; match?: Match; placeholder?: string; blur_class?: string; range?: Range }
+  | { op: "redact"; selector?: string; match?: Match; placeholder?: string; blur?: boolean; blur_class?: string; range?: Range }
   | { op: "remove"; selector: string; range?: Range }
   | { op: "set"; selector: string; attr: string; value?: string | null; range?: Range };
 

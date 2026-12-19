@@ -6,7 +6,7 @@ The format follows the output extension, or `--to html|mp4|webm|gif|md`.
 
 | Output | What it is | Flags |
 |---|---|---|
-| `.html` | one file: the player, `media.min.js` and the recording inlined; opens offline | `--title`, `--autoplay`, `--loop`, `--copy-mode`, `--wrapper page.html` |
+| `.html` | one file: the player, `media.min.js` and the recording inlined; opens offline | `--title`, `--autoplay`, `--loop`, `--copy-mode`, `--no-controls`, `--no-search`, `--wrapper page.html` |
 | `.html` with `--at <t>` | one moment as a static, script-free page (the DOM itself, not a player) | experimental `--viewport WxH`, `--theme light\|dark` |
 | `.mp4`, `.webm`, `.gif` | rendered frame by frame in headless Chrome, encoded by `ffmpeg` (must be on PATH) | `--fps` (30), `--size WxH`, `--dpr`, `--wrapper scene.html` |
 | `.md` | a step per navigation and click, each with a PNG in `<name>_assets/` cropped around the clicked element | `--crop-pad` (48) |
@@ -14,7 +14,10 @@ The format follows the output extension, or `--to html|mp4|webm|gif|md`.
 - `--wrapper` for video: domcast loads your page and calls `window.__domcastRender(ms)` for each
   frame if the page defines it, else seeks the page's `<domcast-player>`.
 - `--wrapper` for `.html`: your page becomes the output, with the player and recording injected
-  (`{{DOMCAST_SRC}}` and `{{DOMCAST_TITLE}}` are substituted). Files it links to aren't inlined.
+  (`{{DOMCAST_SRC}}` and `{{DOMCAST_TITLE}}` are substituted). Its local `<script src>` and
+  stylesheet files are inlined too (a missing one is an error), as for video.
+- `play --browser --wrapper page.html` serves the page's directory beside `/player.min.js` and
+  `/recording.dcast`, so the page that plays there exports the same (see `examples/`).
 - `--at` output reports `{t_ms, viewport, scroll, assets_inlined, approximations}`;
   `approximations` lists what a page without script can't restore (inner scroll positions,
   selection, modal `::backdrop`).

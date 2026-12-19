@@ -71,7 +71,8 @@ drag-and-drop and Cmd/Ctrl+O. It's what the `.dcast` file association launches (
 [viewer](../../viewer/)).
 
 `--browser` serves one recording on a local port to your browser instead, and `--watch` reloads
-it when the file (or `--wrapper`) changes. Builds without the `viewer` cargo feature always do
+it when the file (or `--wrapper`) changes. With `--wrapper page.html` the page is served with the
+files in its directory, the player at `/player.min.js` and the recording at `/recording.dcast`. Builds without the `viewer` cargo feature always do
 this.""",
         examples="""```sh
 domcast play demo.dcast
@@ -93,7 +94,8 @@ domcast play demo.dcast --browser --port 0 --watch --wrapper ./my-page.html
 - `--diff t1..t2`: what changed between two moments;
 - `--search <text>`: see [search](../search/);
 - `--assets`, `--console`, `--network`: the asset table and recorded traces (`rec --trace`);
-- `--to-playwright`: a Playwright test that repeats the recorded interactions.
+- `--to-playwright`: a Playwright test that repeats what the user did (clicks, and the values typed
+  or chosen in the focused field; changes the page made itself are left out).
 
 To compare two recordings (or two moments of one) element by element, use [diff](../diff/).""",
         examples="""```sh
@@ -174,7 +176,8 @@ await player.seek(hits[0].ms);
 holds at every point in the timeline and the original text is no longer in the file. Ops:
 `--replace` (plain or `re:/pattern/flags`), `--set-text`, `--set-attr`, `--remove`, `--redact`,
 `--blur`, `--redact-regex`; limit them in time with `--range`/`--from`/`--to`; or put them in a
-JSON file with `--spec`. `--dry-run` reports match counts per op. `--verify-no-pii` exits 6 if
+JSON file with `--spec`. `--blur` redacts and also writes a blur filter into the element's inline
+style, so it shows blurred in every player and export. `--dry-run` reports match counts per op. `--verify-no-pii` exits 6 if
 the output still contains something that looks like an email, JWT, API key or card number.
 
 Selector rules follow the page's state: an element that matches at any moment is redacted
@@ -230,7 +233,9 @@ domcast opt raw.dcast --dry-run --json      # {"bytes_before": …, "bytes_after
         title="export: html, mp4, webm, gif, markdown",
         intro="""Turns a recording into something else, picked by the output extension (or `--to`):
 
-- `.html`: one standalone file with the player and the recording inlined;
+- `.html`: one standalone file with the player and the recording inlined (`--wrapper page.html`
+  makes your page the file, with its local scripts and stylesheets inlined too;
+  `--no-controls`, `--no-search` turn those off in the default page);
 - `.mp4` / `.webm` / `.gif`: rendered frame by frame in headless Chrome (`--fps`, `--size`, `--dpr`);
   `--wrapper` renders your own HTML page around the player, which must expose
   `window.__domcastRender(ms)`;
@@ -272,12 +277,15 @@ at a time can take over the browser. See [streaming](../../streaming/) for what 
 
 `domcast live` runs a headless browser and serves a viewer page with a URL bar, so you can drive the
 browser from a normal tab. It exits when no viewer has been connected for `--idle-exit`, or after
-`--deadline`.""",
+`--deadline`. The viewer page is on the stream port + 1; behind a proxy that gives each port its
+own host (a sandbox preview URL), pass the page's origin with `--allow-origin` and add
+`&ws=wss://<stream host>/` to the page URL's `#t=…` fragment.""",
         examples="""```sh
 domcast rec https://example.com --stream                    # prints ws://127.0.0.1:4174/?t=<token>
 domcast rec https://example.com --stream -o run.dcast --redact rules.json
 domcast play 'ws://127.0.0.1:4174/?t=<token>'               # watch it in the browser
 domcast live https://example.com
+domcast live --host 0.0.0.0 --allow-origin https://8788-<id>.preview.example   # behind a preview proxy
 ```""",
         cmds=[("live",)],
     ),

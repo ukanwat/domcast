@@ -136,7 +136,9 @@ sRGB (identical pixels in Chrome); JPEGs stay.
 
 **`patch`** ops: `--replace` (plain or `re:/pattern/flags`), `--set-text "sel=value"`,
 `--set-attr "sel@attr=value"`, `--remove`, `--redact`, `--blur`, `--redact-regex`. Limit them in
-time with `--range`/`--from`/`--to`, or list them in a JSON file with `--spec`.
+time with `--range`/`--from`/`--to`, or list them in a JSON file with `--spec`. `--blur` is
+`--redact` plus `filter: blur(6px) !important` in the matched element's inline style (`"blur": true`
+on a spec's `redact` op), written into the recording, so every player and export shows it.
 
 Selectors support tag, `#id`, `.class` (escape a literal colon as `\:`), `[attr]`,
 `[attr=v]`, `^=`, `$=`, `*=`, `~=`, descendant and `>` combinators, and lists. Anything else
@@ -255,7 +257,7 @@ domcast annotate demo.dcast rm a1 a3 --in-place
 
 ```bash
 # Picked by the output extension, or --to html|mp4|webm|gif|md
-domcast export demo.dcast -o demo.html [--title "Demo"] [--autoplay] [--loop] [--copy-mode] [--wrapper ./page.html]
+domcast export demo.dcast -o demo.html [--title "Demo"] [--autoplay] [--loop] [--copy-mode] [--no-controls] [--no-search] [--wrapper ./page.html]
 domcast export demo.dcast -o demo.mp4 [--fps 60] [--size 1280x720] [--dpr 2] [--wrapper ./scene.html]
 domcast export demo.dcast -o demo.gif --fps 12 --size 800x512
 domcast export demo.dcast -o steps.md [--crop-pad 48]
@@ -277,8 +279,13 @@ in `<name>_assets/`, cropped around the clicked element (`--crop-pad`).
 CRF 30). `--wrapper <page.html>` renders your own page around the player instead: domcast calls
 `window.__domcastRender(ms)` if the page defines it, otherwise it seeks the page's
 `<domcast-player>`. For `.html` export, the wrapper becomes the page, with the player and the
-recording injected (`{{DOMCAST_SRC}}` and `{{DOMCAST_TITLE}}` are substituted). Files the
-wrapper links to are not inlined.
+recording injected (`{{DOMCAST_SRC}}` and `{{DOMCAST_TITLE}}` are substituted). A wrapper and
+its local files go together: every export inlines the wrapper's local `<script src>` and
+`<link rel="stylesheet">` files (relative, or absolute from the wrapper's directory; one level, a
+script's own `import`s aren't followed), and a missing one is an error. Pages that load the
+player with `<script src="/player.min.js">` and the recording from `/recording.dcast` (or
+`window.__DOMCAST_DATA_URL__`, set in `.html` exports) run the same under `play --browser` and in
+every export; the examples in `examples/` do.
 
 **Frozen pages (`export --at`).** Same guarantees as replay (`SCHEMA.md` §5): sanitized, every
 asset inlined as a `data:` URL, remote subresource URLs dropped (hyperlinks kept), iframes
@@ -321,7 +328,8 @@ domcast verify --live https://example.com [--duration 3s] [--json]
 ```
 
 `play --browser` serves the wrapper (or a default page) at `/`, the player at `/player.min.js`
-and `/media.min.js`, and the recording at `/recording.dcast`, and nothing else. Builds without
+and `/media.min.js`, the recording at `/recording.dcast`, and every other path from the
+wrapper's directory (never outside it; nothing else without `--wrapper`). Builds without
 the `viewer` cargo feature always use `--browser`.
 
 ### 2.5 Agents: `mcp`, `skill`
@@ -351,7 +359,9 @@ domcast live https://example.com                               # a headless brow
 A stream is the file's event sequence sent over a WebSocket as it's produced. `-o` also saves
 the recording, and the file is the same as without `--stream`. Every viewer needs the token
 (random and printed unless `--token`). A browser page may connect only from the stream's own
-host or from an origin passed with `--allow-origin`. STREAM.md has the protocol and its limits.
+host or from an origin passed with `--allow-origin`; behind a proxy that gives each port its own
+host (a sandbox preview URL), `domcast live` needs `--allow-origin` with its viewer page's origin.
+STREAM.md has the protocol and its limits.
 
 ---
 

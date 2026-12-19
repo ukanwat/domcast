@@ -11,7 +11,8 @@ drag-and-drop and Cmd/Ctrl+O. It's what the `.dcast` file association launches (
 [viewer](../../viewer/)).
 
 `--browser` serves one recording on a local port to your browser instead, and `--watch` reloads
-it when the file (or `--wrapper`) changes. Builds without the `viewer` cargo feature always do
+it when the file (or `--wrapper`) changes. With `--wrapper page.html` the page is served with the
+files in its directory, the player at `/player.min.js` and the recording at `/recording.dcast`. Builds without the `viewer` cargo feature always do
 this.
 
 ## Examples

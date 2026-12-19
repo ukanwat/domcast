@@ -13,7 +13,9 @@ at a time can take over the browser. See [streaming](../../streaming/) for what 
 
 `domcast live` runs a headless browser and serves a viewer page with a URL bar, so you can drive the
 browser from a normal tab. It exits when no viewer has been connected for `--idle-exit`, or after
-`--deadline`.
+`--deadline`. The viewer page is on the stream port + 1; behind a proxy that gives each port its
+own host (a sandbox preview URL), pass the page's origin with `--allow-origin` and add
+`&ws=wss://<stream host>/` to the page URL's `#t=…` fragment.
 
 ## Examples
 
@@ -22,6 +24,7 @@ domcast rec https://example.com --stream                    # prints ws://127.0.
 domcast rec https://example.com --stream -o run.dcast --redact rules.json
 domcast play 'ws://127.0.0.1:4174/?t=<token>'               # watch it in the browser
 domcast live https://example.com
+domcast live --host 0.0.0.0 --allow-origin https://8788-<id>.preview.example   # behind a preview proxy
 ```
 
 ## Reference

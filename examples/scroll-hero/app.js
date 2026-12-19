@@ -1,7 +1,9 @@
-import { createPlayer } from "@domcast/player";
+// The player build domcast serves beside this page (`play --browser --wrapper`) and inlines
+// (`export --wrapper`): /player.min.js, loaded by index.html, defines window.domcast.
+const { createPlayer } = window.domcast;
 
 const $ = (id) => document.getElementById(id);
-const src = new URLSearchParams(location.search).get("src") || "./demo.dcast";
+const src = new URLSearchParams(location.search).get("src") || window.__DOMCAST_DATA_URL__ || "/recording.dcast";
 
 // Anchor callouts to timestamps and CSS selectors inside your recording.
 const CALLOUTS = [

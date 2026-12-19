@@ -7,7 +7,9 @@ sidebar:
 
 Turns a recording into something else, picked by the output extension (or `--to`):
 
-- `.html`: one standalone file with the player and the recording inlined;
+- `.html`: one standalone file with the player and the recording inlined (`--wrapper page.html`
+  makes your page the file, with its local scripts and stylesheets inlined too;
+  `--no-controls`, `--no-search` turn those off in the default page);
 - `.mp4` / `.webm` / `.gif`: rendered frame by frame in headless Chrome (`--fps`, `--size`, `--dpr`);
   `--wrapper` renders your own HTML page around the player, which must expose
   `window.__domcastRender(ms)`;
@@ -45,8 +47,8 @@ Options:
       --size <SIZE>          Output dimensions WxH (e.g. 1280x720)
       --dpr <DPR>            Device pixel ratio / scale factor
       --copy-mode            Enable text selection/copy mode in exported HTML player
-      --controls             Show playback controls in exported HTML player (default true)
-      --search               Enable timeline search in exported HTML player (default true)
+      --no-controls          Hide the playback controls in the exported HTML player (shown by default)
+      --no-search            Turn off timeline search in the exported HTML player (on by default)
       --autoplay             Autoplay in exported HTML player
       --loop                 Loop playback in exported HTML player
       --title <TITLE>        Custom title for exported HTML bundle

@@ -54,7 +54,7 @@ fn all_text(a: &DcastArchive) -> String {
 }
 
 fn redact(pattern: &str) -> PatchSpec {
-    PatchSpec { ops: vec![PatchOp::Redact { selector: None, pattern: Some(pattern.into()), placeholder: None, blur_class: None, range: None }] }
+    PatchSpec { ops: vec![PatchOp::Redact { selector: None, pattern: Some(pattern.into()), placeholder: None, blur_class: None, blur: false, range: None }] }
 }
 
 #[test]
@@ -84,7 +84,7 @@ fn a_text_rule_reaches_every_string_and_text_asset() {
 #[test]
 fn a_selector_rule_blanks_what_a_click_says_about_its_target() {
     let mut a = seeded();
-    let spec = PatchSpec { ops: vec![PatchOp::Redact { selector: Some("button".into()), pattern: None, placeholder: None, blur_class: None, range: None }] };
+    let spec = PatchSpec { ops: vec![PatchOp::Redact { selector: Some("button".into()), pattern: None, placeholder: None, blur_class: None, blur: false, range: None }] };
     patch(&mut a, &spec, &PatchOpts::default()).unwrap();
     let ptr = serde_json::to_value(&a.doc.events[1]).unwrap();
     assert!(!ptr.to_string().contains("S3CRETZQ"), "{ptr}");

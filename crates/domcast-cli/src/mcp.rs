@@ -180,6 +180,8 @@ const TOOLS: &[Tool] = &[
             ("autoplay", "boolean", "HTML autoplay", Arg::Flag("--autoplay"), false),
             ("loop", "boolean", "HTML loop", Arg::Flag("--loop"), false),
             ("copy_mode", "boolean", "HTML copy mode", Arg::Flag("--copy-mode"), false),
+            ("no_controls", "boolean", "HTML: hide the playback controls", Arg::Flag("--no-controls"), false),
+            ("no_search", "boolean", "HTML: turn off timeline search", Arg::Flag("--no-search"), false),
             ("at", "string", "Freeze this moment as a static, script-free page (.html only), e.g. 3.2s", Arg::Opt("--at"), false),
             ("viewport", "string", "EXPERIMENTAL: replay at another viewport WxH (.html only)", Arg::Opt("--viewport"), false),
             ("theme", "string", "EXPERIMENTAL: replay as light or dark (.html only)", Arg::Opt("--theme"), false),

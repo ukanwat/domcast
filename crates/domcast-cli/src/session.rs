@@ -89,7 +89,7 @@ pub fn load_session(id: Option<&str>) -> Result<SessionFile, CliError> {
         CliError::not_found(
             "SESSION_NOT_FOUND",
             format!("Session '{resolved_id}' not found"),
-            "Check active sessions in ~/.cache/domcast/sessions/ or start a new one with `domcast start`.",
+            format!("Check active sessions in {} or start a new one with `domcast start`.", sessions_dir().display()),
         )
     })?;
     serde_json::from_str(&raw).map_err(|e| {
@@ -504,7 +504,7 @@ async fn http_json_request(
         CliError::browser(
             "SESSION_UNREACHABLE",
             format!("Failed to connect to session daemon on port {port}: {e}"),
-            "The session may have exited. Remove stale session files in ~/.cache/domcast/sessions/.",
+            format!("The session may have exited. Remove stale session files in {}.", sessions_dir().display()),
         )
     })?;
 

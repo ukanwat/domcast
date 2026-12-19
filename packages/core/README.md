@@ -98,7 +98,7 @@ const out = await encode(doc, assets, { flags });
 
 ```js
 { op: "replace", match: "real@corp.com", with: "alex@acme.dev", selector?, range? }
-{ op: "redact",  selector?: ".card-number", match?: "re:/\\d{4}-\\d{4}/", placeholder?, blur_class?, range? }
+{ op: "redact",  selector?: ".card-number", match?: "re:/\\d{4}-\\d{4}/", placeholder?, blur?, blur_class?, range? }
 { op: "remove",  selector: ".cookie-banner", range? }
 { op: "set",     selector: ".plan", attr: "data-plan", value: "pro" /* null removes */, range? }
 ```

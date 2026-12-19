@@ -43,6 +43,10 @@ pub enum PatchOp {
         placeholder: Option<String>,
         #[serde(default)]
         blur_class: Option<String>,
+        /// Blur matching elements: `filter: blur(…) !important` in their inline style, so every
+        /// player and export shows it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        blur: bool,
         #[serde(default)]
         range: Option<[u64; 2]>,
     },
@@ -267,6 +271,7 @@ pub fn redact_pii(archive: &mut DcastArchive) -> Result<PatchReport> {
             pattern: Some(PII_PRESET.to_string()),
             placeholder: None,
             blur_class: None,
+            blur: false,
             range: None,
         }],
     };
@@ -325,6 +330,7 @@ fn apply_patch_inner(archive: &mut DcastArchive, spec: &PatchSpec) -> Result<Pat
                 pattern,
                 placeholder,
                 blur_class,
+                blur,
                 range,
             } => {
                 let mut count = 0usize;
@@ -333,6 +339,7 @@ fn apply_patch_inner(archive: &mut DcastArchive, spec: &PatchSpec) -> Result<Pat
                     let mut rw = RedactRw {
                         placeholder: placeholder.as_deref().unwrap_or("••••-••••"),
                         blur_class: blur_class.as_deref(),
+                        blur: *blur,
                     };
                     // Redaction is permanent: a node that matched is erased everywhere its
                     // content appears in the file, not only inside the range.
@@ -472,7 +479,12 @@ fn each_pointer_string(ptr: &mut PtrEvent, f: &mut dyn FnMut(&mut String)) {
 struct RedactRw<'a> {
     placeholder: &'a str,
     blur_class: Option<&'a str>,
+    blur: bool,
 }
+
+/// The declaration `blur` adds to a matched element's inline style. Inline `!important` wins
+/// over every author rule, so the page's own `filter` can't undo it.
+const BLUR_CSS: &str = "filter: blur(6px) !important";
 
 impl RedactRw<'_> {
     fn with_blur(&self, class: &str) -> String {
@@ -485,6 +497,17 @@ impl RedactRw<'_> {
             cls.to_string()
         } else {
             format!("{} {cls}", class.trim())
+        }
+    }
+
+    fn with_blur_style(style: &str) -> String {
+        let style = style.trim();
+        if style.contains(BLUR_CSS) {
+            style.to_string()
+        } else if style.is_empty() {
+            BLUR_CSS.to_string()
+        } else {
+            format!("{}; {BLUR_CSS}", style.trim_end_matches(';'))
         }
     }
 }
@@ -501,6 +524,10 @@ impl Rewriter for RedactRw<'_> {
             let cur = attrs.get("class").cloned().unwrap_or_default();
             attrs.insert("class".into(), self.with_blur(&cur));
         }
+        if hit.matched && self.blur {
+            let cur = attrs.get("style").cloned().unwrap_or_default();
+            attrs.insert("style".into(), Self::with_blur_style(&cur));
+        }
         true
     }
 
@@ -514,6 +541,11 @@ impl Rewriter for RedactRw<'_> {
         // The attribute never exists on a redacted node, so the change does not either.
         if hit.inside && !is_layout_attr(name) {
             return false;
+        }
+        if hit.matched && self.blur && name.eq_ignore_ascii_case("style") {
+            // Removing the style keeps the blur.
+            *val = Some(Self::with_blur_style(&blank_css_urls(val.as_deref().unwrap_or(""))));
+            return true;
         }
         let Some(v) = val.as_mut() else { return true };
         if hit.inside && name.eq_ignore_ascii_case("style") {
@@ -731,7 +763,7 @@ impl Rewriter for SetRw<'_> {
 
 /// What one op does to nodes in its scope (the file path builds the same rewriters).
 enum LiveKind {
-    Redact { placeholder: String, blur_class: Option<String> },
+    Redact { placeholder: String, blur_class: Option<String>, blur: bool },
     Text { matcher: TextMatcher, typing: Typing, with: String, fields: HashSet<(Key, Field)> },
     Remove,
     Set { attr: String, value: Option<String> },
@@ -799,11 +831,12 @@ impl LivePatch {
                 PatchOp::Replace { pattern, with, selector, range } => {
                     ops.push(text_op(pattern, with, selector.as_deref(), *range)?);
                 }
-                PatchOp::Redact { selector, pattern, placeholder, blur_class, range } => {
+                PatchOp::Redact { selector, pattern, placeholder, blur_class, blur, range } => {
                     if let Some(sel) = selector {
                         let kind = LiveKind::Redact {
                             placeholder: placeholder.clone().unwrap_or_else(|| "••••-••••".into()),
                             blur_class: blur_class.clone(),
+                            blur: *blur,
                         };
                         ops.push(selector_op(kind, sel, *range, true)?);
                     }
@@ -876,8 +909,8 @@ impl LiveOp {
         };
         // Pass 2: the event, rewritten.
         match &mut self.kind {
-            LiveKind::Redact { placeholder, blur_class } => {
-                let mut rw = RedactRw { placeholder, blur_class: blur_class.as_deref() };
+            LiveKind::Redact { placeholder, blur_class, blur } => {
+                let mut rw = RedactRw { placeholder, blur_class: blur_class.as_deref(), blur: *blur };
                 self.rewrite.event(ev, scope, &mut rw, orig)
             }
             LiveKind::Remove => self.rewrite.event(ev, scope, &mut RemoveRw, orig),

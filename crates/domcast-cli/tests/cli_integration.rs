@@ -1219,3 +1219,65 @@ fn rolling_is_not_an_option() {
         assert!(String::from_utf8_lossy(&out.stderr).contains("--rolling"));
     }
 }
+
+#[test]
+fn export_controls_and_search_can_be_turned_off() {
+    let tmp = TempDir::new().unwrap();
+    let sample = tmp.path().join("sample.dcast");
+    write_sample(&sample, false);
+    let tag = |args: &[&str]| {
+        let out = tmp.path().join("o.html");
+        let mut a = vec!["export", sample.to_str().unwrap(), "-o", out.to_str().unwrap(), "--force"];
+        a.extend_from_slice(args);
+        assert_eq!(run(&a).status.code(), Some(0));
+        let html = std::fs::read_to_string(&out).unwrap();
+        let i = html.find("<domcast-player").unwrap();
+        html[i..i + html[i..].find('>').unwrap()].to_string()
+    };
+    let all = tag(&[]);
+    assert!(all.contains(" controls") && all.contains(" search"), "{all}");
+    let none = tag(&["--no-controls", "--no-search"]);
+    assert!(!none.contains("controls") && !none.contains("search"), "{none}");
+    assert!(tag(&["--no-search"]).contains(" controls"));
+}
+
+#[test]
+fn export_inlines_the_wrappers_local_scripts_and_styles() {
+    let tmp = TempDir::new().unwrap();
+    let sample = tmp.path().join("sample.dcast");
+    write_sample(&sample, false);
+    let dir = tmp.path().join("page");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("app.js"), "window.APP_MARK = 1;").unwrap();
+    std::fs::write(dir.join("style.css"), ".stage { color: rgb(1, 2, 3) }").unwrap();
+    std::fs::write(
+        dir.join("index.html"),
+        r#"<html><head><link rel="stylesheet" href="./style.css" /><script src="/player.min.js"></script></head>
+<body><div class="stage"></div><script type="module" src="./app.js"></script></body></html>"#,
+    )
+    .unwrap();
+    let out = tmp.path().join("o.html");
+    let r = run(&["export", sample.to_str().unwrap(), "-o", out.to_str().unwrap(), "--wrapper", dir.join("index.html").to_str().unwrap()]);
+    assert_eq!(r.status.code(), Some(0), "{}", String::from_utf8_lossy(&r.stderr));
+    let html = std::fs::read_to_string(&out).unwrap();
+    assert!(html.contains("<style>.stage { color: rgb(1, 2, 3) }</style>"));
+    assert!(html.contains(r#"<script type="module">window.APP_MARK = 1;</script>"#));
+    assert!(!html.contains("src=\"/player.min.js\"") && html.contains("__DOMCAST_DATA_URL__"));
+    // A file the wrapper names but that isn't there is an error, not a broken page.
+    std::fs::remove_file(dir.join("app.js")).unwrap();
+    let r = run(&["export", sample.to_str().unwrap(), "-o", out.to_str().unwrap(), "--force", "--wrapper", dir.join("index.html").to_str().unwrap(), "--json"]);
+    assert_eq!(r.status.code(), Some(3));
+    let v: Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert_eq!(v["error"]["code"], "WRAPPER_FILE_NOT_FOUND");
+}
+
+#[test]
+fn session_not_found_names_the_platform_sessions_dir() {
+    let out = run(&["mark", "x", "--session", "no-such-session-7f3a", "--json"]);
+    assert_eq!(out.status.code(), Some(3));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["error"]["code"], "SESSION_NOT_FOUND");
+    let dir = dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("domcast").join("sessions");
+    let hint = v["error"]["hint"].as_str().unwrap();
+    assert!(hint.contains(&dir.display().to_string()), "{hint}");
+}

@@ -3005,6 +3005,12 @@ impl<S: EventSink> RecorderEngine<S> {
         let doc_gen = self.accepting_gen;
         let new_doc = self.shown.as_ref().is_none_or(|s| s.root != root || s.doc_gen != doc_gen);
         if new_doc {
+            // A top-level commit overtook this read (it started on the previous document and may
+            // have read the new one): it can't say which document it saw. The read the commit
+            // triggered starts the document, so one load is one page.
+            if doc_gen != self.doc_gen {
+                return cmds;
+            }
             if !self.ready() {
                 // Nothing partial is recorded: the readiness signals (the paint, the sheets)
                 // bring the next read.
