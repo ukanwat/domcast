@@ -45,15 +45,6 @@ const chapters = [
     turn: { file: "astro-v7.dcast", at: "start", label: "current", diff: "astro.diff.json", caption: "Astro v4 → current: what changed, marked on the page" } },
 ];
 
-// Where the live player runs: each card is a small, real <domcast-player> in a mock context.
-const hosts = [
-  { k: "docs", title: "A docs page", how: `<domcast-player src="run.dcast">` },
-  { k: "blog", title: "A blog post", how: `<script src="player.min.js"> + the tag` },
-  { k: "app", title: "Your own app", how: `@domcast/react · <DomcastPlayer src>` },
-  { k: "notion", title: "Notion", how: `/embed a page you host with domcast export` },
-  { k: "storybook", title: "Storybook", how: `a story that renders <DomcastPlayer>` },
-  { k: "viewer", title: "The desktop viewer", how: `domcast play run.dcast` },
-];
 
 const faq = [
   ["Why not rrweb or another session-replay tool?", `rrweb runs a script inside the page and serialises the DOM from JavaScript, which is the right design for recording your own users in production. domcast records from outside the page through Chrome's DevTools protocol, so it works on any site with nothing added, reads state from the engine (closed shadow roots, cross-origin iframes, the bytes of loaded assets), and gives you one self-contained file. It doesn't do production analytics, and it records in Chromium only.`],
@@ -100,7 +91,7 @@ const faq = [
         <div class="hero-panel">
           <span class="mode-pill">Introducing .dcast · a new open format, written in Rust</span>
           <h1>Record the web as <em>the page itself.</em></h1>
-          <p class="serif-sub">A .dcast file holds a browser session's DOM, styles, assets and timing. Play it, search it and change it in any browser.</p>
+          <p class="serif-sub">A .dcast file holds a browser session's DOM, styles, assets and timing. Built in Rust, so it records, seeks and edits in milliseconds, and plays in any browser.</p>
           <div class="hero-ctas">
             <div class="install" data-copy={install}><span class="pr">$</span><code>{install}</code><button type="button" class="copy" aria-label="Copy install command" set:html={copyIcon} /></div>
             <a class="pill-btn lg" href={repo}><Fragment set:html={ghIcon} />GitHub</a>
@@ -193,19 +184,36 @@ $ domcast stop --session demo -o demo.dcast`}</pre>
         <h2>Plays wherever <em>you host it.</em></h2>
         <p class="serif-sub">The player is one small script with no dependencies. The recording is one file next to it.</p>
         <div class="hosts">
-          {hosts.map((h) => (
-            <figure class={`host host-${h.k}`}>
-              <div class="host-frame" aria-hidden="true">
-                <div class="host-chrome"></div>
-                <div class="host-body">
-                  <div class="host-lines"><i></i><i></i><i></i></div>
-                  <div class="host-player"><domcast-player data-src="rec/todo.dcast" data-at="7000"></domcast-player></div>
-                  <div class="host-lines short"><i></i><i></i></div>
-                </div>
+          <figure class="host host-docs">
+            <div class="host-frame">
+              <div class="host-bar"><span class="dots"><i></i><i></i><i></i></span><span>docs.example.com/guides/checkout</span></div>
+              <div class="host-docs-body">
+                <nav aria-hidden="true"><b>Guides</b><span>Install</span><span class="on">Checkout</span><span>Webhooks</span><span>Testing</span></nav>
+                <article>
+                  <h3>Accept a payment</h3>
+                  <p>Here is the whole flow, recorded from the real docs. Pause it and select any text.</p>
+                  <div class="host-player"><domcast-player studio="cursor" copy-mode data-host-src="rec/stripe.dcast"></domcast-player></div>
+                </article>
               </div>
-              <figcaption><b>{h.title}</b><code>{h.how}</code></figcaption>
+            </div>
+            <figcaption><b>A docs page</b><code>&lt;domcast-player src="checkout.dcast"&gt;</code></figcaption>
+          </figure>
+          <div class="host-col">
+            <figure class="host host-app">
+              <div class="host-frame">
+                <div class="host-bar app"><b>acme</b><span>Onboarding</span><span class="on">Demos</span><span>Settings</span></div>
+                <div class="host-app-body"><div class="host-player"><domcast-player studio="cursor" data-host-src="rec/demo.dcast"></domcast-player></div></div>
+              </div>
+              <figcaption><b>Your own app</b><code>&lt;DomcastPlayer src="demo.dcast" /&gt;</code></figcaption>
             </figure>
-          ))}
+            <figure class="host host-viewer">
+              <div class="host-frame">
+                <div class="host-bar"><span class="dots"><i></i><i></i><i></i></span><span>bun.dcast</span></div>
+                <div class="host-player"><domcast-player studio="cursor" data-host-src="rec/bun.dcast"></domcast-player></div>
+              </div>
+              <figcaption><b>The desktop viewer</b><code>domcast play bun.dcast</code></figcaption>
+            </figure>
+          </div>
         </div>
       </section>
 

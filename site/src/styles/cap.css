@@ -430,28 +430,31 @@ em { color: var(--accent); font-weight: 600; font-style: normal; }
 .dbox.added { outline-color: #15803d; } .dbox.added::before { background: #15803d; }
 .dbox.text { outline-color: var(--accent); background: rgb(29 78 216 / .08); } .dbox.text::before { background: var(--accent); }
 .hitbox { outline-color: var(--accent); background: rgb(29 78 216 / .1); }
-/* where it plays: small mock contexts, each with a live player */
-.hosts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; max-width: 1120px; margin: 44px auto 0; text-align: left; }
+/* where it plays: three recognisable contexts, each with a live player */
+.hosts { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 20px; max-width: 1120px; margin: 44px auto 0; text-align: left; align-items: start; }
+.host-col { display: flex; flex-direction: column; gap: 20px; }
 .host { margin: 0; }
-.host-frame { border: 1px solid var(--line); border-radius: 12px; background: var(--paper); overflow: hidden; }
-.host-chrome { height: 26px; border-bottom: 1px solid var(--line); background: #f4f4f5; position: relative; }
-.host-chrome::before { content: ""; position: absolute; left: 10px; top: 9px; width: 34px; height: 8px; border-radius: 4px; background: radial-gradient(circle at 4px 4px, #d4d4d8 3.5px, transparent 4px) 0 0 / 12px 8px repeat-x; }
-.host-body { padding: 14px; display: flex; flex-direction: column; gap: 10px; }
-.host-lines { display: flex; flex-direction: column; gap: 6px; }
-.host-lines i { display: block; height: 7px; border-radius: 4px; background: #ececee; }
-.host-lines i:nth-child(1) { width: 55%; height: 10px; background: #dcdce0; }
-.host-lines i:nth-child(2) { width: 92%; } .host-lines i:nth-child(3) { width: 78%; }
-.host-lines.short i:nth-child(1) { width: 85%; height: 7px; background: #ececee; } .host-lines.short i:nth-child(2) { width: 60%; }
-.host-player { position: relative; aspect-ratio: 1000 / 640; border-radius: 8px; overflow: hidden; border: 1px solid var(--line); background: #fff; }
+.host-frame { border: 1px solid var(--line); border-radius: 10px; background: var(--paper); overflow: hidden; }
+.host-bar { display: flex; align-items: center; gap: 12px; height: 30px; padding: 0 12px; border-bottom: 1px solid var(--line); background: #f4f4f5; font: 400 11.5px/1 var(--mono); color: var(--mute); }
+.host-bar .dots { display: inline-flex; gap: 5px; } .host-bar .dots i { width: 9px; height: 9px; border-radius: 50%; background: #d4d4d8; }
+.host-bar.app { background: var(--ink); color: #a3a3a3; border: 0; font-family: var(--sans); font-size: 12.5px; gap: 16px; }
+.host-bar.app b { color: #fff; font-weight: 600; margin-right: 8px; }
+.host-bar.app .on { color: #fff; }
+.host-docs-body { display: grid; grid-template-columns: 130px minmax(0, 1fr); }
+.host-docs-body nav { display: flex; flex-direction: column; gap: 9px; padding: 16px 14px; border-right: 1px solid var(--line); font: 400 12.5px/1.2 var(--sans); color: var(--mute); }
+.host-docs-body nav b { color: var(--ink); font-weight: 600; }
+.host-docs-body nav .on { color: var(--ink); font-weight: 500; }
+.host-docs-body article { padding: 16px 18px 18px; }
+.host-docs-body h3 { font: 600 19px/1.2 var(--sans); margin: 0 0 6px; letter-spacing: -0.01em; }
+.host-docs-body p { margin: 0 0 12px; font: 400 13px/1.5 var(--sans); color: var(--ink-2); }
+.host-app-body { padding: 14px; background: #f4f4f5; }
+.host-player { position: relative; aspect-ratio: 1280 / 800; border-radius: 6px; overflow: hidden; border: 1px solid var(--line); background: #fff; }
+.host-viewer .host-player { border: 0; border-radius: 0; }
 .host-player domcast-player { position: absolute; inset: 0; width: 100%; height: 100%; min-height: 0; border-radius: 0; background: transparent; }
-.host-app .host-body { display: grid; grid-template-columns: 70px 1fr; } .host-app .host-lines:first-child { grid-row: span 2; } 
-.host-notion .host-chrome { background: #fbfbfa; }
-.host-viewer .host-body { padding: 0; } .host-viewer .host-lines { display: none; } .host-viewer .host-player { border: 0; border-radius: 0; }
-.host-storybook .host-body { display: grid; grid-template-columns: 70px 1fr; }
-.host figcaption { display: flex; flex-direction: column; gap: 4px; margin-top: 10px; }
+.host figcaption { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; margin-top: 10px; }
 .host figcaption b { font: 600 15px/1.3 var(--sans); }
 .host figcaption code { font: 400 12.5px/1.4 var(--mono); color: var(--ink-2); }
 @media (max-width: 860px) {
   h1 { font-size: 38px; } h2 { font-size: 30px; } .final h2 { font-size: 34px; }
-  .hosts { grid-template-columns: minmax(0, 1fr); }
+  .hosts { grid-template-columns: minmax(0, 1fr); } .host-docs-body { grid-template-columns: minmax(0, 1fr); } .host-docs-body nav { display: none; }
 }

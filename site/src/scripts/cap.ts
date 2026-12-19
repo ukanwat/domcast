@@ -158,3 +158,18 @@ for (const f of $$<HTMLIFrameElement>("iframe.frozen")) {
   new IntersectionObserver((e, o) => { if (!e[0].isIntersecting) return; o.disconnect(); f.src = f.dataset.src!; fit(); }, { rootMargin: "400px" }).observe(f);
   new ResizeObserver(fit).observe(f.parentElement!);
 }
+
+// "Plays wherever you host it": each embedded player loads when it comes near the viewport and
+// plays on a loop, so every context shows a real recording running.
+for (const el of $$<PlayerEl>("domcast-player[data-host-src]")) {
+  new IntersectionObserver((e, o) => {
+    if (!e[0].isIntersecting) return;
+    o.disconnect();
+    el.addEventListener("load", () => {
+      const p = el.player!;
+      p.seek(0).then(() => { if (!reduce) p.play(); });
+      p.on("time", (ev) => { if (ev.ms >= p.meta().durationMs - 40 && !reduce) setTimeout(() => p.seek(0).then(() => p.play()), 900); });
+    }, { once: true });
+    el.setAttribute("src", url(el.dataset.hostSrc!));
+  }, { rootMargin: "500px" }).observe(el);
+}
