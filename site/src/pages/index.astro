@@ -220,7 +220,7 @@ const faq = [
           <ol class="flow">
             <li class="step">
               <span class="num">1</span><h3>Record</h3>
-              <div class="term" data-type-lines={JSON.stringify(["$ domcast rec run.dcast https://docs.stripe.com/payments", "● recording · press Ctrl+C to stop", `✓ run.dcast · ${stripe.dur} s · ${stripe.events} events · ${mb(stripe.bytes)}`])}><span class="tx"></span></div>
+              <div class="term" data-type-lines={JSON.stringify(["$ domcast rec run.dcast \\", "    https://docs.stripe.com", "● recording · Ctrl+C to stop", `✓ run.dcast · ${stripe.dur} s · ${mb(stripe.bytes)}`])}><span class="tx"></span></div>
               <p>Any site, in any Chromium. Or attach to the browser you're signed into with <code>--cdp</code>.</p>
             </li>
             <li class="step">
@@ -235,7 +235,7 @@ const faq = [
             </li>
             <li class="step">
               <span class="num">3</span><h3>Play anywhere</h3>
-              <div class="term static"><span class="tx">&lt;domcast-player src="run.dcast"&gt;{"\n"}$ domcast-viewer run.dcast{"\n"}$ domcast export run.dcast -o run.mp4</span></div>
+              <div class="term static"><span class="tx">&lt;domcast-player src="run.dcast"&gt;{"\n"}$ domcast-viewer run.dcast{"\n"}$ domcast export run.dcast \{"\n"}    -o run.mp4</span></div>
               <p>A small player in any page, a desktop window, or a video file when you need pixels.</p>
             </li>
           </ol>

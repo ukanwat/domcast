@@ -46,8 +46,15 @@ trap 'kill $chrome_pid 2>/dev/null || true' EXIT
 sleep 2
 node "$here/agent.cjs" $port "$out/stripe.dcast"
 kill $chrome_pid 2>/dev/null || true
-# The next page takes ~2 s to render its content; cut that wait so no frame is empty.
-"$domcast" edit "$out/stripe.dcast" --in-place --cut 1.7s..3.9s --force --json >/dev/null
+# The next page takes a couple of seconds to render after the click; cut that wait so no frame is
+# empty. The window comes from the take itself: from the click (the page blanks at once), until shortly before the
+# agent's "find" mark (agent.cjs marks it 1.2 s after the code block is visible).
+cut=$("$domcast" inspect "$out/stripe.dcast" --json | node -e '
+  const d = JSON.parse(require("fs").readFileSync(0));
+  const click = d.clicks[0].t_ms, find = d.markers.find((m) => m.name === "find").t; // markers use t, clicks t_ms
+  if (!(find - 1300 > click + 20)) { console.error("no load wait to cut", click, find); process.exit(1); }
+  process.stdout.write(`${(click + 20) / 1000}s..${(find - 1300) / 1000}s`);')
+"$domcast" edit "$out/stripe.dcast" --in-place --cut "$cut" --force --json >/dev/null
 
 # 2. A product walkthrough, then the same file patched for a new release (no re-recording).
 rec bun https://bun.sh bun

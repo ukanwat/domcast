@@ -68,11 +68,18 @@ for (const term of $$("[data-type-lines]")) {
     if (!e[0].isIntersecting) return;
     o.disconnect();
     const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    // Commands ("$ …" and their "\" continuations) type out; output lines appear like a terminal's.
     out.textContent = "";
-    for (const [i, line] of lines.entries()) {
-      if (i === 0) for (const ch of line) { out.textContent += ch; await wait(28); }
-      else { await wait(i === 1 ? 500 : 1400); out.textContent += line; }
-      if (i < lines.length - 1) out.textContent += "\n";
+    let cont = false;
+    for (const line of lines) {
+      const cmd = line.startsWith("$") || cont;
+      cont = cmd && line.endsWith("\\");
+      const span = document.createElement("span");
+      span.className = cmd ? "in" : "outl";
+      out.append(span);
+      if (cmd) for (const ch of line) { span.textContent += ch; await wait(26); }
+      else { await wait(line.startsWith("●") ? 450 : 1500); span.textContent = line; }
+      out.append("\n");
     }
   }, { threshold: 0.6 }).observe(term);
 }
