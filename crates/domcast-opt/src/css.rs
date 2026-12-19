@@ -3,8 +3,6 @@ use regex::Regex;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;
 
-static CSS_URL_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?i)url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"']*))\s*\)"#).unwrap());
 
 static FONT_FAMILY_DECL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)font-family\s*:\s*([^;}]+)").unwrap());
@@ -36,26 +34,12 @@ const GENERIC_FAMILIES: &[&str] = &[
     "revert-layer",
 ];
 
-/// Rewrites CSS `url(...)` references using a lookup map of `old_url -> new_url`.
+/// Rewrites CSS URLs (every URL token) using a lookup map of `old_url -> new_url`.
 pub fn rewrite_css_asset_urls(css: &str, url_map: &HashMap<String, String>) -> String {
     if url_map.is_empty() {
         return css.to_string();
     }
-    CSS_URL_RE
-        .replace_all(css, |cap: &regex::Captures<'_>| {
-            let inner = cap
-                .get(1)
-                .or_else(|| cap.get(2))
-                .or_else(|| cap.get(3))
-                .map(|m| m.as_str().trim())
-                .unwrap_or("");
-            if let Some(new_url) = url_map.get(inner) {
-                format!("url(\"{new_url}\")")
-            } else {
-                cap[0].to_string()
-            }
-        })
-        .into_owned()
+    domcast_format::map_css_urls(css, |u| Some(url_map.get(u.trim()).cloned().unwrap_or_else(|| u.to_string())))
 }
 
 /// Augments `:hover`, `:focus`, `:focus-visible`, and `:active` selectors so virtual

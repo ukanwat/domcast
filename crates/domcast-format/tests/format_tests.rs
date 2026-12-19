@@ -856,3 +856,19 @@ fn one_mark_is_one_marker() {
     doc.events.pop();
     assert_eq!(inspect_summary(&doc).markers.len(), 1);
 }
+
+/// M17: the verifier sees every CSS URL token, not only `url(...)`.
+#[test]
+fn verifier_flags_unpacked_urls_in_image_set_import_and_src() {
+    for css in [
+        r#".a { background-image: image-set("http://localhost:8002/imageset.png" 1x) }"#,
+        r#"@import "https://cdn.example.com/x.css";"#,
+        r#"@font-face { font-family: F; src: src("/fonts/f.woff2") }"#,
+        r#".b { background: -webkit-image-set('/rel.png' 1x) }"#,
+    ] {
+        let doc = make_base_doc(simple_tree(), vec![StyleSheetRecord { id: 1, css: css.into(), media: None, disabled: None, adopted: None }]);
+        let archive = DcastArchive { flags: FLAG_SANITIZED, doc, assets: Default::default() };
+        let v = verify_invariants(&archive);
+        assert!(v.iter().any(|v| v.code == "EXTERNAL_CSS_URL"), "{css}: {v:?}");
+    }
+}

@@ -467,3 +467,35 @@ async fn media_playback_is_recorded_as_state() {
     }
     assert!(domcast_format::verify_invariants(&archive).is_empty());
 }
+
+/// M17: URLs in CSS strings (`image-set("…")`) follow the same rule as `url(…)`: the image
+/// Chrome rendered is packed and referenced; one it never loaded is emptied; verify agrees.
+#[tokio::test]
+async fn image_set_urls_are_packed_or_removed() {
+    if find_chrome_binary().is_err() {
+        return;
+    }
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><rect width='20' height='20' fill='blue'/></svg>";
+    let page = r#"<!doctype html><title>image-set</title><style>
+.shown { width: 40px; height: 40px; background-image: image-set("/set.svg" 1x); }
+.never { background-image: -webkit-image-set("http://localhost:1/never.png" 1x); }
+</style><body><div class="shown"></div></body>"#;
+    let server = EphemeralServer::start(routes(&[("/", "text/html; charset=utf-8", page), ("/set.svg", "image/svg+xml", svg)]))
+        .await
+        .unwrap();
+    let recorder = CdpRecorder::start(RecordOpts {
+        url: Some(format!("{}/", server.base_url)),
+        viewport_w: 800,
+        viewport_h: 600,
+        canvas_fps: 0,
+        ..Default::default()
+    })
+    .await
+    .expect("start");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let (archive, _) = recorder.stop_with_report().await.expect("stop");
+    assert!(domcast_format::verify_invariants(&archive).is_empty(), "{:?}", domcast_format::verify_invariants(&archive));
+    let events = serde_json::to_string(&archive.doc.events).unwrap();
+    assert!(!events.contains("never.png") && !events.contains("/set.svg"), "raw URLs left");
+    assert!(events.contains(r#"image-set(\"dcast://a/"#), "rendered image-set image packed");
+}
