@@ -2,7 +2,7 @@
 # Lab, sandbox side: (re)starts the site (8080), domcast live (8787/8788) and the probe (9100).
 # usage: start-remote.sh <viewer origin (the 8788 preview URL)> [domcast binary]
 ALLOW=$1; BIN=${2:-~/dc/target/release/domcast}
-pkill -f 'lab/server.mjs'; pkill -f 'lab/probe.mjs'; pkill -f 'domcast[^ ]* live http'  # any binary name
+pkill -f 'lab/server.mjs'; pkill -f 'probe.mjs'; pkill -f 'domcast[^ ]* live http'  # any binary name
 for i in $(seq 1 40); do ss -ltn | grep -qE ':(878[78]|8080|9100) ' || break; sleep 0.5; done
 pkill -9 -f 'domcast[^ ]* live http'; pkill -9 -f domcast-chrome; sleep 0.5
 cd ~
