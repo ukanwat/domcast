@@ -65,6 +65,7 @@ export interface AssetEntry {
   len: number;                 // byte length inside raw binary asset pack
   mime: string;                // e.g. "image/webp", "font/woff2", "audio/ogg; codecs=opus", "image/svg+xml"
   origUrl?: string;            // optional provenance (stripped if --strip-provenance)
+  enc?: "gzip";                // content encoding of the stored bytes (absent = identity); off/len are of the stored bytes
 }
 
 export interface AudioTrack {
@@ -89,6 +90,13 @@ export interface Locator {
   css: string;       // short unique CSS path
 }
 ```
+
+### Asset encoding
+- An asset's key is the hash of its **raw** bytes; dedup, `HAVE` and redaction work on raw bytes.
+- Writers store text-like assets gzip-encoded (`enc: "gzip"`): every mime `text/*`, `*+xml` (e.g. `image/svg+xml`), `*+json`, `application/json`, `application/javascript`, `application/xml`, `application/wasm`. The mime decides, with no size threshold. Already-compressed formats (WebP, PNG, JPEG, WOFF2, video, audio) stay identity.
+- Readers decode by `enc` (unknown encoding = error). Files without `enc` are identity, so older files stay valid.
+- Streams send the same encoded bytes in `ASSET` frames with `enc` in the chunk header.
+- `verify` checks that each asset's decoded bytes hash to its key (`ASSET_HASH_MISMATCH`).
 
 ### Asset URL Protocol
 - Every external asset reference inside serialized DOM attributes (`src`, `poster`, `href` on SVG `<use>`/`<image>`) and CSS (`url(...)`) MUST be rewritten to:

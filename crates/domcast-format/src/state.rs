@@ -1820,7 +1820,20 @@ pub fn verify_invariants(archive: &DcastArchive) -> Vec<InvariantViolation> {
                 ));
             }
             Some(bytes) => {
-                if entry.len != bytes.len() as u64 {
+                // Assets are keyed by the hash of their raw bytes (16 hex chars; 64 also valid).
+                let hex = |k: &str| (k.len() == 16 || k.len() == 64) && k.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+                if hex(key) {
+                    let full = crate::codec::DcastArchive::asset_hash(bytes);
+                    let ok = if key.len() == 16 { full == *key } else { hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes)) == *key };
+                    if !ok {
+                        violations.push(InvariantViolation::new(
+                            "ASSET_HASH_MISMATCH",
+                            format!("asset '{key}': its (decoded) bytes hash to {full}"),
+                        ));
+                    }
+                }
+                // `len` is of the stored bytes; those of an encoded asset are not these.
+                if entry.enc.is_none() && entry.len != bytes.len() as u64 {
                     violations.push(InvariantViolation::new(
                         "ASSET_LEN_MISMATCH",
                         format!(

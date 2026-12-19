@@ -223,3 +223,14 @@ The first frame of a page was mostly CSS: YouTube 836 of 890 KB gzip, GitHub 546
   - `stylesheet_text_is_sent_as_an_asset_ahead_of_images` (hub).
   - The player's `live-style-gate` test: 400 KB of CSS at 100 KB/s takes 4.3 s, and no animation frame shows the page unstyled.
   - `sheet-text` tests: a file replays identically whether its text is inline or assets; a late text is applied when it lands; a newer write cancels the wait for an older one.
+
+### Encoded assets, pacing from the first byte, and missing assets (22 Dec, fourth pass)
+
+- **Text-like assets are gzip-encoded** on the wire and in files (SCHEMA.md "Asset encoding"). YouTube's stylesheet text, about 3.8 MB raw, travels compressed, as it did when it was inline in gzipped frames.
+- **Pacing never waits for a measurement.**
+  - The cap starts at 16 KB and grows by every byte acknowledged while bulk was held (it doubles per round trip). Slow start ends when a write's round trip shows a queue building, or when the delivery rate stops following the cap. Then the cap holds at `2 × rate × RTT`.
+  - The round trip comes from writes with nothing in flight ahead of them. When there is none, or the last is over 10 s old, bulk waits once for the bytes in flight to drain (as BBR's ProbeRTT). PING/PONG samples count too.
+  - Before this, a viewer that joined into continuous bulk never got an RTT sample and stayed at 16 KB per round trip (about 94 KB/s), whatever the link.
+  - Simulated, joining mid-burst: ≥80% of the link within log2(BDP / 16 KB) + 3 round trips (10 MB/s: 700 ms at 90 ms RTT, 1.4 s at 160 ms). Small frames wait at most 1.5 RTT plus one piece.
+- **A ref the server cannot back is never waited for.** The hub sends `0x14 MISSING {missing}` right after the frame that references it, and for a `WANT` of it. The viewer stops waiting at once, as a browser does on a load error, so a stylesheet whose text is missing is an absent sheet. Tested on both ends (`a_ref_without_its_asset_is_sent_as_missing`, and the player's `live-style-gate`).
+

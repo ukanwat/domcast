@@ -1,5 +1,5 @@
 use crate::schema::{
-    ASSET_URL_PREFIX, AssetEntry, DcastDocument, FLAG_HAS_AUDIO, FLAG_HAS_TRACE, FLAG_SANITIZED,
+    ASSET_URL_PREFIX, AssetEntry, ENC_GZIP, compressible_mime, DcastDocument, FLAG_HAS_AUDIO, FLAG_HAS_TRACE, FLAG_SANITIZED,
     FORMAT_VERSION, MAGIC,
 };
 use flate2::Compression;
@@ -25,6 +25,8 @@ pub enum DcastError {
     UnsupportedVersion(u32),
     #[error("truncated metadata section: header claims {meta_len} bytes, only {available} available")]
     TruncatedMeta { meta_len: usize, available: usize },
+    #[error("asset '{key}' has an unknown content encoding '{enc}'")]
+    UnknownEncoding { key: String, enc: String },
     #[error("asset '{key}' referenced in document is missing from archive bytes")]
     MissingAsset { key: String },
     #[error("asset '{key}' offset/length out of bounds (off={off}, len={len}, pack_len={pack_len})")]
@@ -123,6 +125,7 @@ impl DcastArchive {
                         len,
                         mime,
                         orig_url,
+                        enc: None,
                     },
                 );
             }
@@ -153,6 +156,7 @@ impl DcastArchive {
                 .ok_or_else(|| DcastError::MissingAsset { key: key.clone() })?;
             entry.off = offset;
             entry.len = data.len() as u64;
+            entry.enc = None;
             offset = offset.saturating_add(entry.len);
         }
         Ok(table)
@@ -181,7 +185,16 @@ impl DcastArchive {
         let mut pack = Vec::with_capacity(total_len);
         let mut offset: u64 = 0;
         for (key, entry) in table.iter_mut() {
-            let data = get(key)?;
+            let raw = get(key)?;
+            let gz;
+            let data: &[u8] = if compressible_mime(&entry.mime) {
+                gz = gzip(raw)?;
+                entry.enc = Some(ENC_GZIP.into());
+                &gz
+            } else {
+                entry.enc = None;
+                raw
+            };
             entry.off = offset;
             entry.len = data.len() as u64;
             pack.extend_from_slice(data);
@@ -207,6 +220,7 @@ impl DcastArchive {
                 len: bytes.len() as u64,
                 mime: CSS_MIME.into(),
                 orig_url: None,
+                enc: None,
             });
         }
         let (pack, table) = Self::pack(std::mem::take(&mut doc_clone.assets), &self.assets, &css)?;
@@ -307,7 +321,17 @@ impl DcastArchive {
                     pack_len: asset_pack.len(),
                 });
             }
-            assets.insert(key.clone(), asset_pack[start_usize..end_usize].to_vec());
+            let stored = &asset_pack[start_usize..end_usize];
+            let raw = match entry.enc.as_deref() {
+                None => stored.to_vec(),
+                Some(ENC_GZIP) => {
+                    let mut out = Vec::new();
+                    GzDecoder::new(stored).read_to_end(&mut out)?;
+                    out
+                }
+                Some(other) => return Err(DcastError::UnknownEncoding { key: key.clone(), enc: other.into() }),
+            };
+            assets.insert(key.clone(), raw);
         }
         inline_sheet_texts(&mut doc, &mut assets, &json_bytes);
 
@@ -375,4 +399,11 @@ fn inline_sheet_texts(doc: &mut DcastDocument, assets: &mut HashMap<String, Vec<
             doc.assets.remove(&hash);
         }
     }
+}
+
+/// Deterministic gzip (no timestamp or name in the header): the same bytes encode the same.
+fn gzip(raw: &[u8]) -> Result<Vec<u8>> {
+    let mut gz = GzEncoder::new(Vec::with_capacity(raw.len() / 4 + 64), Compression::default());
+    gz.write_all(raw)?;
+    Ok(gz.finish()?)
 }

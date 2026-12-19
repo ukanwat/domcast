@@ -41,6 +41,8 @@ export interface AssetEntry {
   len: number;
   mime: string;
   origUrl?: string;
+  /** Content encoding of the stored bytes (absent: identity). */
+  enc?: "gzip";
 }
 
 export interface AudioTrack {

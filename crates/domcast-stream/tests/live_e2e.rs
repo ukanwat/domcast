@@ -300,7 +300,12 @@ async fn raw_client(url: String) -> (Frames, tokio::task::JoinHandle<()>) {
                     let buf = assets.entry(format!("part:{}", h.hash)).or_insert_with(|| vec![0; h.total]);
                     buf[h.off..h.off + data.len()].copy_from_slice(data);
                     if h.off + data.len() == h.total {
-                        let whole = assets.remove(&format!("part:{}", h.hash)).unwrap();
+                        let mut whole = assets.remove(&format!("part:{}", h.hash)).unwrap();
+                        if h.enc.as_deref() == Some("gzip") {
+                            let mut raw = Vec::new();
+                            std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&whole[..]), &mut raw).unwrap();
+                            whole = raw;
+                        }
                         assets.insert(h.hash.clone(), whole);
                     }
                 }

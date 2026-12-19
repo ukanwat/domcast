@@ -13,7 +13,7 @@ fn text(id: u32, t: &str) -> DomNode {
     DomNode::Text { id, text: t.into() }
 }
 
-const SHARED: &str = "body{margin:0;background:url(dcast://a/00000000000000aa)}";
+const SHARED: &str = "body{margin:0;background:url(dcast://a/8f8cbb7dcf46e0bc)}";
 
 fn archive() -> DcastArchive {
     let tree = el(0, "#doc", vec![el(1, "html", vec![
@@ -67,8 +67,8 @@ fn archive() -> DcastArchive {
     };
     let mut a = DcastArchive::new(doc);
     // An image the shared sheet uses: a referenced asset that is not stylesheet text.
-    a.assets.insert("00000000000000aa".into(), b"png".to_vec());
-    a.doc.assets.insert("00000000000000aa".into(), AssetEntry { off: 0, len: 3, mime: "image/png".into(), orig_url: None });
+    a.assets.insert("8f8cbb7dcf46e0bc".into(), b"png".to_vec());
+    a.doc.assets.insert("8f8cbb7dcf46e0bc".into(), AssetEntry { off: 0, len: 3, mime: "image/png".into(), orig_url: None, enc: None });
     a
 }
 
@@ -101,10 +101,20 @@ fn every_stylesheet_text_is_stored_as_a_css_asset_and_the_file_round_trips() {
     let assets = stored["assets"].as_object().unwrap();
     assert_eq!(assets[&sheet1]["mime"], CSS_MIME);
     assert_eq!(assets.values().filter(|e| e["mime"] == CSS_MIME).count(), 6, "6 distinct texts");
+    assert!(assets.values().filter(|e| e["mime"] == CSS_MIME).all(|e| e["enc"] == ENC_GZIP), "text is stored gzipped");
+    assert!(assets.values().filter(|e| e["mime"] != CSS_MIME).all(|e| e.get("enc").is_none()), "a PNG is stored as it is");
 
     // Decoding gives back the same archive (the text inline, the css assets gone) ...
     let back = DcastArchive::decode(&bytes).unwrap();
-    assert_eq!(back.doc, a.doc);
+    // (Asset entries' `off`/`len`/`enc` describe where they are stored in the file.)
+    let placeless = |d: &DcastDocument| {
+        let mut d = d.clone();
+        for e in d.assets.values_mut() {
+            (e.off, e.len, e.enc) = (0, 0, None);
+        }
+        d
+    };
+    assert_eq!(placeless(&back.doc), placeless(&a.doc));
     assert_eq!(back.assets, a.assets);
     assert!(verify_invariants(&back).is_empty(), "{:?}", verify_invariants(&back));
     // ... so it replays identically, and encodes to the same bytes.
@@ -123,9 +133,22 @@ fn an_edited_text_is_stored_anew_and_the_old_text_leaves_the_file() {
     for_each_sheet_text(&mut a.doc, |v| *v = v.replace("color:red", "color:blue"));
     let again = a.encode().unwrap();
     let stored = stored_json(&again);
-    let pack = &again[again.len() - stored["assets"].as_object().unwrap().values().map(|e| e["len"].as_u64().unwrap()).sum::<u64>() as usize..];
-    assert!(!pack.windows(9).any(|w| w == b"color:red"), "the old text is not in the file");
-    assert!(pack.windows(10).any(|w| w == b"color:blue"));
+    // Every stored asset, decoded.
+    let meta_len = u32::from_le_bytes(again[8..12].try_into().unwrap()) as usize;
+    let pack = &again[HEADER_LEN + meta_len..];
+    let mut all = Vec::new();
+    for e in stored["assets"].as_object().unwrap().values() {
+        let (off, len) = (e["off"].as_u64().unwrap() as usize, e["len"].as_u64().unwrap() as usize);
+        let mut raw = Vec::new();
+        if e.get("enc").is_some() {
+            GzDecoder::new(&pack[off..off + len]).read_to_end(&mut raw).unwrap();
+        } else {
+            raw = pack[off..off + len].to_vec();
+        }
+        all.extend(raw);
+    }
+    assert!(!all.windows(9).any(|w| w == b"color:red"), "the old text is not in the file");
+    assert!(all.windows(10).any(|w| w == b"color:blue"));
 }
 
 #[test]
@@ -147,4 +170,38 @@ fn a_missing_css_asset_is_reported_by_verify() {
     let back = DcastArchive::decode(&bytes).unwrap();
     let v = verify_invariants(&back);
     assert!(v.iter().any(|v| v.code == "DANGLING_STYLESHEET_TEXT"), "{v:?}");
+}
+
+/// Files written before per-asset encodings (no `enc`, stylesheet text inline) read as before
+/// and verify clean.
+#[test]
+fn an_old_file_without_encodings_still_reads() {
+    let a = archive();
+    let mut doc = a.doc.clone();
+    let png = b"png".to_vec();
+    doc.assets.get_mut("8f8cbb7dcf46e0bc").unwrap().off = 0;
+    let json = serde_json::to_vec(&doc).unwrap();
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut gz, &json).unwrap();
+    let meta = gz.finish().unwrap();
+    let mut bytes = MAGIC.to_vec();
+    bytes.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&meta);
+    bytes.extend_from_slice(&png);
+    let back = DcastArchive::decode(&bytes).unwrap();
+    assert_eq!(back.doc.events, a.doc.events, "inline text stays inline");
+    assert_eq!(back.assets["8f8cbb7dcf46e0bc"], png);
+    assert!(verify_invariants(&back).is_empty(), "{:?}", verify_invariants(&back));
+    // Written again, it uses the current rules.
+    let again = DcastArchive::decode(&back.encode().unwrap()).unwrap();
+    assert_eq!(again.doc.events, a.doc.events);
+}
+
+#[test]
+fn an_asset_whose_bytes_do_not_match_its_hash_is_reported() {
+    let mut a = archive();
+    a.assets.insert("8f8cbb7dcf46e0bc".into(), b"not png".to_vec());
+    let back = DcastArchive::decode(&a.encode().unwrap()).unwrap();
+    assert!(verify_invariants(&back).iter().any(|v| v.code == "ASSET_HASH_MISMATCH"));
 }

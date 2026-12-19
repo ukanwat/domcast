@@ -45,7 +45,25 @@ pub fn wall_ms() -> f64 {
 struct Asset {
     hash: String,
     mime: String,
+    /// Content encoding of `bytes` (SCHEMA.md: gzip for text-like mimes), as files store it.
+    enc: Option<&'static str>,
+    /// The bytes as sent.
     bytes: Arc<Vec<u8>>,
+}
+
+impl Asset {
+    fn new(hash: String, mime: String, raw: Vec<u8>) -> Self {
+        if domcast_format::compressible_mime(&mime) {
+            use std::io::Write;
+            let mut gz = flate2::write::GzEncoder::new(Vec::with_capacity(raw.len() / 4 + 64), flate2::Compression::fast());
+            if gz.write_all(&raw).is_ok()
+                && let Ok(bytes) = gz.finish()
+            {
+                return Self { hash, mime, enc: Some(domcast_format::ENC_GZIP), bytes: Arc::new(bytes) };
+            }
+        }
+        Self { hash, mime, enc: None, bytes: Arc::new(raw) }
+    }
 }
 
 struct Out {
@@ -133,7 +151,7 @@ impl Lanes {
         }
         let off = self.asset_off;
         let piece = self.pacer.piece();
-        let chunk = frame::asset_chunk_sized(0, &a.hash, &a.mime, &a.bytes, off, piece);
+        let chunk = frame::asset_chunk_sized(0, &a.hash, &a.mime, a.enc, &a.bytes, off, piece);
         self.asset_off = (off + piece).min(a.bytes.len());
         if self.asset_off >= a.bytes.len() {
             self.assets.pop_front();
@@ -213,6 +231,13 @@ impl Client {
         self.notify.notify_one();
     }
 
+    /// A round trip measured by PING/PONG (ms).
+    pub fn rtt(&self, ms: f64) {
+        let mut l = self.lanes.lock().unwrap();
+        let now = l.now_ms();
+        l.pacer.on_rtt(ms, now);
+    }
+
     pub fn push_urgent(&self, bytes: Vec<u8>) {
         self.lanes.lock().unwrap().urgent.push_back(Bytes::from(bytes));
         self.notify.notify_one();
@@ -257,6 +282,7 @@ impl Client {
         let mut l = self.lanes.lock().unwrap();
         let keep = usize::from(l.asset_off > 0);
         let mut front = Vec::new();
+        let mut missing = Vec::new();
         for h in hashes {
             if l.sent.contains(h) || l.assets.iter().take(keep).any(|a| &a.hash == h) || front.iter().any(|a: &Asset| &a.hash == h) {
                 continue;
@@ -266,10 +292,15 @@ impl Client {
             } else if let Some(a) = hub.assets.get(h) {
                 l.queued.insert(h.clone());
                 front.push(a.clone());
+            } else {
+                missing.push(h.clone());
             }
         }
         for (i, a) in front.into_iter().enumerate() {
             l.assets.insert(keep + i, a);
+        }
+        if !missing.is_empty() {
+            l.urgent.push_back(hub.missing_frame(&missing));
         }
         drop(l);
         self.notify.notify_one();
@@ -382,14 +413,7 @@ impl Hub {
     }
 
     pub fn add_asset(&mut self, hash: String, mime: String, bytes: Vec<u8>) {
-        self.assets.insert(
-            hash.clone(),
-            Asset {
-                hash,
-                mime,
-                bytes: Arc::new(bytes),
-            },
-        );
+        self.assets.insert(hash.clone(), Asset::new(hash, mime, bytes));
     }
 
     /// Sends published events: each keyframe as a `KF` frame, runs of other events as one
@@ -504,7 +528,7 @@ impl Hub {
         let assets = &mut self.assets;
         let wire = on_the_wire(events, &mut self.sheet_texts, |text| {
             let hash = DcastArchive::asset_hash(text.as_bytes());
-            assets.entry(hash.clone()).or_insert_with(|| Asset { hash: hash.clone(), mime: CSS_MIME.into(), bytes: Arc::new(text.as_bytes().to_vec()) });
+            assets.entry(hash.clone()).or_insert_with(|| Asset::new(hash.clone(), CSS_MIME.into(), text.as_bytes().to_vec()));
             Some(hash)
         });
         let json = if ty == frame::KF {
@@ -513,7 +537,7 @@ impl Hub {
             serde_json::to_string(&wire)
         }
         .unwrap_or_default();
-        let needs = self.needs(&json, &wire);
+        let (needs, missing) = self.needs(&json, &wire);
         let bytes = Bytes::from(frame::encode_json_bytes(ty, self.seq, json.as_bytes()));
         self.stats.bytes_published += bytes.len() as u64;
         // A new document: assets still queued for the old one are stale work. Drop them (the
@@ -537,6 +561,11 @@ impl Hub {
         while self.ring.len() > 1 && self.ring.front().is_some_and(|e| now.duration_since(e.at) > self.cfg.ring) {
             self.ring.pop_front();
         }
+        // Refs the hub cannot back follow the frame as `MISSING`, in order (and in the ring).
+        let missing = (!missing.is_empty()).then(|| self.missing_frame(&missing));
+        if let Some(m) = &missing {
+            self.ring.push_back(RingEntry { seq: self.seq, at: now, bytes: m.clone(), needs: Vec::new() });
+        }
         let clients: Vec<Arc<Client>> = self.clients.values().filter(|c| c.is_joined()).cloned().collect();
         for c in clients {
             self.deliver(
@@ -549,14 +578,24 @@ impl Hub {
                     ack: None,
                 },
             );
+            if let Some(m) = &missing {
+                self.deliver(&c, Out { bytes: m.clone(), off: 0, needs: Vec::new(), at: now, ack: None });
+            }
         }
     }
 
-    fn needs(&self, json: &str, events: &[DcastEvent]) -> Vec<String> {
-        frame::referenced_assets(json, events)
-            .into_iter()
-            .filter(|h| self.assets.contains_key(h))
-            .collect()
+    /// The assets a frame references: those to queue, and those the hub cannot supply (sent
+    /// as `MISSING`, so no viewer waits for them; every ref the hub itself makes is backed).
+    fn needs(&self, json: &str, events: &[DcastEvent]) -> (Vec<String>, Vec<String>) {
+        let (have, missing): (Vec<String>, Vec<String>) = frame::referenced_assets(json, events).into_iter().partition(|h| self.assets.contains_key(h));
+        if !missing.is_empty() {
+            crate::trace(json!({ "ev": "missing", "t": wall_ms(), "hashes": missing }));
+        }
+        (have, missing)
+    }
+
+    fn missing_frame(&self, missing: &[String]) -> Bytes {
+        Bytes::from(frame::encode_json(frame::MISSING, self.seq, &json!({ "missing": missing })))
     }
 
     fn apply(&mut self, ev: &DcastEvent) {
@@ -704,16 +743,21 @@ impl Hub {
                 Some(DcastArchive::asset_hash(text.as_bytes())).filter(|h| self.assets.contains_key(h))
             });
             let json = if i == 0 { serde_json::to_string(&part[0]) } else { serde_json::to_string(&part) }.unwrap_or_default();
-            let needs = self.needs(&json, &part);
+            let (needs, missing) = self.needs(&json, &part);
             self.queue_assets(&mut l, &needs);
             let ty = if i == 0 { frame::KF } else { frame::EVENTS };
             let bytes = Bytes::from(frame::encode_json_bytes(ty, self.seq, json.as_bytes()));
             l.frame_bytes += bytes.len();
             l.frames.push_back(Out { bytes, off: 0, needs, at: now, ack: None });
+            if !missing.is_empty() {
+                let bytes = self.missing_frame(&missing);
+                l.frame_bytes += bytes.len();
+                l.frames.push_back(Out { bytes, off: 0, needs: Vec::new(), at: now, ack: None });
+            }
         }
         if !extra.is_empty() {
             let json = serde_json::to_string(&extra).unwrap_or_default();
-            let needs = self.needs(&json, &extra);
+            let (needs, _) = self.needs(&json, &extra);
             self.queue_assets(&mut l, &needs);
             let bytes = Bytes::from(frame::encode_json_bytes(frame::EVENTS, self.seq, json.as_bytes()));
             l.frame_bytes += bytes.len();
@@ -1132,6 +1176,7 @@ mod tests {
         hub.publish(&[kf(0, mk_frame(page(""), vec![], vec![]))]);
         let first = drain(&c);
         let mut seen: usize = first.iter().map(|f| f.2.len() + 5).sum();
+        c.got(seen);
         let big = vec![1u8; 512 * 1024];
         hub.add_asset("00000000000000cc".into(), "video/mp4".into(), big);
         hub.publish(&[DcastEvent::new(
@@ -1228,6 +1273,8 @@ mod tests {
             }
             c.got(acked);
         };
+        // The page's frame, then (acked: the round trip is measured) the image starts.
+        step(&c, &mut order, &mut frames);
         step(&c, &mut order, &mut frames);
         assert_eq!(order, vec![img.to_string()], "the image started");
         hub.publish(&[DcastEvent::new(5, EventPayload::Mut(MutEvent { epoch: 1, add: vec![style], ..Default::default() }))]);
@@ -1245,5 +1292,21 @@ mod tests {
         let got = drain(&late);
         let kf_json = String::from_utf8(crate::frame::json_text(&got[1].2).unwrap()).unwrap();
         assert!(kf_json.contains(&format!("dcast://a/{css_hash}")) && !kf_json.contains("color:red"));
+    }
+
+    /// A ref the hub cannot back is never waited for: the viewer gets `MISSING` right after
+    /// the frame (and for a `WANT` of it).
+    #[test]
+    fn a_ref_without_its_asset_is_sent_as_missing() {
+        let (mut hub, c) = joined_hub();
+        drain(&c);
+        hub.publish(&[kf(0, mk_frame(page("dcast://a/00000000000000ee"), vec![], vec![]))]);
+        let got = drain(&c);
+        assert_eq!(types(&got), vec![frame::KF, frame::MISSING]);
+        let m: serde_json::Value = decode_json(&got[1].2).unwrap();
+        assert_eq!(m["missing"], json!(["00000000000000ee"]));
+        let hub = Mutex::new(hub);
+        c.want(&hub, &["00000000000000ee".into()]);
+        assert_eq!(types(&drain(&c)), vec![frame::MISSING]);
     }
 }

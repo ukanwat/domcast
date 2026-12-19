@@ -111,6 +111,7 @@ fn optimize_dedup_gc_webp_css_fonts_and_keyframes() {
             len: png_bytes.len() as u64,
             mime: "image/png".into(),
             orig_url: None,
+            enc: None,
         },
     );
 

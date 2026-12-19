@@ -362,17 +362,23 @@ fn binary_roundtrip_and_asset_offsets() {
     assert_eq!(flags & FLAG_SANITIZED, FLAG_SANITIZED);
     // RFC 1952 gzip header magic bytes.
     assert_eq!(&bytes[16..18], &[0x1f, 0x8b]);
-    // The pack holds the images and each distinct stylesheet text once (`text/css` assets).
-    let mut texts = std::collections::BTreeSet::new();
-    for_each_sheet_text(&mut archive.doc.clone(), |v| {
-        if !v.is_empty() {
-            texts.insert(v.clone());
-        }
-    });
-    let css_len: usize = texts.iter().map(String::len).sum();
-    assert!(css_len > 0);
-    assert_eq!(bytes.len(), 16 + meta_len + img_a.len() + img_b.len() + css_len);
-
+    // The pack holds the images as they are and each distinct stylesheet text once, gzipped
+    // (text/css assets). `len` is of the stored bytes.
+    let stored: serde_json::Value = {
+        use std::io::Read;
+        let mut j = String::new();
+        flate2::read::GzDecoder::new(&bytes[16..16 + meta_len]).read_to_string(&mut j).unwrap();
+        serde_json::from_str(&j).unwrap()
+    };
+    let table = stored["assets"].as_object().unwrap();
+    let pack_len: u64 = table.values().map(|e| e["len"].as_u64().unwrap()).sum();
+    assert_eq!(bytes.len() as u64, 16 + meta_len as u64 + pack_len);
+    assert!(table.values().any(|e| e["mime"] == "text/css"));
+    for e in table.values() {
+        let text = e["mime"].as_str().unwrap().starts_with("text/");
+        assert_eq!(e.get("enc").and_then(|v| v.as_str()), text.then_some("gzip"), "{e}");
+    }
+    assert_eq!(table[&h_a1]["len"].as_u64().unwrap(), img_a.len() as u64, "images stay identity");
     let decoded = DcastArchive::decode(&bytes).expect("decode");
     assert_eq!(decoded.doc.events.len(), archive.doc.events.len());
     assert_eq!(decoded.assets.get(&h_a1).unwrap(), &img_a);

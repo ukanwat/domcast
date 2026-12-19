@@ -296,6 +296,13 @@ async fn handle(tcp: TcpStream, opts: Arc<ServerOpts>, hub: Arc<Mutex<Hub>>, con
                 v["serverTime"] = json!(wall_ms());
                 client.push_urgent(frame::encode_json(frame::PONG, 0, &v));
             }
+            // The viewer's answer to our PING: a round trip for the pacer.
+            frame::PONG => {
+                let v: Value = frame::decode_json(p).unwrap_or(json!({}));
+                if let Some(sent) = v["serverTime"].as_f64() {
+                    client.rtt(wall_ms() - sent);
+                }
+            }
             frame::HAVE => {
                 let h: Have = frame::decode_json(p).unwrap_or_default();
                 client.have(h.have);

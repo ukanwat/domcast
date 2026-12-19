@@ -123,4 +123,34 @@ describe("live: stylesheets are render-blocking", () => {
     expect(unstyled).toBe(0);
     player.destroy();
   }, 20000);
+
+  it("a stylesheet the server cannot supply never blocks the page: it shows without it", async () => {
+    const hash = "00000000000000d6";
+    const kf = [0, "kf", {
+      epoch: 0,
+      frame: makeFrame({
+        sheets: [],
+        tree: [0, "#doc", {}, [[1, "#d", "html"], [2, "html", {}, [
+          [3, "head", {}, [[10, "style", {}, [[11, "#t", `dcast://a/${hash}`]]]]],
+          [4, "body", {}, [[6, "h1", { id: "title" }, [[7, "#t", "Shown"]]]]],
+        ]]]],
+      }),
+    }];
+    const opening = createLivePlayer(mount, { src: "ws://test", cache: false });
+    await tick(5);
+    const ws = FakeSocket.last!;
+    ws.push(frame(0x01, 0, json({ v: 1, serverTime: Date.now(), seqHead: 1, t0: Date.now(), clientId: 1, canControl: false, meta: null })));
+    ws.push(frame(0x02, 1, json(kf)));
+    const player = await opening;
+    const iframe = mount.querySelector("iframe")!;
+    const shown = (): boolean => mount.style.visibility !== "hidden" && iframe.style.visibility !== "hidden";
+    expect(shown()).toBe(false);
+    // The server: that asset cannot be supplied.
+    ws.push(frame(0x14, 1, json({ missing: [hash] })));
+    await tick(40);
+    expect(shown()).toBe(true);
+    expect(iframe.contentDocument!.getElementById("title")?.textContent).toBe("Shown");
+    expect(iframe.contentDocument!.querySelector("style:not([data-dc-base])")?.textContent ?? "").toBe("");
+    player.destroy();
+  });
 });

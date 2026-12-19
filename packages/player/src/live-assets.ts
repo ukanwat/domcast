@@ -14,6 +14,8 @@ export class LateAssets implements AssetTracker {
   private waitingOf = new Map<object, string[]>();
   /** Stylesheet texts still to come, oldest first. */
   private texts = new Set<string>();
+  /** Assets the server cannot supply: never waited for (as a browser on a load error). */
+  private gone = new Set<string>();
   private misses: string[] | null = null;
   private textMissed = false;
   private due = new Map<object, () => void>();
@@ -46,6 +48,7 @@ export class LateAssets implements AssetTracker {
   }
 
   miss(hash: string, text?: boolean): void {
+    if (this.gone.has(hash)) return;
     this.misses?.push(hash);
     if (text) {
       this.texts.add(hash);
@@ -132,6 +135,20 @@ export class LateAssets implements AssetTracker {
         this.due.clear();
         for (const again of due) again();
       });
+    }
+  }
+
+  /** The server cannot supply this asset: stop waiting for it (a stylesheet text that is
+   *  missing leaves its sheet empty, as a sheet that failed to load). */
+  unavailable(hash: string): void {
+    this.gone.add(hash);
+    const m = this.waiting.get(hash);
+    this.waiting.delete(hash);
+    this.texts.delete(hash);
+    for (const t of m?.keys() ?? []) {
+      const rest = (this.waitingOf.get(t) ?? []).filter((h) => h !== hash);
+      if (rest.length) this.waitingOf.set(t, rest);
+      else this.waitingOf.delete(t);
     }
   }
 

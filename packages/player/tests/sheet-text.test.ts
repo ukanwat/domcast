@@ -108,6 +108,27 @@ describe("stylesheet text as text/css assets", () => {
     expect(html(aEl)).not.toContain("p{margin:0}");
   });
 
+  it("assets stored gzip-encoded (enc) replay the same as identity", async () => {
+    const { gzipSync } = await import("node:zlib");
+    const inline = inlineDoc();
+    const ext = externalized(inline);
+    const gz: DcastDocument = JSON.parse(JSON.stringify(ext.doc));
+    const gzBytes: Record<string, Uint8Array> = {};
+    for (const [h, b] of Object.entries(ext.bytes)) {
+      gzBytes[h] = new Uint8Array(gzipSync(b));
+      gz.assets[h] = { off: 0, len: 0, mime: "text/css", enc: "gzip" };
+    }
+    const aEl = mount();
+    const a = await mountPlayer(aEl, { src: inline }, await decodeDcastBuffer(encodeDcast(inline)));
+    const bEl = mount();
+    const b = await mountPlayer(bEl, { src: gz }, await decodeDcastBuffer(encodeDcast(gz, gzBytes)));
+    for (const t of [0, 300, 600]) {
+      await a.seek(t);
+      await b.seek(t);
+      expect(html(bEl)).toBe(html(aEl));
+    }
+  });
+
   it("a stylesheet text that arrives after its state is applied when it lands", async () => {
     const ext = externalized(inlineDoc());
     const decoded = await decodeDcastBuffer(encodeDcast(ext.doc, ext.bytes));

@@ -1,3 +1,4 @@
+import { decodeAssetBytes } from "./decode";
 import { LateAssets } from "./live-assets";
 import { type LiveHooks, createPlayer, mountPlayer } from "./player";
 import type { DcastDocument, DcastEvent, DecodedDcast, DomcastPlayer, PlayerOptions } from "./types";
@@ -22,6 +23,7 @@ const ACK = 0x27;
 const NAV_RESULT = 0x28;
 const WANT = 0x12;
 const GOT = 0x13;
+const MISSING = 0x14;
 const FRAME_PART = 0x09;
 
 /** One input for the recorded page, in its CSS pixels (see `domcast_stream::Input`). */
@@ -107,6 +109,8 @@ export interface LivePlayer extends DomcastPlayer {
   loading(): boolean;
   /** Diagnostics: the pending navigation and the current document epoch. */
   debugNav(): unknown;
+  /** Diagnostics: assets the shown state waits for (stylesheet texts first). */
+  debugAssets(): unknown;
   /** Stops the page's loading (the browser's stop button). */
   stop(): boolean;
   /** Why the last navigation failed, if it did. */
@@ -374,7 +378,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     // The focused element may land in a later frame than the focus change: retry until then.
     if (remoteFocus !== null && !want) return;
     followedFocus = remoteFocus;
-    const active = rd.activeElement;
+    const active = deepActive(rd);
     if (want && predictable(want)) {
       if (active !== want) want.focus({ preventScroll: true });
     } else if (predictable(active)) keyboard?.focus({ preventScroll: true });
@@ -424,6 +428,16 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     }
     pstats.pending = ops.length;
   };
+
+  // Shadow DOM: the focused element is the deepest active one (a document's activeElement
+  // stops at the shadow host), and an event's own target is the first of its composed path
+  // (listeners on the document see it retargeted to the host).
+  const deepActive = (d: Document): Element | null => {
+    let a = d.activeElement;
+    while (a?.shadowRoot?.activeElement) a = a.shadowRoot.activeElement;
+    return a;
+  };
+  const origin = (e: Event): Element => ((e.composedPath?.()[0] as Element | undefined) ?? (e.target as Element));
 
   const predictable = (el: Element | null): el is HTMLInputElement | HTMLTextAreaElement => {
     if (!el) return false;
@@ -476,7 +490,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     traffic.push([wallNow(), b.length, 0]);
     if (type === ASSET) {
       const n = p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24);
-      const h = JSON.parse(new TextDecoder().decode(p.subarray(4, 4 + n))) as { hash: string; mime: string; off: number; total: number };
+      const h = JSON.parse(new TextDecoder().decode(p.subarray(4, 4 + n))) as { hash: string; mime: string; off: number; total: number; enc?: string };
       const data = p.subarray(4 + n);
       if (!assetFirst.has(h.hash)) assetFirst.set(h.hash, arrived);
       // Pieces of different assets may interleave (a stylesheet goes ahead of a part-sent
@@ -490,8 +504,9 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         partial.delete(h.hash);
         trace.assets.push({ hash: h.hash, bytes: h.total, first: assetFirst.get(h.hash) ?? arrived, done: arrived });
         if (trace.assets.length > 300) trace.assets.shift();
-        const blob = new Blob([a.buf as BlobPart], { type: a.mime });
-        await addAsset(h.hash, blob, a.buf);
+        const bytes = await decodeAssetBytes(a.buf, h.enc);
+        const blob = new Blob([bytes as BlobPart], { type: a.mime });
+        await addAsset(h.hash, blob, bytes);
         if (db && !cached.has(h.hash)) {
           cached.add(h.hash);
           try {
@@ -570,6 +585,10 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         } else ackNext = { s: v.s, seq: v.seq };
         break;
       }
+      case MISSING:
+        for (const h of v.missing ?? []) assets.unavailable(h);
+        if (gated) styleGate();
+        break;
       case NAV_RESULT:
         if (pendingNav && v.s === pendingNav.s) {
           if (!v.ok) navError = v.error || "navigation failed";
@@ -809,7 +828,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
           down = true;
           // Native selection and :active stay local. Editing focus only where typing is
           // predicted (text inputs, textareas); other widgets are the page's alone.
-          if (editable(e.target) && !predictable(e.target as Element)) e.preventDefault();
+          if (editable(origin(e)) && !predictable(origin(e))) e.preventDefault();
           press("mousePressed", e);
         },
         false,
@@ -820,7 +839,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
           if (!hasControl || !down) return;
           down = false;
           press("mouseReleased", e);
-          if (!predictable(rd.activeElement)) kb.focus({ preventScroll: true });
+          if (!predictable(deepActive(rd))) kb.focus({ preventScroll: true });
         },
         false,
       );
@@ -840,7 +859,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
           // Predict: the scroller the engine picks is the nearest one that can move this way.
           if (e.ctrlKey) return;
           const root = rd.scrollingElement;
-          let el = e.target as Element | null;
+          let el: Element | null = origin(e);
           for (; el && el !== root; el = el.parentElement) {
             const cs = el.ownerDocument.defaultView?.getComputedStyle(el);
             const sy = /(auto|scroll|overlay)/.test(cs?.overflowY ?? "") && (dy > 0 ? el.scrollTop < el.scrollHeight - el.clientHeight - 0.5 : dy < 0 && el.scrollTop > 0);
@@ -885,14 +904,14 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         "beforeinput",
         (e: InputEvent) => {
           if (!hasControl) return;
-          const t = e.target as Element;
+          const t = origin(e);
           if (!predictable(t) || !PREDICTED_INPUT.test(e.inputType)) return e.preventDefault();
           snap(t);
         },
         false,
       );
       r("input", (e: Event) => {
-        const t = e.target as Element;
+        const t = origin(e);
         if (!hasControl || !predictable(t) || (e as InputEvent).isComposing || composingId !== null) return;
         const b = before.get(t);
         before.delete(t);
@@ -900,13 +919,13 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       });
       let compFrom = "";
       r("compositionstart", (e: CompositionEvent) => {
-        const t = e.target as Element;
+        const t = origin(e);
         if (!hasControl || !predictable(t)) return;
         composingId = rid(t);
         compFrom = before.get(t)?.v ?? t.value;
       });
       r("compositionend", (e: CompositionEvent) => {
-        const t = e.target as Element;
+        const t = origin(e);
         if (!hasControl || !predictable(t)) return;
         composingId = null;
         before.delete(t);
@@ -916,7 +935,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       r(
         "paste",
         (e: ClipboardEvent) => {
-          const t = e.target as Element;
+          const t = origin(e);
           if (!hasControl || !predictable(t)) return;
           const text = e.clipboardData?.getData("text/plain");
           if (text) now({ k: "text", text });
@@ -927,7 +946,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       r(
         "keydown",
         (e: KeyboardEvent) => {
-          const t = e.target as Element;
+          const t = origin(e);
           if (!predictable(t) || !hasControl || e.isComposing || e.keyCode === 229) return key("keyDown")(e);
           const k = e.key.toLowerCase();
           const cmd = e.metaKey || e.ctrlKey;
@@ -1036,6 +1055,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     },
     loading: () => !!pendingNav,
     debugNav: () => ({ pendingNav, epoch }),
+    debugAssets: () => ({ missing: assets.missing(), pendingTexts: assets.pendingTexts(), have: assetUrls.size, gated }),
     stop: () => nav("stop"),
     navError: () => navError,
     onControl: (fn) => {

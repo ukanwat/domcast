@@ -36,6 +36,10 @@ pub const WANT: u8 = 0x12;
 /// gets bulk bytes (asset pieces, pieces of large frames) paced to about one round trip ahead
 /// of anything else (see `pace`), so small frames never queue behind them.
 pub const GOT: u8 = 0x13;
+/// S->C `{missing: [hash…]}`: assets referenced that the server cannot supply. The viewer
+/// stops waiting for them at once (as a browser on a load error): a stylesheet text that is
+/// missing is an absent sheet.
+pub const MISSING: u8 = 0x14;
 pub const INPUT: u8 = 0x20;
 pub const CONTROL_REQUEST: u8 = 0x21;
 /// Server -> client: who holds control now (`{holder, you}`), sent to every viewer on change.
@@ -119,18 +123,22 @@ pub fn decode_json<T: for<'de> Deserialize<'de>>(payload: &[u8]) -> Result<T, Fr
     serde_json::from_slice(&json_text(payload)?).map_err(|e| FrameError::Payload(e.to_string()))
 }
 
-/// Header of one `ASSET` chunk. `off`/`total` locate the chunk in the asset's bytes.
+/// Header of one `ASSET` chunk. `off`/`total` locate the chunk in the asset's bytes as sent,
+/// which are encoded by `enc` (absent: identity; `"gzip"` for text-like mimes, as in files).
+/// The hash is of the decoded bytes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AssetHeader {
     pub hash: String,
     pub mime: String,
     pub off: usize,
     pub total: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enc: Option<String>,
 }
 
 /// `ASSET` frame for `bytes[off..off+CHUNK]`.
 pub fn asset_chunk(seq: u32, hash: &str, mime: &str, bytes: &[u8], off: usize) -> Vec<u8> {
-    asset_chunk_sized(seq, hash, mime, bytes, off, CHUNK)
+    asset_chunk_sized(seq, hash, mime, None, bytes, off, CHUNK)
 }
 
 /// A piece of a large frame (`frame` is its full encoding).
@@ -144,13 +152,14 @@ pub fn frame_part(frame: &[u8], off: usize, size: usize) -> Vec<u8> {
     encode(FRAME_PART, seq, &p)
 }
 
-pub fn asset_chunk_sized(seq: u32, hash: &str, mime: &str, bytes: &[u8], off: usize, size: usize) -> Vec<u8> {
+pub fn asset_chunk_sized(seq: u32, hash: &str, mime: &str, enc: Option<&str>, bytes: &[u8], off: usize, size: usize) -> Vec<u8> {
     let end = (off + size).min(bytes.len());
     let header = serde_json::to_vec(&AssetHeader {
         hash: hash.to_string(),
         mime: mime.to_string(),
         off,
         total: bytes.len(),
+        enc: enc.map(String::from),
     })
     .unwrap_or_default();
     let mut payload = Vec::with_capacity(4 + header.len() + end - off);

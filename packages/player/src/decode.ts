@@ -36,6 +36,19 @@ function assertValidDoc(doc: unknown): asserts doc is DcastDocument {
   }
 }
 
+/** Decodes an asset's stored bytes by its `enc` (absent: identity). */
+export async function decodeAssetBytes(bytes: Uint8Array, enc: string | undefined): Promise<Uint8Array> {
+  if (!enc) return bytes;
+  if (enc !== "gzip") throw new Error(`Unknown asset encoding "${enc}"`);
+  const s = new ReadableStream<Uint8Array>({
+    start(c) {
+      c.enqueue(bytes);
+      c.close();
+    },
+  }).pipeThrough(new DecompressionStream("gzip") as unknown as TransformStream<Uint8Array, Uint8Array>);
+  return new Uint8Array(await new Response(s).arrayBuffer());
+}
+
 async function gunzipToText(gzBytes: Uint8Array): Promise<string> {
   if (typeof DecompressionStream === "undefined") {
     throw new Error("DecompressionStream('gzip') is required to decode .dcast files");
@@ -106,7 +119,7 @@ export async function decodeDcastBuffer(
       for (const url of revokeList) URL.revokeObjectURL(url);
       throw new Error(`Invalid .dcast asset bounds for "${hash}"`);
     }
-    const slice = assetPack.subarray(entry.off, entry.off + entry.len);
+    const slice = await decodeAssetBytes(assetPack.subarray(entry.off, entry.off + entry.len), entry.enc);
     if (entry.mime?.startsWith("text/css")) cssTexts.set(hash, utf8.decode(slice));
     const blob = new Blob([slice as BlobPart], { type: entry.mime || "application/octet-stream" });
     const url = URL.createObjectURL(blob);
