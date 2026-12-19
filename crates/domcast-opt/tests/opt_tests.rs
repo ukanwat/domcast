@@ -42,6 +42,7 @@ fn base_archive(tree: DomNode, sheets: Vec<StyleSheetRecord>) -> DcastArchive {
             EventPayload::Kf(KfEvent {
                 epoch: 0,
                 frame: FrameSnapshot {
+                    sizes: Vec::new(),
                     url: "https://app.example.com".into(),
                     title: "Opt Test".into(),
                     vp: Viewport {

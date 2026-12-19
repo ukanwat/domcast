@@ -542,6 +542,7 @@ impl Mirror {
                         children.push(DomNode::Frame {
                             id: synth.get(id, SYNTH_FRAME),
                             frame: Box::new(FrameSnapshot {
+                                sizes: Vec::new(),
                                 url,
                                 title: String::new(),
                                 vp: ctx.frame_vp(),
@@ -565,6 +566,7 @@ impl Mirror {
                     children.push(DomNode::Frame {
                         id: synth.get(id, SYNTH_FRAME),
                         frame: Box::new(FrameSnapshot {
+                            sizes: Vec::new(),
                             url: child.document_url(),
                             title: String::new(),
                             vp: ctx.frame_vp(),
