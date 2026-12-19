@@ -706,3 +706,15 @@ fn optimize_is_idempotent() {
     assert_eq!(serde_json::to_string(&twice.doc).unwrap(), serde_json::to_string(&once.doc).unwrap());
     assert!(twice.encode().unwrap().len() <= once.encode().unwrap().len());
 }
+
+/// The library's trim is the intersection with the recording too.
+#[test]
+fn trim_past_the_end_ends_at_the_end() {
+    let tree = DomNode::Element { id: 1, tag: "#doc".into(), attrs: BTreeMap::new(), children: vec![], ns: None };
+    let a = base_archive(tree, vec![]);
+    let d = a.doc.computed_duration_ms();
+    assert!(d > 10);
+    let out = edit(&a, &EditOpts { trim: Some((d / 2, 999_000)), ..Default::default() }).unwrap();
+    assert_eq!(out.doc.meta.duration_ms, d - d / 2);
+    assert!(edit(&a, &EditOpts { trim: Some((d + 1, d + 5)), ..Default::default() }).is_err());
+}

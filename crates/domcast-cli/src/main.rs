@@ -9,7 +9,8 @@ mod session;
 use assets::{PLAYER_MIN_JS, SKILL_MD, SKILL_REFERENCES};
 use clap::{Args, Parser, Subcommand};
 use config::{
-    CliConfig, SpeedSpec, is_json_mode, parse_color_scheme, parse_duration_ms, parse_range_ms,
+    CliConfig, SpeedSpec, is_json_mode, parse_color_scheme, parse_duration_ms, parse_range_ms, time_within_recording,
+    within_recording,
     parse_speed_spec, parse_viewport,
 };
 use domcast_cdp::{
@@ -1149,8 +1150,9 @@ fn cmd_patch(
 
     let mut archive = read_archive(&args.input)?;
 
+    let duration = archive.doc.computed_duration_ms();
     let range: Option<[u64; 2]> = if let Some(ref r) = args.range {
-        let (s, e) = parse_range_ms(r)?;
+        let (s, e) = within_recording(parse_range_ms(r)?, duration, "--range")?;
         Some([s, e])
     } else if args.from.is_some() || args.to.is_some() {
         let s = match args.from {
@@ -1168,6 +1170,7 @@ fn cmd_patch(
                 "Ensure --from <= --to.",
             ));
         }
+        let (s, e) = within_recording((s, e), duration, "--from/--to")?;
         Some([s, e])
     } else {
         None
@@ -1366,11 +1369,12 @@ fn cmd_edit(
     let mut archive = read_archive(&args.input)?;
     let mut opts = EditOpts::default();
 
+    let duration = archive.doc.computed_duration_ms();
     if let Some(ref t) = args.trim {
-        opts.trim = Some(parse_range_ms(t)?);
+        opts.trim = Some(within_recording(parse_range_ms(t)?, duration, "--trim")?);
     }
     for c in &args.cut {
-        opts.cuts.push(parse_range_ms(c)?);
+        opts.cuts.push(within_recording(parse_range_ms(c)?, duration, "--cut")?);
     }
     if let Some(ref idle) = args.compress_idle {
         let thresh = parse_duration_ms(idle)?;
@@ -1629,7 +1633,9 @@ async fn cmd_inspect(args: InspectArgs, json_mode: bool) -> Result<(), CliError>
     }
 
     if let Some(ref diff_range) = args.diff {
+        let duration = archive.doc.computed_duration_ms();
         let (t1, t2) = parse_range_ms(diff_range)?;
+        let (t1, t2) = (time_within_recording(t1, duration, "--diff start")?, time_within_recording(t2.min(duration), duration, "--diff end")?);
         let diff = inspect_diff(&archive.doc, t1, t2).map_err(|e| {
             CliError::bad_args("DIFF_FAILED", e.to_string(), "Check timestamp range against recording duration.")
         })?;
@@ -1642,7 +1648,7 @@ async fn cmd_inspect(args: InspectArgs, json_mode: bool) -> Result<(), CliError>
     }
 
     if let Some(ref at_str) = args.at {
-        let t_ms = parse_duration_ms(at_str)?;
+        let t_ms = time_within_recording(parse_duration_ms(at_str)?, archive.doc.computed_duration_ms(), "--at")?;
         let around = match args.around {
             Some(ref s) => {
                 let cleaned = s.trim().trim_start_matches(['n', 'N']);
