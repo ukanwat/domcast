@@ -10,7 +10,6 @@ use axum::http::header;
 use axum::response::Html;
 use axum::routing::get;
 use domcast_cdp::{CdpRecorder, ReadPacing, RecordOpts};
-use std::io::Read;
 use std::time::{Duration, Instant};
 
 const LIVE_HTML: &str = include_str!("../assets/live.html");
@@ -22,22 +21,25 @@ pub struct LiveArgs {
     pub idle_exit: Duration,
     pub deadline: Duration,
     pub headed: bool,
+    pub allow_origins: Vec<String>,
 }
 
-fn random_token() -> String {
-    let mut b = [0u8; 16];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut b);
-    }
-    b.iter().map(|x| format!("{x:02x}")).collect()
+/// A token from the OS CSPRNG; `live` refuses to start without one (a guessable token would
+/// hand a real browser to anyone).
+fn random_token() -> Result<String, CliError> {
+    domcast_stream::random_token()
+        .map_err(|e| CliError::bad_args("NO_RANDOMNESS", e.to_string(), "domcast live needs the OS random number generator."))
 }
 
 pub async fn run(args: LiveArgs) -> Result<(), CliError> {
-    let token = random_token();
+    // Two scopes, two tokens: the viewer page gets the control token (whoever opens it drives
+    // the browser); the viewer token is unused here but keeps watch-only access distinct.
+    let (token, control_token) = (random_token()?, random_token()?);
     let (live, tap) = stream::start(stream::Args {
         addr: &format!("{}:{}", args.host, args.port),
-        token: Some(token.clone()),
-        control_token: Some(token.clone()),
+        token: Some(token),
+        control_token: Some(control_token.clone()),
+        allow_origins: args.allow_origins.clone(),
         redact: None,
     })
     .await?;
@@ -92,7 +94,7 @@ pub async fn run(args: LiveArgs) -> Result<(), CliError> {
     let shown_host = if args.host == "0.0.0.0" { "127.0.0.1" } else { args.host.as_str() };
     let view_port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
     eprintln!("domcast live: stream ws://{shown_host}:{} (control token required)", live.local_addr().port());
-    println!("open: http://{shown_host}:{view_port}/#t={token}");
+    println!("open: http://{shown_host}:{view_port}/#t={control_token}");
     eprintln!(
         "exits after {} min with no viewer, or at the {} min deadline, or on Ctrl+C",
         args.idle_exit.as_secs() / 60,

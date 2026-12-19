@@ -151,15 +151,22 @@ struct RecArgs {
     #[arg(long)]
     headed: bool,
     /// Stream live over WebSocket ([addr:]port; default 127.0.0.1:4174, or 0.0.0.0:4174 with
-    /// --token). Without -o no file is written; with -o the file is a tee of the stream
+    /// --token). Without -o no file is written; with -o the same recording is also saved
+    /// (streaming never changes what is recorded)
     #[arg(long, value_name = "ADDR", num_args = 0..=1, default_missing_value = "")]
     stream: Option<String>,
-    /// Viewer token for --stream (required to listen beyond localhost)
+    /// Viewer token for --stream (default: a random one, printed in the viewer URL). Every
+    /// viewer needs it
     #[arg(long, requires = "stream")]
     token: Option<String>,
-    /// Token for the control scope of --stream (takeover); without it takeover is off
+    /// Token for the control scope of --stream (takeover), different from the viewer token;
+    /// without it takeover is off
     #[arg(long, requires = "stream")]
     control_token: Option<String>,
+    /// A browser origin (scheme://host[:port]) whose pages may connect to --stream, besides
+    /// pages on the stream's own host (repeatable)
+    #[arg(long, value_name = "ORIGIN", requires = "stream")]
+    allow_origin: Vec<String>,
     /// Redaction rules (patches.json, same format as `patch --spec`) applied before frames
     /// leave the machine and to the file
     #[arg(long, value_name = "RULES_JSON")]
@@ -491,6 +498,10 @@ struct LiveCmdArgs {
     /// Show the browser window
     #[arg(long)]
     headed: bool,
+    /// A browser origin (scheme://host[:port]) whose pages may connect to the stream, besides
+    /// pages on the stream's own host, e.g. a sandbox preview URL of the viewer page (repeatable)
+    #[arg(long, value_name = "ORIGIN")]
+    allow_origin: Vec<String>,
 }
 
 #[derive(Args)]
@@ -726,6 +737,7 @@ async fn run(cli: Cli, cfg: CliConfig, json_mode: bool) -> Result<(), CliError> 
                 idle_exit: Duration::from_millis(parse_duration_ms(&a.idle_exit)?),
                 deadline: Duration::from_millis(parse_duration_ms(&a.deadline)?),
                 headed: a.headed,
+                allow_origins: a.allow_origin,
             })
             .await
         }
@@ -869,21 +881,9 @@ fn infer_audio_mime(path: &Path) -> &'static str {
     }
 }
 
-async fn cmd_rec(
-    args: RecArgs,
-    cfg: &CliConfig,
-    force: bool,
-    quiet: bool,
-    json_mode: bool,
-) -> Result<(), CliError> {
-    let explicit_out = args.out.is_some() || args.pos.iter().any(|p| p.ends_with(".dcast"));
-    let (url, out_path) = resolve_url_and_out(&args.pos, args.out, "recording.dcast");
-    // `--stream` without an output streams only; with one, the file is a tee of the stream.
-    let write_file = args.stream.is_none() || explicit_out;
-    if write_file {
-        check_output_path(&out_path, force, false)?;
-    }
-
+/// What `rec` records with. Built from the recording flags only: streaming (`--stream`,
+/// `--token`, `--control-token`, ...) never changes what is recorded.
+fn rec_record_opts(args: &RecArgs, cfg: &CliConfig, url: Option<String>) -> Result<RecordOpts, CliError> {
     let vp_str = args
         .viewport
         .as_deref()
@@ -901,15 +901,11 @@ async fn cmd_rec(
         Some(ref r) => Some(parse_duration_ms(r)?),
         None => None,
     };
-    let max_dur_ms = match args.duration {
-        Some(ref d) => Some(parse_duration_ms(d)?),
-        None => None,
-    };
     let emulate = args.cdp.is_none() && cfg.cdp.is_none()
         || args.viewport.is_some()
         || args.dpr.is_some()
         || args.color_scheme.is_some();
-    let cdp = args.cdp.or_else(|| cfg.cdp.clone());
+    let cdp = args.cdp.clone().or_else(|| cfg.cdp.clone());
     if args.target.is_some() && cdp.is_none() {
         return Err(CliError::bad_args(
             "TARGET_WITHOUT_CDP",
@@ -918,6 +914,43 @@ async fn cmd_rec(
         ));
     }
     let trace = args.trace || cfg.trace.unwrap_or(false);
+    Ok(RecordOpts {
+        url,
+        cdp_endpoint: cdp,
+        target: args.target.clone(),
+        emulate,
+        viewport_w: vp_w,
+        viewport_h: vp_h,
+        dpr,
+        color_scheme,
+        trace,
+        rolling_ms,
+        headless: !args.headed,
+        allow_error_pages: args.allow_error_pages,
+        ..Default::default()
+    })
+}
+
+async fn cmd_rec(
+    args: RecArgs,
+    cfg: &CliConfig,
+    force: bool,
+    quiet: bool,
+    json_mode: bool,
+) -> Result<(), CliError> {
+    let explicit_out = args.out.is_some() || args.pos.iter().any(|p| p.ends_with(".dcast"));
+    let (url, out_path) = resolve_url_and_out(&args.pos, args.out.clone(), "recording.dcast");
+    // `--stream` without an output streams only; with one, the recording is also saved.
+    let write_file = args.stream.is_none() || explicit_out;
+    if write_file {
+        check_output_path(&out_path, force, false)?;
+    }
+
+    let max_dur_ms = match args.duration {
+        Some(ref d) => Some(parse_duration_ms(d)?),
+        None => None,
+    };
+    let record_opts = rec_record_opts(&args, cfg, url)?;
 
     if !quiet && write_file {
         eprintln!("domcast recording to {} ...", out_path.display());
@@ -929,40 +962,22 @@ async fn cmd_rec(
                 addr,
                 token: args.token.clone(),
                 control_token: args.control_token.clone(),
+                allow_origins: args.allow_origin.clone(),
                 redact: args.redact.as_deref(),
             })
             .await?,
         ),
         None => None,
     };
-    let redact = match (&args.redact, &live) {
-        (Some(path), None) => Some(stream::read_rules(path)?),
-        _ => None,
-    };
+    // The file is redacted at stop, with or without a stream (which redacts what it sends with
+    // the same rules as it goes): what is recorded never depends on who watches.
+    let redact = args.redact.as_deref().map(stream::read_rules).transpose()?;
     let (live, tap) = match live {
         Some((l, t)) => (Some(l), Some(Box::new(t) as Box<dyn domcast_cdp::engine::Tap>)),
         None => (None, None),
     };
 
-    let recorder = CdpRecorder::start_with_tap(RecordOpts {
-        url,
-        cdp_endpoint: cdp,
-        target: args.target,
-        emulate,
-        viewport_w: vp_w,
-        viewport_h: vp_h,
-        dpr,
-        color_scheme,
-        trace,
-        rolling_ms,
-        headless: !args.headed,
-        // A viewer can drive the page (takeover): read changes as soon as possible.
-        read_pacing: if args.control_token.is_some() { domcast_cdp::ReadPacing::INTERACTIVE } else { domcast_cdp::ReadPacing::RELAXED },
-        // The controller predicts each wheel input's final offset: land there at once.
-        smooth_scroll: args.control_token.is_none(),
-        allow_error_pages: args.allow_error_pages,
-        ..Default::default()
-    }, tap)
+    let recorder = CdpRecorder::start_with_tap(record_opts, tap)
     .await
     .map_err(session::recorder_start_error)?;
     // Progress (stderr, also in --json mode): the first keyframe is captured, so anything that
@@ -2563,6 +2578,32 @@ fn cmd_skill(args: SkillArgs, json_mode: bool) -> Result<(), CliError> {
                 }
             }
             Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What `rec` records never depends on streaming flags (M8): the same recording options with
+    /// or without `--stream`, `--token`, `--control-token`, `--allow-origin`.
+    #[test]
+    fn rec_records_the_same_with_or_without_stream_flags() {
+        let opts = |extra: &[&str]| {
+            let mut argv = vec!["domcast", "rec", "https://example.com", "-o", "x.dcast"];
+            argv.extend_from_slice(extra);
+            let Commands::Rec(args) = Cli::try_parse_from(argv).unwrap().command else { panic!() };
+            format!("{:?}", rec_record_opts(&args, &CliConfig::default(), Some("https://example.com".into())).unwrap())
+        };
+        let plain = opts(&[]);
+        for extra in [
+            &["--stream"][..],
+            &["--stream", "9000", "--token", "v"],
+            &["--stream", "--control-token", "c"],
+            &["--stream", "--token", "v", "--control-token", "c", "--allow-origin", "https://a.example"],
+        ] {
+            assert_eq!(opts(extra), plain, "{extra:?}");
         }
     }
 }

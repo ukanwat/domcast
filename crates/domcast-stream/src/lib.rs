@@ -2,12 +2,17 @@
 //! produced (`domcast rec <url> --stream`). See the crate README and `STREAM.md`.
 //!
 //! ```text
-//! engine ──▶ ArchiveSink ──tap──▶ StreamTap ──▶ Publisher (redact, mask, pack, sanitize)
-//!                 ▲                    │
-//!                 └── published events ┴──▶ Hub (seq, ring, state, queues) ──▶ StreamServer ──▶ viewers
+//! engine ──▶ ArchiveSink ──▶ .dcast (packed, then `patch`ed with the --redact rules at stop)
+//!                 │
+//!                 └─tap──▶ StreamTap ──▶ Publisher (redact, pack, sanitize) ──▶ Hub ──▶ StreamServer ──▶ viewers
 //! ```
 //!
-//! The tee'd `.dcast` file is built from the same published events, so it equals the stream.
+//! The stream observes the recording and never changes it: the file is the same with or
+//! without `--stream`. Both redact the same engine events with the same rules and the same
+//! code (`domcast_opt::patch` / `LivePatch`, built on `rewrite.rs`). The one difference is time:
+//! a file is redacted once the whole recording is known (a node that only matches later is
+//! redacted from the start), a stream when each event is sent (a value still being typed is
+//! masked while it may become a match). Sensitive inputs are masked by the engine itself.
 
 pub mod control;
 pub mod frame;
@@ -33,7 +38,7 @@ pub(crate) fn trace(v: serde_json::Value) {
         eprintln!("{v}");
     }
 }
-pub use server::{ServerOpts, StreamServer};
+pub use server::{ServerOpts, StreamServer, random_token};
 
 use domcast_cdp::engine::Tap;
 use domcast_format::{DcastEvent, DcastMeta, FrameSnapshot};
@@ -58,9 +63,10 @@ pub struct StreamOpts {
 }
 
 impl StreamOpts {
-    pub fn new(addr: SocketAddr) -> Self {
+    /// `token` is the viewer token every connection needs ([`random_token`] makes one).
+    pub fn new(addr: SocketAddr, token: String) -> Self {
         Self {
-            server: ServerOpts::new(addr),
+            server: ServerOpts::new(addr, token),
             publish: PublishOpts::default(),
             hub: HubConfig::default(),
         }
@@ -79,10 +85,10 @@ pub struct StreamTap {
 }
 
 impl Tap for StreamTap {
-    fn on_event(&mut self, event: DcastEvent) -> Vec<DcastEvent> {
-        let out = self.publisher.event(event);
+    fn on_event(&mut self, event: &DcastEvent) {
+        let out = self.publisher.event(event.clone());
         match &mut self.read {
-            Some(batch) => batch.extend(out.iter().cloned()),
+            Some(batch) => batch.extend(out),
             None if !out.is_empty() => {
                 let (wire, ready) = self.prep.events(&out);
                 let mut hub = self.hub.lock().unwrap();
@@ -91,7 +97,6 @@ impl Tap for StreamTap {
             }
             None => {}
         }
-        out
     }
 
     fn on_read_result(&mut self, index: u64, done: bool) {
@@ -105,7 +110,7 @@ impl Tap for StreamTap {
         }
     }
 
-    fn on_asset(&mut self, key: &str, mime: &str, bytes: &[u8]) -> Vec<DcastEvent> {
+    fn on_asset(&mut self, key: &str, mime: &str, bytes: &[u8]) {
         let (asset, fixups) = self.publisher.asset(key, mime, bytes);
         let mut ready = asset.map(|a| self.prep.asset(a.hash, a.mime, a.bytes)).unwrap_or_default();
         let (wire, texts) = self.prep.events(&fixups);
@@ -115,11 +120,9 @@ impl Tap for StreamTap {
         if !fixups.is_empty() {
             hub.publish(&wire);
         }
-        fixups
     }
 
-    fn on_end(&mut self, meta: &mut DcastMeta, final_state: &mut Option<(u32, FrameSnapshot)>) {
-        self.publisher.end(meta, final_state);
+    fn on_end(&mut self, meta: &DcastMeta, _final_state: Option<&(u32, FrameSnapshot)>) {
         self.hub.lock().unwrap().end(meta.duration_ms);
     }
 }
@@ -130,7 +133,7 @@ pub struct LiveStream {
     pub hub: Arc<Mutex<Hub>>,
     server: StreamServer,
     control: server::SharedControl,
-    pub token: Option<String>,
+    pub token: String,
 }
 
 impl LiveStream {
@@ -161,14 +164,9 @@ impl LiveStream {
         self.server.local_addr
     }
 
-    /// `ws://addr/` plus the viewer token, for printing.
+    /// `ws://addr/?t=<viewer token>`, for printing.
     pub fn viewer_url(&self) -> String {
-        let mut u = format!("ws://{}/", self.server.local_addr);
-        if let Some(t) = &self.token {
-            u.push_str("?t=");
-            u.push_str(t);
-        }
-        u
+        format!("ws://{}/?t={}", self.server.local_addr, self.token)
     }
 
     /// Enables takeover through the recorder's session.

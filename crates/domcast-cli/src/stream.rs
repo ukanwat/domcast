@@ -12,8 +12,11 @@ pub const DEFAULT_PORT: u16 = 4174;
 
 pub struct Args<'a> {
     pub addr: &'a str,
+    /// The viewer token; a random one when not given (a stream always needs a token).
     pub token: Option<String>,
     pub control_token: Option<String>,
+    /// Browser origins besides the stream's own host that may connect (`--allow-origin`).
+    pub allow_origins: Vec<String>,
     pub redact: Option<&'a Path>,
 }
 
@@ -46,16 +49,14 @@ pub fn read_rules(path: &Path) -> Result<PatchSpec, CliError> {
 #[cfg(feature = "stream")]
 pub async fn start(args: Args<'_>) -> Result<(LiveStream, StreamTap), CliError> {
     let addr = parse_addr(args.addr, args.token.is_some())?;
-    if args.token.is_none() && !addr.ip().is_loopback() {
-        return Err(CliError::bad_args(
-            "STREAM_NEEDS_TOKEN",
-            format!("--stream on {addr} would be reachable from other machines"),
-            "Pass --token <T> to listen beyond localhost.",
-        ));
-    }
-    let mut opts = StreamOpts::new(addr);
-    opts.server.token = args.token;
+    let token = match args.token {
+        Some(t) => t,
+        None => domcast_stream::random_token()
+            .map_err(|e| CliError::bad_args("NO_RANDOMNESS", e.to_string(), "Pass --token <T> (a long random string)."))?,
+    };
+    let mut opts = StreamOpts::new(addr, token);
     opts.server.control_token = args.control_token;
+    opts.server.allow_origins = args.allow_origins;
     opts.publish.redact = args.redact.map(read_rules).transpose()?;
     LiveStream::new(opts)
         .await
@@ -66,7 +67,7 @@ pub async fn start(args: Args<'_>) -> Result<(LiveStream, StreamTap), CliError> 
 #[cfg(not(feature = "stream"))]
 pub async fn start(args: Args<'_>) -> Result<(NoStream, NoStream), CliError> {
     parse_addr(args.addr, args.token.is_some())?;
-    let _ = (args.control_token, args.redact);
+    let _ = (args.control_token, args.allow_origins, args.redact);
     Err(CliError::bad_args(
         "STREAM_UNAVAILABLE",
         "this domcast was built without the `stream` feature",
@@ -96,13 +97,13 @@ impl NoStream {
 
 #[cfg(not(feature = "stream"))]
 impl domcast_cdp::engine::Tap for NoStream {
-    fn on_event(&mut self, _: domcast_format::DcastEvent) -> Vec<domcast_format::DcastEvent> {
+    fn on_event(&mut self, _: &domcast_format::DcastEvent) {
         match *self {}
     }
-    fn on_asset(&mut self, _: &str, _: &str, _: &[u8]) -> Vec<domcast_format::DcastEvent> {
+    fn on_asset(&mut self, _: &str, _: &str, _: &[u8]) {
         match *self {}
     }
-    fn on_end(&mut self, _: &mut domcast_format::DcastMeta, _: &mut Option<(u32, domcast_format::FrameSnapshot)>) {
+    fn on_end(&mut self, _: &domcast_format::DcastMeta, _: Option<&(u32, domcast_format::FrameSnapshot)>) {
         match *self {}
     }
 }

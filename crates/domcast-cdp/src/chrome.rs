@@ -279,6 +279,10 @@ pub async fn launch_chrome(opts: &ChromeLaunchOpts) -> Result<ChromeProcess, Chr
     let mut cmd = Command::new(&chrome_path);
     cmd.arg("--remote-debugging-port=0")
         .arg(format!("--user-data-dir={}", user_data_dir.path().display()))
+        // The page's content never reaches disk: an off-the-record profile keeps the HTTP cache,
+        // history, sessions and storage in memory. The temp profile outlives a SIGKILLed
+        // recorder, and must then hold nothing of the page.
+        .arg("--incognito")
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
         .arg("--disable-background-networking")

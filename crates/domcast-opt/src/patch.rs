@@ -1,9 +1,12 @@
 use crate::optimize::collect_referenced_assets;
 use crate::normalize;
 use crate::rewrite::{Eval, Hit, Key, RewriteWalk, Rewriter, Scope, ScopeWalk, in_range, rewrite_timeline};
+use crate::strings::{
+    bytes_to_text, each_archive_string, is_text_mime, rewrite_document_strings, rewrite_event_strings, rewrite_strings,
+    rewrite_text_assets, text_to_bytes,
+};
 use domcast_format::{
-    DcastArchive, DcastDocument, DcastError, DcastEvent, DcastMeta, DomNode, EventPayload, PtrEvent,
-    Result, SelectorList,
+    DcastArchive, DcastError, DcastEvent, DcastMeta, PtrEvent, Result, SelectorList,
 };
 use regex::{Captures, NoExpand, Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -117,6 +120,17 @@ impl TextMatcher {
         }
     }
 
+    /// The pattern as anchored-DFA source (`(?i)` folded in), for [`Typing`].
+    fn dfa_source(spec: &str) -> Option<String> {
+        if spec == PII_PRESET {
+            return Some([&*EMAIL_RE, &*JWT_RE, &*API_KEY_RE, &*CARD_CANDIDATE_RE].map(|r| format!("(?:{})", r.as_str())).join("|"));
+        }
+        let rest = spec.strip_prefix("re:/")?;
+        let slash = rest.rfind('/')?;
+        let (pat, flags) = (&rest[..slash], &rest[slash + 1..]);
+        Some(if flags.contains('i') { format!("(?i:{pat})") } else { pat.to_string() })
+    }
+
     /// Whether the rule matches any normalised view of `text` (see [`crate::normalize`]).
     fn matches_normalized(&self, text: &str) -> bool {
         normalize::views(text).iter().any(|v| self.is_match(v))
@@ -172,6 +186,79 @@ impl TextMatcher {
     }
 }
 
+/// How a live text rule judges a form value while it is being typed. A pattern can only judge a
+/// whole string, but a typed value reaches the stream one state at a time: `S3CR` before
+/// `S3CRET-1`. So live, a value is masked whole when it contains a match *or could still become
+/// one*: some suffix of it is the start of a match. That is decidable when the value is sent,
+/// so no prefix of a secret ever reaches a viewer.
+enum Typing {
+    Literal(String),
+    /// Anchored lazy DFA of the pattern: a run from some position that is still alive at the
+    /// end of the value is a match in progress.
+    Dfa(Box<regex_automata::hybrid::dfa::DFA>),
+    /// The pattern has no DFA (Unicode classes, too large): every typed value is masked.
+    Any,
+}
+
+/// Longest tail of a value checked for a match in progress (a secret is not expected to be
+/// longer; complete matches anywhere in the value are the text rule's own business).
+const TYPING_LOOKBACK: usize = 1024;
+
+impl Typing {
+    fn compile(spec: &str) -> Self {
+        use regex_automata::hybrid::dfa::DFA;
+        use regex_automata::util::syntax;
+        let Some(src) = TextMatcher::dfa_source(spec) else {
+            return Typing::Literal(spec.to_string());
+        };
+        DFA::builder()
+            .syntax(syntax::Config::new().unicode(false).utf8(false))
+            .build(&src)
+            .map(|d| Typing::Dfa(Box::new(d)))
+            .unwrap_or(Typing::Any)
+    }
+
+    /// The value's tail holds a match or the start of one. When unsure (the lazy DFA gives
+    /// up), it says yes: over-masking is acceptable, a leak is not.
+    fn may_hold_match(&self, value: &str) -> bool {
+        use regex_automata::{Anchored, Input};
+        if value.is_empty() {
+            return false;
+        }
+        let from = value.len().saturating_sub(TYPING_LOOKBACK);
+        match self {
+            Typing::Any => true,
+            Typing::Literal(lit) => {
+                !lit.is_empty()
+                    && (value[value.floor_char_boundary(from)..].contains(lit.as_str())
+                        || (from..value.len()).any(|i| value.is_char_boundary(i) && lit.starts_with(&value[i..])))
+            }
+            Typing::Dfa(dfa) => {
+                let mut cache = dfa.create_cache();
+                let bytes = value.as_bytes();
+                (from..bytes.len()).any(|i| {
+                    let input = Input::new(bytes).range(i..).anchored(Anchored::Yes);
+                    let Ok(mut st) = dfa.start_state_forward(&mut cache, &input) else { return true };
+                    for &b in &bytes[i..] {
+                        st = match dfa.next_state(&mut cache, st, b) {
+                            Ok(s) => s,
+                            Err(_) => return true,
+                        };
+                        if st.is_match() {
+                            return true;
+                        }
+                        if st.is_dead() || st.is_quit() {
+                            return false;
+                        }
+                    }
+                    // Alive at the end: a match ending here, or one in progress.
+                    true
+                })
+            }
+        }
+    }
+}
+
 /// Redacts every PII match ([`PII_PRESET`]) across the archive with `[REDACTED]`.
 pub fn redact_pii(archive: &mut DcastArchive) -> Result<PatchReport> {
     let spec = PatchSpec {
@@ -220,9 +307,9 @@ pub fn patch(
 fn apply_patch_inner(archive: &mut DcastArchive, spec: &PatchSpec) -> Result<PatchReport> {
     let mut op_matches = Vec::with_capacity(spec.ops.len());
     let mut total_matches = 0usize;
-    let doc = &mut archive.doc;
 
     for op in &spec.ops {
+        let doc = &mut archive.doc;
         let count = match op {
             PatchOp::Replace {
                 pattern,
@@ -231,7 +318,7 @@ fn apply_patch_inner(archive: &mut DcastArchive, spec: &PatchSpec) -> Result<Pat
                 range,
             } => {
                 let matcher = TextMatcher::compile(pattern)?;
-                replace_text(doc, &matcher, with, selector.as_deref(), *range)?
+                replace_text(archive, &matcher, with, selector.as_deref(), *range)?
             }
             PatchOp::Redact {
                 selector,
@@ -255,7 +342,7 @@ fn apply_patch_inner(archive: &mut DcastArchive, spec: &PatchSpec) -> Result<Pat
                 if let Some(pat) = pattern {
                     let matcher = TextMatcher::compile(pat)?;
                     let ph = placeholder.as_deref().unwrap_or("[REDACTED]");
-                    count += replace_text(doc, &matcher, ph, None, *range)?;
+                    count += replace_text(archive, &matcher, ph, None, *range)?;
                 }
                 count
             }
@@ -291,14 +378,15 @@ fn apply_patch_inner(archive: &mut DcastArchive, spec: &PatchSpec) -> Result<Pat
 }
 
 /// Text replacement in the nodes a selector matches at any moment (or every node), and, without
-/// a selector, in every other text the recording carries.
+/// a selector, in every other string the recording carries ([`replace_everywhere`]).
 fn replace_text(
-    doc: &mut DcastDocument,
+    archive: &mut DcastArchive,
     matcher: &TextMatcher,
     with: &str,
     selector: Option<&str>,
     range: Option<[u64; 2]>,
 ) -> Result<usize> {
+    let doc = &mut archive.doc;
     let scope = match selector {
         Some(s) => Scope::of_selector(doc, SelectorList::parse(s)?, range),
         None => Scope::All,
@@ -313,84 +401,36 @@ fn replace_text(
         matcher,
         with,
         fields: scan.fields,
+        typing: None,
         count: 0,
     };
     rewrite_timeline(doc, &scope, &mut rw, range, false);
     if selector.is_none() {
-        replace_outside_dom(doc, &mut rw, range);
+        replace_everywhere(archive, &mut rw, range)?;
     }
     Ok(rw.count)
 }
 
-fn replace_outside_dom(doc: &mut DcastDocument, rw: &mut ReplaceRw, range: Option<[u64; 2]>) {
-    for ev in &mut doc.events {
-        if in_range(ev.t, range) {
-            replace_outside_event(ev, rw);
-        }
-    }
-    for a in &mut doc.annotations {
-        if in_range(a.t, range) {
-            rw.apply(&mut a.text);
-        }
-    }
+/// A text rule without a selector, past the DOM fields: every string of the events in its range
+/// and, without a range, every string of the whole document (metadata, asset provenance,
+/// annotations, ...) and the bytes of every text asset (see `strings.rs`).
+fn replace_everywhere(archive: &mut DcastArchive, rw: &mut ReplaceRw, range: Option<[u64; 2]>) -> Result<()> {
+    let mut apply = |s: &mut String| rw.apply(s);
     if range.is_none() {
-        replace_in_meta(&mut doc.meta, rw);
+        rewrite_document_strings(&mut archive.doc, &mut apply)?;
+        return rewrite_text_assets(archive, &mut apply);
     }
-}
-
-/// The text of one event that is not a DOM field.
-fn replace_outside_event(ev: &mut DcastEvent, rw: &mut ReplaceRw) {
-    match &mut ev.payload {
-        EventPayload::Kf(kf) => {
-            for s in &mut kf.frame.sheets {
-                rw.apply(&mut s.css);
-            }
-            rw.apply(&mut kf.frame.title);
-        }
-        EventPayload::Css(c) => {
-            if let Some(css) = c.css.as_mut() {
-                rw.apply(css);
-            }
-            if let Some(rule) = c.rule.as_mut() {
-                rw.apply(rule);
-            }
-        }
-        EventPayload::Log(log) => rw.apply(&mut log.text),
-        EventPayload::Net(net) => {
-            rw.apply(&mut net.url);
-            if let Some(b) = net.req_body.as_mut() {
-                rw.apply(b);
-            }
-            if let Some(b) = net.res_body.as_mut() {
-                rw.apply(b);
-            }
-        }
-        EventPayload::Mark(mark) => {
-            if let Some(l) = mark.label.as_mut() {
-                rw.apply(l);
-            }
-        }
-        EventPayload::Nav(nav) => {
-            rw.apply(&mut nav.url);
-            rw.apply(&mut nav.title);
-        }
-        _ => {}
-    }
-}
-
-/// The recording's pages, markers, URL and title.
-fn replace_in_meta(meta: &mut DcastMeta, rw: &mut ReplaceRw) {
-    for p in &mut meta.pages {
-        rw.apply(&mut p.url);
-        rw.apply(&mut p.title);
-    }
-    for m in &mut meta.markers {
-        if let Some(l) = m.label.as_mut() {
-            rw.apply(l);
+    for ev in &mut archive.doc.events {
+        if in_range(ev.t, range) {
+            rewrite_event_strings(ev, &mut apply)?;
         }
     }
-    rw.apply(&mut meta.url);
-    rw.apply(&mut meta.title);
+    for a in &mut archive.doc.annotations {
+        if in_range(a.t, range) {
+            rewrite_strings(a, &mut apply)?;
+        }
+    }
+    Ok(())
 }
 
 /// Attributes a redacted element keeps: the ones that only shape its box. A redacted element
@@ -414,6 +454,19 @@ static CSS_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// Inline style of a redacted element: images it paints (`background-image`, masks, …) are blanked.
 fn blank_css_urls(style: &str) -> String {
     CSS_URL_RE.replace_all(style, "none").into_owned()
+}
+
+/// Every string a pointer event says about its target: label, selector and locator (all but the
+/// role, which a redacted element keeps; see [`LAYOUT_ATTRS`]).
+fn each_pointer_string(ptr: &mut PtrEvent, f: &mut dyn FnMut(&mut String)) {
+    for s in [ptr.label.as_mut(), ptr.sel.as_mut()].into_iter().flatten() {
+        f(s);
+    }
+    if let Some(loc) = ptr.loc.as_mut() {
+        let role = std::mem::take(&mut loc.role);
+        let _ = rewrite_strings(loc, f);
+        loc.role = role;
+    }
 }
 
 struct RedactRw<'a> {
@@ -488,18 +541,15 @@ impl Rewriter for RedactRw<'_> {
         }
     }
 
+    /// Everything a click on a redacted node says about it (label, selector, locator) is its
+    /// content, except its role, which a redacted element keeps (see [`LAYOUT_ATTRS`]).
     fn pointer(&mut self, ptr: &mut PtrEvent) {
-        if let Some(l) = ptr.label.as_mut() {
-            *l = self.placeholder.to_string();
-        }
-        if let Some(loc) = ptr.loc.as_mut() {
-            loc.name = self.placeholder.to_string();
-            for f in [&mut loc.label, &mut loc.text] {
-                if f.is_some() {
-                    *f = Some(self.placeholder.to_string());
-                }
+        let ph = self.placeholder;
+        each_pointer_string(ptr, &mut |s| {
+            if !s.is_empty() {
+                *s = ph.to_string();
             }
-        }
+        });
     }
 }
 
@@ -568,6 +618,8 @@ struct ReplaceRw<'a> {
     matcher: &'a TextMatcher,
     with: &'a str,
     fields: HashSet<(Key, Field)>,
+    /// Live only: form values that may hold a match are masked whole (see [`Typing`]).
+    typing: Option<&'a Typing>,
     count: usize,
 }
 
@@ -595,8 +647,14 @@ impl ReplaceRw<'_> {
     }
 
     fn field(&mut self, hit: Hit, field: Field, s: &mut String) {
-        if hit.inside && self.fields.contains(&(hit.key, field)) {
+        if !hit.inside {
+            return;
+        }
+        if self.fields.contains(&(hit.key, field.clone())) {
             self.rewrite(s);
+        } else if field == Field::Value && s != self.with && self.typing.is_some_and(|t| t.may_hold_match(s)) {
+            *s = self.with.to_string();
+            self.count += 1;
         }
     }
 }
@@ -627,18 +685,7 @@ impl Rewriter for ReplaceRw<'_> {
     }
 
     fn pointer(&mut self, ptr: &mut PtrEvent) {
-        if let Some(l) = ptr.label.as_mut() {
-            self.apply(l);
-        }
-        if let Some(loc) = ptr.loc.as_mut() {
-            self.apply(&mut loc.name);
-            if let Some(l) = loc.label.as_mut() {
-                self.apply(l);
-            }
-            if let Some(t) = loc.text.as_mut() {
-                self.apply(t);
-            }
-        }
+        each_pointer_string(ptr, &mut |s| self.apply(s));
     }
 }
 
@@ -685,7 +732,7 @@ impl Rewriter for SetRw<'_> {
 /// What one op does to nodes in its scope (the file path builds the same rewriters).
 enum LiveKind {
     Redact { placeholder: String, blur_class: Option<String> },
-    Text { matcher: TextMatcher, with: String, fields: HashSet<(Key, Field)> },
+    Text { matcher: TextMatcher, typing: Typing, with: String, fields: HashSet<(Key, Field)> },
     Remove,
     Set { attr: String, value: Option<String> },
 }
@@ -728,7 +775,12 @@ impl LivePatch {
             })
         };
         let text_op = |pattern: &str, with: &str, selector: Option<&str>, range| -> Result<LiveOp> {
-            let kind = LiveKind::Text { matcher: TextMatcher::compile(pattern)?, with: with.to_string(), fields: HashSet::new() };
+            let kind = LiveKind::Text {
+                matcher: TextMatcher::compile(pattern)?,
+                typing: Typing::compile(pattern),
+                with: with.to_string(),
+                fields: HashSet::new(),
+            };
             match selector {
                 Some(sel) => selector_op(kind, sel, range, false),
                 None => Ok(LiveOp {
@@ -781,12 +833,31 @@ impl LivePatch {
     /// URLs and titles, markers), as [`patch`] does.
     pub fn apply_meta(&mut self, meta: &mut DcastMeta) {
         for op in &mut self.ops {
-            if let (LiveKind::Text { matcher, with, fields }, true, None) = (&mut op.kind, op.outside_dom, op.range) {
-                let mut rw = ReplaceRw { matcher, with, fields: std::mem::take(fields), count: 0 };
-                replace_in_meta(meta, &mut rw);
+            if let (LiveKind::Text { matcher, with, fields, .. }, true, None) = (&mut op.kind, op.outside_dom, op.range) {
+                let mut rw = ReplaceRw { matcher, with, fields: std::mem::take(fields), typing: None, count: 0 };
+                let _ = rewrite_strings(meta, &mut |s| rw.apply(s));
                 *fields = rw.fields;
             }
         }
+    }
+
+    /// Applies the text ops without a selector or range to the bytes of an asset the stream
+    /// sends, if it is text (`patch` rewrites the same assets in a file). Returns the bytes to
+    /// send.
+    pub fn apply_asset(&mut self, mime: &str, bytes: &[u8]) -> Vec<u8> {
+        if !is_text_mime(mime) {
+            return bytes.to_vec();
+        }
+        let (mut text, utf8) = bytes_to_text(bytes);
+        let before = text.clone();
+        for op in &mut self.ops {
+            if let (LiveKind::Text { matcher, with, fields, .. }, true, None) = (&mut op.kind, op.outside_dom, op.range) {
+                let mut rw = ReplaceRw { matcher, with, fields: std::mem::take(fields), typing: None, count: 0 };
+                rw.apply(&mut text);
+                *fields = rw.fields;
+            }
+        }
+        if text == before { bytes.to_vec() } else { text_to_bytes(&text, utf8) }
     }
 }
 
@@ -814,15 +885,18 @@ impl LiveOp {
                 let mut rw = SetRw { attr, value: value.as_deref() };
                 self.rewrite.event(ev, scope, &mut rw, orig)
             }
-            LiveKind::Text { matcher, with, fields } => {
+            LiveKind::Text { matcher, typing, with, fields } => {
                 // Pass A on this event adds the fields it shows matching; pass B rewrites
-                // every field that matched so far.
+                // every field that matched so far, and form values that may be a match being
+                // typed.
                 let mut scan = ScanRw { matcher, fields: std::mem::take(fields) };
                 RewriteWalk::default().event(&mut ev.clone(), scope, &mut scan, orig);
-                let mut rw = ReplaceRw { matcher, with, fields: scan.fields, count: 0 };
-                let keep = self.rewrite.event(ev, scope, &mut rw, orig);
-                if self.outside_dom {
-                    replace_outside_event(ev, &mut rw);
+                let mut rw = ReplaceRw { matcher, with, fields: scan.fields, typing: Some(typing), count: 0 };
+                let mut keep = self.rewrite.event(ev, scope, &mut rw, orig);
+                // Then every other string of the event, as `patch` does for the whole file. An
+                // event the rule can't be applied to does not leave the machine.
+                if self.outside_dom && rewrite_event_strings(ev, &mut |s| rw.apply(s)).is_err() {
+                    keep = false;
                 }
                 *fields = rw.fields;
                 keep
@@ -867,14 +941,13 @@ pub struct PiiFinding {
     pub preview: String,
 }
 
-/// Scans every string a recording carries (DOM text and attributes, form values, click labels,
-/// console and network traces, navigation, markers, page titles/URLs, annotations), in every
-/// normalised view ([`crate::normalize`]), for residual emails, JWTs, API keys (`sk-`, `ghp_`,
-/// `AKIA`), and Luhn-valid credit cards. Every state of the recording is made of these strings,
-/// so a clean scan means no state shows one.
+/// Scans every string a recording carries (every string of its JSON and the text of every
+/// text asset, see `strings.rs`), in every normalised view ([`crate::normalize`]), for residual
+/// emails, JWTs, API keys (`sk-`, `ghp_`, `AKIA`), and Luhn-valid credit cards. Every state of
+/// the recording is made of these strings, so a clean scan means no state shows one.
 pub fn verify_no_pii(archive: &DcastArchive) -> Vec<PiiFinding> {
     let mut findings = Vec::new();
-    walk_strings(archive, &mut |t, node, loc, s| scan_str_pii(t, node, loc, s, &mut findings));
+    each_archive_string(archive, &mut |t, node, loc, s| scan_str_pii(t, node, loc, s, &mut findings));
     findings
 }
 
@@ -888,7 +961,7 @@ pub fn pattern_matches(pattern: &str, s: &str) -> Result<bool> {
 pub fn verify_patterns(archive: &DcastArchive, patterns: &[String]) -> Result<Vec<PiiFinding>> {
     let matchers = patterns.iter().map(|p| TextMatcher::compile(p)).collect::<Result<Vec<_>>>()?;
     let mut findings = Vec::new();
-    walk_strings(archive, &mut |t, node, loc, s| {
+    each_archive_string(archive, &mut |t, node, loc, s| {
         if matchers.iter().any(|m| m.matches_normalized(s)) {
             findings.push(PiiFinding {
                 kind: PiiKind::Pattern,
@@ -900,117 +973,6 @@ pub fn verify_patterns(archive: &DcastArchive, patterns: &[String]) -> Result<Ve
         }
     });
     Ok(findings)
-}
-
-/// Called with (time, node id, location, string) for every string a recording carries.
-type StringVisitor<'a> = dyn FnMut(u64, Option<u32>, &str, &str) + 'a;
-
-fn walk_strings(archive: &DcastArchive, f: &mut StringVisitor) {
-    for ev in &archive.doc.events {
-        match &ev.payload {
-            EventPayload::Kf(kf) => {
-                walk_node(ev.t, &kf.frame.tree, f);
-                for inp in &kf.frame.inputs {
-                    if let Some(v) = &inp.val {
-                        f(ev.t, Some(inp.id), "input.val", v);
-                    }
-                }
-            }
-            EventPayload::Mut(m) => {
-                for add in &m.add {
-                    walk_node(ev.t, &add.n, f);
-                }
-                for (id, txt) in &m.txt {
-                    f(ev.t, Some(*id), "mut.txt", txt);
-                }
-                for (id, name, val) in &m.attr {
-                    if let Some(v) = val {
-                        f(ev.t, Some(*id), &format!("mut.attr[{name}]"), v);
-                    }
-                }
-            }
-            EventPayload::Inp(inp) => {
-                if let Some(v) = &inp.val {
-                    f(ev.t, Some(inp.id), "inp.val", v);
-                }
-            }
-            EventPayload::Log(log) => {
-                f(ev.t, None, "console.log", &log.text);
-            }
-            EventPayload::Net(net) => {
-                f(ev.t, None, "net.url", &net.url);
-                if let Some(rb) = &net.req_body {
-                    f(ev.t, None, "net.reqBody", rb);
-                }
-                if let Some(rb) = &net.res_body {
-                    f(ev.t, None, "net.resBody", rb);
-                }
-            }
-            EventPayload::Ptr(ptr) => {
-                if let Some(l) = &ptr.label {
-                    f(ev.t, ptr.id, "ptr.label", l);
-                }
-                if let Some(loc) = &ptr.loc {
-                    for v in [Some(&loc.name), loc.label.as_ref(), loc.text.as_ref()].into_iter().flatten() {
-                        f(ev.t, ptr.id, "ptr.loc", v);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    for ev in &archive.doc.events {
-        match &ev.payload {
-            EventPayload::Nav(nav) => {
-                f(ev.t, None, "nav.url", &nav.url);
-                f(ev.t, None, "nav.title", &nav.title);
-            }
-            EventPayload::Mark(m) => {
-                if let Some(l) = &m.label {
-                    f(ev.t, m.id, "mark.label", l);
-                }
-            }
-            EventPayload::Kf(kf) => f(ev.t, None, "frame.title", &kf.frame.title),
-            _ => {}
-        }
-    }
-    for p in &archive.doc.meta.pages {
-        f(p.t, None, "meta.pages.url", &p.url);
-        f(p.t, None, "meta.pages.title", &p.title);
-    }
-    f(0, None, "meta.url", &archive.doc.meta.url);
-    f(0, None, "meta.title", &archive.doc.meta.title);
-    for a in &archive.doc.annotations {
-        f(a.t, a.target.as_ref().and_then(|t| t.id), "annotation.text", &a.text);
-    }
-}
-
-fn walk_node(t_ms: u64, node: &DomNode, f: &mut StringVisitor) {
-    match node {
-        DomNode::Text { id, text } => f(t_ms, Some(*id), "dom.text", text),
-        DomNode::Element {
-            id,
-            attrs,
-            children,
-            ..
-        } => {
-            for (k, v) in attrs {
-                f(t_ms, Some(*id), &format!("dom.attr[{k}]"), v);
-            }
-            for c in children {
-                walk_node(t_ms, c, f);
-            }
-        }
-        DomNode::ShadowRoot { children, .. } => {
-            for c in children {
-                walk_node(t_ms, c, f);
-            }
-        }
-        DomNode::Frame { frame, .. } => {
-            walk_node(t_ms, &frame.tree, f);
-        }
-        _ => {}
-    }
 }
 
 fn scan_str_pii(t_ms: u64, node_id: Option<u32>, location: &str, text: &str, out: &mut Vec<PiiFinding>) {

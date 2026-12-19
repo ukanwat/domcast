@@ -440,15 +440,20 @@ fn is_hash_key(k: &str) -> bool {
 /// runs on a growable stack there (any thread can read any valid file); WebAssembly can't grow
 /// its stack, and the depth limit is what keeps it in bounds.
 pub fn parse_document(json: &[u8]) -> Result<DcastDocument> {
-    use serde::Deserialize;
+    parse_json(json)
+}
+
+/// [`parse_document`] for any part of a document (an event, a value): the one way recording
+/// JSON is parsed, with the same depth bound and stack.
+pub fn parse_json<T: serde::de::DeserializeOwned>(json: &[u8]) -> Result<T> {
     check_json_depth(json)?;
     let mut de = serde_json::Deserializer::from_slice(json);
     de.disable_recursion_limit();
     #[cfg(not(target_arch = "wasm32"))]
-    let doc = DcastDocument::deserialize(serde_stacker::Deserializer::new(&mut de))?;
+    let x = T::deserialize(serde_stacker::Deserializer::new(&mut de))?;
     #[cfg(target_arch = "wasm32")]
-    let doc = DcastDocument::deserialize(&mut de)?;
-    Ok(doc)
+    let x = T::deserialize(&mut de)?;
+    Ok(x)
 }
 
 /// Rejects JSON text that nests arrays/objects deeper than [`MAX_JSON_DEPTH`] (one pass, no

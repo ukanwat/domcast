@@ -1,6 +1,7 @@
-//! Turns the engine's raw events into the events a stream (and its tee'd file) carries: redacted
-//! with `patch` rules, password values masked, asset URLs packed as `dcast://a/<hash>`, and
-//! sanitized. Sans-IO and deterministic.
+//! Turns the engine's events into the events a stream carries: redacted with `patch` rules
+//! ([`LivePatch`], text assets included), asset URLs packed as `dcast://a/<hash>`, and
+//! sanitized. Sensitive inputs (passwords, card numbers, one-time codes) are already masked by
+//! the engine, for files and streams alike. Sans-IO and deterministic.
 //!
 //! Asset bytes usually arrive after the event that references them (an `<img>` is inserted,
 //! then loads). Such references are kept as pending "slots" (an attribute, a `<style>` text, a
@@ -21,26 +22,10 @@ use regex::Regex;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 
-/// What the engine already writes for password values; used for every sensitive input.
-pub const PASSWORD_MASK: &str = "••••";
-
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PublishOpts {
     /// `patch` rules applied before anything leaves the machine.
     pub redact: Option<PatchSpec>,
-    /// Mask sensitive inputs, both the `value` attribute and the live value (default on): any
-    /// `<input>` whose type is `password` or whose `autocomplete` names a credential or payment
-    /// field (see [`is_sensitive_input`]).
-    pub mask_passwords: bool,
-}
-
-impl Default for PublishOpts {
-    fn default() -> Self {
-        Self {
-            redact: None,
-            mask_passwords: true,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,16 +62,12 @@ pub struct PackedAsset {
 
 pub struct Publisher {
     patch: Option<LivePatch>,
-    mask_passwords: bool,
     epoch: u32,
     base: String,
     last_t: u64,
     url_to_hash: HashMap<String, String>,
     css_by_url: HashMap<String, String>,
     style_text_ids: HashSet<u32>,
-    passwords: HashSet<u32>,
-    /// `(type, autocomplete)` of every `<input>`, to re-judge it when either changes.
-    inputs: HashMap<u32, (String, String)>,
     slots: HashMap<Slot, SlotVal>,
     scratch: DcastDocument,
 }
@@ -96,15 +77,12 @@ impl Publisher {
         let patch = opts.redact.as_ref().map(LivePatch::new).transpose()?;
         Ok(Self {
             patch,
-            mask_passwords: opts.mask_passwords,
             epoch: 0,
             base: String::new(),
             last_t: 0,
             url_to_hash: HashMap::new(),
             css_by_url: HashMap::new(),
             style_text_ids: HashSet::new(),
-            passwords: HashSet::new(),
-            inputs: HashMap::new(),
             slots: HashMap::new(),
             scratch: DcastDocument {
                 v: 1,
@@ -143,22 +121,27 @@ impl Publisher {
         }
         self.last_t = self.last_t.max(ev.t);
         self.track(&ev);
-        if self.mask_passwords {
-            self.mask(&mut ev);
-        }
         self.record_slots(&ev);
         self.rewrite(&mut ev);
         self.sanitize(ev)
     }
 
-    /// Registers captured bytes. Returns the packed asset and fix-up events for references
-    /// published before the bytes arrived.
+    /// Registers captured bytes (redacted first if they are text). Returns the packed asset and
+    /// fix-up events for references published before the bytes arrived.
     pub fn asset(&mut self, key: &str, mime: &str, bytes: &[u8]) -> (Option<PackedAsset>, Vec<DcastEvent>) {
         if bytes.is_empty() {
             return (None, Vec::new());
         }
-        let hash = DcastArchive::asset_hash(bytes);
         let mime = infer_mime(key, Some(mime), bytes);
+        let redacted;
+        let bytes = match &mut self.patch {
+            Some(p) => {
+                redacted = p.apply_asset(&mime, bytes);
+                &redacted[..]
+            }
+            None => bytes,
+        };
+        let hash = DcastArchive::asset_hash(bytes);
         if mime.starts_with("text/css")
             && let Ok(text) = std::str::from_utf8(bytes)
         {
@@ -176,24 +159,6 @@ impl Publisher {
         )
     }
 
-    /// Applies the same rules to the recording's metadata and final state (used by the
-    /// archive's self-check), so they match the published events.
-    pub fn end(&mut self, meta: &mut DcastMeta, final_state: &mut Option<(u32, FrameSnapshot)>) {
-        if let Some(p) = &mut self.patch {
-            p.apply_meta(meta);
-        }
-        if let Some((epoch, frame)) = final_state.take() {
-            let ev = DcastEvent::new(
-                self.last_t,
-                EventPayload::Kf(domcast_format::KfEvent { epoch, frame }),
-            );
-            *final_state = self.event(ev).into_iter().find_map(|e| match e.payload {
-                EventPayload::Kf(kf) => Some((kf.epoch, kf.frame)),
-                _ => None,
-            });
-        }
-    }
-
     fn track(&mut self, ev: &DcastEvent) {
         match &ev.payload {
             EventPayload::Kf(kf) => {
@@ -201,10 +166,7 @@ impl Publisher {
                 self.base = kf.frame.url.clone();
                 self.slots.clear();
                 self.style_text_ids.clear();
-                self.passwords.clear();
-                self.inputs.clear();
                 collect_style_text_ids(&kf.frame.tree, false, &mut self.style_text_ids);
-                collect_inputs(&kf.frame.tree, &mut self.inputs, &mut self.passwords);
             }
             EventPayload::Mut(m) => {
                 for id in &m.rem {
@@ -212,54 +174,9 @@ impl Publisher {
                 }
                 for add in &m.add {
                     collect_style_text_ids(&add.n, false, &mut self.style_text_ids);
-                    collect_inputs(&add.n, &mut self.inputs, &mut self.passwords);
-                }
-                for (id, name, val) in &m.attr {
-                    let Some((ty, ac)) = self.inputs.get_mut(id) else { continue };
-                    let v = val.clone().unwrap_or_default();
-                    if name.eq_ignore_ascii_case("type") {
-                        *ty = v;
-                    } else if name.eq_ignore_ascii_case("autocomplete") {
-                        *ac = v;
-                    } else {
-                        continue;
-                    }
-                    if is_sensitive_input(ty, ac) {
-                        self.passwords.insert(*id);
-                    } else {
-                        self.passwords.remove(id);
-                    }
                 }
             }
             EventPayload::Nav(n) => self.base = n.url.clone(),
-            _ => {}
-        }
-    }
-
-    fn mask(&self, ev: &mut DcastEvent) {
-        let pw = &self.passwords;
-        match &mut ev.payload {
-            EventPayload::Kf(kf) => {
-                mask_node(&mut kf.frame.tree, pw);
-                for i in &mut kf.frame.inputs {
-                    if pw.contains(&i.id) && i.val.is_some() {
-                        i.val = Some(PASSWORD_MASK.into());
-                    }
-                }
-            }
-            EventPayload::Mut(m) => {
-                for add in &mut m.add {
-                    mask_node(&mut add.n, pw);
-                }
-                for (id, name, val) in &mut m.attr {
-                    if pw.contains(id) && name.eq_ignore_ascii_case("value") && val.is_some() {
-                        *val = Some(PASSWORD_MASK.into());
-                    }
-                }
-            }
-            EventPayload::Inp(i) if pw.contains(&i.id) && i.val.is_some() => {
-                i.val = Some(PASSWORD_MASK.into());
-            }
             _ => {}
         }
     }
@@ -542,78 +459,10 @@ fn attr_kind_by_name(name: &str) -> Option<Kind> {
     }
 }
 
-/// True for inputs whose value is a secret: `type=password`, or an `autocomplete` token for a
-/// password, one-time code, or payment card field.
-pub fn is_sensitive_input(ty: &str, autocomplete: &str) -> bool {
-    ty.eq_ignore_ascii_case("password")
-        || autocomplete.split_whitespace().any(|t| {
-            let t = t.to_ascii_lowercase();
-            t.starts_with("cc-") || matches!(t.as_str(), "current-password" | "new-password" | "one-time-code")
-        })
-}
-
-fn collect_inputs(node: &DomNode, inputs: &mut HashMap<u32, (String, String)>, sensitive: &mut HashSet<u32>) {
-    match node {
-        DomNode::Element { id, tag, attrs, children, .. } => {
-            if tag.eq_ignore_ascii_case("input") {
-                let get = |name: &str| {
-                    attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone()).unwrap_or_default()
-                };
-                let (ty, ac) = (get("type"), get("autocomplete"));
-                if is_sensitive_input(&ty, &ac) {
-                    sensitive.insert(*id);
-                } else {
-                    sensitive.remove(id);
-                }
-                inputs.insert(*id, (ty, ac));
-            }
-            for c in children {
-                collect_inputs(c, inputs, sensitive);
-            }
-        }
-        DomNode::ShadowRoot { children, .. } => {
-            for c in children {
-                collect_inputs(c, inputs, sensitive);
-            }
-        }
-        DomNode::Frame { frame, .. } => collect_inputs(&frame.tree, inputs, sensitive),
-        _ => {}
-    }
-}
-
-fn mask_node(node: &mut DomNode, pw: &HashSet<u32>) {
-    match node {
-        DomNode::Element { id, attrs, children, .. } => {
-            if pw.contains(id)
-                && let Some(v) = attrs.get_mut("value")
-            {
-                *v = PASSWORD_MASK.into();
-            }
-            for c in children {
-                mask_node(c, pw);
-            }
-        }
-        DomNode::ShadowRoot { children, .. } => {
-            for c in children {
-                mask_node(c, pw);
-            }
-        }
-        DomNode::Frame { frame, .. } => {
-            mask_node(&mut frame.tree, pw);
-            for i in &mut frame.inputs {
-                if pw.contains(&i.id) && i.val.is_some() {
-                    i.val = Some(PASSWORD_MASK.into());
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use domcast_format::{InpEvent, InputState, KfEvent, MutAdd, StyleSheetRecord};
+    use domcast_format::{InputState, KfEvent, MutAdd, StyleSheetRecord};
 
     pub fn el(id: u32, tag: &str, attrs: &[(&str, &str)], children: Vec<DomNode>) -> DomNode {
         DomNode::Element {
@@ -680,38 +529,16 @@ pub(crate) mod tests {
         }
     }
 
+    /// Sensitive inputs are masked in one place, the engine (M2): the publisher has no second
+    /// copy of that rule and no switch for it, so what it is given is what it sends.
     #[test]
-    fn masks_passwords_by_default() {
+    fn masking_is_the_engines_alone() {
         let mut p = Publisher::new(PublishOpts::default()).unwrap();
-        let inputs = vec![InputState { id: 3, val: Some("hunter2".into()), chk: None, sel: None }];
+        let inputs = vec![InputState { id: 3, val: Some("as-given".into()), chk: None, sel: None }];
         let out = p.event(kf(0, frame(page(), vec![], inputs)));
         let f = kf_of(&out);
-        assert_eq!(attr(&f.tree, 3, "value").as_deref(), Some(PASSWORD_MASK));
-        assert_eq!(f.inputs[0].val.as_deref(), Some(PASSWORD_MASK));
-        assert_eq!(attr(&f.tree, 8, "value").as_deref(), Some(PASSWORD_MASK), "card-number attribute");
-        let typed = p.event(DcastEvent::new(4, EventPayload::Inp(InpEvent { epoch: 1, id: 8, val: Some("4242".into()), chk: None, sel: None })));
-        let EventPayload::Inp(i) = &typed[0].payload else { panic!() };
-        assert_eq!(i.val.as_deref(), Some(PASSWORD_MASK), "card-number live value");
-        let typed = p.event(DcastEvent::new(5, EventPayload::Inp(InpEvent { epoch: 1, id: 3, val: Some("hunter22".into()), chk: None, sel: None })));
-        let EventPayload::Inp(i) = &typed[0].payload else { panic!() };
-        assert_eq!(i.val.as_deref(), Some(PASSWORD_MASK));
-        // A text input becoming a password field is masked from then on.
-        p.event(DcastEvent::new(6, EventPayload::Mut(MutEvent { epoch: 1, attr: vec![(7, "type".into(), Some("password".into()))], ..Default::default() })));
-        let typed = p.event(DcastEvent::new(7, EventPayload::Inp(InpEvent { epoch: 1, id: 7, val: Some("x".into()), chk: None, sel: None })));
-        let EventPayload::Inp(i) = &typed[0].payload else { panic!() };
-        assert_eq!(i.val.as_deref(), Some(PASSWORD_MASK));
-        // An inserted password field with a value attribute.
-        let add = MutAdd { p: 2, prev: None, n: el(9, "input", &[("type", "PASSWORD"), ("value", "pre")], vec![]) };
-        let out = p.event(DcastEvent::new(8, EventPayload::Mut(MutEvent { epoch: 1, add: vec![add], ..Default::default() })));
-        assert!(!serde_json::to_string(&out).unwrap().contains("pre"));
-        // A value attribute set later on a sensitive field.
-        let out = p.event(DcastEvent::new(9, EventPayload::Mut(MutEvent { epoch: 1, attr: vec![(8, "value".into(), Some("5555".into()))], ..Default::default() })));
-        assert!(!serde_json::to_string(&out).unwrap().contains("5555"));
-        assert!(is_sensitive_input("text", "one-time-code") && !is_sensitive_input("text", "email"));
-
-        let mut off = Publisher::new(PublishOpts { mask_passwords: false, ..Default::default() }).unwrap();
-        let out = off.event(kf(0, frame(page(), vec![], vec![])));
-        assert_eq!(attr(&kf_of(&out).tree, 3, "value").as_deref(), Some("hunter2"));
+        assert_eq!(f.inputs[0].val.as_deref(), Some("as-given"));
+        assert_eq!(attr(&f.tree, 3, "value").as_deref(), Some("hunter2"), "the page() fixture's attribute, untouched");
     }
 
     #[test]
@@ -720,7 +547,7 @@ pub(crate) mod tests {
             r##"{"ops":[{"op":"redact","selector":".secret"},{"op":"redact","match":"re:/\\d{4}-\\d{4}/"},{"op":"remove","selector":"#gone"}]}"##,
         )
         .unwrap();
-        let mut p = Publisher::new(PublishOpts { redact: Some(spec), mask_passwords: true }).unwrap();
+        let mut p = Publisher::new(PublishOpts { redact: Some(spec) }).unwrap();
         let out = p.event(kf(0, frame(page(), vec![], vec![])));
         let text = serde_json::to_string(&out).unwrap();
         assert!(!text.contains("4242"), "{text}");
@@ -741,7 +568,7 @@ pub(crate) mod tests {
     fn redaction_selectors_see_ancestors_of_nodes_added_later() {
         let spec: PatchSpec =
             serde_json::from_str(r##"{"ops":[{"op":"redact","selector":"#list label"},{"op":"redact","selector":".private"}]}"##).unwrap();
-        let mut p = Publisher::new(PublishOpts { redact: Some(spec), mask_passwords: true }).unwrap();
+        let mut p = Publisher::new(PublishOpts { redact: Some(spec) }).unwrap();
         let tree = el(1, "html", &[], vec![el(2, "body", &[], vec![el(50, "ul", &[("id", "list")], vec![])])]);
         let mut wire = serde_json::to_string(&p.event(kf(0, frame(tree, vec![], vec![])))).unwrap();
         let mut send = |p: &mut Publisher, t: u64, m: MutEvent| wire.push_str(&serde_json::to_string(&p.event(DcastEvent::new(t, EventPayload::Mut(m)))).unwrap());

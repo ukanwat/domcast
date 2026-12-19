@@ -164,7 +164,9 @@ setTimeout(() => { const p = document.createElement("p"); p.id = "later"; p.text
     assert_eq!(v.warnings.iter().map(|w| w.code.as_str()).collect::<Vec<_>>(), ["DOM_DEPTH_CLIPPED"]);
 }
 
-/// B4: password / payment / one-time-code values never reach the file, attribute or live.
+/// B4: password / payment / one-time-code values never reach the file, attribute or live,
+/// including a field that becomes a password later, an inserted one, and a value attribute set
+/// by script. The engine is the only place this is done (M2): streams send what it emits.
 #[tokio::test]
 async fn b4_sensitive_values_are_masked_everywhere() {
     if find_chrome_binary().is_err() {
@@ -175,7 +177,11 @@ async fn b4_sensitive_values_are_masked_everywhere() {
 <input id=cc autocomplete="cc-number" value="4111111111111111">
 <input id=otp autocomplete="one-time-code" value="987654">
 <input id=name value="visible name">
-<script>setTimeout(()=>{pw.value='hunter2-live';pw.setAttribute('value','hunter2-attr2');cc.value='5500000000000004'},400)</script>
+<input id=later value="plain before">
+<div id=box></div>
+<script>setTimeout(()=>{pw.value='hunter2-live';pw.setAttribute('value','hunter2-attr2');cc.value='5500000000000004';
+  later.type='password';later.value='hunter2-later';later.setAttribute('value','hunter2-later-attr');
+  box.innerHTML='<input type=PASSWORD value=hunter2-inserted>';cc.setAttribute('value','hunter2-cc-attr')},400)</script>
 </body>"#;
     let server = EphemeralServer::start(routes(&[("/", "text/html; charset=utf-8", page)])).await.unwrap();
     let (archive, _) = record(&format!("{}/", server.base_url), 1500).await;

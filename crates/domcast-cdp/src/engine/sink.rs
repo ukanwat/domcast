@@ -2,6 +2,13 @@
 //! asset bytes into an [`EventSink`] as they happen; [`ArchiveSink`] (the `.dcast` file writer)
 //! collects them and packs the archive at the end. A live sink (e.g. a WebSocket for
 //! `rec --live`) implements the same trait.
+//!
+//! Invariant: a sink's on-disk bytes are always post-redaction. Events and assets reach a sink
+//! unredacted (redaction rules need the whole recording), so [`ArchiveSink`] holds them in memory
+//! only and writes nothing; the host redacts the finished archive before it writes the file.
+//! Anything that persists a recording while it runs (a journal against a killed recorder) must
+//! write events already redacted, as a stream sends them. A launched browser's own profile is
+//! kept off disk too (`--incognito`, see `chrome.rs`).
 
 use super::transport::MaybeSend;
 use crate::assets::{collect_external_subresource_urls, infer_mime, rewrite_archive_assets};
@@ -33,17 +40,15 @@ pub trait EventSink: MaybeSend {
     fn on_read_result(&mut self, _index: u64, _done: bool) {}
 }
 
-/// A live consumer in front of [`ArchiveSink`] (e.g. a WebSocket stream, `rec --stream`).
-/// It sees every event and asset first and returns what to archive, so a tee'd file holds
-/// exactly the events the tap published (rewritten, redacted, plus any it adds).
+/// A live consumer beside [`ArchiveSink`] (e.g. a WebSocket stream, `rec --stream`). It sees
+/// every event and asset the archive gets, as they come, and changes none of them: what is
+/// recorded never depends on who watches, so `rec --stream -o f` and `rec -o f` write the same
+/// file from the same events.
 pub trait Tap: MaybeSend {
-    /// Returns the events to archive in place of `event` (may be empty).
-    fn on_event(&mut self, event: DcastEvent) -> Vec<DcastEvent>;
-    /// Returns extra events to archive (e.g. fix-ups that point at the new asset).
-    fn on_asset(&mut self, key: &str, mime: &str, bytes: &[u8]) -> Vec<DcastEvent>;
-    /// Recording ended: the tap may rewrite the metadata and the final state (used for the
-    /// self-check) the same way it rewrote the events.
-    fn on_end(&mut self, meta: &mut DcastMeta, final_state: &mut Option<(u32, FrameSnapshot)>);
+    fn on_event(&mut self, event: &DcastEvent);
+    fn on_asset(&mut self, key: &str, mime: &str, bytes: &[u8]);
+    /// Recording ended (see [`EventSink::on_end`]).
+    fn on_end(&mut self, meta: &DcastMeta, final_state: Option<&(u32, FrameSnapshot)>);
     /// See [`EventSink::on_read_result`].
     fn on_read_result(&mut self, _index: u64, _done: bool) {}
 }
@@ -145,7 +150,7 @@ impl ArchiveSink {
         Self::default()
     }
 
-    /// Archive what `tap` publishes (see [`Tap`]).
+    /// Also hands everything to `tap` (see [`Tap`]).
     pub fn with_tap(tap: Box<dyn Tap>) -> Self {
         Self {
             tap: Some(tap),
@@ -188,15 +193,15 @@ impl EventSink for ArchiveSink {
     }
 
     fn on_event(&mut self, event: DcastEvent) {
-        match &mut self.tap {
-            Some(tap) => self.events.extend(tap.on_event(event)),
-            None => self.events.push(event),
+        if let Some(tap) = &mut self.tap {
+            tap.on_event(&event);
         }
+        self.events.push(event);
     }
 
     fn on_asset(&mut self, key: &str, mime: &str, bytes: Vec<u8>) {
         if let Some(tap) = &mut self.tap {
-            self.events.extend(tap.on_asset(key, mime, &bytes));
+            tap.on_asset(key, mime, &bytes);
         }
         if !bytes.is_empty() {
             self.assets.insert(
@@ -209,9 +214,9 @@ impl EventSink for ArchiveSink {
         }
     }
 
-    fn on_end(&mut self, mut meta: DcastMeta, mut final_state: Option<(u32, FrameSnapshot)>) {
+    fn on_end(&mut self, meta: DcastMeta, final_state: Option<(u32, FrameSnapshot)>) {
         if let Some(tap) = &mut self.tap {
-            tap.on_end(&mut meta, &mut final_state);
+            tap.on_end(&meta, final_state.as_ref());
         }
         self.meta = Some(meta);
         self.final_state = final_state;

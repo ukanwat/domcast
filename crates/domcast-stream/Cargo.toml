@@ -16,6 +16,7 @@ regex.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 futures-util.workspace = true
+getrandom.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
