@@ -3,7 +3,8 @@
 //! The engine learns from Chrome which platform faces rendered the page's text
 //! (`CSS.getPlatformFontsForNode`, by PostScript name); CDP never hands out the font files, so the
 //! host that launched the browser reads them from its own font directories. A face is found by
-//! its PostScript name: the `name` table's (ID 6) or a variable font's named instance (`fvar`).
+//! its PostScript name: the `name` table's (ID 6) or a variable font's named instance (`fvar`;
+//! CoreText calls one the font gives no PostScript name `<the font's>_<instance>`).
 //! One face of a collection (`.ttc`) is written out as a standalone font.
 
 use crate::engine::{FontFiles, PlatformFace};
@@ -57,9 +58,12 @@ impl FontFiles for HostFonts {
     }
 
     fn face(&mut self, postscript: &str) -> Option<PlatformFace> {
-        let at = self.index().get(postscript)?.clone();
-        let data = std::fs::read(&at.path).ok()?;
-        platform_face(&data, at.index)
+        let index = self.index();
+        let load = |at: &Located| platform_face(&std::fs::read(&at.path).ok()?, at.index);
+        match index.get(postscript) {
+            Some(at) => load(at),
+            None => load(index.get(postscript.rsplit_once('_')?.0)?).filter(|f| f.variable),
+        }
     }
 }
 
@@ -184,11 +188,16 @@ fn fvar_instance_ps_ids(fvar: &[u8]) -> Vec<u16> {
 
 /// One face of `data` (a font or a collection) as a standalone font, with the `@font-face`
 /// descriptors that make CSS font matching treat it as the platform did: its weight, style and
-/// width, or the ranges of its variation axes.
+/// width, or the ranges of its variation axes. `None` for a font with Apple's older axes
+/// (Skia), which count in multiples of the regular (its default is 1), not in CSS's units: no
+/// descriptors pick its weights, and the only system that has it draws it right by its name.
 pub fn platform_face(data: &[u8], index: u32) -> Option<PlatformFace> {
     let face = ttf_parser::Face::parse(data, index).ok()?;
     let bytes = if data.get(0..4) == Some(b"ttcf") { extract_face(data, index)? } else { data.to_vec() };
     let axis = |tag: &[u8; 4]| face.variation_axes().into_iter().find(|a| a.tag == ttf_parser::Tag::from_bytes(tag));
+    if [b"wght", b"wdth"].into_iter().filter_map(axis).any(|a| a.def_value == 1.0) {
+        return None;
+    }
     let weight = match axis(b"wght") {
         Some(a) => format!("{} {}", a.min_value, a.max_value),
         None => face.weight().to_number().to_string(),
@@ -278,6 +287,20 @@ mod tests {
             assert!(f.number_of_glyphs() > 0, "{ps}");
             assert!(face.desc.starts_with("font-weight:"), "{}", face.desc);
         }
+    }
+
+    /// The bold of a variable font whose instances have no PostScript names, as CoreText calls it,
+    /// is that font; a font whose axes are not in CSS's units is left to the viewer.
+    #[test]
+    fn finds_unnamed_variations() {
+        let mut host = HostFonts::new();
+        if !host.index().contains_key("STIXTwoText") || !host.index().contains_key("Skia-Regular") {
+            return; // not a Mac
+        }
+        let (regular, bold) = (host.face("STIXTwoText").unwrap(), host.face("STIXTwoText_Bold").expect("the variable font"));
+        assert!(bold.variable && bold.bytes == regular.bytes && bold.desc.starts_with("font-weight:400 700;"), "{}", bold.desc);
+        assert!(host.face("Menlo_Bold").is_none() && host.face("Menlo-Regular_Bold").is_none());
+        assert!(host.face("Skia-Regular").is_none() && host.face("Skia-Regular_Bold").is_none());
     }
 }
 

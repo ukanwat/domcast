@@ -108,13 +108,29 @@ pub fn is_font_asset(bytes: &[u8], mime: &str) -> bool {
     false
 }
 
-/// Subsets a TTF, OTF, WOFF1, or WOFF2 font to the exact Unicode codepoints in `chars`.
+/// The layout features a subset can be drawn with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Features {
+    /// Every one the font has.
+    All,
+    /// Those a browser applies to text whose CSS asks for none (`font-feature-settings`,
+    /// `font-variant`), and `tnum`, which its own stylesheet asks for in list markers.
+    Unasked,
+}
+
+/// [`subset_font_for`] text with any layout feature.
+pub fn subset_font(bytes: &[u8], mime: &str, chars: &BTreeSet<char>) -> Option<(Vec<u8>, String)> {
+    subset_font_for(bytes, mime, chars, Features::All)
+}
+
+/// Subsets a TTF, OTF, WOFF1, or WOFF2 font to the exact Unicode codepoints in `chars`, drawn with
+/// `features`.
 ///
 /// Rebuilds a valid OpenType `cmap` table (format 4 + optional format 12) and preserves
 /// `hhea` (with updated `numberOfHMetrics`) and `OS/2` tables so browsers can load the
 /// subsetted font directly. Returns `None` on any error or if the subset is not smaller,
 /// guaranteeing callers can safely keep original bytes.
-pub fn subset_font(bytes: &[u8], mime: &str, chars: &BTreeSet<char>) -> Option<(Vec<u8>, String)> {
+pub fn subset_font_for(bytes: &[u8], mime: &str, chars: &BTreeSet<char>, features: Features) -> Option<(Vec<u8>, String)> {
     if bytes.len() < 12 || chars.is_empty() {
         return None;
     }
@@ -128,7 +144,7 @@ pub fn subset_font(bytes: &[u8], mime: &str, chars: &BTreeSet<char>) -> Option<(
         _ => return None,
     };
 
-    let result = std::panic::catch_unwind(|| subset_sfnt(&sfnt, chars)).ok()??;
+    let result = std::panic::catch_unwind(|| subset_sfnt(&sfnt, chars, features)).ok()??;
 
     // Only keep subset if strictly smaller than the original asset.
     if result.0.len() >= bytes.len() {
@@ -150,14 +166,14 @@ pub fn subset_font(bytes: &[u8], mime: &str, chars: &BTreeSet<char>) -> Option<(
 /// A font with layout, variation or other tables: HarfBuzz's subsetter (the `harfbuzz`
 /// feature) keeps its rendering; without it the font is kept whole.
 #[cfg(feature = "harfbuzz")]
-fn layout_subset(sfnt: &[u8], chars: &BTreeSet<char>) -> Option<(Vec<u8>, String)> {
-    let out = crate::hb::subset(sfnt, chars)?;
+fn layout_subset(sfnt: &[u8], chars: &BTreeSet<char>, features: Features) -> Option<(Vec<u8>, String)> {
+    let out = crate::hb::subset(sfnt, chars, features)?;
     let mime = if out.get(..4) == Some(b"OTTO") { "font/otf" } else { "font/ttf" };
     Some((out, mime.to_string()))
 }
 
 #[cfg(not(feature = "harfbuzz"))]
-fn layout_subset(_sfnt: &[u8], _chars: &BTreeSet<char>) -> Option<(Vec<u8>, String)> {
+fn layout_subset(_sfnt: &[u8], _chars: &BTreeSet<char>, _features: Features) -> Option<(Vec<u8>, String)> {
     None
 }
 
@@ -175,9 +191,9 @@ fn subset_keeps_rendering(sfnt: &[u8]) -> bool {
         .is_ok_and(|f| f.table_records.into_iter().all(|r| SUBSET_KEEPS.iter().any(|t| r.tag.to_bytes() == **t)))
 }
 
-fn subset_sfnt(sfnt: &[u8], chars: &BTreeSet<char>) -> Option<(Vec<u8>, String)> {
+fn subset_sfnt(sfnt: &[u8], chars: &BTreeSet<char>, features: Features) -> Option<(Vec<u8>, String)> {
     if !subset_keeps_rendering(sfnt) {
-        return layout_subset(sfnt, chars);
+        return layout_subset(sfnt, chars, features);
     }
     let face = Face::parse(sfnt, 0).ok()?;
     let mut remapper = GlyphRemapper::new();

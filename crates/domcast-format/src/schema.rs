@@ -1090,6 +1090,9 @@ pub struct MutEvent {
     /// map yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fonts: Option<String>,
+    /// The same for nested frames: `[id, fonts]`, by the frame's `#f` node (at any depth).
+    #[serde(default, rename = "frameFonts", skip_serializing_if = "Vec::is_empty")]
+    pub frame_fonts: Vec<(u32, String)>,
     /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
     #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
     pub extra: Extra,
@@ -1107,6 +1110,7 @@ impl MutEvent {
             && self.tr.is_empty()
             && self.vstyle.is_empty()
             && self.fonts.is_none()
+            && self.frame_fonts.is_empty()
     }
 }
 

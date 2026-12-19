@@ -232,9 +232,14 @@ export class LateAssets implements AssetTracker {
    *  texts (render-blocking), and the fonts of the text it shows (an @font-face whose source is
    *  still a ref, not reported missing, of a family, weight and style that text in the
    *  viewport uses). A face no visible text uses fills in later, as a browser swaps fonts in. */
-  holds(doc: Document): boolean {
+  holds(docs: Document[]): boolean {
+    this.first.clear();
     // Every ref the gate could wait on is requested (`missing()`, the WANT list).
-    const texts = this.texts.size > 0;
+    const fonts = docs.filter((d) => this.holdsFonts(d)).length;
+    return this.texts.size + fonts > 0;
+  }
+
+  private holdsFonts(doc: Document): boolean {
     const faces: CSSFontFaceRule[] = [];
     for (const sh of doc.styleSheets) {
       let rules: CSSRuleList;
@@ -273,12 +278,11 @@ export class LateAssets implements AssetTracker {
     // link instead of starting a round trip after it.
     const used = faces.length || this.lacks.size ? visibleFonts(doc) : new Map<string, string>();
     const shown = faces.filter(shownBy(used));
-    this.first.clear();
     // Subsets here that lack a character of the text on screen.
-    for (const [h, chars] of this.lacks) if (this.showsLacking(doc, used, this.assetUrls.get(h), chars)) this.first.add(h);
-    const short = this.first.size > 0;
+    let short = false;
+    for (const [h, chars] of this.lacks) if (this.showsLacking(doc, used, this.assetUrls.get(h), chars)) short = !!this.first.add(h);
     for (const r of shown) for (const m of r.style.getPropertyValue("src").matchAll(REF)) if (!this.gone.has(m[0].slice(10))) this.first.add(m[0].slice(10));
-    return texts || short || shown.length > 0;
+    return short || shown.length > 0;
   }
 
   /** Fonts here as subsets that lack characters the page may draw (`lacks`), until a larger one

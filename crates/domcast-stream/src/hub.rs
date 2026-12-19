@@ -49,7 +49,7 @@ pub(crate) struct Asset {
     /// Content encoding of `bytes` (SCHEMA.md: gzip for text-like mimes), as files store it.
     enc: Option<&'static str>,
     /// The bytes as sent.
-    bytes: Arc<Vec<u8>>,
+    pub(crate) bytes: Arc<Vec<u8>>,
     /// Assets a stylesheet text references (its fonts, images): a frame that uses the
     /// stylesheet needs them too.
     refs: Arc<Vec<String>>,
@@ -2754,6 +2754,42 @@ mod tests {
         let mut f = mk_frame(el(1, "html", &[], vec![el(2, "body", &[], body)]), vec![], vec![]);
         f.fonts = Some(format!("@font-face{{font-family:\"X\";src:url(\"dcast://a/{font}\")}}"));
         DcastEvent::new(1, EventPayload::Kf(domcast_format::KfEvent { epoch, frame: f, extra: Default::default() }))
+    }
+
+    /// A font only a nested frame uses goes as a subset too, however its rules come: in the
+    /// keyframe, with a frame that is added, or restated (`frameFonts`).
+    #[test]
+    fn a_nested_frames_platform_font_goes_as_its_subset_first() {
+        let Some(bytes) = FONTS.iter().find_map(|p| std::fs::read(p).ok()) else {
+            return; // a host without fonts
+        };
+        let font = DcastArchive::asset_hash(&bytes);
+        let rules = format!("@font-face{{font-family:\"X\";src:url(\"dcast://a/{font}\")}}");
+        let frame_node = |fonts: Option<String>| {
+            let mut f = mk_frame(el(12, "html", &[], vec![DomNode::text(13, "Hello")]), vec![], vec![]);
+            f.fonts = fonts;
+            el(10, "iframe", &[], vec![DomNode::Frame { id: 11, frame: Box::new(f) }])
+        };
+        let kf = |body: Vec<DomNode>| DcastEvent::new(1, EventPayload::Kf(domcast_format::KfEvent { epoch: 1, frame: mk_frame(el(1, "html", &[], body), vec![], vec![]), extra: Default::default() }));
+        let mutate = |m: domcast_format::MutEvent| DcastEvent::new(2, EventPayload::Mut(domcast_format::MutEvent { epoch: 1, ..m }));
+        let ways = [
+            vec![kf(vec![frame_node(Some(rules.clone()))])],
+            vec![kf(vec![]), mutate(domcast_format::MutEvent { add: vec![domcast_format::MutAdd { p: 1, prev: None, n: frame_node(Some(rules.clone())), extra: Default::default() }], ..Default::default() })],
+            vec![kf(vec![frame_node(None)]), mutate(domcast_format::MutEvent { frame_fonts: vec![(11, rules.clone())], ..Default::default() })],
+        ];
+        for (i, evs) in ways.into_iter().enumerate() {
+            let (mut hub, c) = joined_hub();
+            drain(&c);
+            let mut prep = WirePrep::default();
+            hub.insert(prep.asset(font.clone(), "font/ttf".into(), bytes.clone()));
+            for ev in evs {
+                let (wire, ready) = prep.events(&[ev]);
+                hub.insert(ready);
+                hub.publish(&wire);
+            }
+            let got = order(&c, &font);
+            assert!(got.ends_with(&["font#1".to_string(), "font".to_string()]), "way {i}: {got:?}");
+        }
     }
 
     /// A platform font goes as its subset, ahead of images, and whole when nothing else waits.

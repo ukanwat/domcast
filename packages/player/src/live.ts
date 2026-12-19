@@ -340,7 +340,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     };
     if (old) {
       const renderer = player?.renderer;
-      if (renderer) await assets.swapFont(new Set([renderer.onScreen.contentDocument, renderer.getDoc()].filter((d) => !!d) as Document[]), old, url);
+      if (renderer) await assets.swapFont(new Set([renderer.onScreen.contentDocument, renderer.getDoc(), ...renderer.frameDocs()].filter((d) => !!d) as Document[]), old, url);
       URL.revokeObjectURL(old);
     }
     done();

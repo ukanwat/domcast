@@ -196,6 +196,37 @@ impl VirtualDom {
         }
     }
 
+    /// The frame of `#f` node `id`, at any depth.
+    fn frame_mut(&mut self, id: u32) -> Option<&mut FrameSnapshot> {
+        if matches!(self.nodes.get(&id), Some(VNode::Frame { .. })) {
+            return self.nodes.get_mut(&id).and_then(|n| match n {
+                VNode::Frame { frame, .. } => Some(&mut **frame),
+                _ => None,
+            });
+        }
+        let mut todo: Vec<&mut DomNode> = self
+            .nodes
+            .values_mut()
+            .filter_map(|n| match n {
+                VNode::Frame { frame, .. } => Some(&mut frame.tree),
+                _ => None,
+            })
+            .collect();
+        while let Some(n) = todo.pop() {
+            match n {
+                DomNode::Frame { id: i, frame } => {
+                    if *i == id {
+                        return Some(&mut **frame);
+                    }
+                    todo.push(&mut frame.tree);
+                }
+                DomNode::Element { children, .. } | DomNode::ShadowRoot { children, .. } => todo.extend(children),
+                _ => {}
+            }
+        }
+        None
+    }
+
     /// Applies a single timeline event to this virtual DOM state.
     pub fn apply_event(&mut self, event: &DcastEvent) {
         match &event.payload {
@@ -297,6 +328,11 @@ impl VirtualDom {
                 }
                 if m.fonts.is_some() {
                     self.fonts = m.fonts.clone();
+                }
+                for (id, fonts) in &m.frame_fonts {
+                    if let Some(f) = self.frame_mut(*id) {
+                        f.fonts = Some(fonts.clone());
+                    }
                 }
                 for tr in &m.tr {
                     self.trans.insert((tr.id, tr.p.clone()), tr.clone());

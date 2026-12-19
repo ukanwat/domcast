@@ -450,6 +450,19 @@ impl Mirror {
     }
 
     /// All element ids with the given tag, sorted.
+    /// The `#f` node of a frame element (`<iframe>`).
+    pub fn frame_node(owner: u32, ids: &mut NodeIds) -> u32 {
+        ids.synth(owner, SYNTH_FRAME)
+    }
+
+    /// The element that owns the out-of-process frame `frame`.
+    pub fn frame_element(&self, frame: &str) -> Option<u32> {
+        self.nodes.iter().find_map(|(id, n)| match &n.kind {
+            Kind::Element { frame_id: Some(f), .. } if f == frame => Some(*id),
+            _ => None,
+        })
+    }
+
     pub fn elements_by_tag(&self, tag: &str) -> Vec<u32> {
         let mut ids: Vec<u32> = self
             .nodes

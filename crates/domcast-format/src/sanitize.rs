@@ -156,7 +156,7 @@ pub fn sanitize_document(doc: &mut DcastDocument) -> SanitizeStats {
         match &mut event.payload {
             EventPayload::Kf(kf) => sanitize_frame(&mut kf.frame, &mut stats),
             EventPayload::Mut(mut_ev) => {
-                if let Some(f) = mut_ev.fonts.as_mut() {
+                for f in mut_ev.fonts.iter_mut().chain(mut_ev.frame_fonts.iter_mut().map(|(_, f)| f)) {
                     *f = sanitize_css(f, &mut stats);
                 }
                 mut_ev.add.retain_mut(|add| {

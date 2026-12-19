@@ -1,9 +1,10 @@
 //! HarfBuzz's subsetter (vendored, `build.rs`): subsets fonts whose layout (GSUB/GPOS/kern/AAT),
 //! variations (fvar/gvar/HVAR) or other tables the native subsetter can't carry, keeping their
-//! rendering. Every layout feature, script, name and table stays; glyph ids stay as they are, so
+//! rendering. Every layout feature (or those that can apply: [`Features`]), script, name and table stays; glyph ids stay as they are, so
 //! tables HarfBuzz passes through unchanged stay valid; only glyphs no kept character reaches
 //! (directly or through layout substitutions) lose their outlines and variation data.
 
+use crate::Features;
 use std::collections::BTreeSet;
 use std::os::raw::{c_char, c_uint, c_void};
 
@@ -47,9 +48,9 @@ unsafe extern "C" {
     fn hb_set_invert(set: *mut Set);
 }
 
-/// `sfnt` subset to the glyphs `chars` reach; `None` if HarfBuzz fails or the glyphs its layout
+/// `sfnt` subset to the glyphs `chars` reach through `features`; `None` if HarfBuzz fails or the glyphs its layout
 /// can produce are not known (the font is then kept whole).
-pub fn subset(sfnt: &[u8], chars: &BTreeSet<char>) -> Option<Vec<u8>> {
+pub fn subset(sfnt: &[u8], chars: &BTreeSet<char>, features: Features) -> Option<Vec<u8>> {
     // HarfBuzz follows GSUB from the characters to every glyph they can become, but not Apple's
     // `morx` (macOS faces: ligatures, alternates): those glyphs are named here.
     let glyphs = crate::aat::substitutes(sfnt, chars)?;
@@ -73,10 +74,20 @@ pub fn subset(sfnt: &[u8], chars: &BTreeSet<char>) -> Option<Vec<u8>> {
             }
             // Keep every table (none dropped), layout feature, name and name language.
             hb_set_clear(hb_subset_input_set(input, SETS_DROP_TABLE_TAG));
-            for all in [SETS_NAME_ID, SETS_NAME_LANG_ID, SETS_LAYOUT_FEATURE_TAG] {
+            for all in [SETS_NAME_ID, SETS_NAME_LANG_ID] {
                 let s = hb_subset_input_set(input, all);
                 hb_set_clear(s);
                 hb_set_invert(s);
+            }
+            // The set starts as what HarfBuzz, the browsers' shaper, turns on unasked (or a
+            // browser for it: vertical text, spacing of CJK punctuation).
+            let tags = hb_subset_input_set(input, SETS_LAYOUT_FEATURE_TAG);
+            match features {
+                Features::All => {
+                    hb_set_clear(tags);
+                    hb_set_invert(tags);
+                }
+                Features::Unasked => hb_set_add(tags, u32::from_be_bytes(*b"tnum")),
             }
             hb_subset_input_set_flags(input, FLAGS);
             let sub = hb_subset_or_fail(face, input);
@@ -137,7 +148,7 @@ mod tests {
         };
         let font = std::fs::read(path).unwrap();
         let chars: std::collections::BTreeSet<char> = "Hacker News: fi fl 0123".chars().collect();
-        let out = super::subset(&font, &chars).expect("subset");
+        let out = super::subset(&font, &chars, super::Features::All).expect("subset");
         assert!(out.len() < font.len() / 2, "{} -> {}", font.len(), out.len());
         let (a, b) = (ttf_parser::Face::parse(&font, 0).unwrap(), ttf_parser::Face::parse(&out, 0).unwrap());
         for c in &chars {

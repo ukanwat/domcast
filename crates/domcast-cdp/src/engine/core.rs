@@ -2,7 +2,7 @@ use super::boot::{
     INTERACTION_BINDING, INTERACTION_JS, ISOLATED_WORLD, OBJECT_GROUP, READ_CANVAS_FN,
     READ_MEDIA_FN, READ_SHEET_FN, READ_TRANSITION_FN, READ_VALUE_FN, VERIFY_SHEET_FN,
 };
-use super::fonts::{FontFiles, FontState, Request as FontRequest};
+use super::fonts::{DocKey, FontFiles, FontState, Request as FontRequest};
 use super::diff::{diff_attrs, diff_subtree_into, diff_trees, find, find_mut};
 use super::ids::{MAIN, NodeIds};
 use super::mirror::{Kind, Mirror, SerializeCtx, walk_pushed};
@@ -288,9 +288,9 @@ pub enum Followup {
     /// Pixel tile capture (`domcast-tiles`).
     Tile(TileFollowup),
     /// Platform fonts: DOM agent ids of one element per new font request, then the faces the
-    /// engine rendered its text with (`CSS.getPlatformFontsForNode`).
-    FontNodes { doc_gen: u64, reqs: Vec<FontRequest> },
-    FontsOf { doc_gen: u64, req: FontRequest },
+    /// engine rendered its text with (`CSS.getPlatformFontsForNode`). All of one session.
+    FontNodes { doc_gen: u64, session: Option<String>, reqs: Vec<(DocKey, FontRequest)> },
+    FontsOf { doc_gen: u64, doc: DocKey, req: FontRequest },
     /// The text runs' font requests after a subtree read added nodes (`DOMSnapshot`, font
     /// properties only), so new text gets its faces without waiting for a full read.
     FontSnapshot { doc_gen: u64 },
@@ -477,6 +477,8 @@ struct Shown {
     trans: BTreeMap<(u32, String), Transition>,
     vstyle: BTreeMap<u32, String>,
     fonts: Option<String>,
+    /// The frames' ones, by `#f` node (`tree` holds none).
+    frame_fonts: BTreeMap<u32, String>,
     win_scroll: (f64, f64),
     top_layer: Vec<TopLayerState>,
     vp: Viewport,
@@ -722,7 +724,7 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     value_objs: HashMap<u32, String>,
     tiles: Option<TileCapture>,
     tile_cmds: Vec<CdpCommand>,
-    /// Platform fonts of the top document (SCHEMA.md §3.3).
+    /// Platform fonts of the page's documents (SCHEMA.md §3.3).
     fonts: FontState,
     /// The last subtree read added elements (see `font_snapshot_cmd`).
     elements_added: bool,
@@ -1472,9 +1474,61 @@ impl<S: EventSink> RecorderEngine<S> {
         self.mirror.serialize(root, &ctx, &mut self.ids, None)
     }
 
+    /// The platform font rules of the frames in the current state, by `#f` node.
+    fn frame_fonts(&mut self) -> BTreeMap<u32, String> {
+        let mut out = BTreeMap::new();
+        for ((frame, backend), css) in self.fonts.frames() {
+            let Some(doc) = self.ids.get(frame, *backend) else { continue };
+            // An out-of-process frame's own document is its `<iframe>`'s in the target around it.
+            let mirror = if frame == MAIN { Some(&self.mirror) } else { self.child_frames.get(frame) };
+            let owner = match mirror {
+                Some(m) if m.root == Some(doc) => std::iter::once(&self.mirror).chain(self.child_frames.values()).find_map(|m| m.frame_element(frame)),
+                Some(m) => m.node(doc).and_then(|n| n.parent),
+                None => None,
+            };
+            if let Some(owner) = owner {
+                out.insert(Mirror::frame_node(owner, &mut self.ids), css.clone());
+            }
+        }
+        out
+    }
+
+    /// The document (as [`FontState`] names it) node `id` is in.
+    fn document_of(&self, id: u32) -> Option<DocKey> {
+        let (frame, _) = self.ids.backend(id)?;
+        let mirror = if frame == MAIN { &self.mirror } else { self.child_frames.get(frame)? };
+        let mut at = id;
+        while !matches!(mirror.node(at)?.kind, Kind::Document { .. }) {
+            at = mirror.node(at)?.parent?;
+        }
+        self.ids.backend(at).map(|(f, b)| (f.to_string(), b))
+    }
+
+    /// The web fonts of each document: what the `@font-face` rules of its sheets define. A sheet
+    /// whose document is not known (a constructed one) counts for all.
+    fn update_webfonts(&mut self) {
+        let mut all: HashSet<String> = HashSet::new();
+        let mut of: HashMap<DocKey, HashSet<String>> = HashMap::new();
+        for s in self.sheets.values() {
+            let names = s.text.as_deref().map(font_face_families).unwrap_or_default();
+            if names.is_empty() {
+                continue;
+            }
+            match s.owner.and_then(|o| self.document_of(o)) {
+                Some(doc) => of.entry(doc).or_default().extend(names),
+                None => all.extend(names),
+            }
+        }
+        for doc in self.fonts.docs() {
+            let names = of.remove(&doc).unwrap_or_default().into_iter().chain(all.iter().cloned()).collect();
+            self.fonts.set_webfonts(&doc, names);
+        }
+    }
+
     /// The full frame for the current state (keyframes and the final self-check).
     fn current_frame(&mut self) -> Option<FrameSnapshot> {
-        let tree = self.serialize_root()?;
+        let mut tree = self.serialize_root()?;
+        set_frame_fonts(&mut tree, &self.frame_fonts());
         let root = self.mirror.root?;
         let mut adopted: Vec<String> = self.mirror.adopted.values().flatten().cloned().collect();
         adopted.sort();
@@ -1535,7 +1589,7 @@ impl<S: EventSink> RecorderEngine<S> {
                 self.scrollbar_w.map(|w| if w == 0 { Scrollbars::Kind(ScrollbarKind::Overlay) } else { Scrollbars::Gutter { gutter: w } })
             },
             opaque: self.opaque_ids(),
-            fonts: self.fonts.css.clone(),
+            fonts: self.fonts.css().cloned(),
             extra: Default::default(),
         })
     }
@@ -2319,18 +2373,27 @@ impl<S: EventSink> RecorderEngine<S> {
         CdpCommand::new("Runtime.evaluate", sb, followup)
     }
 
-    /// Font requests not seen yet in a snapshot of document `doc_gen`: asks which faces
-    /// rendered them (the rules change once the answers are in).
-    fn font_requests(&mut self, r: &Value, doc_gen: u64) -> Vec<CdpCommand> {
-        let reqs = self.fonts.on_snapshot(r, doc_gen);
+    /// Font requests not seen yet in a snapshot of document `doc_gen` (of an out-of-process
+    /// frame's `session`): asks which faces rendered them (the rules change once the answers are
+    /// in).
+    fn font_requests(&mut self, r: &Value, doc_gen: u64, session: Option<String>) -> Vec<CdpCommand> {
+        let frame = match &session {
+            None => MAIN.to_string(),
+            Some(s) => match self.child_sessions.get(s) {
+                Some(f) => f.clone(),
+                None => return Vec::new(),
+            },
+        };
+        let reqs = self.fonts.on_snapshot(r, doc_gen, &frame);
         if self.fonts.rebuild() {
             self.dirty.other = true;
         }
         if reqs.is_empty() {
             return Vec::new();
         }
-        let (reqs, backends): (Vec<FontRequest>, Vec<u64>) = reqs.into_iter().unzip();
-        vec![CdpCommand::new("DOM.pushNodesByBackendIdsToFrontend", json!({ "backendNodeIds": backends }), Followup::FontNodes { doc_gen, reqs })]
+        let (reqs, backends): (Vec<(DocKey, FontRequest)>, Vec<u64>) = reqs.into_iter().map(|(d, r, b)| ((d, r), b)).unzip();
+        let on = session.clone();
+        vec![CdpCommand::new("DOM.pushNodesByBackendIdsToFrontend", json!({ "backendNodeIds": backends }), Followup::FontNodes { doc_gen, session, reqs }).on(on.as_deref())]
     }
 
     /// Elements were added: their text may use a font request no read has seen, whose face a
@@ -3323,7 +3386,12 @@ impl<S: EventSink> RecorderEngine<S> {
         self.shown = Some(Shown {
             root,
             doc_gen: self.accepting_gen,
-            tree: frame.tree.clone(),
+            // (Without the frames' fonts: a change of those is no change of the tree.)
+            tree: {
+                let mut t = frame.tree.clone();
+                set_frame_fonts(&mut t, &BTreeMap::new());
+                t
+            },
             inputs: self.values.inputs.clone(),
             el_scroll: self.values.el_scroll.clone(),
             sizes: self.values.sizes.clone(),
@@ -3331,6 +3399,7 @@ impl<S: EventSink> RecorderEngine<S> {
             trans: self.trans.clone(),
             vstyle: self.vstyle.clone(),
             fonts: frame.fonts.clone(),
+            frame_fonts: self.frame_fonts(),
             win_scroll: self.win_scroll,
             top_layer: self.top_layer.clone(),
             vp: frame.vp.clone(),
@@ -3507,6 +3576,12 @@ impl<S: EventSink> RecorderEngine<S> {
     /// (top layer, input values, scroll offsets, viewport), at `t`.
     fn emit_changes(&mut self, mut m: MutEvent, t: u64) {
         let vp = self.vp();
+        // A frame this adds comes with its fonts.
+        let frame_fonts = self.frame_fonts();
+        let mut with = HashSet::new();
+        for a in &mut m.add {
+            with.extend(set_frame_fonts(&mut a.n, &frame_fonts));
+        }
         let Some(shown) = self.shown.as_mut() else {
             return;
         };
@@ -3553,10 +3628,12 @@ impl<S: EventSink> RecorderEngine<S> {
                 shown.vstyle.insert(*id, css.clone());
             }
         }
-        if shown.fonts != self.fonts.css && self.fonts.css.is_some() {
-            m.fonts = self.fonts.css.clone();
-            shown.fonts = self.fonts.css.clone();
+        if shown.fonts.as_ref() != self.fonts.css() && self.fonts.css().is_some() {
+            m.fonts = self.fonts.css().cloned();
+            shown.fonts = m.fonts.clone();
         }
+        m.frame_fonts = frame_fonts.iter().filter(|(id, css)| shown.frame_fonts.get(id) != Some(css) && !with.contains(id)).map(|(id, css)| (*id, css.clone())).collect();
+        shown.frame_fonts = frame_fonts;
         for (key, tr) in &self.trans {
             if shown.trans.get(key) != Some(tr) && self.mirror.nodes.contains_key(&tr.id) {
                 m.tr.push(tr.clone());
@@ -4048,7 +4125,7 @@ impl<S: EventSink> RecorderEngine<S> {
                 if let (Some(read), Ok(r)) = (&mut self.read, result) {
                     read.values = Some(r.clone());
                     let doc_gen = read.doc_gen;
-                    cmds.extend(self.font_requests(r, doc_gen));
+                    cmds.extend(self.font_requests(r, doc_gen, None));
                 }
                 cmds
             }
@@ -4057,11 +4134,11 @@ impl<S: EventSink> RecorderEngine<S> {
                 self.fonts.snap_next = now_ms + 9 * cost;
                 match result {
                     // A snapshot of an older document says nothing about this one.
-                    Ok(r) if doc_gen == self.doc_gen => self.font_requests(r, doc_gen),
+                    Ok(r) if doc_gen == self.doc_gen => self.font_requests(r, doc_gen, None),
                     _ => Vec::new(),
                 }
             }
-            Followup::FontNodes { doc_gen, reqs } => {
+            Followup::FontNodes { doc_gen, session, reqs } => {
                 let nids: Vec<u64> = result
                     .ok()
                     .and_then(|r| r.get("nodeIds"))
@@ -4069,22 +4146,22 @@ impl<S: EventSink> RecorderEngine<S> {
                     .map(|a| a.iter().map(|n| n.as_u64().unwrap_or(0)).collect())
                     .unwrap_or_default();
                 let mut cmds = Vec::new();
-                for (i, req) in reqs.into_iter().enumerate() {
+                for (i, (doc, req)) in reqs.into_iter().enumerate() {
                     match nids.get(i).copied().filter(|n| *n != 0) {
-                        Some(nid) => cmds.push(CdpCommand::new("CSS.getPlatformFontsForNode", json!({ "nodeId": nid }), Followup::FontsOf { doc_gen, req })),
-                        None => self.fonts.forget(&req, doc_gen),
+                        Some(nid) => cmds.push(CdpCommand::new("CSS.getPlatformFontsForNode", json!({ "nodeId": nid }), Followup::FontsOf { doc_gen, doc, req }).on(session.as_deref())),
+                        None => self.fonts.forget(&doc, &req, doc_gen),
                     }
                 }
                 cmds
             }
-            Followup::FontsOf { doc_gen, req } => {
+            Followup::FontsOf { doc_gen, doc, req } => {
                 let Ok(r) = result else {
-                    self.fonts.forget(&req, doc_gen);
+                    self.fonts.forget(&doc, &req, doc_gen);
                     return Vec::new();
                 };
-                self.fonts.webfonts = self.sheets.values().filter_map(|s| s.text.as_deref()).flat_map(font_face_families).collect();
+                self.update_webfonts();
                 let mut packed: Vec<(String, &'static str, Vec<u8>)> = Vec::new();
-                let changed = self.fonts.on_fonts(req, doc_gen, r, &mut |k, m, b| packed.push((k, m, b)));
+                let changed = self.fonts.on_fonts(&doc, req, doc_gen, r, &mut |k, m, b| packed.push((k, m, b)));
                 for (key, mime, bytes) in packed {
                     self.emit_asset(key, mime, bytes);
                 }
@@ -4119,11 +4196,14 @@ impl<S: EventSink> RecorderEngine<S> {
                 Some(root) => self.structure_received(Slot::ChildB(session), root, now_ms),
                 None => self.child_read_done(&session, None, now_ms),
             },
-            Followup::ChildValues { session: _ } => {
-                if let Ok(r) = result {
-                    self.child_values = Some(r.clone());
+            Followup::ChildValues { session } => {
+                let Ok(r) = result else { return Vec::new() };
+                self.child_values = Some(r.clone());
+                let doc_gen = self.read.as_ref().map(|r| r.doc_gen).or(self.subtree.as_ref().map(|s| s.doc_gen));
+                match doc_gen {
+                    Some(g) if g == self.doc_gen => self.font_requests(r, g, Some(session)),
+                    _ => Vec::new(),
                 }
-                Vec::new()
             }
             Followup::Defined => {
                 let Some(mut read) = self.read.take() else {
@@ -4694,7 +4774,7 @@ impl<S: EventSink> RecorderEngine<S> {
                 .on(Some(session)),
             CdpCommand::new(
                 "DOMSnapshot.captureSnapshot",
-                json!({ "computedStyles": ["content-visibility"], "includeDOMRects": true }),
+                json!({ "computedStyles": SNAPSHOT_STYLES, "includeDOMRects": true }),
                 Followup::ChildValues { session: session.to_string() },
             )
             .on(Some(session)),
@@ -4765,6 +4845,7 @@ impl<S: EventSink> RecorderEngine<S> {
         self.loading_frames.retain(|f| !f.starts_with(&format!("{session}|")));
         self.unreadable.remove(&session);
         if let Some(frame) = self.child_sessions.remove(&str_at(p, "/sessionId")) {
+            self.fonts.forget_frame(&frame);
             if let Some(old) = self.child_frames.remove(&frame) {
                 for id in old.nodes.keys() {
                     self.forget_values(*id);
@@ -5457,6 +5538,25 @@ fn native_tiles(budget: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>) ->
 #[cfg(not(feature = "tiles"))]
 fn native_tiles(_budget: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>) -> Option<TileCapture> {
     None
+}
+
+/// Sets the platform font rules of every frame in `n` (`fonts`, by `#f` node); returns the
+/// frames' nodes.
+fn set_frame_fonts(n: &mut DomNode, fonts: &BTreeMap<u32, String>) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut todo = vec![n];
+    while let Some(n) = todo.pop() {
+        match n {
+            DomNode::Element { children, .. } | DomNode::ShadowRoot { children, .. } => todo.extend(children),
+            DomNode::Frame { id, frame } => {
+                frame.fonts = fonts.get(id).cloned();
+                out.push(*id);
+                todo.push(&mut frame.tree);
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// The family names a stylesheet's `@font-face` rules define, lowercase.

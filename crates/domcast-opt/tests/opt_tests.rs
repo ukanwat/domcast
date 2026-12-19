@@ -901,3 +901,30 @@ fn redaction_rewrites_css_urls_in_stylesheet_text_stored_as_assets() {
     assert!(!out[HEADER_LEN + meta_len..].windows(5).any(|w| w == b"alice"));
     assert!(back.doc.assets.is_empty(), "in memory the text is inline");
 }
+
+/// The platform fonts of nested frames are used assets: optimizing keeps them (and points the
+/// rules at the subset), in the frame and in `mut.frameFonts`.
+#[test]
+fn optimize_keeps_the_fonts_of_nested_frames() {
+    let Some(font) = ["/System/Library/Fonts/Supplemental/Andale Mono.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"].iter().find_map(|p| std::fs::read(p).ok()) else {
+        return; // a host without fonts
+    };
+    let frame = |fonts: Option<String>| -> DomNode {
+        serde_json::from_value(serde_json::json!([10, "iframe", {}, [[11, "#f", { "url": "https://e.test/f", "title": "", "vp": { "w": 10, "h": 10, "dpr": 1 }, "scroll": [0, 0], "sheets": [], "fonts": fonts, "tree": [12, "p", {}, [[13, "#t", "hello"]]] }]]])).unwrap()
+    };
+    for later in [false, true] {
+        let mut archive = base_archive(DomNode::text(1, "x"), vec![]);
+        let rules = format!("@font-face{{font-family:\"F\";src:url(\"dcast://a/{}\")}}", archive.add_asset(font.clone(), "font/ttf", None));
+        let EventPayload::Kf(kf) = &mut archive.doc.events[0].payload else { panic!("a keyframe first") };
+        kf.frame.tree = frame((!later).then(|| rules.clone()));
+        let epoch = kf.epoch;
+        if later {
+            archive.doc.events.push(DcastEvent::new(100, EventPayload::Mut(MutEvent { epoch, frame_fonts: vec![(11, rules.clone())], ..Default::default() })));
+        }
+        let (out, _) = optimize(&archive, &OptimizeOpts::default()).unwrap();
+        let text = serde_json::to_string(&out.doc.events).unwrap();
+        let refs: Vec<&str> = text.split("dcast://a/").skip(1).map(|s| &s[..16]).collect();
+        assert!(!refs.is_empty() && refs.iter().all(|h| out.assets.contains_key(*h)), "later {later}: {refs:?}");
+        assert!(refs.iter().all(|h| out.assets[*h].len() < font.len()), "subset");
+    }
+}

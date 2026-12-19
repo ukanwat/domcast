@@ -242,6 +242,7 @@ fn binary_roundtrip_and_asset_offsets() {
                 tr: Vec::new(),
                 vstyle: Vec::new(),
                 fonts: None,
+                frame_fonts: vec![],
                 epoch: 0,
                 add: vec![MutAdd {
                     p: 3,
@@ -684,6 +685,7 @@ fn virtual_dom_reconstruct_diff_search_playwright() {
             tr: Vec::new(),
             vstyle: Vec::new(),
             fonts: None,
+            frame_fonts: vec![],
             epoch: 0,
             add: vec![MutAdd {
                 p: 3,
@@ -1164,4 +1166,38 @@ fn playwright_export_has_only_user_actions() {
         ],
         "{pw}"
     );
+}
+
+/// `mut.frameFonts` restates the platform fonts of a nested frame, at any depth, by its `#f` node;
+/// it is kept by an encode and decode, and its CSS is sanitized like every other.
+#[test]
+fn frame_fonts_reach_nested_frames() {
+    let page = |fonts: &str, inner: &str| -> domcast_format::DcastDocument {
+        let vp = serde_json::json!({ "w": 10, "h": 10, "dpr": 1 });
+        let frame = |tree: serde_json::Value| serde_json::json!({ "url": "https://e.test/f", "title": "", "vp": vp, "scroll": [0, 0], "sheets": [], "tree": tree });
+        let grand = frame(serde_json::json!([22, "#doc", {}, [[23, "html", {}, []]]]));
+        let child = frame(serde_json::json!([12, "#doc", {}, [[13, "html", {}, [[20, "iframe", {}, [[21, "#f", grand]]]]]]]));
+        let top = frame(serde_json::json!([1, "#doc", {}, [[2, "html", {}, [[10, "iframe", {}, [[11, "#f", child]]]]]]]));
+        serde_json::from_value(serde_json::json!({
+            "v": 1,
+            "meta": { "createdAt": "2026-12-24T00:00:00Z", "generator": "t", "title": "t", "url": "https://e.test/", "viewport": vp, "colorScheme": "light", "durationMs": 100, "pages": [] },
+            "events": [[0, "kf", { "epoch": 0, "frame": top }], [50, "mut", { "epoch": 0, "frameFonts": [[11, fonts], [21, inner], [99, "gone"]] }]],
+        }))
+        .unwrap()
+    };
+    let mut doc = page("a{x:y}", "b{background:url(javascript:alert(1))}");
+    domcast_format::sanitize_document(&mut doc);
+    let bytes = domcast_format::DcastArchive::new(doc).encode().unwrap();
+    let doc = domcast_format::DcastArchive::decode(&bytes).unwrap().doc;
+    let fonts = |t: u64| -> [Option<String>; 2] {
+        let top = reconstruct_at(&doc, t).unwrap().to_frame_snapshot();
+        let text = serde_json::to_value(&top.tree).unwrap();
+        let child = &text[3][0][3][0][3][0][2];
+        let grand = &child["tree"][3][0][3][0][3][0][2];
+        [child, grand].map(|f| f.get("fonts").and_then(|f| f.as_str()).map(str::to_string))
+    };
+    assert_eq!(fonts(0), [None, None]);
+    let [a, b] = fonts(60);
+    assert_eq!(a.as_deref(), Some("a{x:y}"));
+    assert!(b.as_ref().is_some_and(|b| b.starts_with("b{") && !b.contains("javascript")), "{b:?}");
 }

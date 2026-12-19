@@ -234,6 +234,7 @@ export class DcastRenderer {
 
   #nodeMap = new Map<number, Node>();
   #nodeToId = new WeakMap<Node, number>();
+  /** By `#f` node. */
   #frameDocs = new Map<number, Document>();
   /** Shadow roots built this epoch: `getAnimations()` of a document leaves out theirs. */
   #shadows = new Set<ShadowRoot>();
@@ -298,7 +299,8 @@ export class DcastRenderer {
   #viewport: DcastViewport;
   #colorScheme: "light" | "dark";
   #baseStyleEl: HTMLStyleElement | null = null;
-  #fontsEl?: HTMLStyleElement;
+  /** Each document's platform font rules. */
+  #fontEls = new WeakMap<Document, HTMLStyleElement>();
 
   #cursorState: InternalCursor = {
     x: 0,
@@ -382,8 +384,9 @@ export class DcastRenderer {
   }
 
   /** The documents of the frames inside the replica. */
-  frameDocs(): Iterable<Document> {
-    return this.#frameDocs.values();
+  /** The nested frames' documents (those of frames gone since have no window). */
+  frameDocs(): Document[] {
+    return [...this.#frameDocs.values()].filter((d) => d.defaultView);
   }
 
   byId(id: number): Node | null {
@@ -703,7 +706,7 @@ export class DcastRenderer {
     // A player style like the base one (a shallow clone: its data-dc-base mark, no text).
     const fonts = head.appendChild(baseStyle.cloneNode() as HTMLStyleElement);
     this.#setSheetText(fonts, frame.fonts || "");
-    if (isRoot) this.#fontsEl = fonts;
+    this.#fontEls.set(doc, fonts);
 
     // Reset adoptedStyleSheets
     if (supportsAdoptedSheets(doc)) {
@@ -969,7 +972,7 @@ export class DcastRenderer {
         } else if (child[1] === "#f" && lowerTag === "iframe") {
           this.#bFrames.push({
             iframe: el as HTMLIFrameElement,
-            id,
+            id: child[0],
             frame: child[2] as FrameSnapshot,
           });
         } else {
@@ -1113,7 +1116,7 @@ export class DcastRenderer {
         if (n[1] === "#f" && parent.nodeType === 1 && (parent as Element).tagName.toLowerCase() === "iframe") {
           pendingFrames.push({
             iframe: parent as HTMLIFrameElement,
-            id: entry.p,
+            id: n[0],
             frame: n[2] as FrameSnapshot,
           });
           continue;
@@ -1209,7 +1212,16 @@ export class DcastRenderer {
     if (m.top) {
       this.#applyTopLayer(m.top);
     }
-    if (m.fonts) this.#setSheetText(this.#fontsEl!, m.fonts);
+    // A frame rebuilt or gone while the gate waits for its fonts: a document without a window
+    // never settles its loads, so the wait starts over (what is loaded settles at once).
+    if (this.#gateLoad && (m.add || m.rem)) {
+      this.#gateLoad = undefined;
+      queueMicrotask(() => this.gate());
+    }
+    for (const [id, css] of [[0, m.fonts] as const, ...(m.frameFonts || [])]) {
+      const el = this.#fontEls.get((id ? this.#frameDocs.get(id) : this.getDoc())!);
+      if (el && css) this.#setSheetText(el, css);
+    }
 
     for (const [id, wh] of m.size || []) this.#sizeState.set(id, wh);
   }
@@ -1486,10 +1498,10 @@ export class DcastRenderer {
    *  every byte: the loads settle at once. */
   gate(): void {
     const d = this.getDoc();
-    let hold = __LIVE__ && !!d && !!this.#tracker?.holds(d);
+    let hold = __LIVE__ && !!d && !!this.#tracker?.holds([d, ...this.frameDocs()]);
     if (!hold && d?.fonts && this.#gateFor !== d) {
       hold = true;
-      const load = (this.#gateLoad ??= Promise.allSettled([...d.fonts].map((f) => f.load())).then(() => {
+      const load = (this.#gateLoad ??= Promise.allSettled([d, ...this.frameDocs()].flatMap((d) => [...d.fonts].map((f) => f.load()))).then(() => {
         if (this.#gateLoad === load) {
           this.#gateLoad = undefined;
           this.#gateFor = d;

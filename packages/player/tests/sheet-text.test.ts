@@ -233,7 +233,7 @@ describe("stylesheet text as text/css assets", () => {
     onTestFinished(() => st.remove());
     const urls = new Map<string, string>([[font, "blob:here"]]);
     const t = new LateAssets(urls);
-    expect(t.holds(d)).toBe(false);
+    expect(t.holds([d])).toBe(false);
     expect([...st.sheet!.cssRules].map((r) => r.cssText).join("")).toContain("blob:here");
     expect(t.missing()).toEqual([]);
   });

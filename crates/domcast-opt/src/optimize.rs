@@ -241,7 +241,9 @@ pub fn collect_referenced_assets(doc: &DcastDocument) -> BTreeSet<String> {
                 collect_node_asset_refs(&kf.frame.tree, &mut refs);
             }
             EventPayload::Mut(m) => {
-                extract_asset_hashes(m.fonts.as_deref().unwrap_or(""), &mut refs);
+                for f in m.fonts.iter().chain(m.frame_fonts.iter().map(|(_, f)| f)) {
+                    extract_asset_hashes(f, &mut refs);
+                }
                 for add in &m.add {
                     collect_node_asset_refs(&add.n, &mut refs);
                 }
@@ -306,6 +308,7 @@ fn collect_node_asset_refs(node: &DomNode, refs: &mut BTreeSet<String>) {
             for s in &frame.sheets {
                 extract_asset_hashes(&s.css, refs);
             }
+            extract_asset_hashes(frame.fonts.as_deref().unwrap_or(""), refs);
             collect_node_asset_refs(&frame.tree, refs);
         }
         _ => {}
@@ -406,7 +409,7 @@ fn apply_asset_remap(doc: &mut DcastDocument, hash_map: &HashMap<String, String>
                 remap_node_urls(&mut kf.frame.tree, &url_map, &replace_in_str);
             }
             EventPayload::Mut(m) => {
-                if let Some(f) = m.fonts.as_mut() {
+                for f in m.fonts.iter_mut().chain(m.frame_fonts.iter_mut().map(|(_, f)| f)) {
                     *f = rewrite_css_asset_urls(f, &url_map);
                 }
                 for add in &mut m.add {
@@ -483,6 +486,9 @@ fn remap_node_urls(
         DomNode::Frame { frame, .. } => {
             for s in &mut frame.sheets {
                 s.css = rewrite_css_asset_urls(&s.css, url_map);
+            }
+            if let Some(f) = frame.fonts.as_mut() {
+                *f = rewrite_css_asset_urls(f, url_map);
             }
             remap_node_urls(&mut frame.tree, url_map, replace_in_str);
         }
