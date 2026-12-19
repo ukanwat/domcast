@@ -186,11 +186,15 @@ fn is_empty_blank_document(d: &Value) -> bool {
 fn metrics_from_cdp(n: &Value, m: &mut Metrics, text_ok: bool) {
     match n["nodeType"].as_u64() {
         Some(1) => {
-            let tag = n["localName"].as_str().unwrap_or("").to_ascii_lowercase();
             let raw: Vec<String> = n["attributes"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
             let attrs: Vec<(String, String)> = raw.chunks(2).map(|kv| (kv[0].clone(), kv.get(1).cloned().unwrap_or_default())).collect();
+            // A recorded <video> replays as an <img data-dc-video> (pixels are images): it is the
+            // page's video, not a player node.
+            let video = attrs.iter().any(|(k, _)| k == "data-dc-video");
+            let tag = if video { "video".to_string() } else { n["localName"].as_str().unwrap_or("").to_ascii_lowercase() };
             // Player-owned nodes (base style, scheme meta, sheet holders) are not page content.
-            if SANITIZED.contains(&tag.as_str()) || attrs.iter().any(|(k, _)| k.starts_with("data-dc-") && k != "data-dc-undefined") {
+            let player_attr = |k: &str| k.starts_with("data-dc-") && !matches!(k, "data-dc-undefined" | "data-dc-video" | "data-dc-src");
+            if SANITIZED.contains(&tag.as_str()) || attrs.iter().any(|(k, _)| player_attr(k)) {
                 return;
             }
             if !is_policy_meta(&tag, &attrs) {

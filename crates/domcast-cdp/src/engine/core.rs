@@ -877,9 +877,11 @@ impl<S: EventSink> RecorderEngine<S> {
 
     fn push(&mut self, t: u64, payload: EventPayload) {
         let ev = DcastEvent::new(t, payload);
-        if self.read.is_some() || self.subtree.is_some() || self.scroll_t.is_some() {
+        if self.read.is_some() || self.subtree.is_some() || self.scroll_t.is_some() || !self.held.is_empty() {
             // A read in flight is stamped at its start: its events go first. So is a reported
-            // scroll the next read will stamp at its report time.
+            // scroll the next read will stamp at its report time. And while anything is held,
+            // so is what follows: an event never overtakes one pushed before it (a tile key frame
+            // drained at a keyframe must not pass the delta encoded just before it).
             self.held.push(ev);
         } else {
             self.emit(ev);

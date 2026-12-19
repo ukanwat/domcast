@@ -70,7 +70,7 @@ const HAS_CODEC = typeof VideoDecoder !== "undefined" && typeof OffscreenCanvas 
 const AHEAD = 3;
 
 type CodecIn = { id: number; frames?: Array<{ key?: boolean; codec?: string; data?: ArrayBuffer }>; idx?: number };
-type CodecOut = { id: number; idx?: number; blob?: Blob; err?: string };
+type CodecOut = { id: number; idx?: number; blob?: Blob; err?: string; retry?: boolean };
 
 /**
  * Decodes tile tracks and encodes the requested frames as PNG. Self-contained (it runs as a
@@ -79,19 +79,22 @@ type CodecOut = { id: number; idx?: number; blob?: Blob; err?: string };
  * decoders reject some streams (e.g. Chrome's macOS VP9 path fails on a 120x40 tile).
  */
 function tileCodec(post: (m: CodecOut) => void): (m: CodecIn) => void {
-  type Track = { frames: NonNullable<CodecIn["frames"]>; dec?: VideoDecoder; codec: string; at: number; out: VideoFrame[]; wake?: () => void; q: number[]; busy?: boolean };
+  type Track = { frames: NonNullable<CodecIn["frames"]>; dec?: VideoDecoder; codec: string; at: number; out: VideoFrame[]; wake?: () => void; q: number[]; busy?: boolean; failed?: string };
   const tracks = new Map<number, Track>();
   const frameOf = async (tr: Track, idx: number): Promise<VideoFrame | undefined> => {
     for (;;) {
+      if (tr.failed) return;
       const vf = tr.out.shift();
       if (vf) {
         if (vf.timestamp === idx) return vf;
         vf.close();
         continue;
       }
-      // Some decoders hold the last frame until more input: flush (the next chunk must then be a key frame).
-      if (!(await new Promise<boolean>((r) => { tr.wake = () => r(true); setTimeout(() => r(false), 300); }))) {
-        await tr.dec!.flush();
+      // A decode can take a while (a large tile, software decoding). Some decoders hold the last
+      // frame until more input: if nothing comes, flush (the next chunk must then be a key frame).
+      if (!(await new Promise<boolean>((r) => { tr.wake = () => r(true); setTimeout(() => r(false), 2000); }))) {
+        if (tr.failed || tr.dec?.state !== "configured") return;
+        await tr.dec.flush();
         tr.at = -2;
         if (!tr.out.length) return;
       }
@@ -106,7 +109,7 @@ function tileCodec(post: (m: CodecOut) => void): (m: CodecIn) => void {
         while (k > 0 && !tr.frames[k].key) k--;
         if (!tr.dec || tr.dec.state === "closed" || tr.at < k - 1 || tr.at >= idx) {
           tr.dec?.close();
-          tr.dec = new VideoDecoder({ output: (vf) => (tr.out.push(vf), tr.wake?.()), error: () => {} });
+          tr.dec = new VideoDecoder({ output: (vf) => (tr.out.push(vf), tr.wake?.()), error: (e) => ((tr.failed = e.message), tr.wake?.()) });
           tr.codec = "";
           tr.at = k - 1;
         }
@@ -121,7 +124,14 @@ function tileCodec(post: (m: CodecOut) => void): (m: CodecIn) => void {
         }
         tr.at = idx;
         const vf = await frameOf(tr, idx);
-        if (!vf) throw new Error("no frame");
+        if (tr.failed) throw new Error(tr.failed);
+        if (!vf) {
+          // No frame yet and no error: start over from the key frame when it is asked again.
+          tr.dec?.close();
+          tr.dec = undefined;
+          post({ id, idx, retry: true });
+          continue;
+        }
         const c = new OffscreenCanvas(vf.displayWidth, vf.displayHeight);
         c.getContext("2d")!.drawImage(vf, 0, 0);
         vf.close();
@@ -177,8 +187,48 @@ function codecPort(onResult: (m: CodecOut) => void): (m: CodecIn) => void {
 function paint(el: Element, url: string): void {
   const st = (el as HTMLElement).style;
   if (!st) return;
+  // A replayed <video> is an <img>: one without an image draws as a missing image. Its pixels
+  // are its background, so its image is a transparent pixel.
+  if (el.localName === "img" && !el.getAttribute("src")) el.setAttribute("src", "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7");
   const v = `url("${url}") 0 0/100% 100% no-repeat content-box`;
   if (st.getPropertyValue("background-image").indexOf(url) < 0) st.setProperty("background", v, "important");
+}
+
+/** sRGB transfer: value to linear light (table), and back. */
+const LIN = Array.from({ length: 256 }, (_, i) => (i /= 255) <= 0.04045 ? i / 12.92 : ((i + 0.055) / 1.055) ** 2.4);
+const enc = (v: number): number => Math.round(255 * (v <= 0.0031308 ? 12.92 * Math.max(0, v) : 1.055 * Math.min(1, v) ** (1 / 2.4) - 0.055));
+
+/** Red, green, blue chromaticities (CIE xy) of a video colour space's primaries (white D65). */
+const PRIMARIES: Record<string, number[]> = {
+  smpte170m: [0.63, 0.34, 0.31, 0.595, 0.155, 0.07],
+  smpte240m: [0.63, 0.34, 0.31, 0.595, 0.155, 0.07],
+  bt470bg: [0.64, 0.33, 0.29, 0.6, 0.15, 0.06],
+  bt2020: [0.708, 0.292, 0.17, 0.797, 0.131, 0.046],
+};
+
+/** Linear RGB-to-RGB matrix (row-major) from `primaries` to sRGB, or null when they are sRGB's. */
+function gamut(primaries: string): number[] | null {
+  const p = PRIMARIES[primaries];
+  if (!p) return null;
+  // RGB -> XYZ for chromaticities `c` and white D65: columns xyz/y scaled so white maps to white.
+  const toXYZ = (c: number[]): number[] => {
+    const cols = [0, 2, 4].map((i) => [c[i] / c[i + 1], 1, (1 - c[i] - c[i + 1]) / c[i + 1]]);
+    const w = [0.3127 / 0.329, 1, (1 - 0.3127 - 0.329) / 0.329];
+    const s = solve3(cols, w);
+    return [0, 1, 2].flatMap((r) => [0, 1, 2].map((k) => cols[k][r] * s[k]));
+  };
+  const a = toXYZ(p), b = inv3(toXYZ([0.64, 0.33, 0.3, 0.6, 0.15, 0.06]));
+  return [0, 1, 2].flatMap((r) => [0, 1, 2].map((k) => b[r * 3] * a[k] + b[r * 3 + 1] * a[3 + k] + b[r * 3 + 2] * a[6 + k]));
+}
+function inv3(m: number[]): number[] {
+  const [a, b, c, d, e, f, g, h, i] = m;
+  const A = e * i - f * h, B = f * g - d * i, C = d * h - e * g, det = a * A + b * B + c * C;
+  return [A, c * h - b * i, b * f - c * e, B, a * i - c * g, c * d - a * f, C, b * g - a * h, a * e - b * d].map((v) => v / det);
+}
+/** Solves cols · s = w (3 column vectors). */
+function solve3(cols: number[][], w: number[]): number[] {
+  const m = inv3([0, 1, 2].flatMap((r) => cols.map((c) => c[r])));
+  return [0, 1, 2].map((r) => m[r * 3] * w[0] + m[r * 3 + 1] * w[1] + m[r * 3 + 2] * w[2]);
 }
 
 class PixelTrack {
@@ -234,6 +284,7 @@ class PixelTrack {
   /** A codec result for this track. */
   result(m: CodecOut): void {
     if (m.idx === undefined) return;
+    if (m.retry) return void this.asked.delete(m.idx);
     if (m.blob) return void this.decoded(m.idx, URL.createObjectURL(m.blob));
     // Never a silently empty element: say so, and show it in the element's box.
     this.broken = "Video tile could not be decoded";
@@ -372,7 +423,9 @@ export function create(host: MediaHost): MediaExt {
     else if (!run && !el.paused) el.pause();
   };
 
-  /** Shows the host video's current frame on its image, once decoded (the old one stays until then). */
+  /** Shows the host video's current frame on its image, once decoded (the old one stays until then).
+   *  Colour-managed as the engine shows a video: from the frame's primaries to sRGB (a canvas
+   *  draws a frame's values as sRGB, so e.g. a BT.601/SMPTE-C video would look too saturated). */
   const frame = async (h: Host): Promise<void> => {
     const { v, el } = h;
     if (h.busy || v.seeking || v.readyState < 2 || (v.currentTime === h.at && el.getAttribute("src") === h.url)) return;
@@ -380,8 +433,29 @@ export function create(host: MediaHost): MediaExt {
     try {
       const at = v.currentTime;
       const c = new OffscreenCanvas(v.videoWidth, v.videoHeight);
-      c.getContext("2d")!.drawImage(v, 0, 0);
-      const url = URL.createObjectURL(await c.convertToBlob({ type: "image/jpeg", quality: 0.92 }));
+      const x = c.getContext("2d", { willReadFrequently: true })!;
+      x.drawImage(v, 0, 0);
+      let prim = "bt709";
+      try {
+        const f = new VideoFrame(v);
+        prim = f.colorSpace.primaries || prim;
+        f.close();
+      } catch {
+        // no WebCodecs: drawn as is
+      }
+      const m = gamut(prim);
+      if (m) {
+        const img = x.getImageData(0, 0, c.width, c.height), d = img.data;
+        for (let i = 0; i < d.length; i += 4) {
+          const r = LIN[d[i]], g = LIN[d[i + 1]], b = LIN[d[i + 2]];
+          d[i] = enc(m[0] * r + m[1] * g + m[2] * b);
+          d[i + 1] = enc(m[3] * r + m[4] * g + m[5] * b);
+          d[i + 2] = enc(m[6] * r + m[7] * g + m[8] * b);
+        }
+        x.putImageData(img, 0, 0);
+      }
+      // Lossless: the frame exactly as the browser decoded it (a lossy encoding shifts colours).
+      const url = URL.createObjectURL(await c.convertToBlob({ type: "image/png" }));
       const im = new Image();
       im.src = url;
       await im.decode?.().catch(() => {});
