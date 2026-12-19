@@ -1278,3 +1278,55 @@ fn a_redirected_response_is_kept_under_every_url_of_its_chain() {
     assert!(keys.contains(&to), "{keys:?}");
     assert!(keys.contains(&from), "the URL the page asked for has the bytes: {keys:?}");
 }
+
+/// A new document's read that waits only for its first sheet texts becomes the keyframe when
+/// they arrive (`held_kf`): the pixel elements of that keyframe start their capture then, as
+/// after any read. (The screencast start was left queued until the next full read, which a
+/// short page visit never reached: its canvas had no tiles.)
+#[cfg(feature = "tiles")]
+#[test]
+fn a_held_keyframe_starts_the_capture_of_its_pixel_elements() {
+    let mut page = Page { body: vec![(10, "p", "a".into()), (30, "canvas", String::new()), (40, "style", "p{}".into())], input_value: String::new() };
+    let mut engine = RecorderEngine::with_sink(RecordOpts { url: None, ..Default::default() }, "2026-12-21T00:00:00Z", Collect::default());
+    let setup = engine.setup_commands();
+    answer(&mut engine, &mut page, setup, 0);
+    // The page's sheet is announced before the first read; its text is not in yet.
+    let added = json!({ "header": { "styleSheetId": "S1", "origin": "regular", "ownerNode": 40, "sourceURL": "" } });
+    let mut text_reads = Vec::new();
+    for c in engine.handle_event("CSS.styleSheetAdded", &added, 5) {
+        if matches!(c.followup, Followup::SheetSource { .. }) { text_reads.push(c) } else { answer(&mut engine, &mut page, vec![c], 5); }
+    }
+    assert!(!text_reads.is_empty(), "the sheet's text is read");
+    let mut q = engine.tick(10);
+    while !q.is_empty() {
+        let c = q.remove(0);
+        if matches!(c.followup, Followup::SheetSource { .. }) { text_reads.push(c); continue; }
+        let more = match c.followup {
+            Followup::StructureA => engine.handle_response(c.followup, Ok(&page.document()), 10),
+            Followup::Values => engine.handle_response(c.followup, Ok(&page.snapshot()), 10),
+            Followup::Metrics => engine.handle_response(c.followup, Ok(&json!({ "cssVisualViewport": { "pageX": 0, "pageY": 0 } })), 10),
+            Followup::Painted => engine.handle_response(c.followup, Ok(&json!({ "result": { "value": true } })), 10),
+            Followup::Scrollbar => engine.handle_response(c.followup, Ok(&json!({ "result": { "value": 0 } })), 10),
+            f => engine.handle_response(f, Err(()), 10),
+        };
+        for (i, m) in more.into_iter().enumerate() {
+            q.insert(i, m);
+        }
+    }
+    assert!(!engine.has_keyframe(), "the read waits for the sheet's text");
+    // The texts arrive; every command that follows (the sheet's own follow-ups, then the
+    // keyframe's) is collected.
+    let mut q: Vec<CdpCommand> = text_reads.into_iter().flat_map(|c| engine.handle_response(c.followup, Ok(&json!({ "text": "p{color:red}" })), 20)).collect();
+    let mut methods = Vec::new();
+    while !q.is_empty() {
+        let c = q.remove(0);
+        methods.push(c.method.clone());
+        assert!(methods.len() < 100, "{methods:?}");
+        for (i, m) in engine.handle_response(c.followup, Err(()), 20).into_iter().enumerate() {
+            q.insert(i, m);
+        }
+    }
+    assert!(engine.has_keyframe(), "the held read became the keyframe: {methods:?}");
+    let methods: Vec<&str> = methods.iter().map(String::as_str).collect();
+    assert!(methods.contains(&"Page.startScreencast"), "the canvas's capture starts with its keyframe: {methods:?}");
+}

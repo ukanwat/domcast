@@ -2071,6 +2071,8 @@ impl<S: EventSink> RecorderEngine<S> {
                     self.emit_kf(KfReason::NewDocument, t);
                     self.flush_held();
                     self.sink.on_read_result(index, true);
+                    // The keyframe's pixel elements start their capture now, as after a read.
+                    return std::mem::take(&mut self.tile_cmds);
                 }
                 None => self.ready_kick = true,
             }
@@ -2797,6 +2799,8 @@ impl<S: EventSink> RecorderEngine<S> {
             self.top_dirty = false;
             cmds.push(CdpCommand::new("DOM.getTopLayerElements", json!({}), Followup::TopLayer));
         }
+        // A keyframe here retargeted the pixel elements: their capture starts now.
+        cmds.append(&mut self.tile_cmds);
         cmds
     }
 
