@@ -4,6 +4,7 @@ import { gzipSync } from "node:zlib"; import fs from "node:fs";
 //   under an auto-height parent stays auto; one without a doctype replays in quirks mode;
 // - the recorded color scheme wins over the host's: in a DARK host page, a LIGHT recording
 //   evaluates `prefers-color-scheme: dark` as false inside the replay frame (CSS kept intact).
+//   The host's preference is set here (dark, then light), whatever this machine's is.
 // Run: pnpm build && node tests/chrome/doc-mode.mjs  (CHROME=path, CHROME_NO_SANDBOX=1 inside sandboxes)
 import { execFileSync } from "node:child_process"; import os from "node:os"; import path from "node:path";
 const here=path.dirname(new URL(import.meta.url).pathname);
@@ -47,18 +48,20 @@ const r={docBoldB:wb.getComputedStyle(db.getElementById("t")).fontWeight,shadowC
 document.title="RESULT "+JSON.stringify(r);})().catch(e=>document.title="ERR "+e);
 </script>`);
 const chrome=process.env.CHROME||"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-const args=["--headless=new","--mute-audio","--disable-gpu","--no-first-run",`--user-data-dir=${tmp}/prof`,"--virtual-time-budget=5000","--dump-dom",`file://${tmp}/page.html`];
+let ok=true;
+for (const [scheme,setting] of [["dark",0],["light",1]]) {
+const args=["--headless=new",`--blink-settings=preferredColorScheme=${setting}`,"--mute-audio","--disable-gpu","--no-first-run",`--user-data-dir=${tmp}/prof-${scheme}`,"--virtual-time-budget=5000","--dump-dom",`file://${tmp}/page.html`];
 if(process.env.CHROME_NO_SANDBOX) args.unshift("--no-sandbox");
 const out=execFileSync(chrome,args,{encoding:"utf8",stdio:["ignore","pipe","ignore"]});
 const m=out.match(/<title>RESULT ([^<]*)/); if(!m){console.error("no result:",out.match(/<title>[^<]*/)?.[0]);process.exit(1);}
 const r=JSON.parse(m[1].replace(/&quot;/g,'"'));
 const checks={
-  "host page is dark":r.hostDark===true,
+  [`host page is ${scheme}`]:r.hostDark===(scheme==="dark"),
   "doctype frame is CSS1Compat":r.modeA==="CSS1Compat",
   "no-doctype frame is BackCompat":r.modeB==="BackCompat",
   "height:100% under auto parent stays auto in standards mode":r.fullA>0&&r.fullA<100,
   "height:100% resolves against the viewport in quirks mode":r.fullB>=380,
-  "light recording is light inside a dark host":r.frameDark===false&&r.color==="rgb(0, 0, 255)",
+  "light recording is light inside a dark or light host":r.frameDark===false&&r.color==="rgb(0, 0, 255)",
   "prefers-color-scheme CSS kept intact":r.cssKept===true,
   "no color-scheme meta is forced into the replay (the iframe element carries it)":r.meta===undefined,
   "shadow root adopted sheet applies inside the shadow root":r.shadowColor==="rgb(0, 128, 0)",
@@ -68,5 +71,6 @@ const checks={
   "custom element undefined when recorded matches :not(:defined)":r.undefinedOpacity==="0",
   "plain elements still match :defined":r.divDefined==="rgb(1, 2, 3)",
 };
-let ok=true; for(const [k,v] of Object.entries(checks)){ if(!v){ok=false;console.error(`FAIL ${k}: ${JSON.stringify(r)}`);} }
+for(const [k,v] of Object.entries(checks)){ if(!v){ok=false;console.error(`FAIL ${k} (${scheme} host): ${JSON.stringify(r)}`);} }
+}
 console.log(ok?"PASS doc-mode":"FAIL doc-mode"); process.exit(ok?0:1);
