@@ -1,0 +1,263 @@
+# `domcast` — CLI & SDK/API Design Spec (Agent-Native + Dev-First)
+
+> Designed jointly from `clig.dev`, `asciinema` 3.0, `playwright-cli` (token-efficient snapshot/ref ergonomics), and 2026 agent-friendly CLI standards (pristine `stdout`, semantic exit codes, self-correcting errors, non-blocking sessions).
+
+---
+
+## 1. Universal CLI Contract (Why Both Humans & Agents Love It)
+
+1. **Pristine `stdout` / `stderr` separation:**
+   - `stdout`: **data only** (clean summary in TTY; strict valid JSON with `--json` or `DOMCAST_FORMAT=json`). Never print spinners, banners, or ANSI color codes when non-TTY or `--json`.
+   - `stderr`: progress bars, warnings, truncation notices, live session logs.
+2. **Semantic exit codes (deterministic agent control flow):**
+   - `0` — Success
+   - `2` — Invalid arguments / bad CSS selector / bad timestamp range (agent fixes flags)
+   - `3` — Input file, node ID, or selector match not found (agent queries `inspect`)
+   - `4` — Output file exists without `--force` (prevents silent overwrite)
+   - `5` — Browser / CDP connection failed or timed out (retryable)
+   - `6` — Policy gate failed (e.g., `--verify-no-pii` detected residual secret in output)
+3. **Self-correcting JSON errors:**
+   ```json
+   {
+     "error": {
+       "code": "SELECTOR_NOT_FOUND",
+       "message": "Selector '#submit' matched 0 nodes across demo.dcast",
+       "hint": "Inspect interactive elements at a timestamp to find valid selectors or node IDs.",
+       "next_commands": [
+         "domcast inspect demo.dcast --json",
+         "domcast inspect demo.dcast --at 2.0s --boxes"
+       ]
+     }
+   }
+   ```
+4. **Zero blocking prompts & token-budget safety:**
+   - Never block on `[y/N]` when stdin is non-TTY; require `--force` / `--in-place` explicitly and support `--dry-run` on every mutating command.
+   - Never dump 50k-token raw HTML by default: `inspect` defaults to ~400 tokens; `--at` defaults to a compact Playwright-style semantic tree (`--depth 6`, `--max-chars 8000`) with an explicit `stderr` truncation notice and drill-down flags (`--selector`, `--around n42`, `--raw-html`).
+5. **Deterministic config precedence:** CLI flags > `DOMCAST_*` env vars > `~/.config/domcast/config.toml` > defaults.
+
+---
+
+## 2. Complete Command Tree (10 Orthogonal Commands)
+
+### 2.1 Capture
+```bash
+# 1) Interactive human recording (opens Chrome, multi-page, Ctrl+C stops & optimizes)
+domcast rec demo.dcast https://myapp.com --size 1280x800 [--audio mic|tab] [--trace] [--redact-preset pii]
+
+# 2) Attach to an existing Chrome / BrowserOS / Playwright CDP endpoint
+domcast rec demo.dcast --cdp 9222          # auto-resolves http://127.0.0.1:9222/json/version
+domcast rec demo.dcast --cdp ws://...
+
+# 3) Wrap any script/test command (like `asciinema rec -c` — sets DOMCAST_CDP_URL, auto-stops on exit)
+domcast rec demo.dcast -- node scripts/demo-flow.mjs
+```
+
+**Non-blocking session commands (built specifically for AI coding agents driving BrowserOS/Playwright):**
+```bash
+# Start recording in background & return immediately with JSON session handle
+domcast start demo.dcast --cdp 9222 [--trace] [--json]
+# -> { "session": "s1", "pid": 48210, "out": "demo.dcast" }
+
+# Drop named chapter / step markers while the agent drives the browser
+domcast mark "create-project" --label "Create a new workspace" [--selector "#new-btn"]
+
+# Stop cleanly, flush final keyframe, optimize, and return compact stats
+domcast stop [--session s1] [--json]
+# -> { "file": "demo.dcast", "bytes": 148220, "duration_ms": 14200, "pages": 3, "clicks": 6 }
+```
+*Why this matters for agents:* Agents don't have to juggle background subshells, `SIGINT`, or timing races — just `start` → drive browser → `mark` → `stop`.
+
+---
+
+### 2.2 Transform (Pure File-Level `.dcast` → `.dcast`)
+Immutable by default (`-o out.dcast`, or `--in-place`; all support `--dry-run --json`).
+
+```bash
+# Optimize: SHA-256 asset dedup, WebP transcode, unused CSS/font pruning, native Rust font subsetting
+domcast opt raw.dcast -o demo.dcast [--webp-quality 82] [--keyframe-every 5s] [--no-subset-fonts]
+
+# One general, non-opinionated DOM rewrite primitive (permanently modifies every keyframe, mutation, input, & trace)
+domcast patch raw.dcast -o clean.dcast \
+  --replace "real@corp.com=alex@acme.dev" \
+  --replace "re:/sk-[A-Za-z0-9]{20,}/=sk-demo-redacted" \
+  --redact ".api-key,[data-pii]" \
+  --remove ".intercom-launcher,.cookie-banner" \
+  --set ".pricing-card@data-featured=true" \
+  [--from 2.0s --to 6.5s] \
+  [--spec patches.json] \
+  [--verify-no-pii]          # exits 6 if residual email/JWT/API key/card pattern remains!
+
+# Timeline surgery (non-destructive, zero pixel re-encode)
+domcast edit demo.dcast -o tight.dcast \
+  --trim 0.8s..16.0s \
+  --cut 4.0s..6.2s \
+  --compress-idle 1.5s       # auto-squashes dead pauses >1.5s down to 0.5s
+  --speed 1.25x \
+  --speed 8.0s..11.0s=2.5x
+
+# Stitch multiple recordings (e.g. multi-tab or multi-take flows)
+domcast concat part1.dcast part2.dcast -o full.dcast
+```
+
+**Declarative `patches.json` (for reproducible CI & agent edits):**
+```json
+{
+  "ops": [
+    { "op": "redact",  "selector": ".api-key, [data-pii]", "placeholder": "••••-••••" },
+    { "op": "replace", "match": "re:/\\$[0-9,]+\\.\\d{2}/", "with": "$48,920.00" },
+    { "op": "remove",  "selector": ".toast-notification" },
+    { "op": "set",     "selector": ".plan-pro", "attr": "data-highlight", "value": "true", "range": ["3.0s", "7.5s"] }
+  ]
+}
+```
+
+---
+
+### 2.3 Inspect (Agent-First 3-Level Drill-Down)
+```bash
+# Level 1 (~400 tokens): Executive timeline (pages, clicks w/ node IDs & selectors, console errors, failed API calls, markers)
+domcast inspect bug.dcast [--json] [--fields meta,clicks,errors]
+
+# Level 2 (~600-1500 tokens): Semantic Playwright-style DOM snapshot at exact ms
+domcast inspect bug.dcast --at 4.2s [--selector "#modal"] [--around n42] [--depth 6] [--boxes] [--styles] [--raw-html]
+# Example output:
+#   @4.20s https://app.local/settings (1280x800)
+#   - dialog "Create API Key" [node=n184 box=390,210,500,320]
+#     - textbox "Key name" value="prod-sync" [node=n190 box=414,290,452,38]
+#     - button "Generate" [node=n195 box=740,468,126,38]
+#     - alert "500 Internal Server Error" [node=n201 box=414,344,452,32]
+
+# Level 3: Exact semantic DOM + style + network diff between two timestamps
+domcast inspect bug.dcast --diff 3.9s..4.3s [--json]
+
+# Timeline Ctrl+F across every recorded DOM state
+domcast inspect bug.dcast --search "Internal Server Error" [--json]
+
+# Asset size audit (exact bytes for timeline, fonts, images, canvas, audio)
+domcast inspect bug.dcast --assets [--json]
+
+# Generate a runnable Playwright reproduction test directly from the recording
+domcast inspect bug.dcast --to-playwright [-o repro.spec.ts]
+```
+
+---
+
+### 2.4 Export, Preview & Agent Skill
+```bash
+# Auto-inferred export by extension (or --to html|mp4|webm|gif|guide)
+domcast export demo.dcast -o demo.html [--template minimal|tour|./my-wrapper.html]
+domcast export demo.dcast -o launch.mp4 [--fps 60] [--scale 2] [--wrapper ./my-scene.html]
+domcast export demo.dcast -o guide.md   [--crop-pad 48]    # Markdown + crisp element-cropped PNGs
+
+# Local live preview server (auto-reloads on file change while iterating on `patch` or custom wrapper HTML!)
+domcast play demo.dcast [--wrapper ./my-scene.html] [--port 4173]
+
+# Install or print the broad agent skill (SKILL.md + references/)
+domcast skill install [--target claude|codex|cursor|all]
+domcast skill show
+```
+
+---
+
+## 3. JavaScript / TypeScript API Design
+
+### 3.1 Layer 1 — Zero-Config Web Component (`<domcast-player>`)
+For 1-line embeds in docs, blogs, and READMEs:
+```html
+<script type="module" src="https://utkarshkanwat.com/domcast/player.js"></script>
+<domcast-player src="demo.dcast" controls copy-mode search></domcast-player>
+```
+
+### 3.2 Layer 2 — Headless Core (`@domcast/player`, ≤15 KB gzip, 0 deps)
+Full programmatic control with zero visual opinion:
+```ts
+import { createPlayer } from "@domcast/player";
+
+const player = await createPlayer(mountEl, {
+  src: "/demo.dcast",       // URL | ArrayBuffer | Uint8Array | Blob
+  fit: "contain",           // "contain" | "cover" | "none"
+  copyMode: true,           // real DOM text selection & copy when paused
+  syncAnimations: true,     // deterministic doc.getAnimations() scrubbing on seek()
+});
+
+// Playback & deterministic seeking
+await player.seek(4200);
+player.play();
+player.pause();
+await player.playUntil(8500);
+player.setRate(1.5);
+
+// Spatial queries — returns BOTH recorded viewport coords AND scaled screen coords relative to mountEl!
+const btn = player.rect("#create-btn");   // { x, y, w, h, visible, screen: { x, y, w, h } } | null
+const node = player.rect(42);             // by numeric nodeId too
+const cur = player.cursor();              // { x, y, screen: { x, y }, down, clicking, targetId, selector }
+
+// In-page styling & per-frame DOM hooks (script-free, sandboxed)
+const disposeCss = player.injectCSS(`
+  .pricing-card[data-selected] { transition: transform 350ms cubic-bezier(.2,.8,.2,1); transform: scale(1.04); }
+`);
+const disposeHook = player.onFrame((ms, ctx) => {
+  // ctx: { ms, doc, byId(id), query(sel), rect(selOrId), cursor() }
+});
+
+// Timeline Ctrl+F & structured event stream
+const hits = player.search("webhook");    // [{ ms, nodeId, snippet, rect }]
+player.on("click",    (e) => { /* ms, nodeId, selector, label, rect */ });
+player.on("navigate", (e) => { /* ms, url, title */ });
+player.on("marker",   (e) => { /* ms, name, label, data */ });
+player.on("console",  (e) => { /* ms, level, text */ });
+player.on("network",  (e) => { /* ms, method, url, status, durMs */ });
+
+const meta = player.meta();               // { durationMs, viewport, pages, clicks, markers, hasAudio }
+player.destroy();
+```
+**Why `rect().screen` + `cursor().screen` matter:** Developers and agents can position any React/Tailwind tooltip, pulsing hotspot, spotlight mask, or cursor follower directly over a responsively resized player with **zero scale/offset math**.
+
+### 3.3 Layer 3 — Thin Ecosystem Adapters (15–30 Lines Each)
+1. **Remotion (`@domcast/remotion`):**
+   ```tsx
+   import { Domcast } from "@domcast/remotion";
+   // Automatically binds useCurrentFrame() + delayRender()/continueRender() + doc.fonts.ready -> player.seek(ms)
+   <Domcast src={staticFile("app.dcast")} injectCSS={...} onFrame={(ms, ctx) => ...} />
+   ```
+   Eliminates Remotion's #1 gotcha (blank frames or fallback-font flicker during headless render).
+2. **Playwright (`@domcast/playwright`):**
+   ```ts
+   import { attachDomcast } from "@domcast/playwright";
+   const cast = await attachDomcast(page, { trace: true });
+   // ... drive normal multi-page Playwright actions ...
+   await cast.mark("checkout-complete");
+   await cast.save("checkout.dcast");
+   ```
+3. **React (`@domcast/react`):**
+   `useDomcast(src)` hook exposing reactive `{ ref, ms, playing, meta, cursor, activeMarker, play, pause, seek, playUntil, rect }`.
+
+---
+
+## 4. `domcast render` Protocol (Rendering ANY Custom Wrapper to 60fps MP4)
+
+Any user HTML/React/Tailwind/GSAP/Remotion page can render cleanly to deterministic 60fps 4K MP4 with `domcast export demo.dcast -o out.mp4 --wrapper scene.html --fps 60`:
+- `domcast` loads `scene.html` in headless Chrome and calls a single standard window hook if present:
+  ```js
+  window.__domcastRender = async (ms) => {
+    await player.seek(ms);
+    // update your own camera zoom, spotlight, tooltip, 3D tilt, titles for timestamp `ms`!
+  };
+  ```
+- If no custom hook is defined, `domcast` drives the `<domcast-player>` on the page directly via `seek(ms)`.
+- Headless Chrome captures exact lossless frames at `t = 0, 1000/fps, 2000/fps, ...` and pipes straight into `ffmpeg` (plus muxes the optional Opus audio track cleanly). Zero dropped frames, zero real-time jitter, works for **both** vanilla HTML wrappers and complex animated launch videos!
+
+---
+
+## 5. Broad Agent Skill (`skills/domcast/`)
+
+Installed via `domcast skill install` (or `npx skills add ukanwat/domcast`):
+```
+skills/domcast/
+├── SKILL.md                      # Concise decision tree, CLI cheatsheet, exit codes, token-saving rules
+└── references/
+    ├── interactive-demos.md      # Multi-page recording + patch/redact + custom guided-tour HTML/React
+    ├── animated-videos.md        # Custom camera zoom, in-page injectCSS animations, Remotion/cinetic, 60fps MP4 render
+    ├── docs-and-guides.md        # Standalone .html embeds, copyable/Ctrl+F players, Markdown SOP generation
+    └── agent-debugging.md        # Inspecting user bug .dcast files (summary -> --at -> --diff -> --to-playwright) & recording UI proof
+```

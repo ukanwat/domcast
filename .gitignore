@@ -1,0 +1,14 @@
+/target
+**/node_modules
+**/dist
+**/build
+**/.turbo
+*.dcast
+!bench/fixtures/*.dcast
+.DS_Store
+.worktrees
+*.log
+*.mp4
+*.webm
+*.gif
+/tmp
