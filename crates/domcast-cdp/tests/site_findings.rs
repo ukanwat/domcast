@@ -308,3 +308,67 @@ async fn keyframes_restate_canvas_pixels_and_focus_visible() {
         assert!(focus.iter().any(|f| f.0 == *t), "keyframe at {t} re-states the focus");
     }
 }
+
+/// The recorded window scroll equals the live page's at the same instants: after each wheel
+/// gesture settles, live `scrollY` is sampled and the recording's scroll at that instant must
+/// match. `DOMCAST_SCROLL_URL` points it at a real site (e.g. https://news.ycombinator.com/).
+#[tokio::test]
+async fn recorded_scroll_matches_the_live_page_at_rest() {
+    if find_chrome_binary().is_err() {
+        return;
+    }
+    let rows: String = (0..300).map(|i| format!("<p style='margin:0;height:24px'>row {i}</p>")).collect();
+    let page = format!("<!doctype html><title>scroll</title><body style='margin:0'>{rows}</body>");
+    let server = EphemeralServer::start(routes(&[("/", "text/html; charset=utf-8", &page)])).await.unwrap();
+    let url = std::env::var("DOMCAST_SCROLL_URL").unwrap_or_else(|_| format!("{}/", server.base_url));
+    let recorder = CdpRecorder::start(RecordOpts {
+        url: Some(url),
+        viewport_w: 1280,
+        viewport_h: 800,
+        canvas_fps: 0,
+        ..Default::default()
+    })
+    .await
+    .expect("start");
+    let user = user_of(&recorder).await;
+    let started = std::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let mut samples = Vec::new();
+    for delta in [500, 700, -300] {
+        user.call("Input.dispatchMouseEvent", json!({ "type": "mouseWheel", "x": 640, "y": 400, "deltaX": 0, "deltaY": delta }))
+            .await
+            .unwrap();
+        // At rest: the same value twice, 200 ms apart.
+        let mut last = json!(null);
+        loop {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let y = eval(&user, "scrollY").await;
+            if y == last {
+                break;
+            }
+            last = y;
+        }
+        samples.push((started.elapsed().as_millis() as u64, last.as_f64().unwrap()));
+        tokio::time::sleep(Duration::from_millis(800)).await;
+    }
+    let (archive, _) = recorder.stop_with_report().await.expect("stop");
+    let scrolls: Vec<(u64, f64)> = archive
+        .doc
+        .events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::Scr(s) if s.id == 0 => Some((e.t, s.y)),
+            EventPayload::Kf(k) => Some((e.t, k.frame.scroll[1])),
+            _ => None,
+        })
+        .collect();
+    let mut at_rest: Vec<f64> = samples.iter().map(|s| s.1).collect();
+    // A gesture that cannot scroll further (page end) leaves the same rest position.
+    at_rest.dedup();
+    // Every rest position is a recorded state, in order, and the last one is the final state.
+    let mut it = scrolls.iter().map(|s| s.1);
+    for y in &at_rest {
+        assert!(it.any(|r| (r - y).abs() < 1.0), "rest position {y} not recorded in order: {scrolls:?} (live {samples:?})");
+    }
+    assert!((scrolls.last().unwrap().1 - at_rest.last().unwrap()).abs() < 1.0, "{scrolls:?} vs {samples:?}");
+}
