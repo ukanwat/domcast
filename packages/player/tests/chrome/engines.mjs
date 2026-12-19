@@ -4,7 +4,8 @@
 // WebKit shows them on any video in a document that runs no script), each pixel element painted,
 // and the screenshots alike. A DOM/CSS fixture replays the same in each too (REVIEW-V1 M13):
 // interaction pseudo-classes (hover, focus-within) from recorded state, classic scrollbars of
-// the recorded width, and a modal dialog in the top layer.
+// the recorded width, and a modal dialog in the top layer (shown without taking the focus: no
+// permissions policy violation, or any other console error, in any engine).
 // CI=1 (or DOMCAST_ENGINES_REQUIRED=1): a missing engine or Playwright fails, never SKIPs.
 import fs from "node:fs";
 import http from "node:http";
@@ -42,7 +43,7 @@ const domTree = [0, "#doc", {}, [[1, "#d", "html"], [2, "html", {}, [[3, "head",
   [10, "div", { class: "h", id: "h" }, []],
   [11, "div", { class: "w", id: "w" }, [[12, "input", { id: "i" }, []]]],
   [13, "div", { class: "s", id: "s" }, [[14, "div", {}, []]]],
-  [15, "dialog", { id: "dlg" }, [[16, "#t", " "]]],
+  [15, "dialog", { id: "dlg" }, [[16, "#t", " "], [17, "button", { id: "ok", style: "opacity:0" }, []]]],
 ]]]]]];
 const domFile = dcast(
   makeDoc({ sheets: [{ id: 1, css: domCss }], tree: domTree, scrollbars: { gutter: 15 }, topLayer: [{ id: 15, kind: "dialog-modal" }], vp: { w: 960, h: 600, dpr: 1 } }, [
@@ -53,7 +54,7 @@ const domPage = `<!doctype html><style>body{margin:0}</style><div id=m style="wi
 <script src="/player.min.js"></script><script>window.ready=(async()=>{
 const p=await window.domcast.createPlayer(document.getElementById("m"),{src:"/dom.dcast"});await p.seek(500);
 const d=document.querySelector("#m iframe").contentDocument,w=d.defaultView,q=(id)=>d.getElementById(id),bg=(id)=>w.getComputedStyle(q(id)).backgroundColor;
-return {hover:bg("h"),within:bg("w"),dialog:q("dlg").open&&q("dlg").matches(":modal"),scroller:q("s").clientWidth}})();</script>`;
+return {focus:document.activeElement.localName+" "+d.activeElement.localName,hover:bg("h"),within:bg("w"),dialog:q("dlg").open&&q("dlg").matches(":modal"),scroller:q("s").clientWidth}})();</script>`;
 
 const page = `<!doctype html><style>body{margin:0}</style><div id=m style="width:960px;height:600px"></div>
 <script src="/player.min.js"></script><script>window.ready=(async()=>{
@@ -112,6 +113,8 @@ for (const name of ["chromium", "firefox", "webkit"]) {
   }
   try {
     const p = await b.newPage({ viewport: { width: 960, height: 600 } });
+    const errors = [];
+    p.on("console", (m) => m.type() === "error" && !/favicon|404/.test(m.text()) && errors.push(m.text()));
     await p.goto(`http://127.0.0.1:${server.address().port}/`);
     const r = await p.evaluate("window.ready");
     shots[name] = grey(await p.screenshot());
@@ -120,9 +123,11 @@ for (const name of ["chromium", "firefox", "webkit"]) {
     console.log(`${pass ? "PASS" : "FAIL"} engines ${name} ${b.version()}: ${JSON.stringify(r)} (want no video, the tile canvas painted)`);
     await p.goto(`http://127.0.0.1:${server.address().port}/dom`);
     const dr = await p.evaluate("window.ready");
+    dr.errors = errors.length;
+    if (errors[0]) console.log(`  ${name}: ${errors[0]}`);
     domShots[name] = grey(await p.screenshot());
     // Firefox can't give a scrollbar a pixel width (SCHEMA §3.2): its own width stands.
-    const want = { hover: "rgb(0, 160, 0)", within: "rgb(0, 0, 200)", dialog: true, scroller: name === "firefox" ? dr.scroller : 185 };
+    const want = { focus: "body body", errors: 0, hover: "rgb(0, 160, 0)", within: "rgb(0, 0, 200)", dialog: true, scroller: name === "firefox" ? dr.scroller : 185 };
     const dpass = Object.keys(want).every((k) => dr[k] === want[k]);
     if (!dpass) ok = false;
     console.log(`${dpass ? "PASS" : "FAIL"} engines dom ${name}: ${JSON.stringify(dr)} (want ${JSON.stringify(want)})`);

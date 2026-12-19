@@ -526,6 +526,7 @@ export interface DomcastPlayer {
   seek(ms: number): Promise<void>;
   play(): void;
   pause(): void;
+  /** Plays to time `ms`. Resolves and rejects as seek() does; pause() ends it early. */
   playUntil(ms: number): Promise<void>;
   setRate(rate: number): void;
   rect(selOrNodeId: string | number): RectResult | null;

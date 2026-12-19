@@ -438,17 +438,19 @@ export async function mountPlayer(
     } else rafId = requestAnimationFrame(tick);
   };
 
+  /** Resolves when the frame is complete (pixels and videos shown, images decoded, fonts ready), or
+   *  rejects naming the nodes that can't be. */
+  const complete = async (): Promise<void> => void (await Promise.all([renderer.media?.settled(), renderer.settle()]));
+
   const seek = async (ms: number): Promise<void> => {
     if (destroyed) return;
     const clamped = Math.max(0, dur() > 0 ? Math.min(ms, dur()) : ms);
     currentMs = clamped;
     renderer.seek(clamped, false);
-    const media = renderer.media?.settled();
+    const done = complete();
     emit("time", { ms: currentMs, durationMs: dur() });
     runFrameHooks(currentMs);
-    // Resolve only when the frame is complete (pixels and videos shown, images decoded, fonts
-    // ready), or reject naming the nodes that can't be.
-    await Promise.all([media, renderer.settle()]);
+    await done;
   };
 
   const play = (): void => {
@@ -485,7 +487,8 @@ export async function mountPlayer(
     return new Promise<void>((resolve, reject) => {
       playUntilResolve = (e) => (e ? reject(e) : resolve());
       play();
-    });
+      // Reached (not paused or replaced on the way): done when its frame is, like seek().
+    }).then(() => (!destroyed && !playing && currentMs === clamped ? complete() : undefined));
   };
 
   const setRate = (nextRate: number): void => {

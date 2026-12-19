@@ -425,7 +425,7 @@ const player = await createPlayer(mountEl, {
 await player.seek(4200);
 player.play();
 player.pause();
-await player.playUntil(8500);
+await player.playUntil(8500); // like seek(): resolves once that frame is complete
 player.setRate(1.5);
 
 // Boxes in recorded viewport coordinates, plus `screen` relative to mountEl

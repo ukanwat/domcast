@@ -8,7 +8,8 @@ sidebar:
 Checks a file's structure and sanitization (no scripts or event handlers survive).
 `--browser` also replays it in headless Chrome and reports broken images, failed fonts, web fonts the page had and the replay lacks, console
 errors and seek time, and checks that every pixel tile (canvas, WebGL, MSE video) shows its
-recorded pixels. `--player <player.min.js>` replays with the bundle you ship (and the
+recorded pixels while it is on screen, and that playback and seek reach the same page. A replay that
+gets stuck is reported with the time it got to; verify never waits for it. `--player <player.min.js>` replays with the bundle you ship (and the
 `media.min.js` next to it) instead of the built-in one. `--live <url>` records a page for `--duration` and checks that replaying the
 recording gives back the page's final DOM (node count, structure, text).
 
