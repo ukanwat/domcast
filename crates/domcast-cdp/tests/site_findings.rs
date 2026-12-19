@@ -184,3 +184,55 @@ async fn every_subresource_url_is_packed_or_removed() {
     assert!(srcset.starts_with("data:image/png;base64,iVBORw0KGgo="), "data: candidate kept whole: {srcset}");
     assert_eq!(attr("#nav", "href").as_deref(), Some("/elsewhere"), "navigation URLs load nothing and stay");
 }
+
+/// What the browser rendered is in the file: a lazy image scrolled into view during the
+/// recording, and a web font referenced by a relative `url()` from an external stylesheet.
+#[tokio::test]
+async fn rendered_lazy_images_and_fonts_are_packed() {
+    if find_chrome_binary().is_err() {
+        return;
+    }
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'><rect width='40' height='40' fill='green'/></svg>";
+    let css = "@font-face { font-family: Probe; src: url(fonts/probe.woff2) format('woff2'); } body { font-family: Probe, serif; }";
+    let page = r#"<!doctype html><html><head><title>lazy</title><link rel="stylesheet" href="/css/site.css"></head>
+<body><p>text in a web font</p><div style="height:3000px"></div><img id=lazy loading="lazy" src="/img/below.svg" width=40 height=40></body></html>"#;
+    let server = EphemeralServer::start(routes(&[
+        ("/", "text/html; charset=utf-8", page),
+        ("/css/site.css", "text/css", css),
+        ("/css/fonts/probe.woff2", "font/woff2", "wOF2 placeholder bytes"),
+        ("/img/below.svg", "image/svg+xml", svg),
+    ]))
+    .await
+    .unwrap();
+    let recorder = CdpRecorder::start(RecordOpts {
+        url: Some(format!("{}/", server.base_url)),
+        viewport_w: 800,
+        viewport_h: 600,
+        canvas_fps: 0,
+        ..Default::default()
+    })
+    .await
+    .expect("start");
+    let user = user_of(&recorder).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    eval(&user, "window.scrollTo(0, document.body.scrollHeight)").await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let loaded = eval(&user, "document.getElementById('lazy').complete && document.getElementById('lazy').naturalWidth").await;
+    let (archive, _) = recorder.stop_with_report().await.expect("stop");
+    assert_eq!(loaded, json!(40), "the lazy image rendered live");
+
+    assert!(domcast_format::verify_invariants(&archive).is_empty());
+    let origin = |u: &str| archive.doc.assets.values().any(|a| a.orig_url.as_deref().is_some_and(|o| o.ends_with(u)));
+    assert!(origin("/img/below.svg"), "rendered lazy image packed");
+    assert!(origin("/css/fonts/probe.woff2"), "loaded font packed");
+    let end = reconstruct_at(&archive.doc, archive.doc.meta.duration_ms).unwrap();
+    let id = end.query_selector_all("#lazy").unwrap()[0];
+    let src = match end.nodes.get(&id) {
+        Some(domcast_format::VNode::Element { attrs, .. }) => attrs.get("src").cloned(),
+        _ => None,
+    };
+    assert!(src.is_some_and(|s| s.starts_with("dcast://a/")), "lazy image references its asset");
+    let events = serde_json::to_string(&archive.doc.events).unwrap();
+    assert!(!events.contains("fonts/probe.woff2"), "font url() rewritten to its asset");
+    assert!(events.contains("@font-face"), "the sheet is recorded");
+}
