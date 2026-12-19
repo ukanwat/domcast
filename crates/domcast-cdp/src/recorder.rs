@@ -222,6 +222,11 @@ impl CdpRecorder {
         Ok(recorder)
     }
 
+    /// The first keyframe was captured (the recording is replayable from here on).
+    pub async fn has_keyframe(&self) -> bool {
+        self.session.has_keyframe().await
+    }
+
     pub fn cdp_ws_url(&self) -> &str {
         &self.cdp_ws_url
     }
