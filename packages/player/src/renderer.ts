@@ -256,6 +256,14 @@ export class DcastRenderer {
   gated = false;
   #tracker?: AssetTracker;
   #topLayerIds = new Set<number>();
+  /** The build under way: the document it creates nodes in, whether that is the top document
+   *  (whose sheets are kept by id), the nested frames to render once their <iframe>s are connected,
+   *  and the frame's recorded adopted sheets. A nested frame's build replaces it: frames render
+   *  after their parent's build. */
+  #bDoc!: Document;
+  #bRoot = true;
+  #bFrames: PendingFrame[] = [];
+  #bAdopted = new Map<number, StyleSheetRecord>();
 
   /** Elements currently carrying each recorded-state token of `data-dc-s` (`hover`, `focus`, ...). */
   #stateEls = new Map<string, Element[]>();
@@ -712,11 +720,13 @@ export class DcastRenderer {
       }
     }
 
-    const pendingFrames: PendingFrame[] = [];
+    const pendingFrames: PendingFrame[] = (this.#bFrames = []);
     const localSheets = new Map<number, CSSStyleSheet | HTMLStyleElement>();
 
     // Apply recorded stylesheets
-    const adoptedMap = new Map<number, StyleSheetRecord>();
+    const adoptedMap = (this.#bAdopted = new Map<number, StyleSheetRecord>());
+    this.#bDoc = doc;
+    this.#bRoot = isRoot;
     for (const sheet of frame.sheets || []) {
       if (sheet.adopted) {
         adoptedMap.set(sheet.id, sheet);
@@ -741,19 +751,19 @@ export class DcastRenderer {
           this.#applyDoctype(doc, child[2] as string);
           this.#registerNode(child[0], doc.doctype || doc);
         } else if (child[1].toLowerCase() === "html") {
-          this.#populateHtmlNode(doc, head, body, child, isRoot, pendingFrames, adoptedMap);
+          this.#populateHtmlNode(head, body, child);
         } else {
-          this.#buildInto(doc, body, [child], undefined, isRoot, pendingFrames, adoptedMap);
+          this.#buildInto(body, [child]);
         }
       }
     } else if (rootTree) {
-      this.#buildInto(doc, body, [rootTree], undefined, isRoot, pendingFrames, adoptedMap);
+      this.#buildInto(body, [rootTree]);
     }
 
     // Apply document-level adoptedStyleSheets in exact order
     // Absent = the document adopts nothing (shadow roots list their own adopted sheets).
     const docAdoptedIds = frame.adoptedSheets || [];
-    this.#applyAdoptedSheets(doc, head, docAdoptedIds, adoptedMap, isRoot);
+    this.#applyAdoptedSheets(doc, docAdoptedIds);
 
     // Also store adopted sheets that weren't referenced yet into sheetMap
     if (isRoot) {
@@ -808,16 +818,8 @@ export class DcastRenderer {
 
   /** `<html>` and its `<head>`/`<body>` are the document's own: their ids and attributes are
    *  set on them, their children built into them. */
-  #populateHtmlNode(
-    doc: Document,
-    head: HTMLHeadElement,
-    body: HTMLElement,
-    node: DomNode,
-    isRoot: boolean,
-    pendingFrames: PendingFrame[],
-    adoptedMap: Map<number, StyleSheetRecord>,
-  ): void {
-    const html = doc.documentElement;
+  #populateHtmlNode(head: HTMLHeadElement, body: HTMLElement, node: DomNode): void {
+    const html = this.#bDoc.documentElement;
     const fill = (el: Element, [id, tag, attrs]: DomNode): void => {
       this.#registerNode(id, el);
       for (const [k, v] of Object.entries((attrs as Record<string, string> | undefined) || {})) {
@@ -829,36 +831,21 @@ export class DcastRenderer {
       const cTag = child[1].toLowerCase();
       const part = cTag === "head" ? head : cTag === "body" ? body : null;
       if (part) fill(part, child);
-      this.#buildInto(doc, part || html, part ? (child[3] as DomNode[] | undefined) : [child], undefined, isRoot, pendingFrames, adoptedMap);
+      this.#buildInto(part || html, part ? (child[3] as DomNode[] | undefined) : [child]);
     }
   }
 
   /** Builds `children` and appends them to `parent`. */
-  #buildInto(
-    doc: Document,
-    parent: Node,
-    children: DomNode[] | undefined,
-    ns: "svg" | "math" | undefined,
-    isRoot: boolean,
-    pendingFrames: PendingFrame[],
-    adoptedMap: Map<number, StyleSheetRecord>,
-  ): void {
+  #buildInto(parent: Node, children: DomNode[] | undefined, ns?: "svg" | "math"): void {
     for (const child of children || []) {
-      const built = this.#buildNode(doc, child, ns, isRoot, pendingFrames, adoptedMap);
+      const built = this.#buildNode(child, ns);
       if (built) parent.appendChild(built);
     }
   }
 
   /** A shadow root (`#s`) recorded on `el`, with its children and adopted sheets. An element
    *  that can't host one keeps the children itself. */
-  #buildShadow(
-    doc: Document,
-    el: Element,
-    n: DomNode,
-    isRoot: boolean,
-    pendingFrames: PendingFrame[],
-    adoptedMap: Map<number, StyleSheetRecord>,
-  ): void {
+  #buildShadow(el: Element, n: DomNode): void {
     const [sId, , , sheetIds, sChildren] = n as [number, "#s", "open" | "closed", number[]?, DomNode[]?];
     let target: ShadowRoot | Element = el;
     try {
@@ -867,11 +854,11 @@ export class DcastRenderer {
       // Not a valid shadow host
     }
     this.#registerNode(sId, target);
-    this.#buildInto(doc, target, sChildren, undefined, isRoot, pendingFrames, adoptedMap);
+    this.#buildInto(target, sChildren);
     if (isShadowRoot(target)) {
       this.#shadows.add(target);
       this.#barsInto(target);
-      if (sheetIds?.length) this.#applyAdoptedSheets(target, target, sheetIds, adoptedMap, isRoot);
+      if (sheetIds?.length) this.#applyAdoptedSheets(target, sheetIds);
     }
   }
 
@@ -890,14 +877,8 @@ export class DcastRenderer {
     }
   }
 
-  #buildNode(
-    doc: Document,
-    node: DomNode,
-    parentNs: "svg" | "math" | undefined,
-    isRoot: boolean,
-    pendingFrames: PendingFrame[],
-    adoptedMap: Map<number, StyleSheetRecord>,
-  ): Node | null {
+  #buildNode(node: DomNode, parentNs: "svg" | "math" | undefined): Node | null {
+    const doc = this.#bDoc;
     const id = node[0];
     if (node[1] === "#d") {
       return null;
@@ -990,15 +971,15 @@ export class DcastRenderer {
         lowerTag === "foreignobject" ? undefined : ns;
       for (const child of children) {
         if (child[1] === "#s") {
-          this.#buildShadow(doc, el, child, isRoot, pendingFrames, adoptedMap);
+          this.#buildShadow(el, child);
         } else if (child[1] === "#f" && lowerTag === "iframe") {
-          pendingFrames.push({
+          this.#bFrames.push({
             iframe: el as HTMLIFrameElement,
             id,
             frame: child[2] as FrameSnapshot,
           });
         } else {
-          this.#buildInto(doc, el, [child], childParentNs, isRoot, pendingFrames, adoptedMap);
+          this.#buildInto(el, [child], childParentNs);
         }
       }
     }
@@ -1018,14 +999,9 @@ export class DcastRenderer {
     return el;
   }
 
-  #applyAdoptedSheets(
-    owner: Document | ShadowRoot,
-    fallbackParent: Element | Document | ShadowRoot,
-    sheetIds: number[],
-    adoptedMap: Map<number, StyleSheetRecord>,
-    isRoot: boolean,
-  ): void {
+  #applyAdoptedSheets(owner: Document | ShadowRoot, sheetIds: number[]): void {
     const doc = owner.nodeType === 9 ? (owner as Document) : (owner as ShadowRoot).ownerDocument;
+    const isRoot = this.#bRoot;
     if (supportsAdoptedSheets(owner)) {
       const sheets: CSSStyleSheet[] = [];
       for (const sid of sheetIds) {
@@ -1034,7 +1010,7 @@ export class DcastRenderer {
           sheets.push(existing);
           continue;
         }
-        const rec = adoptedMap.get(sid);
+        const rec = this.#bAdopted.get(sid);
         if (!rec) continue;
         const sheet = new (sheetCtor(doc)!)();
         if (isRoot) this.#keepSheet(sid, sheet, rec.css);
@@ -1048,18 +1024,14 @@ export class DcastRenderer {
 
     // Fallback for environments without constructable stylesheets (e.g., jsdom)
     for (const sid of sheetIds) {
-      const rec = adoptedMap.get(sid);
+      const rec = this.#bAdopted.get(sid);
       const css = rec ? rec.css : this.#sheetCssText.get(sid);
       if (css === undefined) continue;
       const el = doc.createElement("style");
       el.setAttribute("data-dc-adopted", String(sid));
       if (isRoot) this.#keepSheet(sid, el, css);
       else this.#setSheetText(el, css);
-      if (fallbackParent !== doc) {
-        fallbackParent.appendChild(el);
-      } else if (doc.head) {
-        doc.head.appendChild(el);
-      }
+      (owner === doc ? doc.head : owner)?.appendChild(el);
     }
   }
 
@@ -1129,8 +1101,9 @@ export class DcastRenderer {
     }
 
     if (m.add) {
-      const pendingFrames: PendingFrame[] = [];
-      const emptyAdopted = new Map<number, StyleSheetRecord>();
+      const pendingFrames: PendingFrame[] = (this.#bFrames = []);
+      this.#bAdopted = new Map();
+      this.#bRoot = true;
       for (const entry of m.add) {
         const parent = this.#nodeMap.get(entry.p);
         // A document holds its doctype and one root element, which only keyframes set.
@@ -1138,7 +1111,8 @@ export class DcastRenderer {
         const n = entry.n;
 
         if (n[1] === "#s" && parent.nodeType === 1) {
-          this.#buildShadow(doc, parent as Element, n, true, pendingFrames, emptyAdopted);
+          this.#bDoc = doc;
+          this.#buildShadow(parent as Element, n);
           continue;
         }
 
@@ -1171,7 +1145,8 @@ export class DcastRenderer {
           : parentEl?.namespaceURI === MATH_NS
             ? "math"
             : undefined;
-        const built = this.#buildNode(parent.ownerDocument || doc, n, pNs, true, pendingFrames, emptyAdopted);
+        this.#bDoc = parent.ownerDocument || doc;
+        const built = this.#buildNode(n, pNs);
         if (!built) continue;
 
         // Protect CSP meta: never let mutations insert before it in <head>
@@ -1303,7 +1278,9 @@ export class DcastRenderer {
       const ownerNode = c.ownerId ? this.#nodeMap.get(c.ownerId) : doc;
       if (ownerNode === doc || isShadowRoot(ownerNode)) {
         const target = ownerNode as Document | ShadowRoot;
-        this.#applyAdoptedSheets(target, target, c.sheetIds, new Map(), true);
+        this.#bAdopted = new Map();
+        this.#bRoot = true;
+        this.#applyAdoptedSheets(target, c.sheetIds);
       }
     }
   }
