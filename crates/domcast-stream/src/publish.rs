@@ -66,6 +66,8 @@ pub struct Publisher {
     base: String,
     last_t: u64,
     url_to_hash: HashMap<String, String>,
+    /// Full SHA-256 (hex) of the bytes behind each asset key handed out (see `asset_key`).
+    keys: HashMap<String, String>,
     css_by_url: HashMap<String, String>,
     style_text_ids: HashSet<u32>,
     slots: HashMap<Slot, SlotVal>,
@@ -81,6 +83,7 @@ impl Publisher {
             base: String::new(),
             last_t: 0,
             url_to_hash: HashMap::new(),
+            keys: HashMap::new(),
             css_by_url: HashMap::new(),
             style_text_ids: HashSet::new(),
             slots: HashMap::new(),
@@ -105,6 +108,15 @@ impl Publisher {
                 extra: Default::default(),
             },
         })
+    }
+
+    /// The asset key of `bytes` (`DcastArchive::asset_key`): different bytes never share one.
+    pub fn asset_key(&mut self, bytes: &[u8]) -> String {
+        use sha2::Digest;
+        let full = hex::encode(sha2::Sha256::digest(bytes));
+        let key = DcastArchive::asset_key(bytes, |k| self.keys.get(k).is_some_and(|f| *f != full));
+        self.keys.entry(key.clone()).or_insert(full);
+        key
     }
 
     /// Hash of the bytes captured for `url`, if any.
@@ -143,7 +155,7 @@ impl Publisher {
             }
             None => bytes,
         };
-        let hash = DcastArchive::asset_hash(bytes);
+        let hash = self.asset_key(bytes);
         if mime.starts_with("text/css")
             && let Ok(text) = std::str::from_utf8(bytes)
         {

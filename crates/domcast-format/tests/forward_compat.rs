@@ -66,3 +66,28 @@ fn decreasing_t_fails_verify() {
     let report = verify_archive(&archive);
     assert!(report.violations.iter().any(|v| v.code == "NON_MONOTONIC_TIMESTAMP"), "{:?}", report.violations);
 }
+
+/// m6: a key already naming other bytes is never reused. Real 64-bit prefix clashes need about
+/// 2^32 hashes to make, so the clash is planted (as a hostile file can hold one).
+#[test]
+fn an_asset_key_taken_by_other_bytes_is_not_reused() {
+    let (bytes, _) = newer();
+    let mut a = DcastArchive::decode(&bytes).unwrap();
+    let real = b"<svg>the real image</svg>".to_vec();
+    let short = DcastArchive::asset_hash(&real);
+    a.assets.insert(short.clone(), b"other bytes".to_vec());
+    let key = a.add_asset(real.clone(), "image/svg+xml", None);
+    assert_eq!(key.len(), 64, "the full hash, not {short}");
+    assert_eq!(a.assets[&key], real);
+    assert_eq!(a.assets[&short], b"other bytes");
+    // Same for a stylesheet text that clashes with an asset.
+    let css = "p { color: #c0ffee }".to_string();
+    let mut b = DcastArchive::decode(&bytes).unwrap();
+    b.assets.insert(DcastArchive::asset_hash(css.as_bytes()), b"not css".to_vec());
+    b.doc.assets.insert(DcastArchive::asset_hash(css.as_bytes()), domcast_format::AssetEntry { off: 0, len: 7, mime: "image/png".into(), orig_url: None, enc: None, extra: Default::default() });
+    let EventPayload::Kf(kf) = &mut b.doc.events[0].payload else { panic!() };
+    kf.frame.sheets.push(domcast_format::StyleSheetRecord { id: 1, css: css.clone(), media: None, disabled: None, adopted: None, extra: Default::default() });
+    let back = DcastArchive::decode(&b.encode().unwrap()).unwrap();
+    let EventPayload::Kf(kf) = &back.doc.events[0].payload else { panic!() };
+    assert_eq!(kf.frame.sheets[0].css, css);
+}

@@ -113,12 +113,12 @@ impl JournalTap {
     fn write_events(&mut self, events: Vec<DcastEvent>) {
         let mut recs = Vec::new();
         for mut ev in events {
-            let written = &mut self.written;
+            let (written, publisher) = (&mut self.written, &mut self.publisher);
             self.texts.visit_event(&mut ev, &mut |v: &mut String| {
                 if v.is_empty() || sheet_text_ref(v).is_some() {
                     return;
                 }
-                let hash = DcastArchive::asset_hash(v.as_bytes());
+                let hash = publisher.asset_key(v.as_bytes());
                 if written.insert(hash.clone()) {
                     recs.push((b'A', asset_payload(&hash, domcast_format::CSS_MIME, v.as_bytes())));
                 }

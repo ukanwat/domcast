@@ -50,7 +50,8 @@ const assetPack = new Uint8Array(buf, 16 + metaLen);
 export interface DcastDocument {
   v: 1;
   meta: DcastMeta;
-  /** Asset table keyed by 16-hex-char lowercase SHA-256 prefix (64-bit collision-safe for single archive; full 64-hex also valid). */
+  /** Asset table keyed by the lowercase hex SHA-256 of the raw bytes: its 16-hex (64-bit) prefix, or the full 64 hex when
+   *  the prefix already names different bytes in the file (writers compare bytes; an asset never stands in for another). */
   assets: Record<string, AssetEntry>;
   /** Optional audio tracks referencing keys in `assets`. Empty/omitted when silent. */
   audio?: AudioTrack[];
@@ -124,7 +125,7 @@ export interface Locator {
 ```
 
 ### Asset encoding
-- An asset's key is the hash of its **raw** bytes; dedup, `HAVE` and redaction work on raw bytes.
+- An asset's key is the hash of its **raw** bytes; dedup, `HAVE` and redaction work on raw bytes. The key is the 16-hex prefix unless that prefix already names other bytes in the file, then the full 64-hex hash.
 - Writers store text-like assets gzip-encoded (`enc: "gzip"`): every mime `text/*`, `*+xml` (e.g. `image/svg+xml`), `*+json`, `application/json`, `application/javascript`, `application/xml`, `application/wasm`. The mime decides, with no size threshold. Already-compressed formats (WebP, PNG, JPEG, WOFF2, video, audio) stay identity.
 - Readers decode by `enc` (unknown encoding = error). Files without `enc` are identity, so older files stay valid.
 - Streams send the same encoded bytes in `ASSET` frames with `enc` in the chunk header.

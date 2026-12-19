@@ -132,19 +132,28 @@ impl DcastArchive {
         hex::encode(&digest[..8])
     }
 
+    /// The key for `bytes` in a store where `taken_by_other(key)` says whether `key` already
+    /// names different bytes: the 16-hex prefix, or on such a clash the full 64-hex SHA-256, so
+    /// one asset never stands in for another (SCHEMA.md §2).
+    pub fn asset_key(bytes: &[u8], taken_by_other: impl Fn(&str) -> bool) -> String {
+        let digest = Sha256::digest(bytes);
+        let short = hex::encode(&digest[..8]);
+        if taken_by_other(&short) { hex::encode(digest) } else { short }
+    }
+
     /// Builds a `dcast://a/<hash>` asset URL.
     pub fn asset_url(hash: &str) -> String {
         format!("{ASSET_URL_PREFIX}{hash}")
     }
 
-    /// Adds a binary asset (deduplicated by 16-hex SHA-256 prefix) and returns its hash key.
+    /// Adds a binary asset (deduplicated by content, see [`Self::asset_key`]) and returns its key.
     pub fn add_asset(
         &mut self,
         bytes: Vec<u8>,
         mime: impl Into<String>,
         orig_url: Option<String>,
     ) -> String {
-        let hash = Self::asset_hash(&bytes);
+        let hash = Self::asset_key(&bytes, |k| self.assets.get(k).is_some_and(|b| *b != bytes));
         let len = bytes.len() as u64;
         let mime = mime.into();
         self.assets.entry(hash.clone()).or_insert(bytes);
@@ -252,7 +261,8 @@ impl DcastArchive {
         let mut css = BTreeMap::new();
         for_each_sheet_text(&mut doc_clone, |v| {
             externalize(v, &mut |text| {
-                let hash = Self::asset_hash(text.as_bytes());
+                let other = |k: &str| [css.get(k), self.assets.get(k)].into_iter().flatten().any(|b| b != text.as_bytes());
+                let hash = Self::asset_key(text.as_bytes(), other);
                 css.entry(hash.clone()).or_insert_with(|| text.as_bytes().to_vec());
                 hash
             })
