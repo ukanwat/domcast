@@ -148,6 +148,7 @@ export class DcastRenderer {
   private readonly assetUrls: Map<string, string>;
   private readonly resolveUrl: (u: string) => string;
   private readonly kfIndices: number[] = [];
+  private indexed = 0;
   private readonly onViewportChange?: (vp: DcastViewport) => void;
   private readonly onEmitEvent?: (ev: DcastEvent) => void;
 
@@ -204,9 +205,7 @@ export class DcastRenderer {
     this.viewport = { ...opts.doc.meta.viewport };
     this.colorScheme = opts.doc.meta.colorScheme || "light";
 
-    for (let i = 0; i < opts.doc.events.length; i++) {
-      if (opts.doc.events[i][1] === "kf") this.kfIndices.push(i);
-    }
+    this.reindex();
 
     // Hard sandbox: NEVER allow-scripts, allow-forms, allow-popups, allow-top-navigation
     const iframe = document.createElement("iframe");
@@ -229,6 +228,14 @@ export class DcastRenderer {
 
     stageEl.appendChild(iframe);
     this.iframe = iframe;
+  }
+
+  /** Index keyframes appended to `doc.events` since the last call (live streams). */
+  reindex(): void {
+    const events = this.dcast.events;
+    for (; this.indexed < events.length; this.indexed++) {
+      if (events[this.indexed][1] === "kf") this.kfIndices.push(this.indexed);
+    }
   }
 
   getDoc(): Document | null {

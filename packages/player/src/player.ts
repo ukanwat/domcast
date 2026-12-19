@@ -4,6 +4,7 @@ import { isForbiddenNode } from "./sanitize";
 import type {
   CursorState,
   DcastDocument,
+  DecodedDcast,
   DcastEvent,
   DomNode,
   DomcastPlayer,
@@ -188,7 +189,22 @@ export async function createPlayer(
   mountEl: HTMLElement,
   opts: PlayerOptions,
 ): Promise<DomcastPlayer> {
-  const decoded = await decodeDcast(opts.src);
+  // Live streams (`ws://`) need `@domcast/player/live`, which registers itself here.
+  if (typeof opts.src === "string" && /^wss?:/i.test(opts.src)) {
+    const live = (globalThis as { __domcastLive?: typeof createPlayer }).__domcastLive;
+    if (!live) throw new Error("ws:// sources need @domcast/player/live");
+    return live(mountEl, opts);
+  }
+  return mountPlayer(mountEl, opts, await decodeDcast(opts.src));
+}
+
+/** Mounts a player on a decoded recording. A live stream keeps appending to `decoded.doc`
+ *  and calls `refresh()` after each append. */
+export async function mountPlayer(
+  mountEl: HTMLElement,
+  opts: PlayerOptions,
+  decoded: DecodedDcast,
+): Promise<DomcastPlayer & { refresh(): void }> {
   const { doc, assetUrls } = decoded;
 
   const fit: FitMode = opts.fit ?? "contain";
@@ -204,7 +220,7 @@ export async function createPlayer(
   let playUntilTarget: number | null = null;
   let playUntilResolve: (() => void) | null = null;
 
-  const durationMs =
+  const dur = (): number =>
     doc.meta.durationMs > 0
       ? doc.meta.durationMs
       : doc.events.length > 0
@@ -418,21 +434,21 @@ export async function createPlayer(
       nextMs = playUntilTarget;
       currentMs = nextMs;
       renderer.seek(nextMs, true);
-      emit("time", { ms: currentMs, durationMs });
+      emit("time", { ms: currentMs, durationMs: dur() });
       runFrameHooks(currentMs);
       pause();
       finishPlayUntil();
       return;
     }
 
-    if (durationMs > 0 && nextMs >= durationMs) {
+    if (dur() > 0 && nextMs >= dur()) {
       if (loop && playUntilTarget === null) {
         nextMs = 0;
       } else {
-        nextMs = durationMs;
+        nextMs = dur();
         currentMs = nextMs;
         renderer.seek(nextMs, true);
-        emit("time", { ms: currentMs, durationMs });
+        emit("time", { ms: currentMs, durationMs: dur() });
         runFrameHooks(currentMs);
         pause();
         finishPlayUntil();
@@ -442,23 +458,23 @@ export async function createPlayer(
 
     currentMs = nextMs;
     renderer.seek(nextMs, true);
-    emit("time", { ms: currentMs, durationMs });
+    emit("time", { ms: currentMs, durationMs: dur() });
     runFrameHooks(currentMs);
     rafId = requestAnimationFrame(tick);
   };
 
   const seek = async (ms: number): Promise<void> => {
     if (destroyed) return;
-    const clamped = Math.max(0, durationMs > 0 ? Math.min(ms, durationMs) : ms);
+    const clamped = Math.max(0, dur() > 0 ? Math.min(ms, dur()) : ms);
     currentMs = clamped;
     renderer.seek(clamped, false);
-    emit("time", { ms: currentMs, durationMs });
+    emit("time", { ms: currentMs, durationMs: dur() });
     runFrameHooks(currentMs);
   };
 
   const play = (): void => {
     if (destroyed || playing) return;
-    if (durationMs > 0 && currentMs >= durationMs) {
+    if (dur() > 0 && currentMs >= dur()) {
       currentMs = 0;
       renderer.seek(0, false);
     }
@@ -481,7 +497,7 @@ export async function createPlayer(
 
   const playUntil = (targetMs: number): Promise<void> => {
     if (destroyed) return Promise.resolve();
-    const clamped = Math.max(0, durationMs > 0 ? Math.min(targetMs, durationMs) : targetMs);
+    const clamped = Math.max(0, dur() > 0 ? Math.min(targetMs, dur()) : targetMs);
     if (clamped <= currentMs) {
       return seek(clamped);
     }
@@ -530,6 +546,10 @@ export async function createPlayer(
   if (opts.autoplay) play();
 
   return {
+    refresh: () => {
+      renderer.reindex();
+      cachedSearchIndex = null;
+    },
     seek,
     play,
     pause,

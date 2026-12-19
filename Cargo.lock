@@ -508,6 +508,7 @@ dependencies = [
  "domcast-cdp",
  "domcast-format",
  "domcast-opt",
+ "domcast-stream",
  "futures-util",
  "serde",
  "serde_json",
@@ -545,6 +546,26 @@ dependencies = [
  "thiserror",
  "ttf-parser",
  "wuff",
+]
+
+[[package]]
+name = "domcast-stream"
+version = "1.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "domcast-cdp",
+ "domcast-format",
+ "domcast-opt",
+ "flate2",
+ "futures-util",
+ "image",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]

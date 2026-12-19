@@ -4,6 +4,7 @@ mod error;
 mod export;
 mod mcp;
 mod play;
+mod stream;
 mod session;
 
 use assets::{PLAYER_MIN_JS, SKILL_MD, SKILL_REFERENCES};
@@ -138,6 +139,20 @@ struct RecArgs {
     /// Show visible browser window instead of headless
     #[arg(long)]
     headed: bool,
+    /// Stream live over WebSocket ([addr:]port; default 127.0.0.1:4174, or 0.0.0.0:4174 with
+    /// --token). Without -o no file is written; with -o the file is a tee of the stream
+    #[arg(long, value_name = "ADDR", num_args = 0..=1, default_missing_value = "")]
+    stream: Option<String>,
+    /// Viewer token for --stream (required to listen beyond localhost)
+    #[arg(long, requires = "stream")]
+    token: Option<String>,
+    /// Token for the control scope of --stream (takeover); without it takeover is off
+    #[arg(long, requires = "stream")]
+    control_token: Option<String>,
+    /// Redaction rules (patches.json, same format as `patch --spec`) applied before frames
+    /// leave the machine and to the file
+    #[arg(long, value_name = "RULES_JSON")]
+    redact: Option<PathBuf>,
     /// Optional command to run while recording (stops automatically when command exits)
     #[arg(last = true, allow_hyphen_values = true)]
     cmd: Vec<String>,
@@ -435,7 +450,7 @@ struct ExportArgs {
 
 #[derive(Args)]
 struct PlayArgs {
-    /// Input .dcast archive
+    /// Input .dcast archive, or a live stream URL (ws://host:port/?t=TOKEN)
     input: PathBuf,
     /// Local port (0 for ephemeral)
     #[arg(long, default_value_t = 4173)]
@@ -700,8 +715,13 @@ async fn cmd_rec(
     quiet: bool,
     json_mode: bool,
 ) -> Result<(), CliError> {
+    let explicit_out = args.out.is_some() || args.pos.iter().any(|p| p.ends_with(".dcast"));
     let (url, out_path) = resolve_url_and_out(&args.pos, args.out, "recording.dcast");
-    check_output_path(&out_path, force, false)?;
+    // `--stream` without an output streams only; with one, the file is a tee of the stream.
+    let write_file = args.stream.is_none() || explicit_out;
+    if write_file {
+        check_output_path(&out_path, force, false)?;
+    }
 
     let vp_str = args
         .viewport
@@ -738,11 +758,32 @@ async fn cmd_rec(
     }
     let trace = args.trace || cfg.trace.unwrap_or(false);
 
-    if !quiet {
+    if !quiet && write_file {
         eprintln!("domcast recording to {} ...", out_path.display());
     }
 
-    let recorder = CdpRecorder::start(RecordOpts {
+    let live = match &args.stream {
+        Some(addr) => Some(
+            stream::start(stream::Args {
+                addr,
+                token: args.token.clone(),
+                control_token: args.control_token.clone(),
+                redact: args.redact.as_deref(),
+            })
+            .await?,
+        ),
+        None => None,
+    };
+    let redact = match (&args.redact, &live) {
+        (Some(path), None) => Some(stream::read_rules(path)?),
+        _ => None,
+    };
+    let (live, tap) = match live {
+        Some((l, t)) => (Some(l), Some(Box::new(t) as Box<dyn domcast_cdp::engine::Tap>)),
+        None => (None, None),
+    };
+
+    let recorder = CdpRecorder::start_with_tap(RecordOpts {
         url,
         cdp_endpoint: cdp,
         target: args.target,
@@ -755,9 +796,19 @@ async fn cmd_rec(
         rolling_ms,
         headless: !args.headed,
         ..Default::default()
-    })
+    }, tap)
     .await
     .map_err(session::recorder_start_error)?;
+
+    if let Some(l) = &live {
+        if args.control_token.is_some() {
+            l.set_control(recorder.session());
+        }
+        if !quiet {
+            eprintln!("domcast streaming at {}", l.viewer_url());
+            eprintln!("  watch: domcast play '{}'", l.viewer_url());
+        }
+    }
 
     let cdp_url = recorder.cdp_ws_url().to_string();
 
@@ -799,6 +850,25 @@ async fn cmd_rec(
     let (mut archive, report) = recorder.stop_with_report().await.map_err(|e| {
         CliError::browser("RECORD_STOP_FAILED", e.to_string(), "Retry the recording.")
     })?;
+    let stream_stats = match &live {
+        Some(l) => {
+            l.drain(Duration::from_secs(3)).await;
+            Some(l.stats())
+        }
+        None => None,
+    };
+    if let Some(spec) = &redact {
+        domcast_opt::patch(&mut archive, spec, &Default::default())
+            .map_err(|e| CliError::bad_args("REDACT_FAILED", e.to_string(), ""))?;
+    }
+    if !write_file {
+        if json_mode {
+            println!("{}", serde_json::to_string_pretty(&json!({ "ok": true, "stream": stream_stats })).unwrap());
+        } else if !quiet {
+            eprintln!("stream ended");
+        }
+        return Ok(());
+    }
 
     if let Some(ref audio_path) = args.audio {
         let audio_bytes = std::fs::read(audio_path).map_err(|e| {
@@ -848,6 +918,7 @@ async fn cmd_rec(
                 "assets": summary.stats.assets,
                 "self_check": report.self_check,
                 "capture": report.reads,
+                "stream": stream_stats,
             }))
             .unwrap()
         );
@@ -1920,6 +1991,10 @@ async fn cmd_export(
 }
 
 async fn cmd_play(args: PlayArgs) -> Result<(), CliError> {
+    let input = args.input.to_string_lossy().to_string();
+    if input.starts_with("ws://") || input.starts_with("wss://") {
+        return play::run_live_viewer(input, args.port, args.open).await;
+    }
     if !args.input.is_file() {
         return Err(CliError::not_found(
             "FILE_NOT_FOUND",

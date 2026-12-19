@@ -16,7 +16,12 @@
       "types": "./dist/element.d.ts",
       "import": "./dist/element.js"
     },
-    "./standalone": "./dist/player.min.js"
+    "./live": {
+      "types": "./dist/live.d.ts",
+      "import": "./dist/live.js"
+    },
+    "./standalone": "./dist/player.min.js",
+    "./standalone-live": "./dist/player-live.min.js"
   },
   "files": [
     "dist"

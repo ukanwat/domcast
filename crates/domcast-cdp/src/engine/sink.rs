@@ -29,6 +29,19 @@ pub trait EventSink: MaybeSend {
     fn on_end(&mut self, meta: DcastMeta, final_state: Option<(u32, FrameSnapshot)>);
 }
 
+/// A live consumer in front of [`ArchiveSink`] (e.g. a WebSocket stream, `rec --stream`).
+/// It sees every event and asset first and returns what to archive, so a tee'd file holds
+/// exactly the events the tap published (rewritten, redacted, plus any it adds).
+pub trait Tap: MaybeSend {
+    /// Returns the events to archive in place of `event` (may be empty).
+    fn on_event(&mut self, event: DcastEvent) -> Vec<DcastEvent>;
+    /// Returns extra events to archive (e.g. fix-ups that point at the new asset).
+    fn on_asset(&mut self, key: &str, mime: &str, bytes: &[u8]) -> Vec<DcastEvent>;
+    /// Recording ended: the tap may rewrite the metadata and the final state (used for the
+    /// self-check) the same way it rewrote the events.
+    fn on_end(&mut self, meta: &mut DcastMeta, final_state: &mut Option<(u32, FrameSnapshot)>);
+}
+
 /// Result of replaying a recording against the page's final state.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct SelfCheck {
@@ -118,11 +131,20 @@ pub struct ArchiveSink {
     assets: HashMap<String, Asset>,
     meta: Option<DcastMeta>,
     final_state: Option<(u32, FrameSnapshot)>,
+    tap: Option<Box<dyn Tap>>,
 }
 
 impl ArchiveSink {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Archive what `tap` publishes (see [`Tap`]).
+    pub fn with_tap(tap: Box<dyn Tap>) -> Self {
+        Self {
+            tap: Some(tap),
+            ..Self::default()
+        }
     }
 
     pub fn has_asset(&self, key: &str) -> bool {
@@ -153,10 +175,16 @@ impl ArchiveSink {
 
 impl EventSink for ArchiveSink {
     fn on_event(&mut self, event: DcastEvent) {
-        self.events.push(event);
+        match &mut self.tap {
+            Some(tap) => self.events.extend(tap.on_event(event)),
+            None => self.events.push(event),
+        }
     }
 
     fn on_asset(&mut self, key: &str, mime: &str, bytes: Vec<u8>) {
+        if let Some(tap) = &mut self.tap {
+            self.events.extend(tap.on_asset(key, mime, &bytes));
+        }
         if !bytes.is_empty() {
             self.assets.insert(
                 key.to_string(),
@@ -168,7 +196,10 @@ impl EventSink for ArchiveSink {
         }
     }
 
-    fn on_end(&mut self, meta: DcastMeta, final_state: Option<(u32, FrameSnapshot)>) {
+    fn on_end(&mut self, mut meta: DcastMeta, mut final_state: Option<(u32, FrameSnapshot)>) {
+        if let Some(tap) = &mut self.tap {
+            tap.on_end(&mut meta, &mut final_state);
+        }
         self.meta = Some(meta);
         self.final_state = final_state;
     }

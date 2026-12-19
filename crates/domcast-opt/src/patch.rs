@@ -1,6 +1,6 @@
 use domcast_format::{
-    DcastArchive, DcastError, DomNode, ElementView, EventPayload, FrameSnapshot, Result,
-    SelectorList,
+    DcastArchive, DcastError, DcastEvent, DcastMeta, DomNode, ElementView, EventPayload,
+    FrameSnapshot, Result, SelectorList,
 };
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -119,6 +119,8 @@ impl TextMatcher {
     }
 }
 
+static EMPTY_IDS: BTreeSet<u32> = BTreeSet::new();
+
 fn in_range(t_ms: u64, range: Option<[u64; 2]>) -> bool {
     match range {
         None => true,
@@ -227,141 +229,164 @@ fn apply_replace(
     // mutations referencing earlier nodes are still matched accurately.
     if let Some(sel) = selector {
         for ev in &archive.doc.events {
-            match &ev.payload {
-                EventPayload::Kf(kf) => {
-                    collect_matching_subtree_ids(&kf.frame.tree, sel, &mut Vec::new(), false, &mut scoped_ids);
-                }
-                EventPayload::Mut(m) => {
-                    for add in &m.add {
-                        collect_matching_subtree_ids(&add.n, sel, &mut Vec::new(), false, &mut scoped_ids);
-                    }
-                }
-                _ => {}
-            }
+            collect_event_ids(ev, sel, &mut scoped_ids);
         }
     }
 
     for ev in &mut archive.doc.events {
-        if !in_range(ev.t, range) {
-            continue;
-        }
-        match &mut ev.payload {
-            EventPayload::Kf(kf) => {
-                if selector.is_some() {
-                    count += replace_in_frame_scoped(&mut kf.frame, matcher, with, &scoped_ids);
-                } else {
-                    count += replace_in_frame_all(&mut kf.frame, matcher, with);
-                }
-            }
-            EventPayload::Mut(m) => {
-                for add in &mut m.add {
-                    if selector.is_some() {
-                        count += replace_in_node_scoped(&mut add.n, matcher, with, &scoped_ids);
-                    } else {
-                        count += replace_in_node_all(&mut add.n, matcher, with);
-                    }
-                }
-                for (id, txt) in &mut m.txt {
-                    if selector.is_some() && !scoped_ids.contains(id) {
-                        continue;
-                    }
-                    let (new_t, n) = matcher.replace_in(txt, with);
-                    if n > 0 {
-                        *txt = new_t;
-                        count += n;
-                    }
-                }
-                for (id, _name, val) in &mut m.attr {
-                    if selector.is_some() && !scoped_ids.contains(id) {
-                        continue;
-                    }
-                    if let Some(v) = val.as_mut() {
-                        let (new_v, n) = matcher.replace_in(v, with);
-                        if n > 0 {
-                            *v = new_v;
-                            count += n;
-                        }
-                    }
-                }
-            }
-            EventPayload::Inp(inp) => {
-                if selector.is_some() && !scoped_ids.contains(&inp.id) {
-                    continue;
-                }
-                if let Some(val) = inp.val.as_mut() {
-                    let (new_v, n) = matcher.replace_in(val, with);
-                    if n > 0 {
-                        *val = new_v;
-                        count += n;
-                    }
-                }
-            }
-            EventPayload::Log(log) if selector.is_none() => {
-                let (new_t, n) = matcher.replace_in(&log.text, with);
-                if n > 0 {
-                    log.text = new_t;
-                    count += n;
-                }
-            }
-            EventPayload::Net(net) if selector.is_none() => {
-                let (new_u, n) = matcher.replace_in(&net.url, with);
-                if n > 0 {
-                    net.url = new_u;
-                    count += n;
-                }
-                if let Some(rb) = net.req_body.as_mut() {
-                    let (new_b, n) = matcher.replace_in(rb, with);
-                    if n > 0 {
-                        *rb = new_b;
-                        count += n;
-                    }
-                }
-                if let Some(rb) = net.res_body.as_mut() {
-                    let (new_b, n) = matcher.replace_in(rb, with);
-                    if n > 0 {
-                        *rb = new_b;
-                        count += n;
-                    }
-                }
-            }
-            EventPayload::Mark(mark) if selector.is_none() => {
-                if let Some(lbl) = mark.label.as_mut() {
-                    let (new_l, n) = matcher.replace_in(lbl, with);
-                    if n > 0 {
-                        *lbl = new_l;
-                        count += n;
-                    }
-                }
-            }
-            _ => {}
+        if in_range(ev.t, range) {
+            count += replace_event(ev, matcher, with, selector.map(|_| &scoped_ids));
         }
     }
 
     if selector.is_none() && range.is_none() {
-        for p in &mut archive.doc.meta.pages {
-            let (u, n1) = matcher.replace_in(&p.url, with);
-            if n1 > 0 {
-                p.url = u;
-                count += n1;
-            }
-            let (t, n2) = matcher.replace_in(&p.title, with);
-            if n2 > 0 {
-                p.title = t;
-                count += n2;
+        count += replace_in_meta(&mut archive.doc.meta, matcher, with);
+    }
+
+    count
+}
+
+/// Ids of nodes matching `sel` (and their subtrees) in a keyframe or a mutation's added nodes.
+fn collect_event_ids(ev: &DcastEvent, sel: &SelectorList, out: &mut BTreeSet<u32>) {
+    match &ev.payload {
+        EventPayload::Kf(kf) => {
+            collect_matching_subtree_ids(&kf.frame.tree, sel, &mut Vec::new(), false, out);
+        }
+        EventPayload::Mut(m) => {
+            for add in &m.add {
+                collect_matching_subtree_ids(&add.n, sel, &mut Vec::new(), false, out);
             }
         }
-        let (u, n1) = matcher.replace_in(&archive.doc.meta.url, with);
+        _ => {}
+    }
+}
+
+/// `replace` on one event; `scoped` limits it to those node ids (selector-scoped ops).
+fn replace_event(
+    ev: &mut DcastEvent,
+    matcher: &TextMatcher,
+    with: &str,
+    scoped: Option<&BTreeSet<u32>>,
+) -> usize {
+    let mut count = 0usize;
+    let scoped_ids = scoped.unwrap_or(&EMPTY_IDS);
+    match &mut ev.payload {
+        EventPayload::Kf(kf) => {
+            if scoped.is_some() {
+                count += replace_in_frame_scoped(&mut kf.frame, matcher, with, scoped_ids);
+            } else {
+                count += replace_in_frame_all(&mut kf.frame, matcher, with);
+            }
+        }
+        EventPayload::Mut(m) => {
+            for add in &mut m.add {
+                if scoped.is_some() {
+                    count += replace_in_node_scoped(&mut add.n, matcher, with, scoped_ids);
+                } else {
+                    count += replace_in_node_all(&mut add.n, matcher, with);
+                }
+            }
+            for (id, txt) in &mut m.txt {
+                if scoped.is_some() && !scoped_ids.contains(id) {
+                    continue;
+                }
+                let (new_t, n) = matcher.replace_in(txt, with);
+                if n > 0 {
+                    *txt = new_t;
+                    count += n;
+                }
+            }
+            for (id, _name, val) in &mut m.attr {
+                if scoped.is_some() && !scoped_ids.contains(id) {
+                    continue;
+                }
+                if let Some(v) = val.as_mut() {
+                    let (new_v, n) = matcher.replace_in(v, with);
+                    if n > 0 {
+                        *v = new_v;
+                        count += n;
+                    }
+                }
+            }
+        }
+        EventPayload::Inp(inp) => {
+            if scoped.is_some() && !scoped_ids.contains(&inp.id) {
+                return 0;
+            }
+            if let Some(val) = inp.val.as_mut() {
+                let (new_v, n) = matcher.replace_in(val, with);
+                if n > 0 {
+                    *val = new_v;
+                    count += n;
+                }
+            }
+        }
+        EventPayload::Log(log) if scoped.is_none() => {
+            let (new_t, n) = matcher.replace_in(&log.text, with);
+            if n > 0 {
+                log.text = new_t;
+                count += n;
+            }
+        }
+        EventPayload::Net(net) if scoped.is_none() => {
+            let (new_u, n) = matcher.replace_in(&net.url, with);
+            if n > 0 {
+                net.url = new_u;
+                count += n;
+            }
+            if let Some(rb) = net.req_body.as_mut() {
+                let (new_b, n) = matcher.replace_in(rb, with);
+                if n > 0 {
+                    *rb = new_b;
+                    count += n;
+                }
+            }
+            if let Some(rb) = net.res_body.as_mut() {
+                let (new_b, n) = matcher.replace_in(rb, with);
+                if n > 0 {
+                    *rb = new_b;
+                    count += n;
+                }
+            }
+        }
+        EventPayload::Mark(mark) if scoped.is_none() => {
+            if let Some(lbl) = mark.label.as_mut() {
+                let (new_l, n) = matcher.replace_in(lbl, with);
+                if n > 0 {
+                    *lbl = new_l;
+                    count += n;
+                }
+            }
+        }
+        _ => {}
+    }
+    count
+}
+
+fn replace_in_meta(meta: &mut DcastMeta, matcher: &TextMatcher, with: &str) -> usize {
+    let mut count = 0usize;
+    for p in &mut meta.pages {
+        let (u, n1) = matcher.replace_in(&p.url, with);
         if n1 > 0 {
-            archive.doc.meta.url = u;
+            p.url = u;
             count += n1;
         }
-        let (t, n2) = matcher.replace_in(&archive.doc.meta.title, with);
+        let (t, n2) = matcher.replace_in(&p.title, with);
         if n2 > 0 {
-            archive.doc.meta.title = t;
+            p.title = t;
             count += n2;
         }
     }
-
+    let (u, n1) = matcher.replace_in(&meta.url, with);
+    if n1 > 0 {
+        meta.url = u;
+        count += n1;
+    }
+    let (t, n2) = matcher.replace_in(&meta.title, with);
+    if n2 > 0 {
+        meta.title = t;
+        count += n2;
+    }
     count
 }
 
@@ -498,73 +523,74 @@ fn apply_redact_selector(
 
     // Pre-collect matching node IDs so range-scoped mut.txt / inp events on existing nodes are redacted.
     for ev in &archive.doc.events {
-        match &ev.payload {
-            EventPayload::Kf(kf) => {
-                collect_matching_subtree_ids(&kf.frame.tree, sel, &mut Vec::new(), false, &mut redacted_ids);
-            }
-            EventPayload::Mut(m) => {
-                for add in &m.add {
-                    collect_matching_subtree_ids(&add.n, sel, &mut Vec::new(), false, &mut redacted_ids);
-                }
-            }
-            _ => {}
-        }
+        collect_event_ids(ev, sel, &mut redacted_ids);
     }
 
     for ev in &mut archive.doc.events {
-        if !in_range(ev.t, range) {
-            continue;
+        if in_range(ev.t, range) {
+            count += redact_event(ev, sel, placeholder, blur_class, &mut redacted_ids);
         }
-        match &mut ev.payload {
-            EventPayload::Kf(kf) => {
+    }
+
+    count
+}
+
+fn redact_event(
+    ev: &mut DcastEvent,
+    sel: &SelectorList,
+    placeholder: &str,
+    blur_class: Option<&str>,
+    redacted_ids: &mut BTreeSet<u32>,
+) -> usize {
+    let mut count = 0usize;
+    match &mut ev.payload {
+        EventPayload::Kf(kf) => {
+            count += redact_node_subtree(
+                &mut kf.frame.tree,
+                sel,
+                &mut Vec::new(),
+                false,
+                placeholder,
+                blur_class,
+                redacted_ids,
+            );
+            for inp in &mut kf.frame.inputs {
+                if redacted_ids.contains(&inp.id) && inp.val.is_some() {
+                    inp.val = Some(placeholder.to_string());
+                }
+            }
+        }
+        EventPayload::Mut(m) => {
+            for add in &mut m.add {
                 count += redact_node_subtree(
-                    &mut kf.frame.tree,
+                    &mut add.n,
                     sel,
                     &mut Vec::new(),
                     false,
                     placeholder,
                     blur_class,
-                    &mut redacted_ids,
+                    redacted_ids,
                 );
-                for inp in &mut kf.frame.inputs {
-                    if redacted_ids.contains(&inp.id) && inp.val.is_some() {
-                        inp.val = Some(placeholder.to_string());
-                    }
+            }
+            for (id, txt) in &mut m.txt {
+                if redacted_ids.contains(id) {
+                    *txt = placeholder.to_string();
+                    count += 1;
                 }
             }
-            EventPayload::Mut(m) => {
-                for add in &mut m.add {
-                    count += redact_node_subtree(
-                        &mut add.n,
-                        sel,
-                        &mut Vec::new(),
-                        false,
-                        placeholder,
-                        blur_class,
-                        &mut redacted_ids,
-                    );
-                }
-                for (id, txt) in &mut m.txt {
-                    if redacted_ids.contains(id) {
-                        *txt = placeholder.to_string();
-                        count += 1;
-                    }
-                }
-                for (id, name, val) in &mut m.attr {
-                    if redacted_ids.contains(id) && name.eq_ignore_ascii_case("value") {
-                        *val = Some(placeholder.to_string());
-                        count += 1;
-                    }
+            for (id, name, val) in &mut m.attr {
+                if redacted_ids.contains(id) && name.eq_ignore_ascii_case("value") {
+                    *val = Some(placeholder.to_string());
+                    count += 1;
                 }
             }
-            EventPayload::Inp(inp) if redacted_ids.contains(&inp.id) && inp.val.is_some() => {
-                inp.val = Some(placeholder.to_string());
-                count += 1;
-            }
-            _ => {}
         }
+        EventPayload::Inp(inp) if redacted_ids.contains(&inp.id) && inp.val.is_some() => {
+            inp.val = Some(placeholder.to_string());
+            count += 1;
+        }
+        _ => {}
     }
-
     count
 }
 
@@ -724,66 +750,79 @@ fn apply_remove(
     let mut removed_ids = BTreeSet::new();
 
     for ev in &mut archive.doc.events {
-        if !in_range(ev.t, range) {
-            continue;
-        }
-        match &mut ev.payload {
-            EventPayload::Kf(kf) => {
-                let mut root = std::mem::replace(&mut kf.frame.tree, DomNode::element(0, "#doc"));
-                if let Some(clean) = remove_matching_nodes(
-                    root,
-                    sel,
-                    &mut Vec::new(),
-                    &mut removed_count,
-                    &mut removed_ids,
-                ) {
-                    kf.frame.tree = clean;
-                } else {
-                    root = DomNode::element(0, "#doc");
-                    kf.frame.tree = root;
-                }
-                kf.frame.inputs.retain(|inp| !removed_ids.contains(&inp.id));
-                kf.frame.top_layer.retain(|tl| !removed_ids.contains(&tl.id));
-            }
-            EventPayload::Mut(m) => {
-                let orig_adds = std::mem::take(&mut m.add);
-                for add in orig_adds {
-                    if let Some(clean) = remove_matching_nodes(
-                        add.n,
-                        sel,
-                        &mut Vec::new(),
-                        &mut removed_count,
-                        &mut removed_ids,
-                    ) {
-                        m.add.push(domcast_format::MutAdd {
-                            p: add.p,
-                            prev: add.prev,
-                            n: clean,
-                        });
-                    }
-                }
-                m.txt.retain(|(id, _)| !removed_ids.contains(id));
-                m.attr.retain(|(id, _, _)| !removed_ids.contains(id));
-            }
-            EventPayload::Inp(inp) if removed_ids.contains(&inp.id) => {
-                inp.val = None;
-                inp.chk = None;
-                inp.sel = None;
-            }
-            _ => {}
+        if in_range(ev.t, range) {
+            remove_event(ev, sel, &mut removed_count, &mut removed_ids);
         }
     }
 
     // Remove empty mutation & emptied input events in range.
-    archive.doc.events.retain(|ev| match &ev.payload {
+    archive.doc.events.retain(|ev| keep_after_remove(ev, &removed_ids));
+
+    removed_count
+}
+
+fn remove_event(
+    ev: &mut DcastEvent,
+    sel: &SelectorList,
+    removed_count: &mut usize,
+    removed_ids: &mut BTreeSet<u32>,
+) {
+    match &mut ev.payload {
+        EventPayload::Kf(kf) => {
+            let mut root = std::mem::replace(&mut kf.frame.tree, DomNode::element(0, "#doc"));
+            if let Some(clean) = remove_matching_nodes(
+                root,
+                sel,
+                &mut Vec::new(),
+                removed_count,
+                removed_ids,
+            ) {
+                kf.frame.tree = clean;
+            } else {
+                root = DomNode::element(0, "#doc");
+                kf.frame.tree = root;
+            }
+            kf.frame.inputs.retain(|inp| !removed_ids.contains(&inp.id));
+            kf.frame.top_layer.retain(|tl| !removed_ids.contains(&tl.id));
+        }
+        EventPayload::Mut(m) => {
+            let orig_adds = std::mem::take(&mut m.add);
+            for add in orig_adds {
+                if let Some(clean) = remove_matching_nodes(
+                    add.n,
+                    sel,
+                    &mut Vec::new(),
+                    removed_count,
+                    removed_ids,
+                ) {
+                    m.add.push(domcast_format::MutAdd {
+                        p: add.p,
+                        prev: add.prev,
+                        n: clean,
+                    });
+                }
+            }
+            m.txt.retain(|(id, _)| !removed_ids.contains(id));
+            m.attr.retain(|(id, _, _)| !removed_ids.contains(id));
+        }
+        EventPayload::Inp(inp) if removed_ids.contains(&inp.id) => {
+            inp.val = None;
+            inp.chk = None;
+            inp.sel = None;
+        }
+        _ => {}
+    }
+}
+
+/// False for a mutation emptied by `remove`, or an input event whose node was removed.
+fn keep_after_remove(ev: &DcastEvent, removed_ids: &BTreeSet<u32>) -> bool {
+    match &ev.payload {
         EventPayload::Mut(m) => !m.is_empty(),
         EventPayload::Inp(inp) => {
             !removed_ids.contains(&inp.id) || inp.val.is_some() || inp.chk.is_some() || inp.sel.is_some()
         }
         _ => true,
-    });
-
-    removed_count
+    }
 }
 
 fn remove_matching_nodes(
@@ -882,20 +921,25 @@ fn apply_set(
 ) -> usize {
     let mut count = 0usize;
     for ev in &mut archive.doc.events {
-        if !in_range(ev.t, range) {
-            continue;
+        if in_range(ev.t, range) {
+            count += set_event(ev, sel, attr, value);
         }
-        match &mut ev.payload {
-            EventPayload::Kf(kf) => {
-                count += set_attr_in_node(&mut kf.frame.tree, sel, &mut Vec::new(), attr, value);
-            }
-            EventPayload::Mut(m) => {
-                for add in &mut m.add {
-                    count += set_attr_in_node(&mut add.n, sel, &mut Vec::new(), attr, value);
-                }
-            }
-            _ => {}
+    }
+    count
+}
+
+fn set_event(ev: &mut DcastEvent, sel: &SelectorList, attr: &str, value: Option<&str>) -> usize {
+    let mut count = 0usize;
+    match &mut ev.payload {
+        EventPayload::Kf(kf) => {
+            count += set_attr_in_node(&mut kf.frame.tree, sel, &mut Vec::new(), attr, value);
         }
+        EventPayload::Mut(m) => {
+            for add in &mut m.add {
+                count += set_attr_in_node(&mut add.n, sel, &mut Vec::new(), attr, value);
+            }
+        }
+        _ => {}
     }
     count
 }
@@ -948,6 +992,130 @@ fn set_attr_in_node(
         _ => {}
     }
     count
+}
+
+// ---------------------------------------------------------------------------
+// LivePatch: the same rules, applied event by event (live streams)
+// ---------------------------------------------------------------------------
+
+enum LiveOp {
+    Replace { matcher: TextMatcher, with: String, sel: Option<SelectorList>, range: Option<[u64; 2]>, ids: BTreeSet<u32> },
+    RedactSel { sel: SelectorList, placeholder: String, blur_class: Option<String>, range: Option<[u64; 2]>, ids: BTreeSet<u32> },
+    RedactMatch { matcher: TextMatcher, placeholder: String, range: Option<[u64; 2]> },
+    Remove { sel: SelectorList, range: Option<[u64; 2]>, ids: BTreeSet<u32> },
+    Set { sel: SelectorList, attr: String, value: Option<String>, range: Option<[u64; 2]> },
+}
+
+/// A [`PatchSpec`] applied to events as they are produced (e.g. before a live stream sends
+/// them), with the same results as [`patch`] on the finished recording. Selector matches are
+/// remembered across events, as `patch` pre-collects them over the whole file.
+pub struct LivePatch {
+    ops: Vec<LiveOp>,
+}
+
+impl LivePatch {
+    pub fn new(spec: &PatchSpec) -> Result<Self> {
+        let mut ops = Vec::new();
+        for op in &spec.ops {
+            match op {
+                PatchOp::Replace { pattern, with, selector, range } => ops.push(LiveOp::Replace {
+                    matcher: TextMatcher::compile(pattern)?,
+                    with: with.clone(),
+                    sel: selector.as_deref().map(SelectorList::parse).transpose()?,
+                    range: *range,
+                    ids: BTreeSet::new(),
+                }),
+                PatchOp::Redact { selector, pattern, placeholder, blur_class, range } => {
+                    if let Some(sel) = selector {
+                        ops.push(LiveOp::RedactSel {
+                            sel: SelectorList::parse(sel)?,
+                            placeholder: placeholder.clone().unwrap_or_else(|| "••••-••••".into()),
+                            blur_class: blur_class.clone(),
+                            range: *range,
+                            ids: BTreeSet::new(),
+                        });
+                    }
+                    if let Some(pat) = pattern {
+                        ops.push(LiveOp::RedactMatch {
+                            matcher: TextMatcher::compile(pat)?,
+                            placeholder: placeholder.clone().unwrap_or_else(|| "[REDACTED]".into()),
+                            range: *range,
+                        });
+                    }
+                }
+                PatchOp::Remove { selector, range } => ops.push(LiveOp::Remove {
+                    sel: SelectorList::parse(selector)?,
+                    range: *range,
+                    ids: BTreeSet::new(),
+                }),
+                PatchOp::Set { selector, attr, value, range } => ops.push(LiveOp::Set {
+                    sel: SelectorList::parse(selector)?,
+                    attr: attr.clone(),
+                    value: value.clone(),
+                    range: *range,
+                }),
+            }
+        }
+        Ok(Self { ops })
+    }
+
+    /// Applies every op to `ev`. Returns false if the event should be dropped (a mutation or
+    /// input event emptied by `remove`).
+    pub fn apply(&mut self, ev: &mut DcastEvent) -> bool {
+        for op in &mut self.ops {
+            match op {
+                LiveOp::Replace { matcher, with, sel, range, ids } => {
+                    if let Some(sel) = sel {
+                        collect_event_ids(ev, sel, ids);
+                    }
+                    if in_range(ev.t, *range) {
+                        replace_event(ev, matcher, with, sel.as_ref().map(|_| &*ids));
+                    }
+                }
+                LiveOp::RedactSel { sel, placeholder, blur_class, range, ids } => {
+                    collect_event_ids(ev, sel, ids);
+                    if in_range(ev.t, *range) {
+                        redact_event(ev, sel, placeholder, blur_class.as_deref(), ids);
+                    }
+                }
+                LiveOp::RedactMatch { matcher, placeholder, range } => {
+                    if in_range(ev.t, *range) {
+                        replace_event(ev, matcher, placeholder, None);
+                    }
+                }
+                LiveOp::Remove { sel, range, ids } => {
+                    if in_range(ev.t, *range) {
+                        remove_event(ev, sel, &mut 0, ids);
+                        if !keep_after_remove(ev, ids) {
+                            return false;
+                        }
+                    }
+                }
+                LiveOp::Set { sel, attr, value, range } => {
+                    if in_range(ev.t, *range) {
+                        set_event(ev, sel, attr, value.as_deref());
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Applies the unscoped text replacements to the recording's metadata (page URLs/titles),
+    /// as [`patch`] does.
+    pub fn apply_meta(&self, meta: &mut DcastMeta) {
+        for op in &self.ops {
+            match op {
+                LiveOp::Replace { matcher, with, sel: None, range: None, .. } => {
+                    replace_in_meta(meta, matcher, with);
+                }
+                LiveOp::RedactMatch { matcher, placeholder, range: None } => {
+                    replace_in_meta(meta, matcher, placeholder);
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -21,9 +21,12 @@ button:focus-visible,input:focus-visible{outline:2px solid #60a5fa;outline-offse
 .time{color:#aeb6c4;font-variant-numeric:tabular-nums;white-space:nowrap;min-width:74px;text-align:center}
 .sbar{display:flex;align-items:center;gap:6px;padding:6px 10px;background:#1b1f2b;border-top:1px solid #262b38}
 .sinput{flex:1;min-width:0;height:26px;padding:0 8px;border:1px solid #353c4e;border-radius:4px;background:#111318;color:#f4f5f7;font:inherit}
+.live[aria-pressed="true"]{color:#f87171}
 .scount{color:#aeb6c4;font-variant-numeric:tabular-nums;white-space:nowrap;font-size:11px;min-width:34px;text-align:center}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 `;
+
+type LiveLike = DomcastPlayer & { goLive?: () => void; isLive?: () => boolean };
 
 function fmtTime(ms: number): string {
   const s = Math.max(0, Math.floor(ms / 1000));
@@ -42,6 +45,7 @@ export class DomcastPlayerElement extends HTMLElement {
   private _scrub: HTMLInputElement;
   private _timeEl: HTMLSpanElement;
   private _speedBtn: HTMLButtonElement;
+  private _liveBtn: HTMLButtonElement;
   private _copyBtn: HTMLButtonElement;
   private _searchBtn: HTMLButtonElement;
   private _sbar: HTMLDivElement;
@@ -120,6 +124,13 @@ export class DomcastPlayerElement extends HTMLElement {
     this._speedBtn.textContent = "1×";
     this._speedBtn.setAttribute("aria-label", "Playback speed");
 
+    // Live streams (ws://): rejoin the head.
+    this._liveBtn = document.createElement("button");
+    this._liveBtn.type = "button";
+    this._liveBtn.className = "live";
+    this._liveBtn.textContent = "● Live";
+    this._liveBtn.hidden = true;
+
     this._copyBtn = document.createElement("button");
     this._copyBtn.type = "button";
     this._copyBtn.innerHTML = ICON_COPY;
@@ -136,6 +147,7 @@ export class DomcastPlayerElement extends HTMLElement {
       this._playBtn,
       this._scrub,
       this._timeEl,
+      this._liveBtn,
       this._speedBtn,
       this._copyBtn,
       this._searchBtn,
@@ -152,6 +164,8 @@ export class DomcastPlayerElement extends HTMLElement {
       if (!this._player) return;
       void this._player.seek(Number(this._scrub.value));
     });
+
+    this._liveBtn.addEventListener("click", () => (this._player as LiveLike | null)?.goLive?.());
 
     this._speedBtn.addEventListener("click", () => {
       if (!this._player) return;
@@ -273,6 +287,8 @@ export class DomcastPlayerElement extends HTMLElement {
     this._timeEl.textContent = `0:00 / ${fmtTime(meta.durationMs)}`;
     this._copyMode = this.hasAttribute("copy-mode");
     this._copyBtn.setAttribute("aria-pressed", String(this._copyMode));
+    const live = player as LiveLike;
+    this._liveBtn.hidden = !live.goLive;
 
     this._unsubs.push(
       player.on("time", ({ ms, durationMs }) => {
@@ -280,6 +296,7 @@ export class DomcastPlayerElement extends HTMLElement {
         this._scrub.max = String(durationMs);
         this._scrub.value = String(Math.round(ms));
         this._timeEl.textContent = `${fmtTime(ms)} / ${fmtTime(durationMs)}`;
+        if (live.isLive) this._liveBtn.setAttribute("aria-pressed", String(live.isLive()));
       }),
       player.on("state", ({ playing, rate, copyMode }) => {
         this._playing = playing;

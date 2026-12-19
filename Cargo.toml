@@ -5,6 +5,7 @@ members = [
     "crates/domcast-opt",
     "crates/domcast-cdp",
     "crates/domcast-cli",
+    "crates/domcast-stream",
 ]
 
 [workspace.package]

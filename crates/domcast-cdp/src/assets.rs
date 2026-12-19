@@ -334,7 +334,7 @@ fn collect_node_urls(node: &DomNode, base: &str, out: &mut HashSet<String>) {
     }
 }
 
-fn is_subresource_attr(
+pub fn is_subresource_attr(
     lower_tag: &str,
     lower_attr: &str,
     attrs: &std::collections::BTreeMap<String, String>,
@@ -477,7 +477,7 @@ pub fn rewrite_archive_assets(
 }
 
 /// Ids of text nodes whose parent is a `<style>` element (their text is CSS).
-fn collect_style_text_ids(node: &DomNode, in_style: bool, out: &mut HashSet<u32>) {
+pub fn collect_style_text_ids(node: &DomNode, in_style: bool, out: &mut HashSet<u32>) {
     match node {
         DomNode::Text { id, .. } if in_style => {
             out.insert(*id);
@@ -498,7 +498,7 @@ fn collect_style_text_ids(node: &DomNode, in_style: bool, out: &mut HashSet<u32>
     }
 }
 
-fn rewrite_frame(
+pub fn rewrite_frame(
     frame: &mut FrameSnapshot,
     base: &str,
     url_to_hash: &HashMap<String, String>,
@@ -512,7 +512,7 @@ fn rewrite_frame(
     rewrite_node(&mut frame.tree, base, url_to_hash, css_texts_by_url, visited_imports);
 }
 
-fn rewrite_node(
+pub fn rewrite_node(
     node: &mut DomNode,
     base: &str,
     url_to_hash: &HashMap<String, String>,
@@ -586,7 +586,7 @@ fn rewrite_node(
     }
 }
 
-fn rewrite_srcset(srcset: &str, base: &str, url_to_hash: &HashMap<String, String>) -> String {
+pub fn rewrite_srcset(srcset: &str, base: &str, url_to_hash: &HashMap<String, String>) -> String {
     let mut parts_out = Vec::new();
     for part in srcset.split(',') {
         let trimmed = part.trim();
@@ -611,7 +611,7 @@ fn rewrite_srcset(srcset: &str, base: &str, url_to_hash: &HashMap<String, String
     parts_out.join(", ")
 }
 
-fn rewrite_single_url(raw: &str, base: &str, url_to_hash: &HashMap<String, String>) -> String {
+pub fn rewrite_single_url(raw: &str, base: &str, url_to_hash: &HashMap<String, String>) -> String {
     if let Some(hash) = lookup_url_hash(raw, base, url_to_hash) {
         return DcastArchive::asset_url(hash);
     }

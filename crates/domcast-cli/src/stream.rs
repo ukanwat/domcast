@@ -1,0 +1,75 @@
+//! `rec --stream`: starts the live stream server (crate `domcast-stream`) and returns the tap
+//! the recorder publishes through.
+
+use crate::error::CliError;
+use domcast_opt::PatchSpec;
+use domcast_stream::{LiveStream, StreamOpts, StreamTap};
+use std::net::SocketAddr;
+use std::path::Path;
+
+pub const DEFAULT_PORT: u16 = 4174;
+
+pub struct Args<'a> {
+    pub addr: &'a str,
+    pub token: Option<String>,
+    pub control_token: Option<String>,
+    pub redact: Option<&'a Path>,
+}
+
+/// `""` → default; `PORT` → loopback (or all interfaces with a token); `HOST:PORT` as given.
+pub fn parse_addr(addr: &str, has_token: bool) -> Result<SocketAddr, CliError> {
+    let host = if has_token { "0.0.0.0" } else { "127.0.0.1" };
+    let full = match addr.trim() {
+        "" => format!("{host}:{DEFAULT_PORT}"),
+        a if a.parse::<u16>().is_ok() => format!("{host}:{a}"),
+        a => a.replace("localhost", "127.0.0.1"),
+    };
+    full.parse().map_err(|_| {
+        CliError::bad_args(
+            "BAD_STREAM_ADDR",
+            format!("invalid --stream address '{addr}'"),
+            "Use a port (4174) or host:port (127.0.0.1:4174).",
+        )
+    })
+}
+
+pub fn read_rules(path: &Path) -> Result<PatchSpec, CliError> {
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        CliError::not_found("REDACT_NOT_FOUND", format!("cannot read '{}': {e}", path.display()), "Check the --redact path.")
+    })?;
+    serde_json::from_str(&text).map_err(|e| {
+        CliError::bad_args("BAD_REDACT_RULES", format!("invalid rules in '{}': {e}", path.display()), "Use the patches.json format of `domcast patch --spec`.")
+    })
+}
+
+pub async fn start(args: Args<'_>) -> Result<(LiveStream, StreamTap), CliError> {
+    let addr = parse_addr(args.addr, args.token.is_some())?;
+    if args.token.is_none() && !addr.ip().is_loopback() {
+        return Err(CliError::bad_args(
+            "STREAM_NEEDS_TOKEN",
+            format!("--stream on {addr} would be reachable from other machines"),
+            "Pass --token <T> to listen beyond localhost.",
+        ));
+    }
+    let mut opts = StreamOpts::new(addr);
+    opts.server.token = args.token;
+    opts.server.control_token = args.control_token;
+    opts.publish.redact = args.redact.map(read_rules).transpose()?;
+    LiveStream::new(opts)
+        .await
+        .map_err(|e| CliError::bad_args("STREAM_START_FAILED", e.to_string(), "Pick another --stream port."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_addresses() {
+        assert_eq!(parse_addr("", false).unwrap().to_string(), "127.0.0.1:4174");
+        assert_eq!(parse_addr("", true).unwrap().to_string(), "0.0.0.0:4174");
+        assert_eq!(parse_addr("9000", false).unwrap().to_string(), "127.0.0.1:9000");
+        assert_eq!(parse_addr("localhost:9001", false).unwrap().to_string(), "127.0.0.1:9001");
+        assert!(parse_addr("nope", false).is_err());
+    }
+}

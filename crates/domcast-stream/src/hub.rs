@@ -1,0 +1,833 @@
+//! Fan-out of published events to viewers: sequence numbers, the ring buffer, the current
+//! state (for late joins and slow viewers), the asset store, per-viewer send queues, and who
+//! holds control. Sans-IO: the server moves bytes, the hub decides what they are.
+
+use crate::frame::{self, Resume};
+use domcast_format::{
+    CanEvent, DcastEvent, EventPayload, FrameSnapshot, KfEvent, PtrEvent, PtrKind, ScrEvent, VirtualDom,
+};
+use serde_json::json;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::Notify;
+use tokio_tungstenite::tungstenite::Bytes;
+
+#[derive(Debug, Clone)]
+pub struct HubConfig {
+    /// How long sent frames stay available for `RESUME`.
+    pub ring: Duration,
+    /// A viewer whose queued frames exceed this gets a fresh keyframe instead.
+    pub max_queue_bytes: usize,
+    /// ... or whose oldest sendable frame is older than this.
+    pub max_queue_age: Duration,
+}
+
+impl Default for HubConfig {
+    fn default() -> Self {
+        Self {
+            ring: Duration::from_secs(60),
+            max_queue_bytes: 4 << 20,
+            max_queue_age: Duration::from_secs(2),
+        }
+    }
+}
+
+/// Wall clock in ms since the Unix epoch (the clock `serverTime` and `t0` use).
+pub fn wall_ms() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0)
+}
+
+#[derive(Clone)]
+struct Asset {
+    hash: String,
+    mime: String,
+    bytes: Arc<Vec<u8>>,
+}
+
+struct Out {
+    bytes: Bytes,
+    needs: Vec<String>,
+    at: Instant,
+}
+
+#[derive(Default)]
+struct Lanes {
+    /// PING/PONG/control: sent before anything else, never dropped.
+    urgent: VecDeque<Bytes>,
+    /// KF/EVENTS/END in seq order. The front waits until the assets it needs are sent.
+    frames: VecDeque<Out>,
+    frame_bytes: usize,
+    /// Assets to send, chunked, interleaved with frames that do not wait for them.
+    assets: VecDeque<Asset>,
+    asset_off: usize,
+    /// Hashes the viewer has (sent on this connection, or announced with HAVE).
+    sent: HashSet<String>,
+    queued: HashSet<String>,
+    /// Fell behind: new frames are dropped until the queue drains, then it gets the state.
+    behind: bool,
+    /// END is queued: close once everything before it is sent.
+    closing: bool,
+}
+
+/// One connected viewer: its send queue. The server's writer drains it with [`Client::next`].
+pub struct Client {
+    pub id: u64,
+    /// The connection authenticated with the control token.
+    pub can_control: bool,
+    joined: AtomicBool,
+    closed: AtomicBool,
+    lanes: Mutex<Lanes>,
+    notify: Notify,
+}
+
+impl Client {
+    fn new(id: u64, can_control: bool) -> Self {
+        Self {
+            id,
+            can_control,
+            joined: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            lanes: Mutex::new(Lanes::default()),
+            notify: Notify::new(),
+        }
+    }
+
+    /// Next message to write; `None` when the connection should close.
+    pub async fn next(&self, hub: &Mutex<Hub>) -> Option<Bytes> {
+        loop {
+            match self.poll_next() {
+                Poll::Send(b) => return Some(b),
+                Poll::Close => return None,
+                Poll::NeedState => hub.lock().unwrap().catch_up(self),
+                Poll::Idle => self.notify.notified().await,
+            }
+        }
+    }
+
+    fn poll_next(&self) -> Poll {
+        if self.closed.load(Ordering::Acquire) {
+            return Poll::Close;
+        }
+        let mut l = self.lanes.lock().unwrap();
+        if let Some(b) = l.urgent.pop_front() {
+            return Poll::Send(b);
+        }
+        let ready = l.frames.front().map(|f| f.needs.iter().all(|h| l.sent.contains(h)));
+        if ready == Some(true)
+            && let Some(f) = l.frames.pop_front()
+        {
+            l.frame_bytes -= f.bytes.len();
+            return Poll::Send(f.bytes);
+        }
+        if let Some(a) = l.assets.front().cloned() {
+            let off = l.asset_off;
+            let chunk = frame::asset_chunk(0, &a.hash, &a.mime, &a.bytes, off);
+            l.asset_off = (off + frame::CHUNK).min(a.bytes.len());
+            if l.asset_off >= a.bytes.len() {
+                l.assets.pop_front();
+                l.asset_off = 0;
+                l.queued.remove(&a.hash);
+                l.sent.insert(a.hash);
+            }
+            return Poll::Send(Bytes::from(chunk));
+        }
+        if let Some(f) = l.frames.pop_front() {
+            // Needs an asset the server never had: send it anyway rather than stall.
+            l.frame_bytes -= f.bytes.len();
+            return Poll::Send(f.bytes);
+        }
+        if l.behind {
+            return Poll::NeedState;
+        }
+        if l.closing {
+            return Poll::Close;
+        }
+        Poll::Idle
+    }
+
+    pub fn push_urgent(&self, bytes: Vec<u8>) {
+        self.lanes.lock().unwrap().urgent.push_back(Bytes::from(bytes));
+        self.notify.notify_one();
+    }
+
+    /// The viewer already has these assets (its cache).
+    pub fn have(&self, hashes: impl IntoIterator<Item = String>) {
+        let mut l = self.lanes.lock().unwrap();
+        for h in hashes {
+            l.sent.insert(h);
+        }
+        // Drop queued copies it now has (not the one being chunked).
+        let busy = if l.asset_off > 0 { l.assets.front().map(|a| a.hash.clone()) } else { None };
+        let Lanes { assets, sent, queued, .. } = &mut *l;
+        assets.retain(|a| Some(&a.hash) == busy.as_ref() || !sent.contains(&a.hash));
+        queued.retain(|h| assets.iter().any(|a| &a.hash == h));
+        self.notify.notify_one();
+    }
+
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.notify.notify_one();
+    }
+
+    pub fn is_joined(&self) -> bool {
+        self.joined.load(Ordering::Acquire)
+    }
+
+    /// Bytes waiting in the frame lane (for tests and stats).
+    pub fn queued_bytes(&self) -> usize {
+        self.lanes.lock().unwrap().frame_bytes
+    }
+}
+
+enum Poll {
+    Send(Bytes),
+    Close,
+    /// Caught up after falling behind: queue the current state.
+    NeedState,
+    Idle,
+}
+
+struct RingEntry {
+    seq: u32,
+    at: Instant,
+    bytes: Bytes,
+    needs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct HubStats {
+    pub seq: u32,
+    pub clients: usize,
+    /// Fresh keyframes sent to slow viewers instead of their backlog.
+    pub resets: u64,
+    pub ring_frames: usize,
+    pub assets: usize,
+    pub bytes_published: u64,
+}
+
+/// Outcome of a control request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlChange {
+    Granted,
+    Unchanged,
+    Denied,
+}
+
+pub struct Hub {
+    cfg: HubConfig,
+    seq: u32,
+    ring: VecDeque<RingEntry>,
+    state: Option<VirtualDom>,
+    last_t: u64,
+    assets: HashMap<String, Asset>,
+    clients: HashMap<u64, Arc<Client>>,
+    next_client: u64,
+    t0: Option<f64>,
+    ended: bool,
+    controller: Option<u64>,
+    stats: HubStats,
+}
+
+impl Hub {
+    pub fn new(cfg: HubConfig) -> Self {
+        Self {
+            cfg,
+            seq: 0,
+            ring: VecDeque::new(),
+            state: None,
+            last_t: 0,
+            assets: HashMap::new(),
+            clients: HashMap::new(),
+            next_client: 1,
+            t0: None,
+            ended: false,
+            controller: None,
+            stats: HubStats::default(),
+        }
+    }
+
+    pub fn add_asset(&mut self, hash: String, mime: String, bytes: Vec<u8>) {
+        self.assets.insert(
+            hash.clone(),
+            Asset {
+                hash,
+                mime,
+                bytes: Arc::new(bytes),
+            },
+        );
+    }
+
+    /// Sends published events: each keyframe as a `KF` frame, runs of other events as one
+    /// `EVENTS` frame. Every frame gets the next seq.
+    pub fn publish(&mut self, events: &[DcastEvent]) {
+        let mut run: Vec<DcastEvent> = Vec::new();
+        for ev in events {
+            if matches!(ev.payload, EventPayload::Kf(_)) {
+                self.flush_run(&mut run);
+                self.emit(frame::KF, std::slice::from_ref(ev));
+            } else {
+                run.push(ev.clone());
+            }
+        }
+        self.flush_run(&mut run);
+    }
+
+    fn flush_run(&mut self, run: &mut Vec<DcastEvent>) {
+        if !run.is_empty() {
+            let evs = std::mem::take(run);
+            self.emit(frame::EVENTS, &evs);
+        }
+    }
+
+    fn emit(&mut self, ty: u8, events: &[DcastEvent]) {
+        self.seq += 1;
+        let json = if ty == frame::KF {
+            serde_json::to_string(&events[0])
+        } else {
+            serde_json::to_string(events)
+        }
+        .unwrap_or_default();
+        let needs = self.needs(&json, events);
+        let bytes = Bytes::from(frame::encode_json_bytes(ty, self.seq, json.as_bytes()));
+        self.stats.bytes_published += bytes.len() as u64;
+        for ev in events {
+            self.apply(ev);
+        }
+        let now = Instant::now();
+        self.ring.push_back(RingEntry {
+            seq: self.seq,
+            at: now,
+            bytes: bytes.clone(),
+            needs: needs.clone(),
+        });
+        while self.ring.len() > 1 && self.ring.front().is_some_and(|e| now.duration_since(e.at) > self.cfg.ring) {
+            self.ring.pop_front();
+        }
+        let clients: Vec<Arc<Client>> = self.clients.values().filter(|c| c.is_joined()).cloned().collect();
+        for c in clients {
+            self.deliver(
+                &c,
+                Out {
+                    bytes: bytes.clone(),
+                    needs: needs.clone(),
+                    at: now,
+                },
+            );
+        }
+    }
+
+    fn needs(&self, json: &str, events: &[DcastEvent]) -> Vec<String> {
+        frame::referenced_assets(json, events)
+            .into_iter()
+            .filter(|h| self.assets.contains_key(h))
+            .collect()
+    }
+
+    fn apply(&mut self, ev: &DcastEvent) {
+        self.last_t = self.last_t.max(ev.t);
+        // `t` -> server wall clock: the earliest emit seen (capture-to-emit delay ~ 0 then).
+        let t0 = wall_ms() - ev.t as f64;
+        self.t0 = Some(self.t0.map_or(t0, |old| old.min(t0)));
+        match (&mut self.state, &ev.payload) {
+            (None, EventPayload::Kf(kf)) => {
+                self.state = Some(VirtualDom::from_frame(kf.epoch, &kf.frame));
+            }
+            (Some(vd), _) => {
+                vd.apply_event(ev);
+                vd.logs.clear();
+                vd.net.clear();
+            }
+            (None, _) => {}
+        }
+    }
+
+    /// Queues `out` for `c`. A viewer whose queue grows past the limits drops its backlog and,
+    /// once its socket has drained, gets the then-current state as a fresh keyframe.
+    fn deliver(&mut self, c: &Client, out: Out) {
+        let mut l = c.lanes.lock().unwrap();
+        if l.behind {
+            return;
+        }
+        self.queue_assets(&mut l, &out.needs);
+        l.frame_bytes += out.bytes.len();
+        l.frames.push_back(out);
+        let stale = l
+            .frames
+            .front()
+            .is_some_and(|f| f.at.elapsed() > self.cfg.max_queue_age && f.needs.iter().all(|h| l.sent.contains(h)));
+        if stale || l.frame_bytes > self.cfg.max_queue_bytes {
+            l.frames.clear();
+            l.frame_bytes = 0;
+            l.behind = true;
+            self.stats.resets += 1;
+        }
+        drop(l);
+        c.notify.notify_one();
+    }
+
+    /// A viewer that fell behind has drained its queue: send it the current state.
+    fn catch_up(&self, c: &Client) {
+        c.lanes.lock().unwrap().behind = false;
+        self.send_state(c);
+        if self.ended {
+            self.queue_end(c, self.last_t);
+        }
+    }
+
+    fn queue_assets(&self, l: &mut Lanes, needs: &[String]) {
+        for h in needs {
+            if !l.sent.contains(h)
+                && !l.queued.contains(h)
+                && let Some(a) = self.assets.get(h)
+            {
+                l.queued.insert(h.clone());
+                l.assets.push_back(a.clone());
+            }
+        }
+    }
+
+    /// Queues the current state as a keyframe at the head seq, plus the state a keyframe
+    /// cannot hold (element scroll offsets, canvas images, the cursor) as events.
+    fn send_state(&self, c: &Client) {
+        let Some(vd) = &self.state else { return };
+        let epoch = vd.epoch;
+        let kf = DcastEvent::new(
+            self.last_t,
+            EventPayload::Kf(KfEvent {
+                epoch,
+                frame: vd.to_frame_snapshot(),
+            }),
+        );
+        let mut extra = Vec::new();
+        for (&id, &(x, y)) in &vd.scroll_map {
+            if id != 0 {
+                extra.push(DcastEvent::new(self.last_t, EventPayload::Scr(ScrEvent { epoch, id, x, y })));
+            }
+        }
+        for (&id, (asset, w, h)) in &vd.canvas_assets {
+            extra.push(DcastEvent::new(
+                self.last_t,
+                EventPayload::Can(CanEvent {
+                    epoch,
+                    id,
+                    asset: asset.clone(),
+                    w: *w,
+                    h: *h,
+                }),
+            ));
+        }
+        if let Some(cur) = &vd.cursor {
+            extra.push(DcastEvent::new(
+                self.last_t,
+                EventPayload::Ptr(PtrEvent {
+                    epoch,
+                    k: PtrKind::Move,
+                    x: cur.x,
+                    y: cur.y,
+                    id: None,
+                    sel: None,
+                    label: None,
+                    hover: Some(cur.hover.clone()),
+                    focus: cur.focus,
+                    tx: None,
+                    ty: None,
+                    loc: None,
+                }),
+            ));
+        }
+        let now = Instant::now();
+        let mut l = c.lanes.lock().unwrap();
+        let kf_json = serde_json::to_string(&kf).unwrap_or_default();
+        let needs = self.needs(&kf_json, std::slice::from_ref(&kf));
+        self.queue_assets(&mut l, &needs);
+        let bytes = Bytes::from(frame::encode_json_bytes(frame::KF, self.seq, kf_json.as_bytes()));
+        l.frame_bytes += bytes.len();
+        l.frames.push_back(Out { bytes, needs, at: now });
+        if !extra.is_empty() {
+            let json = serde_json::to_string(&extra).unwrap_or_default();
+            let needs = self.needs(&json, &extra);
+            self.queue_assets(&mut l, &needs);
+            let bytes = Bytes::from(frame::encode_json_bytes(frame::EVENTS, self.seq, json.as_bytes()));
+            l.frame_bytes += bytes.len();
+            l.frames.push_back(Out { bytes, needs, at: now });
+        }
+    }
+
+    /// Registers a viewer and queues its `HELLO`. Call [`join`](Self::join) once its opening
+    /// `RESUME`/`HAVE` arrived (or did not, in time).
+    pub fn connect(&mut self, can_control: bool) -> Arc<Client> {
+        let id = self.next_client;
+        self.next_client += 1;
+        let c = Arc::new(Client::new(id, can_control));
+        c.push_urgent(frame::encode_json(frame::HELLO, self.seq, &self.hello(&c)));
+        self.clients.insert(id, c.clone());
+        self.stats.clients = self.clients.len();
+        c
+    }
+
+    fn hello(&self, c: &Client) -> serde_json::Value {
+        let meta = self.state.as_ref().map(|vd| {
+            json!({ "url": vd.url, "title": vd.title, "viewport": vd.vp, "colorScheme": vd.color_scheme })
+        });
+        json!({
+            "v": 1,
+            "meta": meta,
+            "serverTime": wall_ms(),
+            "seqHead": self.seq,
+            "t0": self.t0,
+            "clientId": c.id,
+            "canControl": c.can_control,
+            "controller": self.controller,
+        })
+    }
+
+    /// Late join or resume: the frames after `lastSeq` if the ring still has them, otherwise
+    /// the current state as a keyframe; then the live tail.
+    pub fn join(&mut self, c: &Arc<Client>, resume: Resume) {
+        c.have(resume.have);
+        c.joined.store(true, Ordering::Release);
+        let first = self.ring.front().map(|e| e.seq);
+        match resume.last_seq {
+            Some(s) if s == self.seq => {}
+            Some(s) if s < self.seq && first.is_some_and(|f| f <= s + 1) => {
+                let mut l = c.lanes.lock().unwrap();
+                for e in self.ring.iter().filter(|e| e.seq > s) {
+                    self.queue_assets(&mut l, &e.needs);
+                    l.frame_bytes += e.bytes.len();
+                    l.frames.push_back(Out {
+                        bytes: e.bytes.clone(),
+                        needs: e.needs.clone(),
+                        at: Instant::now(),
+                    });
+                }
+            }
+            _ => self.send_state(c),
+        }
+        if self.ended {
+            self.queue_end(c, self.last_t);
+        }
+        c.notify.notify_one();
+    }
+
+    /// Removes a viewer; returns true if it held control (now released).
+    pub fn disconnect(&mut self, id: u64) -> bool {
+        if let Some(c) = self.clients.remove(&id) {
+            c.close();
+        }
+        self.stats.clients = self.clients.len();
+        if self.controller == Some(id) {
+            self.controller = None;
+            self.broadcast_control();
+            return true;
+        }
+        false
+    }
+
+    /// The recording stopped: viewers get `END` after what is queued, then the socket closes.
+    pub fn end(&mut self, duration_ms: u64) {
+        self.ended = true;
+        self.last_t = self.last_t.max(duration_ms);
+        let clients: Vec<Arc<Client>> = self.clients.values().filter(|c| c.is_joined()).cloned().collect();
+        for c in clients {
+            self.queue_end(&c, duration_ms);
+        }
+    }
+
+    fn queue_end(&self, c: &Client, duration_ms: u64) {
+        let mut l = c.lanes.lock().unwrap();
+        if l.behind {
+            // `catch_up` queues END after the state.
+            return;
+        }
+        let bytes = Bytes::from(frame::encode_json(frame::END, self.seq, &json!({ "durationMs": duration_ms })));
+        l.frame_bytes += bytes.len();
+        l.frames.push_back(Out {
+            bytes,
+            needs: Vec::new(),
+            at: Instant::now(),
+        });
+        l.closing = true;
+        drop(l);
+        c.notify.notify_one();
+    }
+
+    /// Server wall-clock ms at timeline `t = 0`.
+    pub fn t0(&self) -> Option<f64> {
+        self.t0
+    }
+
+    pub fn ended(&self) -> bool {
+        self.ended
+    }
+
+    pub fn controller(&self) -> Option<u64> {
+        self.controller
+    }
+
+    /// Single controller: granted if nobody holds control and the viewer has the scope.
+    pub fn request_control(&mut self, id: u64) -> ControlChange {
+        let allowed = self.clients.get(&id).is_some_and(|c| c.can_control);
+        match self.controller {
+            _ if !allowed => ControlChange::Denied,
+            Some(h) if h == id => ControlChange::Unchanged,
+            Some(_) => {
+                // Tell the requester who holds it.
+                if let Some(c) = self.clients.get(&id) {
+                    c.push_urgent(self.control_frame(id));
+                }
+                ControlChange::Denied
+            }
+            None => {
+                self.controller = Some(id);
+                self.broadcast_control();
+                ControlChange::Granted
+            }
+        }
+    }
+
+    /// Returns true if `id` held control.
+    pub fn release_control(&mut self, id: u64) -> bool {
+        if self.controller != Some(id) {
+            return false;
+        }
+        self.controller = None;
+        self.broadcast_control();
+        true
+    }
+
+    fn control_frame(&self, id: u64) -> Vec<u8> {
+        frame::encode_json(
+            frame::CONTROL_GRANT,
+            self.seq,
+            &json!({ "holder": self.controller, "you": self.controller == Some(id) }),
+        )
+    }
+
+    fn broadcast_control(&self) {
+        for c in self.clients.values() {
+            c.push_urgent(self.control_frame(c.id));
+        }
+    }
+
+    pub fn stats(&self) -> HubStats {
+        HubStats {
+            seq: self.seq,
+            clients: self.clients.len(),
+            ring_frames: self.ring.len(),
+            assets: self.assets.len(),
+            ..self.stats.clone()
+        }
+    }
+
+    /// Head seq and the state after it (what a viewer at that seq must show).
+    pub fn head(&self) -> (u32, Option<FrameSnapshot>) {
+        (self.seq, self.state.as_ref().map(|vd| vd.to_frame_snapshot()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::{decode, decode_asset, decode_json};
+    use crate::publish::tests::{el, frame as mk_frame, kf};
+    use domcast_format::{DomNode, MutAdd, MutEvent};
+
+    fn drain_with(c: &Client, hub: Option<&Hub>) -> Vec<(u8, u32, Vec<u8>)> {
+        let mut out = Vec::new();
+        loop {
+            match c.poll_next() {
+                Poll::Send(b) => {
+                    let (ty, seq, p) = decode(&b).unwrap();
+                    out.push((ty, seq, p.to_vec()));
+                }
+                Poll::NeedState => hub.expect("caught up").catch_up(c),
+                Poll::Close | Poll::Idle => return out,
+            }
+        }
+    }
+
+    fn drain(c: &Client) -> Vec<(u8, u32, Vec<u8>)> {
+        drain_with(c, None)
+    }
+
+    fn types(f: &[(u8, u32, Vec<u8>)]) -> Vec<u8> {
+        f.iter().map(|x| x.0).collect()
+    }
+
+    fn page(img: &str) -> DomNode {
+        el(1, "html", &[], vec![el(2, "body", &[], vec![el(3, "img", &[("src", img)], vec![])])])
+    }
+
+    fn mutation(t: u64, id: u32, text: &str) -> DcastEvent {
+        let add = MutAdd { p: 2, prev: None, n: el(id, "p", &[], vec![DomNode::text(id + 1, text)]) };
+        DcastEvent::new(t, EventPayload::Mut(MutEvent { epoch: 1, add: vec![add], ..Default::default() }))
+    }
+
+    fn joined_hub() -> (Hub, Arc<Client>) {
+        let mut hub = Hub::new(HubConfig::default());
+        let c = hub.connect(false);
+        hub.join(&c, Resume::default());
+        (hub, c)
+    }
+
+    #[test]
+    fn live_tail_gets_assets_before_the_frame_that_needs_them() {
+        let (mut hub, c) = joined_hub();
+        assert_eq!(types(&drain(&c)), vec![frame::HELLO]);
+        hub.add_asset("00000000000000aa".into(), "image/png".into(), vec![7; 10]);
+        hub.publish(&[kf(0, mk_frame(page("dcast://a/00000000000000aa"), vec![], vec![]))]);
+        hub.publish(&[mutation(5, 10, "a"), mutation(6, 12, "b")]);
+        let got = drain(&c);
+        assert_eq!(types(&got), vec![frame::ASSET, frame::KF, frame::EVENTS]);
+        assert_eq!((got[1].1, got[2].1), (1, 2));
+        let evs: Vec<DcastEvent> = decode_json(&got[2].2).unwrap();
+        assert_eq!(evs.len(), 2, "a run of events is one EVENTS frame");
+        // A second reference to the same asset does not resend it.
+        hub.publish(&[mutation(7, 14, "c")]);
+        hub.publish(&[kf(8, mk_frame(page("dcast://a/00000000000000aa"), vec![], vec![]))]);
+        assert_eq!(types(&drain(&c)), vec![frame::EVENTS, frame::KF]);
+    }
+
+    #[test]
+    fn late_join_gets_the_state_at_head_and_skips_assets_it_has() {
+        let mut hub = Hub::new(HubConfig::default());
+        hub.add_asset("00000000000000aa".into(), "image/png".into(), vec![7; 10]);
+        hub.publish(&[kf(0, mk_frame(page("dcast://a/00000000000000aa"), vec![], vec![]))]);
+        for i in 0..20 {
+            hub.publish(&[mutation(10 + i, 100 + 2 * i as u32, "x")]);
+        }
+        let (head, state) = hub.head();
+        assert_eq!(head, 21);
+        let c = hub.connect(false);
+        hub.join(&c, Resume { last_seq: None, have: vec!["00000000000000aa".into()] });
+        let got = drain(&c);
+        assert_eq!(types(&got), vec![frame::HELLO, frame::KF], "no ASSET: the viewer has it");
+        let hello: serde_json::Value = decode_json(&got[0].2).unwrap();
+        assert_eq!(hello["seqHead"], 21);
+        assert_eq!(got[1].1, 21, "the join keyframe carries the head seq");
+        let kf_ev: DcastEvent = decode_json(&got[1].2).unwrap();
+        let EventPayload::Kf(k) = kf_ev.payload else { panic!() };
+        assert_eq!(k.frame.tree, state.unwrap().tree);
+        assert_eq!(kf_ev.t, 29);
+
+        // Without HAVE the asset comes first.
+        let c2 = hub.connect(false);
+        hub.join(&c2, Resume::default());
+        assert_eq!(types(&drain(&c2)), vec![frame::HELLO, frame::ASSET, frame::KF]);
+    }
+
+    #[test]
+    fn resume_replays_the_gap_from_the_ring_or_falls_back_to_a_keyframe() {
+        let mut hub = Hub::new(HubConfig::default());
+        hub.publish(&[kf(0, mk_frame(page(""), vec![], vec![]))]);
+        for i in 0..5 {
+            hub.publish(&[mutation(10 + i, 100 + 2 * i as u32, "x")]);
+        }
+        let c = hub.connect(false);
+        hub.join(&c, Resume { last_seq: Some(3), have: vec![] });
+        let got = drain(&c);
+        assert_eq!(types(&got), vec![frame::HELLO, frame::EVENTS, frame::EVENTS, frame::EVENTS]);
+        assert_eq!(got.iter().skip(1).map(|f| f.1).collect::<Vec<_>>(), vec![4, 5, 6]);
+
+        let up_to_date = hub.connect(false);
+        hub.join(&up_to_date, Resume { last_seq: Some(6), have: vec![] });
+        assert_eq!(types(&drain(&up_to_date)), vec![frame::HELLO]);
+
+        // Frames older than the ring window are gone: a fresh keyframe instead.
+        let mut short = Hub::new(HubConfig { ring: Duration::ZERO, ..Default::default() });
+        short.publish(&[kf(0, mk_frame(page(""), vec![], vec![]))]);
+        std::thread::sleep(Duration::from_millis(2));
+        short.publish(&[mutation(5, 10, "a")]);
+        std::thread::sleep(Duration::from_millis(2));
+        short.publish(&[mutation(6, 12, "b")]);
+        let c = short.connect(false);
+        short.join(&c, Resume { last_seq: Some(1), have: vec![] });
+        let got = drain(&c);
+        assert_eq!(types(&got), vec![frame::HELLO, frame::KF]);
+        assert_eq!(got[1].1, 3);
+    }
+
+    #[test]
+    fn slow_viewer_gets_a_fresh_keyframe_not_an_unbounded_queue() {
+        let mut hub = Hub::new(HubConfig { max_queue_bytes: 2_000, ..Default::default() });
+        let c = hub.connect(false);
+        hub.join(&c, Resume::default());
+        hub.publish(&[kf(0, mk_frame(page(""), vec![], vec![]))]);
+        // The viewer never reads; publish far more than the limit.
+        for i in 0..200 {
+            hub.publish(&[mutation(10 + i, 1000 + 2 * i as u32, "some text that takes space")]);
+        }
+        assert!(hub.stats().resets >= 1);
+        assert!(c.queued_bytes() <= 2_000, "queue stays bounded: {}", c.queued_bytes());
+        let got = drain_with(&c, Some(&hub));
+        let kfs: Vec<_> = got.iter().filter(|f| f.0 == frame::KF).collect();
+        let last_kf = kfs.last().unwrap();
+        // Replaying what was queued after the reset reproduces the head state exactly.
+        let mut vd: Option<VirtualDom> = None;
+        for f in got.iter().skip_while(|f| !std::ptr::eq(*f, *last_kf)) {
+            match f.0 {
+                frame::KF => {
+                    let e: DcastEvent = decode_json(&f.2).unwrap();
+                    let EventPayload::Kf(k) = &e.payload else { panic!() };
+                    vd = Some(VirtualDom::from_frame(k.epoch, &k.frame));
+                }
+                frame::EVENTS => {
+                    for e in decode_json::<Vec<DcastEvent>>(&f.2).unwrap() {
+                        vd.as_mut().unwrap().apply_event(&e);
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(vd.unwrap().to_frame_snapshot().tree, hub.head().1.unwrap().tree);
+        assert_eq!(got.last().unwrap().1, hub.stats().seq);
+    }
+
+    #[test]
+    fn large_assets_are_chunked_and_interleave_with_ready_frames() {
+        let (mut hub, c) = joined_hub();
+        drain(&c);
+        hub.publish(&[kf(0, mk_frame(page(""), vec![], vec![]))]);
+        let big = vec![1u8; frame::CHUNK * 3];
+        hub.add_asset("00000000000000bb".into(), "video/mp4".into(), big.clone());
+        hub.publish(&[DcastEvent::new(
+            1,
+            EventPayload::Mut(MutEvent { epoch: 1, attr: vec![(3, "src".into(), Some("dcast://a/00000000000000bb".into()))], ..Default::default() }),
+        )]);
+        // The KF was queued before and does not need the asset; it goes first.
+        let Poll::Send(first) = c.poll_next() else { panic!() };
+        assert_eq!(first[0], frame::KF);
+        let got = drain(&c);
+        assert_eq!(types(&got), vec![frame::ASSET, frame::ASSET, frame::ASSET, frame::EVENTS]);
+        let mut total = 0;
+        for f in &got[..3] {
+            let (h, data) = decode_asset(&f.2).unwrap();
+            assert_eq!(h.total, big.len());
+            total += data.len();
+        }
+        assert_eq!(total, big.len());
+    }
+
+    #[test]
+    fn single_controller() {
+        let mut hub = Hub::new(HubConfig::default());
+        let a = hub.connect(true);
+        let b = hub.connect(true);
+        let viewer = hub.connect(false);
+        assert_eq!(hub.request_control(viewer.id), ControlChange::Denied);
+        assert_eq!(hub.request_control(a.id), ControlChange::Granted);
+        assert_eq!(hub.request_control(b.id), ControlChange::Denied);
+        assert_eq!(hub.controller(), Some(a.id));
+        let grants: Vec<serde_json::Value> = drain(&a)
+            .into_iter()
+            .filter(|f| f.0 == frame::CONTROL_GRANT)
+            .map(|f| decode_json(&f.2).unwrap())
+            .collect();
+        assert_eq!(grants, vec![json!({"holder": a.id, "you": true})]);
+        assert!(!hub.release_control(b.id));
+        assert!(hub.disconnect(a.id), "disconnect releases control");
+        assert_eq!(hub.request_control(b.id), ControlChange::Granted);
+    }
+}

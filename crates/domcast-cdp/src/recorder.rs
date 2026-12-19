@@ -112,6 +112,12 @@ impl CdpRecorder {
     /// Launches Chrome (or attaches to `opts.cdp_endpoint` / `opts.target` without opening a
     /// tab) and starts recording.
     pub async fn start(opts: RecordOpts) -> Result<Self, RecorderError> {
+        Self::start_with_tap(opts, None).await
+    }
+
+    /// Like [`start`](Self::start), with a live [`Tap`](crate::engine::Tap) (e.g. a stream) in
+    /// front of the archive.
+    pub async fn start_with_tap(opts: RecordOpts, tap: Option<Box<dyn crate::engine::Tap>>) -> Result<Self, RecorderError> {
         let (chrome, resolved) = match opts.cdp_endpoint {
             Some(ref ep) => (None, resolve_cdp_endpoint(ep, opts.target.as_deref()).await?),
             None => {
@@ -152,11 +158,13 @@ impl CdpRecorder {
         };
 
         let started = Instant::now();
-        let session = Arc::new(RecordingSession::new(
+        let sink = tap.map(crate::engine::ArchiveSink::with_tap).unwrap_or_default();
+        let session = Arc::new(RecordingSession::with_sink(
             WsTransport::new(client, session_id),
             opts.clone(),
             Utc::now().to_rfc3339(),
             move || started.elapsed().as_millis() as u64,
+            sink,
         ));
         session.setup().await?;
 
@@ -185,6 +193,11 @@ impl CdpRecorder {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         Ok(recorder)
+    }
+
+    /// The recording session (e.g. to dispatch input to the recorded page).
+    pub fn session(&self) -> Arc<RecordingSession<WsTransport>> {
+        self.session.clone()
     }
 
     pub fn cdp_ws_url(&self) -> &str {

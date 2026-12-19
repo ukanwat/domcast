@@ -1,4 +1,4 @@
-use crate::assets::PLAYER_MIN_JS;
+use crate::assets::{PLAYER_LIVE_MIN_JS, PLAYER_MIN_JS};
 use crate::error::CliError;
 use axum::Router;
 use axum::extract::State;
@@ -209,4 +209,67 @@ fn open_url_in_browser(url: &str) {
     let _ = std::process::Command::new("cmd")
         .args(["/C", "start", url])
         .spawn();
+}
+
+/// `domcast play ws://...`: a local page with the live player connected to the stream.
+pub async fn run_live_viewer(ws_url: String, port: u16, open_browser: bool) -> Result<(), CliError> {
+    let src = serde_json::to_string(&ws_url).unwrap_or_default();
+    let html = format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>domcast live</title>
+<style>
+  html,body{{margin:0;padding:0;height:100%;background:#0d0f14;color:#f3f4f6;font:14px/1.5 ui-sans-serif,system-ui,sans-serif}}
+  .wrap{{display:flex;flex-direction:column;height:100vh;padding:16px;gap:8px;box-sizing:border-box}}
+  domcast-player{{flex:1;min-height:0;width:100%;border:1px solid #262b38;border-radius:8px}}
+  #stats{{font:12px ui-monospace,monospace;color:#9ca3af}}
+</style>
+<script src="/player-live.min.js"></script>
+</head>
+<body>
+<div class="wrap">
+  <domcast-player id="p" controls></domcast-player>
+  <div id="stats"></div>
+</div>
+<script>
+const el = document.getElementById("p");
+el.setAttribute("src", {src});
+setInterval(() => {{
+  const p = el.player;
+  if (!p || !p.liveStats) return;
+  const s = p.liveStats();
+  document.getElementById("stats").textContent =
+    `latency p50 ${{s.latencyMs.p50.toFixed(0)}} ms, p95 ${{s.latencyMs.p95.toFixed(0)}} ms · ${{(s.bytesPerSec / 1024).toFixed(1)}} KB/s · ${{s.eventsPerSec.toFixed(1)}} ev/s · rtt ${{s.rttMs.toFixed(0)}} ms · seq ${{s.lastSeq}}${{s.ended ? " · ended" : s.connected ? "" : " · reconnecting"}}`;
+}}, 500);
+</script>
+</body>
+</html>"#
+    );
+    let app = Router::new()
+        .route("/", get(move || async move { Html(html) }))
+        .route(
+            "/player-live.min.js",
+            get(|| async { ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8")], PLAYER_LIVE_MIN_JS) }),
+        );
+    let bind_addr = format!("127.0.0.1:{port}");
+    let listener = tokio::net::TcpListener::bind(&bind_addr).await.map_err(|e| {
+        CliError::bad_args("BIND_FAILED", format!("Failed to bind viewer on {bind_addr}: {e}"), "Try a different --port.")
+    })?;
+    let local = listener
+        .local_addr()
+        .map_err(|e| CliError::bad_args("BIND_FAILED", format!("Failed to read local addr: {e}"), ""))?;
+    let url = format!("http://{local}");
+    eprintln!("domcast live viewer for {ws_url} at {url} (Ctrl+C to stop)");
+    if open_browser {
+        open_url_in_browser(&url);
+    }
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await
+        .map_err(|e| CliError::bad_args("SERVER_ERROR", format!("Viewer server error: {e}"), ""))?;
+    Ok(())
 }
