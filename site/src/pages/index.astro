@@ -131,7 +131,7 @@ const install = [
               </div>
             <div class="rp-foot">
               <a href={rec("signup.redacted.dcast")} download>↓ signup.redacted.dcast <span data-size-of="rec/signup.redacted.dcast"></span></a>
-              <span class="cmdline"><span class="pr">$</span> domcast patch signup.dcast --redact 'input[type=email]' --redact 'input[name=name]' --verify-no-pii</span>
+              <span class="cmdline"><span class="pr">$</span> domcast patch signup.dcast --redact-regex '[\w.+-]+@[\w-]+\.[\w.]+' --redact-regex 'Jane Doe' --verify-no-pii</span>
             </div>
           </figure>
         </div>

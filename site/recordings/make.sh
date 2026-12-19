@@ -50,9 +50,10 @@ rec bun https://bun.sh bun
 
 # 3. A sign-up with made-up details typed in, then redacted everywhere in the timeline.
 rec signup https://dashboard.stripe.com/register signup
+# Regex rules match per field across time: a match at any moment redacts that field at every
+# moment (so keystroke prefixes go too), on decoded text (so URL-encoded copies go too).
 "$domcast" patch "$out/signup.dcast" -o "$out/signup.redacted.dcast" --force --json --verify-no-pii \
-  --redact 'input[type=email]' --redact 'input[name=name]' \
-  --redact-regex '[\w.+-]+(@|%40)[\w-]+\.[\w.]+' --redact-regex 'jane[\w.%+-]*' --redact-regex 'Jane( |\+|%20)Doe' >/dev/null
+  --redact-regex '[\w.+-]+@[\w-]+\.[\w.]+' --redact-regex 'Jane Doe' >/dev/null
 for gone in jane Doe %40; do
   "$domcast" inspect "$out/signup.redacted.dcast" --search "$gone" --json |
     node -e 'const h=JSON.parse(require("fs").readFileSync(0));process.exit(h.some(x=>x.node_id<2e9)?1:0)' ||
