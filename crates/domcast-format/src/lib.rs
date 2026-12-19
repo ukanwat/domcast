@@ -29,6 +29,7 @@ pub use selector::{AttrMatcher, AttrOp, Combinator, ComplexSelector, CompoundSel
 pub use state::{
     ClickSummary, ConsoleErrorSummary, CursorState, FailedNetSummary, InputDiff, InspectAtOpts,
     InspectAtResult, InvariantViolation, SearchHit, SizeStats, TimelineDiff, TimelineSummary,
-    VNode, VirtualDom, format_diff, format_summary, generate_playwright_test, inspect_at,
-    inspect_diff, inspect_summary, reconstruct_at, search_timeline, verify_invariants,
+    VNode, VerifyReport, VirtualDom, filter_summary_fields, format_diff, format_summary,
+    generate_playwright_test, inspect_at, inspect_diff, inspect_summary, reconstruct_at,
+    search_timeline, verify_archive, verify_invariants,
 };

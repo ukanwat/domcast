@@ -32,24 +32,6 @@
       <div class="toggles" role="group" aria-label="Recording options">
         <label class="toggle-row">
           <span class="toggle-text">
-            <span class="toggle-name">Mic audio</span>
-            <span class="toggle-meta">Opus narration track</span>
-          </span>
-          <input id="opt-mic" type="checkbox">
-          <span class="switch" aria-hidden="true"></span>
-        </label>
-
-        <label class="toggle-row">
-          <span class="toggle-text">
-            <span class="toggle-name">Tab audio</span>
-            <span class="toggle-meta">Capture page sound</span>
-          </span>
-          <input id="opt-tab-audio" type="checkbox">
-          <span class="switch" aria-hidden="true"></span>
-        </label>
-
-        <label class="toggle-row">
-          <span class="toggle-text">
             <span class="toggle-name">Trace mode</span>
             <span class="toggle-meta">Console &amp; redacted network</span>
           </span>
@@ -58,20 +40,13 @@
         </label>
       </div>
 
-      <button id="btn-host-perm" type="button" class="perm-btn" hidden>
-        Allow offline asset capture (&lt;all_urls&gt;)
-      </button>
-
       <button id="btn-start" type="button" class="btn btn-primary">
         <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
           <circle cx="8" cy="8" r="5" fill="currentColor"/>
         </svg>
-        Start Recording
+        Record
       </button>
-
-      <button id="btn-open-last" type="button" class="btn btn-ghost" hidden>
-        Open last recording in Studio
-      </button>
+      <div id="last" class="target-url" hidden></div>
     </section>
 
     <section id="rec-view" class="view" hidden>
@@ -80,44 +55,16 @@
         <span id="timer" class="timer" aria-live="polite">00:00.0</span>
       </div>
 
-      <div class="stats">
-        <div class="stat">
-          <span class="stat-val" id="stat-events">0</span>
-          <span class="stat-lbl">Events</span>
-        </div>
-        <div class="stat">
-          <span class="stat-val" id="stat-assets">0</span>
-          <span class="stat-lbl">Assets</span>
-        </div>
-        <div class="stat">
-          <span class="stat-val" id="stat-pages">1</span>
-          <span class="stat-lbl">Pages</span>
-        </div>
-        <div class="stat">
-          <span class="stat-val" id="stat-markers">0</span>
-          <span class="stat-lbl">Marks</span>
-        </div>
-      </div>
-
       <form id="marker-form" class="marker-row">
-        <input
-          id="marker-input"
-          type="text"
-          class="input"
-          placeholder="Marker label (optional)"
-          aria-label="Marker label"
-          maxlength="80"
-        >
-        <button id="btn-mark" type="submit" class="btn btn-secondary">
-          Mark
-        </button>
+        <input id="marker-input" type="text" class="input" placeholder="Marker label (optional)" aria-label="Marker label" maxlength="80">
+        <button id="btn-mark" type="submit" class="btn btn-secondary">Mark</button>
       </form>
 
       <button id="btn-stop" type="button" class="btn btn-danger">
         <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
           <rect x="3.5" y="3.5" width="9" height="9" rx="1.5" fill="currentColor"/>
         </svg>
-        Stop &amp; Open Studio
+        Stop &amp; open editor
       </button>
     </section>
   </main>

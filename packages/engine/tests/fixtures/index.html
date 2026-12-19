@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>domcast parity fixture</title>
+<link rel="stylesheet" href="style.css">
+<style id="cssinjs"></style>
+</head>
+<body>
+<header><h1>Parity fixture</h1><nav><a href="#a">Alpha</a> <a href="#b">Beta</a></nav></header>
+<main>
+  <p id="intro">This page exercises the recording engine with static text, CSSOM rules, shadow roots, frames and late changes.</p>
+  <img src="pixel.svg" alt="logo" width="32" height="32">
+  <label>Name <input id="name" value=""></label>
+  <ul id="list"></ul>
+  <open-card></open-card>
+  <closed-card></closed-card>
+  <iframe id="same" src="frame.html" width="300" height="120"></iframe>
+  <iframe id="cross" width="300" height="120"></iframe>
+  <button id="add">Add item</button>
+</main>
+<script>
+  // CSS-in-JS: rules exist only in the CSSOM (insertRule), never as text.
+  const sheet = document.getElementById("cssinjs").sheet;
+  sheet.insertRule(".item { color: rebeccapurple; font-weight: 600 }", 0);
+  sheet.insertRule("#intro { border-left: 4px solid teal; padding-left: 8px }", 1);
+  class OpenCard extends HTMLElement {
+    constructor() { super(); this.attachShadow({ mode: "open" }).innerHTML = "<style>p{color:green}</style><p>Open shadow words</p>"; }
+  }
+  class ClosedCard extends HTMLElement {
+    constructor() { super(); this.attachShadow({ mode: "closed" }).innerHTML = "<p>Closed shadow words</p>"; }
+  }
+  customElements.define("open-card", OpenCard);
+  customElements.define("closed-card", ClosedCard);
+  let n = 0;
+  function add(label) {
+    const li = document.createElement("li");
+    li.className = "item";
+    li.textContent = (label || "Item") + " " + (++n);
+    document.getElementById("list").appendChild(li);
+  }
+  document.getElementById("add").addEventListener("click", () => add("Clicked"));
+  // Cross-site (out-of-process) iframe: the other loopback host name.
+  const other = location.hostname === "127.0.0.1" ? "localhost" : "127.0.0.1";
+  document.getElementById("cross").src = location.protocol + "//" + other + ":" + location.port + "/frame.html?cross";
+  setTimeout(() => add("Timed"), 150);
+  setTimeout(() => add("Timed"), 300);
+  setTimeout(() => { document.getElementById("intro").textContent = "The intro text changed after load, so the first read differs from the last."; }, 450);
+</script>
+</body>
+</html>

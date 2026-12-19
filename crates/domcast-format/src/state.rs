@@ -875,6 +875,27 @@ pub struct TimelineSummary {
     pub stats: SizeStats,
 }
 
+/// Projects a summary onto the comma-separated field groups of `inspect --fields`
+/// (`meta`, `errors`, `network`, or any top-level summary key).
+pub fn filter_summary_fields(summary: &TimelineSummary, fields: &str) -> serde_json::Value {
+    let full = serde_json::to_value(summary).unwrap_or(serde_json::Value::Null);
+    let mut filtered = serde_json::Map::new();
+    for field in fields.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let keys = match field {
+            "meta" => vec!["title", "url", "generator", "duration_ms", "viewport", "color_scheme"],
+            "errors" => vec!["console_errors"],
+            "network" => vec!["failed_network"],
+            other => vec![other],
+        };
+        for k in keys {
+            if let Some(v) = full.get(k) {
+                filtered.insert(k.to_string(), v.clone());
+            }
+        }
+    }
+    serde_json::Value::Object(filtered)
+}
+
 /// Produces a compact (~400-token) structured summary of a recording.
 pub fn inspect_summary(doc: &DcastDocument) -> TimelineSummary {
     let mut clicks = Vec::new();
@@ -1069,6 +1090,13 @@ pub struct InspectAtResult {
     pub viewport: Viewport,
     pub content: String,
     pub truncated: bool,
+}
+
+impl InspectAtResult {
+    /// True when the rendered tree or HTML contains at least one node.
+    pub fn has_nodes(&self) -> bool {
+        self.content.contains("- ") || self.content.contains('<')
+    }
 }
 
 /// Inspects the reconstructed DOM at `t_ms` as a compact Playwright-style semantic tree or raw HTML.
@@ -1782,6 +1810,25 @@ impl InvariantViolation {
             code: code.into(),
             message: message.into(),
         }
+    }
+}
+
+/// Result of the offline integrity check behind `domcast verify`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyReport {
+    pub ok: bool,
+    pub sanitized: bool,
+    pub violations: Vec<InvariantViolation>,
+}
+
+/// Checks invariants and the sanitized flag; `ok` requires both.
+pub fn verify_archive(archive: &DcastArchive) -> VerifyReport {
+    let violations = verify_invariants(archive);
+    let sanitized = archive.is_sanitized();
+    VerifyReport {
+        ok: violations.is_empty() && sanitized,
+        sanitized,
+        violations,
     }
 }
 

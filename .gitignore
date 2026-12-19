@@ -12,3 +12,5 @@
 *.webm
 *.gif
 /tmp
+
+!packages/core/tests/fixtures/*.dcast

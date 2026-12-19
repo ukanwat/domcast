@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>domcast editor</title>
+  <link rel="stylesheet" href="editor.css">
+</head>
+<body>
+  <header class="bar">
+    <strong class="brand">domcast editor</strong>
+    <span id="title" class="muted">Open a .dcast file</span>
+    <span class="grow"></span>
+    <label class="btn">Open…<input id="file" type="file" accept=".dcast" hidden></label>
+    <button id="undo" class="btn" disabled>Undo</button>
+    <button id="export" class="btn primary" disabled>Export .dcast</button>
+  </header>
+
+  <main>
+    <section id="drop" class="drop">Drop a .dcast file here, or use Open…</section>
+    <section id="work" class="work" hidden>
+      <div class="stage-col">
+        <div id="stage" class="stage"></div>
+        <div class="transport">
+          <button id="play" class="btn">Play</button>
+          <input id="scrub" type="range" min="0" max="0" step="10" value="0">
+          <span id="time" class="mono">0.0 / 0.0 s</span>
+        </div>
+      </div>
+      <aside class="panel">
+        <h2>Trim</h2>
+        <div class="row">
+          <label>Start (ms) <input id="trim-start" type="number" min="0" step="10" value="0"></label>
+          <button id="set-start" class="btn small">At playhead</button>
+        </div>
+        <div class="row">
+          <label>End (ms) <input id="trim-end" type="number" min="0" step="10" value="0"></label>
+          <button id="set-end" class="btn small">At playhead</button>
+        </div>
+        <button id="trim" class="btn">Trim</button>
+
+        <h2>Redact</h2>
+        <button id="redact-pii" class="btn">Redact PII (emails, keys, cards)</button>
+        <div class="row">
+          <input id="redact-text" type="text" placeholder="Text or re:/pattern/i">
+          <button id="redact-text-go" class="btn small">Redact text</button>
+        </div>
+        <div class="row">
+          <input id="redact-sel" type="text" placeholder="CSS selector">
+          <button id="redact-sel-go" class="btn small">Redact element</button>
+        </div>
+
+        <h2>Recording</h2>
+        <dl id="info" class="info"></dl>
+        <div id="status" class="status" role="status" aria-live="polite"></div>
+      </aside>
+    </section>
+  </main>
+  <script type="module" src="editor.js"></script>
+</body>
+</html>

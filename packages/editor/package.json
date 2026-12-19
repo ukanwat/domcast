@@ -1,0 +1,24 @@
+{
+  "name": "@domcast/editor",
+  "version": "1.0.0",
+  "description": "Standalone static .dcast editor: preview, trim and redact recordings locally with @domcast/player and @domcast/core.",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@domcast/core": "workspace:*",
+    "@domcast/player": "workspace:*"
+  },
+  "devDependencies": {
+    "@domcast/engine": "workspace:*",
+    "esbuild": "^0.25.0",
+    "playwright-core": "1.66.1",
+    "typescript": "^5.7.0",
+    "vitest": "^3.0.0"
+  }
+}
