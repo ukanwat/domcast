@@ -16,16 +16,32 @@ fn json_len(n: &DomNode) -> usize {
     serde_json::to_string(n).map(|s| s.len()).unwrap_or(0)
 }
 
-/// Elements kept whole in the first frame (they style or label the page), and nodes that are
-/// never split (shadow roots and frames are inserted as a unit).
+fn tag_of(n: &DomNode) -> Option<String> {
+    match n {
+        DomNode::Element { tag, .. } => Some(tag.to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
+/// Nodes never split (inserted as a unit): text, small widgets, shadow roots and frames.
 fn keep_whole(n: &DomNode) -> bool {
     match n {
         DomNode::Element { tag, children, .. } => {
-            matches!(tag.to_ascii_lowercase().as_str(), "head" | "title" | "style" | "link" | "meta" | "svg" | "select" | "template")
+            matches!(tag.to_ascii_lowercase().as_str(), "svg" | "select")
                 || children.iter().any(|c| matches!(c, DomNode::ShadowRoot { .. } | DomNode::Frame { .. }))
         }
         _ => true,
     }
+}
+
+/// Always in the first frame: what styles and labels the page.
+fn render_critical(n: &DomNode) -> bool {
+    matches!(tag_of(n).as_deref(), Some("style" | "link" | "meta" | "title" | "base"))
+}
+
+/// Never needed for the first paint (a replay never runs or shows them): always deferred.
+fn inert(n: &DomNode) -> bool {
+    matches!(tag_of(n).as_deref(), Some("script" | "noscript" | "template"))
 }
 
 /// Keeps `node`'s children in document order while they fit `budget`; descends into the first
@@ -43,9 +59,22 @@ fn prune(node: &mut DomNode, budget: &mut usize, adds: &mut Vec<MutAdd>, deferre
             prev = Some(id);
             continue;
         }
+        if inert(&child) {
+            collect_ids(&child, deferred);
+            adds.push(MutAdd { p: parent, prev, n: child });
+            prev = Some(id);
+            continue;
+        }
         let size = json_len(&child);
-        let essential = matches!(&child, DomNode::Element { tag, .. } if tag.eq_ignore_ascii_case("head"));
-        if essential || size <= *budget {
+        if render_critical(&child) {
+            children.push(child);
+        } else if tag_of(&child).as_deref() == Some("head") {
+            // The head's styles and labels always; its scripts later; nothing else counts.
+            let mut rest = false;
+            let mut unlimited = usize::MAX;
+            prune(&mut child, &mut unlimited, adds, deferred, &mut rest);
+            children.push(child);
+        } else if size <= *budget {
             *budget = budget.saturating_sub(size);
             children.push(child);
         } else if !keep_whole(&child) && *budget > 1024 {
@@ -198,7 +227,22 @@ mod tests {
             let ev = archive.doc.events.iter().rev().find(|e| matches!(e.payload, EventPayload::Kf(_))).expect("a keyframe").clone();
             let frames = split_keyframe(&ev);
             let EventPayload::Kf(k) = &ev.payload else { unreachable!() };
-            eprintln!("{url}: tree {} KB -> {} frames, first {} KB", json_len(&k.frame.tree) / 1024, frames.len(), serde_json::to_string(&frames[0]).unwrap().len() / 1024);
+            let EventPayload::Kf(first) = &frames[0][0].payload else { unreachable!() };
+            let gz = |v: &[DcastEvent]| crate::frame::encode_json_bytes(crate::frame::EVENTS, 0, serde_json::to_string(v).unwrap().as_bytes()).len() / 1024;
+            eprintln!(
+                "{url}: gzip on the wire: whole keyframe {} KB, first frame {} KB, rest {} KB",
+                gz(std::slice::from_ref(&ev)),
+                gz(&frames[0]),
+                frames[1..].iter().map(|f| gz(f)).sum::<usize>()
+            );
+            eprintln!(
+                "{url}: tree {} KB, sheets {} KB -> {} frames, first frame {} KB (its tree {} KB)",
+                json_len(&k.frame.tree) / 1024,
+                serde_json::to_string(&k.frame.sheets).unwrap().len() / 1024,
+                frames.len(),
+                serde_json::to_string(&frames[0]).unwrap().len() / 1024,
+                json_len(&first.frame.tree) / 1024
+            );
             assert_equivalent(&ev, &frames);
         }
     }
