@@ -184,7 +184,7 @@ if (!existsSync(join(editorDist, "index.html"))) {
   throw new Error("packages/editor is not built (run its build first)");
 }
 copyFileSync(join(editorDist, "index.html"), join(distDir, "editor.html"));
-for (const f of ["editor.css", "editor.js", "core_bg.wasm"]) copyFileSync(join(editorDist, f), join(distDir, f));
+for (const f of ["editor.css", "editor.js", "core_bg.wasm", "media.min.js"]) copyFileSync(join(editorDist, f), join(distDir, f));
 
 console.log("\nBuilt @domcast/extension -> dist/");
 const files = [
@@ -198,6 +198,7 @@ const files = [
   "editor.css",
   "editor.js",
   "core_bg.wasm",
+  "media.min.js",
   "icons/icon-16.png",
   "icons/icon-32.png",
   "icons/icon-48.png",

@@ -92,7 +92,7 @@ const variants: Record<string, { src: string; code: string }> = {
   css: { src: "rec/todo.dcast", code: `const undo = player.injectCSS(\`\n${DARK}\`);\n\n// same file, restyled in this page;\n// undo() puts it back` },
   patch: {
     src: "rec/todo.patched.dcast",
-    code: `domcast patch todo.dcast -o todo.patched.dcast \\\n  --set-text "h1=my list" \\\n  --remove ".tag" \\\n  --replace "Record a real site=Record Hacker News"\n\n# a new file: the tags and the old text are gone\n# from every frame, not covered up`,
+    code: `domcast patch todo.dcast -o todo.patched.dcast \\\n  --set-text "h1=my list" \\\n  --remove ".tag" \\\n  --replace "Record a real site=Record Hacker News" \\\n  --redact "#count"\n\n# a new file: the tags, the old text and every\n# version of the item count are gone from every\n# frame, not covered up`,
   },
 };
 const editor = $<PlayerEl>("#editor");

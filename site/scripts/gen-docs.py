@@ -63,14 +63,22 @@ domcast stop -o npr.dcast --json                  # {"file":…,"bytes":…,"dur
         cmds=[("rec",), ("start",), ("mark",), ("stop",)],
     ),
     "play": dict(
-        title="play: preview locally",
-        intro="""Serves a recording on a local port with the player, for looking at it in a browser.
-`--watch` reloads when the file (or `--wrapper`) changes.""",
+        title="play: watch a recording",
+        intro="""Opens recordings in a native window on the OS webview (WKWebView, WebView2, WebKitGTK): one
+window per file, no server, no network. With no file it opens an empty window that takes
+drag-and-drop and Cmd/Ctrl+O. It's what the `.dcast` file association launches (see
+[viewer](../../viewer/)).
+
+`--browser` serves one recording on a local port to your browser instead, and `--watch` reloads
+it when the file (or `--wrapper`) changes. Builds without the `viewer` cargo feature always do
+this.""",
         examples="""```sh
-domcast play demo.dcast --open
-domcast play demo.dcast --port 0 --watch --wrapper ./my-page.html
+domcast play demo.dcast
+domcast play a.dcast b.dcast --autoplay --loop
+domcast play demo.dcast --start 4200 --copy          # paused at 4.2 s, text selectable
+domcast play demo.dcast --browser --open
+domcast play demo.dcast --browser --port 0 --watch --wrapper ./my-page.html
 ```""",
-        todo="<!-- TODO(merge): the native viewer (`domcast play` from the w2-viewer branch) may replace this page's behaviour; re-run docs/gen.py after merging. -->",
         cmds=[("play",)],
     ),
     "inspect": dict(
@@ -84,8 +92,9 @@ domcast play demo.dcast --port 0 --watch --wrapper ./my-page.html
 - `--diff t1..t2`: what changed between two moments;
 - `--search <text>`: see [search](../search/);
 - `--assets`, `--console`, `--network`: the asset table and recorded traces (`rec --trace`);
-- `--to-playwright`: a Playwright test that repeats the recorded interactions.""",
-        todo="<!-- TODO(merge): `domcast diff a.dcast b.dcast` (two recordings or two moments) and `domcast annotate` land from w3-primitives; give them their own pages after merging. -->",
+- `--to-playwright`: a Playwright test that repeats the recorded interactions.
+
+To compare two recordings (or two moments of one) element by element, use [diff](../diff/).""",
         examples="""```sh
 domcast inspect demo.dcast
 domcast inspect demo.dcast --json --fields pages,clicks,errors
@@ -109,6 +118,34 @@ Example `--at` output (from the todo recording on the project page):
       - checkbox checked=false [node=n122]
 ```""",
         cmds=[("inspect",)],
+    ),
+    "diff": dict(
+        title="diff: what changed between two recordings",
+        intro="""Compares two recordings, or two moments of one, as a page: elements added, removed and changed,
+text, form state, assets and stylesheets. Elements are matched by id, test id, or role plus
+accessible name, never by node ids, so two separate recordings of the same app line up. Read
+`identical` first, then `summary`, then `changes`. Exit `0` either way; `--json` for the full
+report. `--max-changes` caps the listed DOM changes (the summary counts stay complete).""",
+        examples="""```sh
+domcast diff before.dcast after.dcast
+domcast diff demo.dcast demo.dcast --at-a 6s --at-b 8s --json
+domcast diff main.dcast branch.dcast --json | jq .summary
+```""",
+        cmds=[("diff",)],
+    ),
+    "annotate": dict(
+        title="annotate: notes on the timeline",
+        intro="""Adds data-only annotations (`note`, `chapter`, `callout`) to a recording's timeline. Each has a
+start, an optional duration, text, and optionally a target node or selector. Players expose them
+(`annotations()` in `@domcast/player/extras`, and `annotation` events) but never paint them, so
+how they look is up to the page that embeds the player. `list` shows them, `rm` removes them by
+id. Edits (`trim`, `cut`, `speed`) move annotations with the timeline.""",
+        examples="""```sh
+domcast annotate demo.dcast add --at 3.2s --dur 2s --kind callout --text "Click here" --selector "#buy" --in-place
+domcast annotate demo.dcast list --json
+domcast annotate demo.dcast rm a1 --in-place
+```""",
+        cmds=[("annotate",), ("annotate", "FILE", "add")],
     ),
     "search": dict(
         title="search: find text anywhere in the timeline",
@@ -136,8 +173,12 @@ holds at every point in the timeline and the original text is no longer in the f
 `--replace` (plain or `re:/pattern/flags`), `--set-text`, `--set-attr`, `--remove`, `--redact`,
 `--blur`, `--redact-regex`; limit them in time with `--range`/`--from`/`--to`; or put them in a
 JSON file with `--spec`. `--dry-run` reports match counts per op. `--verify-no-pii` exits 6 if
-the output still contains something that looks like an email, JWT, API key or card number.""",
-        todo="<!-- TODO(patch): `--redact <selector>` currently misses nodes added by later mutations (re-rendered lists). Check with `inspect --search` after redacting until that's fixed. -->",
+the output still contains something that looks like an email, JWT, API key or card number.
+
+Selector rules follow the page's state: an element that matches at any moment is redacted
+everywhere it appears, including copies added later by re-renders. A redacted element keeps its
+box and loses its content. Text rules see each text node and attribute value as one string,
+however the page split it up.""",
         examples="""```sh
 domcast patch demo.dcast -o clean.dcast --replace "me@work.com=alex@example.com" --verify-no-pii
 domcast patch demo.dcast -o clean.dcast --replace "re:/sk-[A-Za-z0-9]{20,}/=sk-redacted"
@@ -191,10 +232,13 @@ domcast opt raw.dcast --dry-run --json      # {"bytes_before": …, "bytes_after
 - `.mp4` / `.webm` / `.gif`: rendered frame by frame in headless Chrome (`--fps`, `--size`, `--dpr`);
   `--wrapper` renders your own HTML page around the player, which must expose
   `window.__domcastRender(ms)`;
-- `.md`: a Markdown page of steps, each with a cropped screenshot (`--crop-pad`).""",
-        todo="<!-- TODO(merge): `export --at <time>` (single frame) lands from another branch; re-run docs/gen.py after merging. -->",
+- `.md`: a Markdown page of steps, each with a cropped screenshot (`--crop-pad`).
+
+`--at <time>` freezes one moment as a static, script-free HTML page instead of a player
+(experimental: `--viewport WxH` and `--theme light|dark` lay it out for another screen).""",
         examples="""```sh
 domcast export demo.dcast -o demo.html
+domcast export demo.dcast --at 3.2s -o moment.html
 domcast export demo.dcast -o demo.gif --fps 12 --size 800x512
 domcast export demo.dcast -o demo.mp4 --fps 30 --dpr 2
 domcast export demo.dcast -o guide.md
@@ -205,11 +249,14 @@ domcast export demo.dcast -o guide.md
         title="verify: check a recording",
         intro="""Checks a file's structure and sanitization (no scripts or event handlers survive).
 `--browser` also replays it in headless Chrome and reports broken images, failed fonts, console
-errors and seek time. `--live <url>` records a page for `--duration` and checks that replaying the
+errors and seek time, and checks that every pixel tile (canvas, WebGL, MSE video) shows its
+recorded pixels. `--player <player.min.js>` replays with the bundle you ship (and the
+`media.min.js` next to it) instead of the built-in one. `--live <url>` records a page for `--duration` and checks that replaying the
 recording gives back the page's final DOM (node count, structure, text).""",
         examples="""```sh
 domcast verify demo.dcast --json
 domcast verify demo.dcast --browser --json
+domcast verify demo.dcast --browser --player ./public/player.min.js
 domcast verify --live https://text.npr.org --duration 3s --json
 ```""",
         cmds=[("verify",)],
@@ -217,7 +264,9 @@ domcast verify --live https://text.npr.org --duration 3s --json
     "mcp": dict(
         title="mcp and skill: the same tools for agents",
         intro="""`domcast mcp` serves the CLI as MCP tools over stdio. Tool results are the CLI's `--json` output.
-Tools: `record_start`, `record_mark`, `record_stop`, `inspect`, `search`, `patch`, `export`.
+Tools: `record_start`, `record_mark`, `record_stop`, `inspect`, `diff`, `annotate`, `search`, `patch`,
+`export`. Arguments are data, never flags, and file paths stay inside the server's working
+directory (or `DOMCAST_MCP_ROOT`).
 
 `domcast skill install` writes the bundled SKILL.md (a cheatsheet of commands, flags and exit codes)
 into an agent's skill folder; `domcast skill show` prints it.""",
@@ -254,18 +303,20 @@ compose however you like. Each command's page ends with its own `--help`, genera
 | Command | What it does |
 |---|---|
 | [`rec`, `start`, `mark`, `stop`](rec/) | record a page |
-| [`play`](play/) | preview locally |
+| [`play`](play/) | watch a recording (native window, or `--browser`) |
 | [`inspect`](inspect/) | summary, DOM at a time, diff, assets, traces, Playwright test |
+| [`diff`](diff/) | what changed between two recordings or two moments |
+| [`annotate`](annotate/) | notes, chapters and callouts on the timeline |
 | [search](search/) | find text anywhere in the timeline |
 | [`patch`](patch/) | rewrite or redact the file |
 | [`edit`](edit/) | trim, cut, speed, idle, audio |
 | [`concat`](concat/) | join recordings |
 | [`opt`](opt/) | make a file smaller |
-| [`export`](export/) | html, mp4, webm, gif, markdown |
+| [`export`](export/) | html, mp4, webm, gif, markdown, or one frozen moment |
 | [`verify`](verify/) | check a file, replay it, compare with a live page |
 | [`mcp`, `skill`](mcp/) | for agents |
 
-<!-- TODO(merge): add `diff`, `annotate` (w3-primitives) and `live` (w25-stream) rows after merging, then re-run the generator. -->
+<!-- TODO(merge): add the `live` row (w25-stream) after merging, then re-run the generator. -->
 
 ## Options every command takes
 

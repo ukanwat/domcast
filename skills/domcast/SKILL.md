@@ -127,7 +127,8 @@ domcast export demo.dcast --at 3.2s -o page.html --json
 domcast export demo.dcast --at 3.2s -o mobile.html --viewport 390x844 --theme dark
 # Explicit target override: --to html|mp4|webm|gif|guide
 
-domcast play demo.dcast [--wrapper ./my-scene.html] [--port 4173]
+domcast play demo.dcast                     # native window (OS webview)
+domcast play demo.dcast --browser [--wrapper ./my-scene.html] [--port 4173] [--watch]
 
 domcast skill install [--agent claude|codex|cursor|agy|all] [--dir <path>]
 domcast skill show

@@ -7,7 +7,7 @@
   "title_after": "todos",
   "dom_removed": [
     "- main \"todos A tiny local app, recorded with domcast. Add Write the format spec docs R…\" [node=n24]",
-    "  - list \"Write the format spec docs Record a real site rec Ship the player Ask a friend …\" [node=n44]",
+    "  - list \"Write the format spec docs Record a real site rec Ship the player Ask a friend …\" [node=n40]",
     "    - listitem \"Write the format spec docs\" [node=n96]",
     "      - checkbox checked=true [node=n97]",
     "      - text \"Write the format spec\" [node=n105]",
@@ -22,20 +22,20 @@
     "    - listitem \"Ask a friend to review\" [node=n102]",
     "      - checkbox checked=false [node=n103]",
     "      - text \"Ask a friend to review\" [node=n115]",
-    "  - contentinfo \"3 items left All Active Done\" [node=n56]",
-    "    - text \"3 items left\" [node=n58]"
+    "  - contentinfo \"3 items left All Active Done\" [node=n52]",
+    "    - text \"3 items left\" [node=n54]"
   ],
   "dom_added": [
     "- main \"todos A tiny local app, recorded with domcast. Add Ship the player Ask a friend…\" [node=n24]",
-    "  - list \"Ship the player Ask a friend to review\" [node=n44]",
+    "  - list \"Ship the player Ask a friend to review\" [node=n40]",
     "    - listitem \"Ship the player\" [node=n138]",
     "      - checkbox checked=false [node=n139]",
     "      - text \"Ship the player\" [node=n143]",
     "    - listitem \"Ask a friend to review\" [node=n140]",
     "      - checkbox checked=false [node=n141]",
     "      - text \"Ask a friend to review\" [node=n145]",
-    "  - contentinfo \"2 items left All Active Done\" [node=n56]",
-    "    - text \"2 items left\" [node=n58]"
+    "  - contentinfo \"2 items left All Active Done\" [node=n52]",
+    "    - text \"2 items left\" [node=n54]"
   ],
   "input_changes": [
     {

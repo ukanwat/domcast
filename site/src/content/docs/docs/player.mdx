@@ -15,6 +15,11 @@ run and it can't make network requests.
 <domcast-player src="demo.dcast" controls copy-mode search autoplay loop></domcast-player>
 ```
 
+Put `media.min.js` (from the same package) next to `player.min.js`. The player loads it only for
+recordings with pixel tiles (canvas, WebGL, MSE video) or synced media, and logs a console error if it
+can't. Before you publish, check every recording with the bundle you ship:
+`domcast verify demo.dcast --browser --player path/to/player.min.js`.
+
 Attributes: `src`, `controls`, `copy-mode`, `search`, `fit` (`contain` | `cover` | `none`),
 `autoplay`, `loop`, `rate`. The element fires `load` (with `meta()` as `detail`) and exposes the
 API below as `element.player`.

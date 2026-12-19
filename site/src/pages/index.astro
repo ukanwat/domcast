@@ -142,7 +142,6 @@ const description =
               gone rather than covered up. Or restyle it live in the page with <code>player.injectCSS</code>.
               <code>domcast edit</code> trims, cuts and speeds up the timeline without re-encoding anything.
             </p>
-            {/* TODO(patch): show --redact here once it also covers nodes added by later mutations. */}
           </div>
           <div class="demo">
             <div class="pwrap" style="--r: 0.64">
@@ -167,7 +166,7 @@ const description =
               Compare two moments of a recording as elements and text, not pixels. Here: the list before and after the
               “Active” filter was clicked.
             </p>
-            {/* TODO(merge): `domcast diff a.dcast b.dcast` (two recordings) lands from w3-primitives. */}
+            <p>Two different recordings compare the same way: <code>domcast diff a.dcast b.dcast</code>.</p>
           </div>
           <div class="demo">
             <div class="pair">
@@ -183,11 +182,10 @@ const description =
 
         <div class="wrap cards">
           <article class="card">
-            <p class="eyebrow">Freeze <span class="chip">next release</span></p>
+            <p class="eyebrow">Freeze</p>
             <h3>One moment as a static page</h3>
             <p>Export a single instant as a plain, script-free HTML file, for docs or bug reports.</p>
             <pre class="out small">domcast export demo.dcast --at 3.2s -o moment.html</pre>
-            {/* TODO(merge): export --at lands from w3-primitives. */}
           </article>
           <article class="card">
             <p class="eyebrow">Agents</p>
@@ -204,11 +202,10 @@ const description =
             {/* TODO(merge): rec --stream / domcast live land from w25-stream. */}
           </article>
           <article class="card">
-            <p class="eyebrow">Viewer <span class="chip">next release</span></p>
+            <p class="eyebrow">Viewer</p>
             <h3>Double-click a .dcast</h3>
             <p>A native window on the OS webview (WKWebView, WebView2, WebKitGTK). No Electron, no server, no network.</p>
-            <pre class="out small">domcast-viewer demo.dcast</pre>
-            {/* TODO(merge): native viewer lands from w2-viewer. */}
+            <pre class="out small">domcast play demo.dcast</pre>
           </article>
         </div>
 

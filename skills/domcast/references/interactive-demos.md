@@ -128,7 +128,7 @@ function positionOverlay(step) {
 
 ### Live Tour Iteration
 ```bash
-domcast play clean.dcast --wrapper ./tour.html --port 4173
+domcast play clean.dcast --browser --wrapper ./tour.html --port 4173
 ```
 Changes to `clean.dcast` or `tour.html` auto-reload immediately. When satisfied, ship it as a single offline file:
 ```bash

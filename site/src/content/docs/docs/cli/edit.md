@@ -2,7 +2,7 @@
 title: edit
 description: Change the timeline.
 sidebar:
-  order: 6
+  order: 8
 ---
 
 Trims, cuts, speeds up, squeezes idle pauses, and adds or strips audio. Nothing is re-encoded:

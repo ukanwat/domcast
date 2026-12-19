@@ -477,16 +477,16 @@ struct PlayArgs {
     #[arg(long)]
     browser: bool,
     /// Local port (0 for ephemeral) (--browser)
-    #[arg(long, default_value_t = 4173)]
+    #[arg(long, default_value_t = 4173, requires = "browser")]
     port: u16,
     /// Open the browser automatically (--browser)
-    #[arg(long)]
+    #[arg(long, requires = "browser")]
     open: bool,
     /// Watch .dcast and wrapper files for live reload via SSE (--browser)
-    #[arg(long)]
+    #[arg(long, requires = "browser")]
     watch: bool,
     /// Optional custom wrapper HTML file (--browser)
-    #[arg(long)]
+    #[arg(long, requires = "browser")]
     wrapper: Option<PathBuf>,
 }
 

@@ -2,7 +2,7 @@
 title: opt
 description: Make a file smaller.
 sidebar:
-  order: 8
+  order: 10
 ---
 
 Deduplicates assets, converts PNG/JPEG to WebP, subsets fonts to the characters the recording

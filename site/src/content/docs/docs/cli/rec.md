@@ -58,6 +58,7 @@ Options:
       --opt                          Run optimization pass automatically after stopping
       --duration <DURATION>          Maximum recording duration (e.g. 10s, 1m)
       --headed                       Show visible browser window instead of headless
+      --allow-error-pages            Record Chrome's error page when the page fails to load (default: fail with exit 5)
 ```
 
 ```text

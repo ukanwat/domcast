@@ -2,7 +2,7 @@
   "title": "todos",
   "url": "http://127.0.0.1:8731/",
   "generator": "domcast/1.0.0",
-  "duration_ms": 11631,
+  "duration_ms": 11589,
   "viewport": {
     "w": 1000,
     "h": 640,
@@ -19,7 +19,7 @@
   ],
   "clicks": [
     {
-      "t_ms": 1505,
+      "t_ms": 1522,
       "node_id": 3,
       "selector": "#new",
       "label": "What needs doing?",
@@ -33,8 +33,8 @@
       }
     },
     {
-      "t_ms": 3316,
-      "node_id": 40,
+      "t_ms": 3349,
+      "node_id": 36,
       "selector": "#add > button",
       "label": "Add",
       "x": 718.0,
@@ -46,7 +46,7 @@
       }
     },
     {
-      "t_ms": 4248,
+      "t_ms": 4282,
       "node_id": 3,
       "selector": "#new",
       "label": "What needs doing?",
@@ -60,50 +60,61 @@
       }
     },
     {
-      "t_ms": 5614,
-      "node_id": 9,
-      "selector": "html",
-      "label": "todos todos A tiny local app, recorded with domcast. Add Write the format spec …",
-      "x": 0.0,
-      "y": 0.0,
+      "t_ms": 5651,
+      "node_id": 36,
+      "selector": "#add > button",
+      "label": "Add",
+      "x": 718.484375,
+      "y": 181.0,
       "loc": {
-        "role": "RootWebArea",
-        "name": "todos",
-        "css": ""
+        "role": "button",
+        "name": "Add",
+        "css": "#add > button"
       }
     },
     {
-      "t_ms": 6648,
-      "node_id": null,
-      "selector": null,
-      "label": null,
+      "t_ms": 6683,
+      "node_id": 109,
+      "selector": "#list > li:nth-of-type(2) > label",
+      "label": "Record a real site",
       "x": 495.0,
-      "y": 288.0
+      "y": 288.0,
+      "loc": {
+        "role": "generic",
+        "name": "",
+        "text": "Record a real site",
+        "css": "#list > li:nth-of-type(2) > label"
+      }
     },
     {
-      "t_ms": 6648,
-      "node_id": null,
-      "selector": null,
+      "t_ms": 6685,
+      "node_id": 99,
+      "selector": "#t1",
       "label": null,
       "x": 495.0,
-      "y": 288.0
+      "y": 288.0,
+      "loc": {
+        "role": "checkbox",
+        "name": "",
+        "css": "#t1"
+      }
     },
     {
-      "t_ms": 7782,
-      "node_id": 22,
-      "selector": "body",
-      "label": "todos A tiny local app, recorded with domcast. Add Write the format spec docs R…",
+      "t_ms": 7816,
+      "node_id": 61,
+      "selector": "main > div > footer > span:nth-of-type(2) > a:nth-of-type(2)",
+      "label": "Active",
       "x": 664.0,
       "y": 430.0,
       "loc": {
-        "role": "RootWebArea",
-        "name": "todos",
-        "css": ""
+        "role": "link",
+        "name": "Active",
+        "css": "main > div > footer > span:nth-of-type(2) > a:nth-of-type(2)"
       }
     },
     {
-      "t_ms": 9181,
-      "node_id": 67,
+      "t_ms": 9148,
+      "node_id": 63,
       "selector": "main > div > footer > span:nth-of-type(2) > a:nth-of-type(3)",
       "label": "Done",
       "x": 721.0,
@@ -115,20 +126,25 @@
       }
     },
     {
-      "t_ms": 10522,
-      "node_id": null,
-      "selector": null,
-      "label": null,
+      "t_ms": 10481,
+      "node_id": 59,
+      "selector": "main > div > footer > span:nth-of-type(2) > a:nth-of-type(1)",
+      "label": "All",
       "x": 616.0,
-      "y": 332.0
+      "y": 332.0,
+      "loc": {
+        "role": "link",
+        "name": "All",
+        "css": "main > div > footer > span:nth-of-type(2) > a:nth-of-type(1)"
+      }
     }
   ],
   "console_errors": [],
   "failed_network": [],
   "markers": [],
   "stats": {
-    "events": 252,
-    "keyframes": 5,
+    "events": 262,
+    "keyframes": 4,
     "assets": 0,
     "total_asset_bytes": 0,
     "audio_tracks": 0

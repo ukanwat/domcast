@@ -73,4 +73,29 @@ describe.skipIf(!CHROME)("editor (real Chrome)", () => {
     writeFileSync(shot, await page.screenshot());
     console.log(`editor screenshot ${shot}`);
   }, 60_000);
+
+  it("plays a recording with pixel tiles (loads the media.min.js it ships)", async () => {
+    const tiles = resolve(__dirname, "../../../crates/domcast-format/tests/fixtures/canvas2d-tiles.dcast");
+    const p = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    const errors: string[] = [];
+    const media: number[] = [];
+    p.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+    p.on("pageerror", (e) => errors.push(String(e)));
+    p.on("response", (r) => r.url().endsWith("/media.min.js") && media.push(r.status()));
+    await p.goto(`http://127.0.0.1:${site.port}/index.html`);
+    await p.setInputFiles("#file", tiles);
+    await p.waitForSelector("#work:not([hidden])");
+    // The canvas shows its tile: a playing <video data-dc-tile> child with a decoded frame.
+    await p.waitForFunction(() => {
+      const doc = document.querySelector("iframe")?.contentDocument;
+      const v = doc?.querySelector("canvas > video[data-dc-tile]") as HTMLVideoElement | null;
+      return !!v && v.videoWidth > 0;
+    }, undefined, { timeout: 15_000 });
+    expect(media).toEqual([200]);
+    expect(errors).toEqual([]);
+    const shot = join(tmpdir(), "domcast-editor-tiles.png");
+    writeFileSync(shot, await p.screenshot());
+    console.log(`editor tiles screenshot ${shot}`);
+    await p.close();
+  }, 60_000);
 });

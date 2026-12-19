@@ -3,12 +3,6 @@ title: "@domcast/engine"
 description: The CDP recording engine compiled to WebAssembly. Any CDP connection in, a .dcast out.
 ---
 
-{/* TODO(merge): lands from w3-wasm-engine (crates/domcast-cdp-wasm, packages/engine). Re-check after merging. */}
-
-:::caution[Not on the main branch yet]
-`@domcast/engine` is being merged. This page describes it as it stands on its branch.
-:::
-
 `@domcast/engine` is the recorder `domcast rec` uses, compiled to WebAssembly. Give it any CDP
 connection to a page and it produces the same `.dcast` the CLI would. `@domcast/playwright` and the
 Chrome extension both record through it.
@@ -31,3 +25,6 @@ const { bytes, report } = await rec.stop(); // report.selfCheck: replay vs final
 | your own | anything that can send CDP commands and deliver events |
 
 Nothing in the package reads or serialises the DOM or CSS in page JavaScript; it asks the browser.
+
+Canvas, WebGL and MSE video: the CLI records them as VP9 pixel tiles. The WebAssembly engine has
+no built-in encoder, so it records canvases as WebP `can` bitmaps (see [limits](../limits/)).
