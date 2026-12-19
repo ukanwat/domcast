@@ -77,8 +77,10 @@ pub fn edit(archive: &DcastArchive, opts: &EditOpts) -> Result<DcastArchive> {
         out.flags |= FLAG_HAS_AUDIO;
     }
 
-    // Update duration metadata & asset offsets.
-    out.doc.meta.duration_ms = out.doc.computed_duration_ms();
+    // Each transform carried `meta.duration_ms` (trailing idle included); never end before
+    // the last event.
+    let last_t = out.doc.events.last().map(|e| e.t).unwrap_or(0);
+    out.doc.meta.duration_ms = out.doc.meta.duration_ms.max(last_t);
     out.rebuild_asset_offsets()?;
     Ok(out)
 }
@@ -166,6 +168,8 @@ fn apply_cut(archive: &mut DcastArchive, start: u64, end: u64) -> Result<()> {
         return Ok(());
     }
     let cut_len = end - start;
+    let duration = archive.doc.computed_duration_ms();
+    archive.doc.meta.duration_ms = duration.saturating_sub(end.min(duration).saturating_sub(start));
 
     // Capture state at `end` so playback after the cut stays exact.
     let has_kf_at_end = archive
@@ -240,6 +244,7 @@ fn apply_compress_idle(archive: &mut DcastArchive, threshold_ms: u64, target_ms:
     if archive.doc.events.is_empty() || threshold_ms <= target_ms {
         return;
     }
+    let duration = archive.doc.computed_duration_ms();
 
     let mut shift_points: Vec<(u64, u64)> = Vec::new(); // (orig_t, cumulative_removed)
     let mut removed = 0u64;
@@ -276,6 +281,13 @@ fn apply_compress_idle(archive: &mut DcastArchive, threshold_ms: u64, target_ms:
     for a in &mut archive.doc.audio {
         a.start_ms = map_t(a.start_ms);
     }
+    // Trailing idle (after the last event) is an idle gap too.
+    let mut new_duration = map_t(duration);
+    let tail = duration.saturating_sub(prev_t);
+    if tail > threshold_ms {
+        new_duration = new_duration.saturating_sub(tail - target_ms);
+    }
+    archive.doc.meta.duration_ms = new_duration;
 }
 
 fn apply_speed(
@@ -350,6 +362,7 @@ fn apply_speed(
     for a in &mut archive.doc.audio {
         a.start_ms = map_t(a.start_ms);
     }
+    archive.doc.meta.duration_ms = map_t(max_t);
     Ok(())
 }
 

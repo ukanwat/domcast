@@ -538,8 +538,10 @@ fn edit_trim_cut_compress_idle_speed_and_audio() {
         },
     )
     .unwrap();
-    // Gaps were 1000, 4000 (->500), 4000 (->500) => total 2000.
-    assert_eq!(compressed.doc.meta.duration_ms, 2000);
+    // Gaps were 1000, 4000 (->500), 4000 (->500) => last event at 2000; the trailing idle
+    // 9000..12000 (meta.duration_ms) is compressed too (->500) => 2500.
+    assert_eq!(compressed.doc.events.last().unwrap().t, 2000);
+    assert_eq!(compressed.doc.meta.duration_ms, 2500);
 
     // Global 2x speed + add audio track.
     let fast = edit(
@@ -557,7 +559,9 @@ fn edit_trim_cut_compress_idle_speed_and_audio() {
         },
     )
     .unwrap();
-    assert_eq!(fast.doc.meta.duration_ms, 4500);
+    // 12000 ms (meta.duration_ms, events end at 9000) at 2x.
+    assert_eq!(fast.doc.events.last().unwrap().t, 4500);
+    assert_eq!(fast.doc.meta.duration_ms, 6000);
     assert!(fast.has_audio());
     assert_eq!(fast.doc.audio.len(), 1);
     assert!(verify_invariants(&fast).is_empty());
@@ -668,7 +672,8 @@ fn edit_piecewise_speed_ranges() {
             data: None,
         }),
     ));
-    // 0..4000 at 1x -> 4000ms; 4000..8000 at 4x -> 1000ms; total 5000ms.
+    // 0..4000 at 1x -> 4000ms; 4000..8000 at 4x -> 1000ms; trailing 8000..12000
+    // (meta.duration_ms) at 1x -> 4000ms; total 9000ms.
     let sped = edit(
         &archive,
         &EditOpts {
@@ -679,5 +684,5 @@ fn edit_piecewise_speed_ranges() {
     .unwrap();
     assert_eq!(sped.doc.events[1].t, 4000);
     assert_eq!(sped.doc.events[2].t, 5000);
-    assert_eq!(sped.doc.meta.duration_ms, 5000);
+    assert_eq!(sped.doc.meta.duration_ms, 9000);
 }
