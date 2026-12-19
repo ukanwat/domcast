@@ -701,7 +701,7 @@ impl WirePrep {
         let wire = on_the_wire(events, &mut self.texts, |text| {
             let hash = DcastArchive::asset_hash(text.as_bytes());
             if seen.insert(hash.clone()) {
-                subsets.css(text);
+                subsets.css(&hash, text);
                 ready.push(Asset::new(hash.clone(), CSS_MIME.into(), text.as_bytes().to_vec()));
             }
             Some(hash)
@@ -716,7 +716,7 @@ impl WirePrep {
     pub fn asset(&mut self, hash: String, mime: String, bytes: Vec<u8>) -> Prepared {
         self.subsets.font(&hash, &mime, &bytes);
         if mime == CSS_MIME {
-            self.subsets.css(&String::from_utf8_lossy(&bytes));
+            self.subsets.css(&hash, &String::from_utf8_lossy(&bytes));
         }
         Prepared(vec![Asset::new(hash, mime, bytes)], Vec::new())
     }

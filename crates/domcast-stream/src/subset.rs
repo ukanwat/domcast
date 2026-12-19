@@ -36,7 +36,11 @@ const GENERATED: [(&str, RangeInclusive<u32>); 36] = [
     ("math-auto", 0x1D400..=0x1D7FF), ("vertical-", 0xFE10..=0xFE4F), ("cjk-", 0x3000..=0x9FFF), ("japanese-", 0x3000..=0x9FFF),
     ("korean-", 0x3000..=0xD7AF), ("chinese-", 0x3000..=0x9FFF), ("-ideograph", 0x3000..=0x9FFF), ("-earthly", 0x3000..=0x9FFF),
 ];
-static GENERATED_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!("(?i)(?:{})", GENERATED.map(|(w, _)| w).join("|"))).expect("words"));
+/// A declaration that can hold one of those words, with its value (a string in it ends it: names
+/// of fonts and languages are not counter styles). A custom property may be used as one.
+static GENERATES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(?:--[\w-]+|\b(?:list-style|list-style-type|text-transform|writing-mode|system|content|text-orientation))\s*:([^;{}"']*(?:(?:"[^"\\]*"|'[^'\\]*')[^;{}"']*)*)"#).expect("a pattern")
+});
 
 /// Right-to-left text: the shaper swaps brackets and signs for their mirror images, and uses the
 /// presentation forms of fonts without layout tables.
@@ -111,9 +115,12 @@ pub struct Subsets {
     /// Uncompressed font files captured, by hash.
     files: HashMap<String, (String, Vec<u8>)>,
     faces: HashMap<String, Face>,
-    /// Characters of the document shown, and of every stylesheet so far.
+    /// Characters of the document shown, and of each stylesheet text (with the stylesheets it
+    /// refers to), by hash.
     text: Chars,
-    css: Chars,
+    sheets: HashMap<String, (Chars, Vec<String>)>,
+    /// The stylesheets that document uses.
+    using: BTreeSet<String>,
     /// The fonts that document uses.
     used: BTreeSet<String>,
     epoch: Option<u32>,
@@ -128,9 +135,13 @@ impl Subsets {
         }
     }
 
-    /// Characters a stylesheet's text brings.
-    pub fn css(&mut self, text: &str) {
-        self.rev += u64::from(add_css(&mut self.css, text));
+    /// The text of stylesheet `hash`.
+    pub fn css(&mut self, hash: &str, text: &str) {
+        self.sheets.entry(hash.to_string()).or_insert_with(|| {
+            let mut c = Chars::default();
+            add_css(&mut c, text);
+            (c, crate::frame::referenced_assets(text, &[]).into_iter().collect())
+        });
     }
 
     /// The characters of `events` (as sent: `json`), and the faces whose needs they change.
@@ -143,6 +154,7 @@ impl Subsets {
                         self.epoch = Some(k.epoch);
                         self.text.0.clear();
                         self.used.clear();
+                        self.using.clear();
                         self.rev += 1;
                     }
                     k.frame.fonts.as_deref()
@@ -159,8 +171,18 @@ impl Subsets {
         if !text {
             return Vec::new();
         }
-        self.rev += u64::from(add_css(&mut self.text, &json()));
-        let need = self.text.zip(&self.css, |a, b| a | b);
+        let json = json();
+        self.rev += u64::from(add_css(&mut self.text, &json));
+        let mut refs: Vec<String> = crate::frame::referenced_assets(&json, &[]).into_iter().collect();
+        while let Some(h) = refs.pop() {
+            if let Some((_, more)) = self.sheets.get(&h)
+                && self.using.insert(h)
+            {
+                self.rev += 1;
+                refs.extend(more.iter().cloned());
+            }
+        }
+        let need = self.using.iter().fold(self.text.clone(), |n, h| n.zip(&self.sheets[h].0, |a, b| a | b));
         let (rev, files) = (self.rev, &self.files);
         // The faces of the document whose needs changed, and what each needs.
         let mut due = Vec::new();
@@ -219,9 +241,10 @@ fn face_needs(hash: &str, (mime, bytes): &(String, Vec<u8>), face: &mut Face, ne
 /// returns whether any was new.
 fn add_css(chars: &mut Chars, text: &str) -> bool {
     let mut new = add_text(chars, text);
-    for m in GENERATED_RE.find_iter(text) {
-        let word = m.as_str().to_ascii_lowercase();
-        for (_, range) in GENERATED.iter().filter(|(w, _)| *w == word) {
+    for m in GENERATES.captures_iter(text) {
+        let value = m[1].to_ascii_lowercase();
+        // (Outside its strings.)
+        for (_, range) in GENERATED.iter().filter(|(w, _)| value.split(['"', '\'']).step_by(2).any(|v| v.contains(w))) {
             for c in range.clone().filter_map(char::from_u32) {
                 new |= chars.insert(c);
             }
@@ -306,6 +329,10 @@ mod tests {
         assert!(chars(&["a::before{content:\"\\2603\"}"], "").contains(&'\u{2603}'));
         assert!(chars(&["{\"css\":\"a{content:'\\\\2603 x'}\"}"], "").contains(&'\u{2603}'));
         assert!(chars(&["ol{list-style:Hebrew}"], "").contains(&'\u{5d0}'));
+        assert!(chars(&["a::after{content:counter(x, thai)}"], "").contains(&'\u{e51}'));
+        // Not from words that are no counter style.
+        let c = chars(&["p{font-family:Noto Sans Hebrew}:lang(th){color:red}a{content:\"thai\"}"], "Hebrew, Thai and Georgian");
+        assert!("\u{5d0}\u{e51}\u{10d0}".chars().all(|x| !c.contains(&x)));
         // Mirrored signs in right-to-left text.
         assert!(chars(&[], "\u{5d0} \u{2264}").contains(&'\u{2265}'));
     }
@@ -321,7 +348,7 @@ mod tests {
             return; // a host without fonts
         };
         let mut s = Subsets::default();
-        s.css("ol{list-style:cjk-decimal}ul{list-style:korean-hangul-formal}");
+        s.css("00000000000000cc", "ol{list-style:cjk-decimal}ul{list-style:korean-hangul-formal}");
         let mut css = String::new();
         for i in 0..20 {
             s.font(&format!("{i:016x}"), "font/ttf", &font);
@@ -331,8 +358,9 @@ mod tests {
             use crate::publish::tests::{el, frame};
             let mut f = frame(el(1, "html", &[], vec![]), vec![], vec![]);
             f.fonts = Some(css.clone());
+            f.sheets.clear();
             let ev = DcastEvent::new(1, EventPayload::Kf(domcast_format::KfEvent { epoch, frame: f, extra: Default::default() }));
-            let text = format!("Page \u{416} caf\u{e9} {}", "lorem ipsum \u{201c}dolor\u{201d} ".repeat(40_000));
+            let text = format!("dcast://a/00000000000000cc Page \u{416} caf\u{e9} {}", "lorem ipsum \u{201c}dolor\u{201d} ".repeat(40_000));
             let at = std::time::Instant::now();
             let n = s.events(&[ev], || text).len();
             (n, at.elapsed().as_millis())
