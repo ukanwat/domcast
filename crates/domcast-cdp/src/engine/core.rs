@@ -2,6 +2,7 @@ use super::boot::{
     INTERACTION_BINDING, INTERACTION_JS, ISOLATED_WORLD, OBJECT_GROUP, READ_CANVAS_FN,
     READ_MEDIA_FN, READ_SHEET_FN, READ_TRANSITION_FN, READ_VALUE_FN, VERIFY_SHEET_FN,
 };
+use super::fonts::{FontFiles, FontState, Request as FontRequest};
 use super::diff::{diff_attrs, diff_subtree_into, diff_trees, find, find_mut};
 use super::ids::{MAIN, NodeIds};
 use super::mirror::{Kind, Mirror, SerializeCtx, walk_pushed};
@@ -107,6 +108,11 @@ pub struct RecordOpts {
     /// an agent, a script, a live controller) answers its dialogs, exactly as without domcast;
     /// reads simply wait while one is open. Only for unattended runs with no driver.
     pub answer_dialogs: bool,
+    /// Pack the platform fonts the page's text is rendered with (SCHEMA.md §3.3), so a replay
+    /// lays text out with the recorded browser's fonts. Only a host on the browser's machine can
+    /// read them: the native recorder does when it launched the browser. Off: replays resolve
+    /// platform font names against the viewer's own fonts.
+    pub platform_fonts: bool,
 }
 
 impl Default for RecordOpts {
@@ -130,6 +136,7 @@ impl Default for RecordOpts {
             smooth_scroll: true,
             hidden_scrollbars: false,
             answer_dialogs: false,
+            platform_fonts: true,
         }
     }
 }
@@ -264,6 +271,10 @@ pub enum Followup {
     CanvasData { id: u32 },
     /// Pixel tile capture (`domcast-tiles`).
     Tile(TileFollowup),
+    /// Platform fonts: DOM agent ids of one element per new font request, then the faces the
+    /// engine rendered its text with (`CSS.getPlatformFontsForNode`).
+    FontNodes { doc_gen: u64, reqs: Vec<FontRequest> },
+    FontsOf { doc_gen: u64, req: FontRequest },
 }
 
 /// A CDP command the host must send through its transport, then feed the result back via
@@ -300,9 +311,14 @@ impl CdpCommand {
         self
     }
 
-    /// Reads asset bytes only (no page state): may run off the event loop.
+    /// Reads asset bytes only (no page state): may run off the event loop. Platform font reads
+    /// too: they only add font faces, and they wait for the page's layout (a JS dialog holds it),
+    /// which must never hold the tick that reports the dialog.
     pub fn is_asset_read(&self) -> bool {
-        matches!(self.followup, Followup::ResponseBody { .. } | Followup::ResourceContent { .. })
+        matches!(
+            self.followup,
+            Followup::ResponseBody { .. } | Followup::ResourceContent { .. } | Followup::FontNodes { .. } | Followup::FontsOf { .. }
+        )
     }
 
     /// Reads a stylesheet's text or rules (no tree state): may run off the event loop and the
@@ -421,6 +437,7 @@ struct Shown {
     anims: BTreeMap<(u32, String), (f64, f64)>,
     trans: BTreeMap<(u32, String), Transition>,
     vstyle: BTreeMap<u32, String>,
+    fonts: Option<String>,
     win_scroll: (f64, f64),
     top_layer: Vec<TopLayerState>,
     vp: Viewport,
@@ -654,6 +671,8 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     value_objs: HashMap<u32, String>,
     tiles: Option<TileCapture>,
     tile_cmds: Vec<CdpCommand>,
+    /// Platform fonts of the top document (SCHEMA.md §3.3).
+    fonts: FontState,
 
     captured: HashSet<String>,
     /// The next full read must use `DOM.getDocument` (first read, new document, resync).
@@ -816,6 +835,7 @@ impl<S: EventSink> RecorderEngine<S> {
             style_defaults: HashMap::new(),
             tiles,
             tile_cmds: Vec::new(),
+            fonts: FontState::default(),
             captured: HashSet::new(),
             unsuccessful: HashSet::new(),
             unreadable: HashSet::new(),
@@ -1235,6 +1255,12 @@ impl<S: EventSink> RecorderEngine<S> {
         }
     }
 
+    /// Packs the platform fonts the page's text is rendered with, read through `files` (the
+    /// browser's own font files: only a host on the browser's machine has them).
+    pub fn enable_platform_fonts(&mut self, files: Box<dyn FontFiles>) {
+        self.fonts.files = Some(files);
+    }
+
     /// Uses `capture` for pixel tiles (e.g. a WebCodecs encoder in the extension), replacing
     /// the built-in one.
     pub fn enable_tiles(&mut self, capture: TileCapture) {
@@ -1394,6 +1420,7 @@ impl<S: EventSink> RecorderEngine<S> {
                 self.scrollbar_w.map(|w| if w == 0 { Scrollbars::Kind(ScrollbarKind::Overlay) } else { Scrollbars::Gutter { gutter: w } })
             },
             opaque: self.opaque_ids(),
+            fonts: self.fonts.css.clone(),
             extra: Default::default(),
         })
     }
@@ -2133,7 +2160,7 @@ impl<S: EventSink> RecorderEngine<S> {
             CdpCommand::new("Page.getLayoutMetrics", json!({}), Followup::Metrics),
             CdpCommand::new(
                 "DOMSnapshot.captureSnapshot",
-                json!({ "computedStyles": ["content-visibility"], "includeDOMRects": true }),
+                json!({ "computedStyles": ["content-visibility", "font-family", "font-weight", "font-style", "font-stretch"], "includeDOMRects": true }),
                 Followup::Values,
             ),
             self.structure_cmd(),
@@ -3066,6 +3093,7 @@ impl<S: EventSink> RecorderEngine<S> {
             anims: self.anims.clone(),
             trans: self.trans.clone(),
             vstyle: self.vstyle.clone(),
+            fonts: frame.fonts.clone(),
             win_scroll: self.win_scroll,
             top_layer: self.top_layer.clone(),
             vp: frame.vp.clone(),
@@ -3287,6 +3315,10 @@ impl<S: EventSink> RecorderEngine<S> {
                 shown.vstyle.insert(*id, css.clone());
             }
         }
+        if shown.fonts != self.fonts.css && self.fonts.css.is_some() {
+            m.fonts = self.fonts.css.clone();
+            shown.fonts = self.fonts.css.clone();
+        }
         for (key, tr) in &self.trans {
             if shown.trans.get(key) != Some(tr) && self.mirror.nodes.contains_key(&tr.id) {
                 m.tr.push(tr.clone());
@@ -3428,6 +3460,11 @@ impl<S: EventSink> RecorderEngine<S> {
 
     pub fn tick(&mut self, now_ms: u64) -> Vec<CdpCommand> {
         let mut cmds = Vec::new();
+        // Font requests are read from full reads' snapshots: once the host's files are ready,
+        // one asks again for those that came back before.
+        if self.fonts.take_ready_retry() {
+            self.trigger(now_ms);
+        }
         if self.read.is_none() && self.subtree.is_none() && !self.reads_paused(now_ms) && self.dialog.is_none() {
             // Held events go out now, unless a reported scroll is about to be read: then they go
             // out when this tick's read completes (every read emits what it held), after the
@@ -3734,8 +3771,51 @@ impl<S: EventSink> RecorderEngine<S> {
                 self.finish_subtree(now_ms)
             }
             Followup::Values => {
+                let mut cmds = Vec::new();
                 if let (Some(read), Ok(r)) = (&mut self.read, result) {
                     read.values = Some(r.clone());
+                    let doc_gen = read.doc_gen;
+                    let reqs = self.fonts.on_snapshot(r, doc_gen);
+                    if self.fonts.rebuild() {
+                        self.dirty.other = true;
+                    }
+                    if !reqs.is_empty() {
+                        let (reqs, backends): (Vec<FontRequest>, Vec<u64>) = reqs.into_iter().unzip();
+                        cmds.push(CdpCommand::new("DOM.pushNodesByBackendIdsToFrontend", json!({ "backendNodeIds": backends }), Followup::FontNodes { doc_gen, reqs }));
+                    }
+                }
+                cmds
+            }
+            Followup::FontNodes { doc_gen, reqs } => {
+                let nids: Vec<u64> = result
+                    .ok()
+                    .and_then(|r| r.get("nodeIds"))
+                    .and_then(|n| n.as_array())
+                    .map(|a| a.iter().map(|n| n.as_u64().unwrap_or(0)).collect())
+                    .unwrap_or_default();
+                let mut cmds = Vec::new();
+                for (i, req) in reqs.into_iter().enumerate() {
+                    match nids.get(i).copied().filter(|n| *n != 0) {
+                        Some(nid) => cmds.push(CdpCommand::new("CSS.getPlatformFontsForNode", json!({ "nodeId": nid }), Followup::FontsOf { doc_gen, req })),
+                        None => self.fonts.forget(&req, doc_gen),
+                    }
+                }
+                cmds
+            }
+            Followup::FontsOf { doc_gen, req } => {
+                let Ok(r) = result else {
+                    self.fonts.forget(&req, doc_gen);
+                    return Vec::new();
+                };
+                self.fonts.webfonts = self.sheets.values().filter_map(|s| s.text.as_deref()).flat_map(font_face_families).collect();
+                let mut packed: Vec<(String, &'static str, Vec<u8>)> = Vec::new();
+                let changed = self.fonts.on_fonts(req, doc_gen, r, &mut |k, m, b| packed.push((k, m, b)));
+                for (key, mime, bytes) in packed {
+                    self.emit_asset(key, mime, bytes);
+                }
+                if changed {
+                    self.dirty.other = true;
+                    self.dirty.since.get_or_insert(now_ms);
                 }
                 Vec::new()
             }
@@ -5087,4 +5167,25 @@ fn native_tiles() -> Option<TileCapture> {
 #[cfg(not(feature = "tiles"))]
 fn native_tiles() -> Option<TileCapture> {
     None
+}
+
+/// The family names a stylesheet's `@font-face` rules define, lowercase.
+fn font_face_families(css: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let lower = css.to_ascii_lowercase();
+    let mut at = 0;
+    while let Some(i) = lower[at..].find("@font-face") {
+        let start = at + i;
+        let end = lower[start..].find('}').map_or(lower.len(), |e| start + e);
+        let block = &css[start..end];
+        if let Some(f) = block.to_ascii_lowercase().find("font-family")
+            && let Some(colon) = block[f..].find(':')
+        {
+            let v = &block[f + colon + 1..];
+            let v = &v[..v.find(';').unwrap_or(v.len())];
+            out.extend(super::fonts::families(v).into_iter().map(|n| n.to_ascii_lowercase()));
+        }
+        at = end.max(start + 1);
+    }
+    out
 }

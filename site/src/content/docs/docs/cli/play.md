@@ -33,7 +33,7 @@ Open recordings in a native window (OS webview), or with --browser in a local pr
 Usage: domcast play [OPTIONS] [FILES]...
 
 Arguments:
-  [FILES]...  .dcast recordings, one window each (none: an empty window that accepts drag-and-drop)
+  [FILES]...  .dcast recordings, one window each (none: an empty window that accepts drag-and-drop), or one live stream URL (ws://host:port/?t=TOKEN), which is shown in the browser
 
 Options:
       --start <START>      Seek here (milliseconds) before the first frame

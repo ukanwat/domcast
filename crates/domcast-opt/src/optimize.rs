@@ -237,9 +237,11 @@ pub fn collect_referenced_assets(doc: &DcastDocument) -> BTreeSet<String> {
                 for s in &kf.frame.sheets {
                     extract_asset_hashes(&s.css, &mut refs);
                 }
+                extract_asset_hashes(kf.frame.fonts.as_deref().unwrap_or(""), &mut refs);
                 collect_node_asset_refs(&kf.frame.tree, &mut refs);
             }
             EventPayload::Mut(m) => {
+                extract_asset_hashes(m.fonts.as_deref().unwrap_or(""), &mut refs);
                 for add in &m.add {
                     collect_node_asset_refs(&add.n, &mut refs);
                 }
@@ -398,9 +400,15 @@ fn apply_asset_remap(doc: &mut DcastDocument, hash_map: &HashMap<String, String>
                 for s in &mut kf.frame.sheets {
                     s.css = rewrite_css_asset_urls(&s.css, &url_map);
                 }
+                if let Some(f) = kf.frame.fonts.as_mut() {
+                    *f = rewrite_css_asset_urls(f, &url_map);
+                }
                 remap_node_urls(&mut kf.frame.tree, &url_map, &replace_in_str);
             }
             EventPayload::Mut(m) => {
+                if let Some(f) = m.fonts.as_mut() {
+                    *f = rewrite_css_asset_urls(f, &url_map);
+                }
                 for add in &mut m.add {
                     remap_node_urls(&mut add.n, &url_map, &replace_in_str);
                 }

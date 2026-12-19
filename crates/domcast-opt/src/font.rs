@@ -147,6 +147,20 @@ pub fn subset_font(bytes: &[u8], mime: &str, chars: &BTreeSet<char>) -> Option<(
     Some(result)
 }
 
+/// A font with layout, variation or other tables: HarfBuzz's subsetter (the `harfbuzz`
+/// feature) keeps its rendering; without it the font is kept whole.
+#[cfg(feature = "harfbuzz")]
+fn layout_subset(sfnt: &[u8], chars: &BTreeSet<char>) -> Option<(Vec<u8>, String)> {
+    let out = crate::hb::subset(sfnt, chars)?;
+    let mime = if out.get(..4) == Some(b"OTTO") { "font/otf" } else { "font/ttf" };
+    Some((out, mime.to_string()))
+}
+
+#[cfg(not(feature = "harfbuzz"))]
+fn layout_subset(_sfnt: &[u8], _chars: &BTreeSet<char>) -> Option<(Vec<u8>, String)> {
+    None
+}
+
 /// Tables the subsetter carries over (or `subset_sfnt` rebuilds), plus `DSIG`, which no
 /// renderer reads. A font with any other table (layout: GSUB/GPOS/kern; variations:
 /// fvar/gvar/CFF2/...; color; vertical metrics) would render differently after subsetting, so
@@ -163,7 +177,7 @@ fn subset_keeps_rendering(sfnt: &[u8]) -> bool {
 
 fn subset_sfnt(sfnt: &[u8], chars: &BTreeSet<char>) -> Option<(Vec<u8>, String)> {
     if !subset_keeps_rendering(sfnt) {
-        return None;
+        return layout_subset(sfnt, chars);
     }
     let face = Face::parse(sfnt, 0).ok()?;
     let mut remapper = GlyphRemapper::new();

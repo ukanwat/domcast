@@ -173,6 +173,10 @@ struct RecArgs {
     /// Record Chrome's error page when the page fails to load (default: fail with exit 5)
     #[arg(long)]
     allow_error_pages: bool,
+    /// Don't pack the platform (system) fonts the page's text used: replays then lay text out
+    /// with the viewer's own fonts for names like Verdana or system-ui (SCHEMA.md §3.3)
+    #[arg(long)]
+    no_platform_fonts: bool,
     /// Allow a page URL that is not http(s) (file://, data:, chrome://, ...): its content (e.g.
     /// a local file) goes into a shareable recording, so it is refused by default
     #[arg(long)]
@@ -511,6 +515,10 @@ struct LiveCmdArgs {
     /// Show the browser window
     #[arg(long)]
     headed: bool,
+    /// Don't pack the platform (system) fonts the page's text used: replays then lay text out
+    /// with the viewer's own fonts for names like Verdana or system-ui (SCHEMA.md §3.3)
+    #[arg(long)]
+    no_platform_fonts: bool,
     /// A browser origin (scheme://host[:port]) whose pages may connect to the stream, besides
     /// pages on the stream's own host, e.g. a sandbox preview URL of the viewer page (repeatable)
     #[arg(long, value_name = "ORIGIN")]
@@ -749,6 +757,7 @@ async fn run(cli: Cli, cfg: CliConfig, json_mode: bool) -> Result<(), CliError> 
                 idle_exit: Duration::from_millis(parse_duration_ms(&a.idle_exit)?),
                 deadline: Duration::from_millis(parse_duration_ms(&a.deadline)?),
                 headed: a.headed,
+                platform_fonts: !a.no_platform_fonts,
                 allow_origins: a.allow_origin,
             })
             .await
@@ -957,6 +966,7 @@ fn rec_record_opts(args: &RecArgs, cfg: &CliConfig, url: Option<String>) -> Resu
         trace,
         headless: !args.headed,
         allow_error_pages: args.allow_error_pages,
+        platform_fonts: !args.no_platform_fonts,
         ..Default::default()
     })
 }

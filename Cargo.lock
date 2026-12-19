@@ -867,6 +867,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",
+ "ttf-parser",
  "url",
 ]
 
@@ -934,6 +935,7 @@ name = "domcast-opt"
 version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
+ "cc",
  "domcast-format",
  "flate2",
  "hex",

@@ -30,6 +30,7 @@ fn kf(t: u64, tree: DomNode) -> DcastEvent {
         anims: vec![],
         trans: vec![],
         vstyle: vec![],
+        fonts: None,
         extra: Default::default(),
     };
     DcastEvent::new(t, EventPayload::Kf(KfEvent { epoch: 0, frame, extra: Default::default() }))

@@ -193,11 +193,28 @@ export function mapStatePseudos(css: string): string {
     const c = css[i++];
     if (c === "{" || c === ";" || c === "}") {
       const seg = css.slice(start, i);
-      out += c === "{" && seg.trim()[0] !== "@" ? mapSelector(seg) : seg;
+      out += c !== "{" ? mapGenerics(seg) : seg.trim()[0] !== "@" ? mapSelector(seg) : seg;
       start = i;
     }
   }
-  return out + css.slice(start);
+  return out + mapGenerics(css.slice(start));
+}
+
+/** Strings and `url()`s (kept), or a generic font family keyword. */
+const GENERIC = /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|url\([^)]*\))|(^|[^\w-])((monospace)|sans-serif|serif|cursive|fantasy|system-ui)(?![\w-])/gi;
+
+/**
+ * Fonts are recorded state (SCHEMA.md §3.3): a generic family keyword in a declaration resolves
+ * first to the recorded browser's face for it, `"dc-<generic>"` in the frame's `fonts` (no
+ * `@font-face` can name a generic), then as the viewer's. A `monospace` that is its list's only
+ * family stays as it is: CSS sizes such text from the browser's fixed-font size.
+ */
+function mapGenerics(decl: string): string {
+  return decl.replace(GENERIC, (m, keep, pre, g, mono, i: number) =>
+    keep || (mono && !/,\s*$/.test(decl.slice(0, i) + pre) && !/^\s*,/.test(decl.slice(i + m.length)))
+      ? m
+      : `${pre}"dc-${g}",${g}`, // family names match case-insensitively
+  );
 }
 
 function mapSelector(sel: string): string {

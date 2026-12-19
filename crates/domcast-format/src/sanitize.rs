@@ -156,6 +156,9 @@ pub fn sanitize_document(doc: &mut DcastDocument) -> SanitizeStats {
         match &mut event.payload {
             EventPayload::Kf(kf) => sanitize_frame(&mut kf.frame, &mut stats),
             EventPayload::Mut(mut_ev) => {
+                if let Some(f) = mut_ev.fonts.as_mut() {
+                    *f = sanitize_css(f, &mut stats);
+                }
                 mut_ev.add.retain_mut(|add| {
                     if let Some(clean) = sanitize_node(std::mem::replace(
                         &mut add.n,
@@ -211,6 +214,9 @@ pub fn sanitize_document(doc: &mut DcastDocument) -> SanitizeStats {
 pub fn sanitize_frame(frame: &mut FrameSnapshot, stats: &mut SanitizeStats) {
     for sheet in &mut frame.sheets {
         sanitize_stylesheet(sheet, stats);
+    }
+    if let Some(f) = frame.fonts.as_mut() {
+        *f = sanitize_css(f, stats);
     }
     let orig = std::mem::replace(&mut frame.tree, DomNode::element(0, "#doc"));
     if let Some(clean) = sanitize_node(orig, stats) {

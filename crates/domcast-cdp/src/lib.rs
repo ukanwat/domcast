@@ -17,6 +17,8 @@ pub mod guide;
 #[cfg(feature = "native")]
 pub mod recorder;
 #[cfg(feature = "native")]
+pub mod platform_fonts;
+#[cfg(feature = "native")]
 pub mod render;
 #[cfg(feature = "native")]
 pub mod server;

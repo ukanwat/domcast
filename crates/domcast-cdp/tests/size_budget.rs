@@ -151,6 +151,8 @@ async fn recording_stays_under_budget_and_opt_never_grows_it() {
         url: Some(format!("{}/", server.base_url)),
         viewport_w: 800,
         viewport_h: 600,
+        // The budget is the recording's own bytes; platform fonts depend on the machine.
+        platform_fonts: false,
         ..Default::default()
     })
     .await

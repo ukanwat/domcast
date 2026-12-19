@@ -530,6 +530,7 @@ pub(crate) mod tests {
             anims: Vec::new(),
             trans: Vec::new(),
             vstyle: Vec::new(),
+            fonts: None,
             extra: Default::default(),
         }
     }

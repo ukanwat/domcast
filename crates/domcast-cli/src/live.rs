@@ -21,6 +21,7 @@ pub struct LiveArgs {
     pub idle_exit: Duration,
     pub deadline: Duration,
     pub headed: bool,
+    pub platform_fonts: bool,
     pub allow_origins: Vec<String>,
 }
 
@@ -52,6 +53,7 @@ pub async fn run(args: LiveArgs) -> Result<(), CliError> {
             read_pacing: ReadPacing::INTERACTIVE,
             // The viewer predicts each wheel input's final offset; the page lands there at once.
             smooth_scroll: false,
+            platform_fonts: args.platform_fonts,
             ..Default::default()
         },
         Some(Box::new(tap)),

@@ -109,6 +109,8 @@ export interface FrameSnapshot {
   trans?: Transition[];
   /** Computed box styles of each `<video>`: `[id, "prop:value;..."]`. */
   vstyle?: [number, string][];
+  /** The recorded browser's platform fonts: `@font-face` rules (SCHEMA.md §3.3). */
+  fonts?: string;
   /** The recorded browser's scrollbars, for every scroller (SCHEMA.md). */
   scrollbars?: "hidden" | "overlay" | { gutter: number };
 }
@@ -139,6 +141,8 @@ export interface MutPayload {
   tr?: Transition[];
   /** Changed `vstyle` entries. */
   vstyle?: [number, string][];
+  /** The frame's `fonts`, restated whole. */
+  fonts?: string;
 }
 
 export interface CssPayload {

@@ -20,5 +20,13 @@ subsetter.workspace = true
 wuff = "0.2.10"
 ttf-parser.workspace = true
 
+[features]
+# Layout-preserving font subsetting with HarfBuzz's subsetter (vendored, compiled with `cc`):
+# fonts with layout, variation or AAT tables are subset too. Native only (C++; not wasm32).
+harfbuzz = ["dep:cc"]
+
+[build-dependencies]
+cc = { version = "1", optional = true }
+
 [dev-dependencies]
 flate2.workspace = true

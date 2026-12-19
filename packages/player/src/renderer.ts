@@ -274,6 +274,7 @@ export class DcastRenderer {
   #viewport: DcastViewport;
   #colorScheme: "light" | "dark";
   #baseStyleEl: HTMLStyleElement | null = null;
+  #fontsEl?: HTMLStyleElement;
 
   #cursorState: InternalCursor = {
     x: 0,
@@ -650,6 +651,11 @@ export class DcastRenderer {
     baseStyle.textContent = baseCss(select, gutter, bars);
     head.appendChild(baseStyle);
     if (isRoot) this.#baseStyleEl = baseStyle;
+    // The recorded browser's platform fonts, before the page's sheets: its own @font-face win.
+    // A player style like the base one (a shallow clone: its data-dc-base mark, no text).
+    const fonts = head.appendChild(baseStyle.cloneNode() as HTMLStyleElement);
+    this.#setSheetText(fonts, frame.fonts || "");
+    if (isRoot) this.#fontsEl = fonts;
 
     // Reset adoptedStyleSheets
     if (supportsAdoptedSheets(doc)) {
@@ -1187,6 +1193,7 @@ export class DcastRenderer {
     if (m.top) {
       this.#applyTopLayer(m.top);
     }
+    if (m.fonts) this.#setSheetText(this.#fontsEl!, m.fonts);
 
     for (const [id, wh] of m.size || []) this.#sizeState.set(id, wh);
   }

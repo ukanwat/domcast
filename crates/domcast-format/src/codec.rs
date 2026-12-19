@@ -444,7 +444,7 @@ fn referenced_closure(
     };
     scan(&serde_json::to_vec(doc)?, &mut kept, &mut todo);
     while let Some(key) = todo.pop() {
-        let text = table.get(&key).is_some_and(|e| compressible_mime(&e.mime));
+        let text = table.get(&key).is_some_and(|e| compressible_mime(&e.mime) && !e.mime.starts_with("font/"));
         if let Some(bytes) = assets.get(&key).or_else(|| extra.get(&key)).filter(|_| text) {
             scan(bytes, &mut kept, &mut todo);
         }

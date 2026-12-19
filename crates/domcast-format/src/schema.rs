@@ -312,14 +312,16 @@ pub enum ScrollbarKind {
 /// The one content encoding besides identity.
 pub const ENC_GZIP: &str = "gzip";
 
-/// Assets stored and sent gzip-encoded: text-like ones, by mime (already-compressed formats,
-/// images, fonts, media, stay identity).
+/// Assets stored and sent gzip-encoded: text-like ones and uncompressed fonts (TTF/OTF), by mime
+/// (already-compressed formats, images, WOFF/WOFF2, media, stay identity).
 pub fn compressible_mime(mime: &str) -> bool {
     let m = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     m.starts_with("text/")
         || m.ends_with("+xml")
         || m.ends_with("+json")
         || matches!(m.as_str(), "application/json" | "application/javascript" | "application/xml" | "application/wasm")
+        // Uncompressed font files (platform fonts are packed as they are on disk, §3.3).
+        || matches!(m.as_str(), "font/ttf" | "font/otf")
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -750,6 +752,11 @@ pub struct FrameSnapshot {
     /// that runs no script), which the page's `video` rules don't match: it carries these instead.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vstyle: Vec<(u32, String)>,
+    /// The recorded browser's platform fonts for this document (SCHEMA.md §3.3): `@font-face`
+    /// rules mapping the family names the page's text resolved through the platform (generic
+    /// keywords as `"dc-<generic>"`) to the font files the engine used, as packed assets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fonts: Option<String>,
     /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
     #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
     pub extra: Extra,
@@ -1071,6 +1078,10 @@ pub struct MutEvent {
     /// Changed `vstyle` entries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vstyle: Vec<(u32, String)>,
+    /// The frame's `fonts`, restated whole when the page's text used a platform font it did not
+    /// map yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fonts: Option<String>,
     /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
     #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
     pub extra: Extra,
@@ -1087,6 +1098,7 @@ impl MutEvent {
             && self.anim.is_empty()
             && self.tr.is_empty()
             && self.vstyle.is_empty()
+            && self.fonts.is_none()
     }
 }
 

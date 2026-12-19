@@ -278,6 +278,10 @@ impl CdpRecorder {
             move || started.elapsed().as_millis() as u64,
             sink,
         ));
+        // The font files are the browser's only when it runs here (launched, not attached).
+        if opts.platform_fonts && chrome.is_some() {
+            session.enable_platform_fonts(Box::new(crate::platform_fonts::HostFonts::new()));
+        }
         session.setup().await?;
 
         let runner = session.clone();

@@ -21,7 +21,7 @@ Little-endian binary framing:
 |---:|---:|---|---|
 | `0` | `8` | `[u8; 8]` | Magic + version: `b"DCAST\x01\x00\x00"` (`[0x44, 0x43, 0x41, 0x53, 0x54, 0x01, 0x00, 0x00]`) |
 | `8` | `4` | `u32 LE` | `meta_len`: exact byte length of the gzip-compressed UTF-8 JSON payload immediately following the 16-byte header |
-| `12` | `4` | `u32 LE` | `flags`: bit `0` (`0x01`) = `has_audio`, bit `1` (`0x02`) = `has_trace`, bit `2` (`0x04`) = `sanitized` (MUST be `1` on published files), bits `3..31` = reserved `0` |
+| `12` | `4` | `u32 LE` | `flags`: bit `0` (`0x01`) = `has_audio`, bit `1` (`0x02`) = `has_trace`, bit `2` (`0x04`) = `sanitized` (MUST be `1` on published files), bits `3..15` = reserved (writers write `0`, readers ignore them), bits `16..31` = **must-understand** features (v1 defines none: a reader refuses a file with a must-understand bit it does not implement, `UNSUPPORTED_FEATURE`; see §4.3) |
 | `16` | `meta_len` | `bytes` | Standard RFC 1952 gzip stream inflating to UTF-8 JSON (`DcastDocument`) |
 | `16 + meta_len` | `rest` | `bytes` | Concatenated raw binary asset pack referenced by `assets[hash].off` + `assets[hash].len` |
 
@@ -57,7 +57,8 @@ const assetPack = new Uint8Array(buf, 16 + metaLen);
 export interface DcastDocument {
   v: 1;
   meta: DcastMeta;
-  /** Asset table keyed by 16-hex-char lowercase SHA-256 prefix (64-bit collision-safe for single archive; full 64-hex also valid). */
+  /** Asset table keyed by the lowercase hex SHA-256 of the raw bytes: its 16-hex (64-bit) prefix, or the full 64 hex when
+   *  the prefix already names different bytes in the file (writers compare bytes; an asset never stands in for another). */
   assets: Record<string, AssetEntry>;
   /** Optional audio tracks referencing keys in `assets`. Empty/omitted when silent. */
   audio?: AudioTrack[];
@@ -84,6 +85,7 @@ export interface AssetEntry {
   len: number;                 // byte length inside raw binary asset pack
   mime: string;                // e.g. "image/webp", "font/woff2", "audio/ogg; codecs=opus", "image/svg+xml"
   origUrl?: string;            // optional provenance (stripped if --strip-provenance)
+  enc?: "gzip";                // content encoding of the stored bytes (absent = identity); off/len are of the stored bytes
 }
 
 export interface AudioTrack {
@@ -129,6 +131,17 @@ export interface Locator {
 }
 ```
 
+### Asset encoding
+- An asset's key is the hash of its **raw** bytes; dedup, `HAVE` and redaction work on raw bytes. The key is the 16-hex prefix unless that prefix already names other bytes in the file, then the full 64-hex hash.
+- Writers store text-like assets gzip-encoded (`enc: "gzip"`): every mime `text/*`, `*+xml` (e.g. `image/svg+xml`), `*+json`, `application/json`, `application/javascript`, `application/xml`, `application/wasm`, and uncompressed font files `font/ttf`, `font/otf`. The mime decides, with no size threshold. Already-compressed formats (WebP, PNG, JPEG, WOFF/WOFF2, video, audio) stay identity.
+- Readers decode by `enc` (unknown encoding = error). Files without `enc` are identity, so older files stay valid.
+- Streams send the same encoded bytes in `ASSET` frames with `enc` in the chunk header.
+- `verify` checks that each asset's decoded bytes hash to its key (`ASSET_HASH_MISMATCH`).
+
+### Asset closure
+- A file holds exactly the closure of what its timeline references: the asset keys named anywhere in the document (events, audio, annotations, metadata) plus, transitively, the keys named inside referenced text assets (a stylesheet's `url()`s). Writers drop any other asset (`DcastArchive::encode` does; the mirror of `verify`'s dangling-reference checks). Readers need nothing new: older files with extra assets stay valid, and any decode/encode drops the extras.
+- `data:` URLs are self-contained and writers keep them inline: packed one by one, many small images (e.g. a stylesheet's SVG icons) lose the context they share under one gzip stream. `domcast opt` packs them as assets only when that makes the file smaller (e.g. one image repeated across keyframes).
+
 ### Asset URL Protocol
 - Every external asset reference inside serialized DOM attributes (`src`, `poster`, `href` on SVG `<use>`/`<image>`) and CSS (`url(...)`) MUST be rewritten to:
   `dcast://a/<asset_hash>`
@@ -149,7 +162,7 @@ export type DomNode =
 
 export interface StyleSheetRecord {
   id: number;                  // unique sheet ID within epoch
-  css: string;                 // the page's CSS text, with dcast://a/<hash> URLs (interaction pseudo-classes stay as written; the player maps them, see §5)
+  css: string;                 // the page's CSS text, with dcast://a/<hash> URLs (interaction pseudo-classes stay as written; the player maps them, see §5); stored as a text/css asset reference, §3.1
   media?: string;
   disabled?: boolean;
   adopted?: boolean;           // true if constructable adoptedStyleSheet
@@ -180,6 +193,8 @@ export interface FrameSnapshot {
   inputs?: InputState[];
   topLayer?: TopLayerState[];
   scrollbar?: number;          // vertical scrollbar gutter (CSS px) this document's recorded layout reserved; 0 = none (overlay/hidden); absent in a nested #f = browser default
+  scrollbars?: "hidden" | "overlay" | { gutter: number }; // the recorded browser's scrollbars, for EVERY scroller (§3.2)
+  fonts?: string;              // the recorded browser's platform fonts: @font-face rules over packed font files (§3.3)
   opaque?: number[];           // node ids whose content is pixels, not DOM (canvas, video without a fetchable src)
   // Layout and timing state the DOM doesn't carry, read from the engine. A replay applies it as state at t, so
   // playback and seek agree and neither depends on what the replay itself rendered or animated before:
@@ -200,6 +215,52 @@ export interface Transition {  // a CSS transition as the engine ran it
 }
 ```
 
+### 3.0 Node ids
+
+Node ids are the writer's own: positive integers, unique and stable for a node's life in the
+recording, and unrelated to any browser's internal ids. The recorder hands them out 1, 2, 3, … in
+the order its structure reads first see each node (document order for a document read whole; a
+report about a node no read has seen yet waits for the read), so the same page recorded by any
+host gives the same ids. `0` is never a node (`scr` uses it for the window, `ptr.focus` for
+"nothing focused").
+
+### 3.1 Stylesheet text is a `text/css` asset
+
+Every stylesheet text value is stored as an asset with mime `text/css` (its UTF-8 bytes, keyed by hash like any asset), and the value is exactly `dcast://a/<hash>`. One rule, no size threshold, in files and streams alike. The values are:
+
+- a sheet record's `css` (§3);
+- a `css` event's `css` (§4);
+- the text of a `<style>` element: its `#t` children in a keyframe tree and in `mut` adds, and `mut` `txt` updates of those text nodes.
+
+A `css` event's `rule` (one rule inserted into a sheet) is an edit of a sheet, not a sheet's text, and stays inline. An empty text stays `""`. A value that is not exactly `dcast://a/<hash>` is literal CSS text (files written before this rule stay valid).
+
+Readers resolve a reference to the asset's text before applying it. Writers store the text, so the same stylesheet costs its bytes once per file (and once per viewer cache for streams, which already skip assets a viewer has). The Rust codec does both: `DcastArchive::encode` stores the text as assets and `decode` resolves it, so in memory (`domcast-opt`, `verify`, `patch`) stylesheet text is inline and every tool sees and rewrites it as text. Assets referenced only as stylesheet text leave the in-memory archive and are re-made on encode, so an edited or redacted text never leaves its old bytes in the file.
+
+`verify` reports a reference whose asset is missing or not UTF-8 (`DANGLING_STYLESHEET_TEXT`).
+
+### 3.2 Scrollbars
+
+A scrollbar narrows its scroller's content, so text rewraps and everything inside moves. A replay must draw scrollbars as the recorded browser did, on every scroller, or positions (and clicks) differ. The recorder states the cause, not just a width:
+- `"hidden"`: the browser drew none whatever the page's scrollbar styles (headless Chrome with `--hide-scrollbars`, which the recorder knows when it launched the browser). No scrollbar takes room, overriding the page's scrollbar styles, in shadow trees too; but a gutter the page asks for (`scrollbar-gutter: stable`, on any element) keeps the classic width, as it does in such a browser. Players hide only overflow-driven scrollbars.
+- `"overlay"`: scrollers take no room unless the page styles their scrollbars. Replays use zero-width scrollbars at the lowest priority (`:where(*)`), so the page's own scrollbar styles still apply.
+- `{gutter: N}`: classic scrollbars of N px, again at the lowest priority. Chromium and WebKit only; Firefox cannot set a pixel width.
+
+`scrollbar` is the root's measured gutter width; it applies to the root whatever `scrollbars` says.
+
+### 3.3 Platform fonts
+
+A page names font families (`Verdana`, `-apple-system`, `sans-serif`, `system-ui`); the recorded browser resolved them against **its** machine's fonts, a replay against the viewer's. Web fonts travel as the page's `@font-face` rules and their bytes. Platform fonts travel in `FrameSnapshot.fonts` (top document), a CSS text of `@font-face` rules, restated whole by `mut.fonts` when the page's text uses a platform face not mapped yet:
+
+- **What is recorded (engine truth).** Each state read's `DOMSnapshot` gives every text run's computed `font-family` list, weight, style and stretch (a *request*). For each new request, `CSS.getPlatformFontsForNode` on an element with such a run says which platform faces rendered it. The face that resolved the request is packed (the face named by the earliest family of the list, else, for a generic, the one that rendered the most glyphs); faces that only filled in characters it lacks (system fallback, e.g. emoji or CJK) are not. A request a web font rendered maps nothing.
+- **Names.** The request's first family that is not one of the page's `@font-face` families maps to the face: `@font-face{font-family:<name>;src:local("<PostScript name>"),url("dcast://a/<hash>");font-weight:…;font-style:…;font-stretch:…}`. The descriptors are the face's own (a variable font's are its axis ranges, and it has no `local()`), so CSS font matching picks it, or synthesizes bold/italic, as the platform did. `local()` first: a viewer that has the face renders it with its own platform, as recorded. Two requests that map one name to different faces under the same descriptors prove the name unavailable on the recorded platform: it gets `src:local("dc-none")` (never loads, so the list moves on) and those requests map their next family.
+- **Generic families.** No `@font-face` can name a generic keyword, so a generic maps to `"dc-<generic>"` (`dc-sans-serif`, `dc-serif`, `dc-monospace`, `dc-system-ui`, `dc-cursive`, `dc-fantasy`), and players rewrite each generic keyword in a declaration value (sheets and `style` attributes, outside strings and `url()`) to `"dc-<generic>",<generic>`: the recorded face first, the viewer's generic if the recording has none. Exception: a `monospace` that is its list's only family stays as written, because CSS sizes text in exactly `font-family: monospace` from the browser's fixed-font size (13px), which any other family list loses (**known limit**: such text uses the viewer's monospace face). Chrome on macOS computes `BlinkMacSystemFont` as `system-ui`; its face is also mapped as `BlinkMacSystemFont`.
+- **Default font.** `:where(:root){font-family:<the root element's computed font-family>}` comes first: the page's, or the recorded browser's default font when the page sets none (e.g. `Times`), at zero specificity.
+- **Priority.** Players apply `fonts` before every page sheet, so the page's own `@font-face` rules for a family win.
+- **Not packed:** macOS's system UI faces (PostScript names starting with `.`, e.g. `.SFNS-Regular` behind `system-ui`/`-apple-system`/`BlinkMacSystemFont`): pages cannot name them (no `local()` reaches them), and CoreText renders them with size-specific tracking (`trak`) no web font gets, so a packed copy replayed on a Mac renders wider or narrower than recorded (where the viewer's own `system-ui` is exact). Those requests stay the viewer's: on other platforms such text uses the viewer's system font.
+- **Known limits.** Platform rendering differences the bytes do not carry: Chrome on macOS adds 15% to the ascent of Times, Helvetica and Courier, so their lines are taller there than the same file's elsewhere; rasterization (hinting, subpixel positioning) differs between platforms. Fonts of nested frames are not recorded yet.
+- **Source of the bytes.** CDP names faces but never hands out font files. The native recorder reads them from the font directories of its own machine (macOS: `/System/Library/Fonts`, `/Library/Fonts`, `~/Library/Fonts`, `/System/Library/AssetsV2`; Linux: `$XDG_DATA_HOME/fonts`, `~/.local/share/fonts`, `~/.fonts`, `/usr/local/share/fonts`, `/usr/share/fonts`), finding a face by PostScript name (its `name` table or a variable font's named instance), and writes one face of a collection (`.ttc`) as a standalone font. It does so only when it launched the browser (an attached browser, `--cdp`, may run elsewhere). The WASM engine (Playwright, the extension) has no file access: its recordings carry no platform fonts unless the host injects a `FontFiles` implementation (`RecorderEngine::enable_platform_fonts`).
+- **Privacy and licensing.** Only faces the page's text actually resolved to are packed, never the font list of the machine. `domcast rec --no-platform-fonts` / `domcast live --no-platform-fonts` packs none (replays then use the viewer's fonts for those names). Packed TTF/OTF files are gzip-encoded (§2). A recording packs whole faces (a live stream cannot know the characters still to come); `domcast opt` subsets every font to the characters the recording uses, keeping its rendering: fonts with layout, variation or other tables through HarfBuzz's subsetter (every layout feature, name and table kept, glyph ids unchanged; only glyphs no kept character reaches lose their outlines). Font licences differ: a recording that packs platform fonts redistributes (subsets of) the recording machine's fonts; use `--no-platform-fonts` where that is not acceptable.
+
 ---
 
 ## 4. Event Tuples (`DcastEvent`)
@@ -209,7 +270,7 @@ Every event is `[t_ms: number, code: string, payload: object]`:
 | Code | Payload | Description |
 |---|---|---|
 | `"kf"` | `{ epoch: number, frame: FrameSnapshot }` | Full keyframe (`t=0`, every full-page `nav`, and periodic ~5s / ~500 mutations for `<30ms` backward seek). State outside the tree is re-stated at the same `t` right after it: element scroll offsets (`scr`), the latest frame of every canvas (`can`) and the interaction state (one `ptr` with the `hover` chain, `focus`/`fv`, and `k: "d"` on the pressed element if any), so a seek never depends on events before the keyframe |
-| `"mut"` | `{ epoch: number, add?: Array<{ p: number, prev?: number | null, n: DomNode }>, rem?: number[], txt?: Array<[number, string]>, attr?: Array<[number, string, string | null]>, top?: TopLayerState[], size?: Array<[number, [number, number] \| null]>, anim?: Array<[number, string, [number, number] \| null]>, tr?: Transition[], vstyle?: Array<[number, string]> }` | rAF-coalesced DOM mutation batch (`p` = parent nodeId, `prev` = previousSibling nodeId or `null` for first child), plus changes of the frame's `sizes`, `anims` (`null` = stopped), `trans` (started) and `vstyle` |
+| `"mut"` | `{ epoch: number, add?: Array<{ p: number, prev?: number | null, n: DomNode }>, rem?: number[], txt?: Array<[number, string]>, attr?: Array<[number, string, string | null]>, top?: TopLayerState[], size?: Array<[number, [number, number] \| null]>, anim?: Array<[number, string, [number, number] \| null]>, tr?: Transition[], vstyle?: Array<[number, string]>, fonts?: string }` | rAF-coalesced DOM mutation batch (`p` = parent nodeId, `prev` = previousSibling nodeId or `null` for first child), plus changes of the frame's `sizes`, `anims` (`null` = stopped), `trans` (started), `vstyle` and `fonts` (restated whole) |
 | `"css"` | `{ epoch: number, op: "add" \| "replace" \| "insert" \| "delete" \| "adopted", sheetId?: number, css?: string, idx?: number, rule?: string, ownerId?: number, sheetIds?: number[] }` | Live CSSOM / `adoptedStyleSheets` update |
 | `"inp"` | `{ epoch: number, id: number, val?: string, chk?: boolean, sel?: number }` | Form element value/checked/selectedIndex update |
 | `"scr"` | `{ epoch: number, id: number, x: number, y: number }` | Scroll (`id = 0` for window) |
@@ -245,6 +306,31 @@ A `<video>`/`<audio>` with a fetchable source keeps its `src` (packed as `dcast:
 - Recorders emit a `k: "time"` sample per media element right after every `kf` (so seeks and stream joins need no earlier events) and on every play/pause/seeked/ratechange/volumechange/ended. While paused, `ct` should be the media time of the **presented** frame (`requestVideoFrameCallback` `mediaTime`): just after `pause()` the shown frame can be one frame ahead of `currentTime`.
 - Players set the element's position exactly when paused. While playing they let it run and correct only drift above ~0.3 s.
 - A replay presents a `<video>` as an `<img>` with the video's id (pixels in a replay are images; and a `<video>` in a document that runs no script shows the engine's native media controls in some engines, which are browser chrome, not page content, so a replay never shows them). The player plays the file host-side, sets the image to the frame it shows (so `object-fit`/`object-position` apply) and plays the sound from there. Page rules written for `video` don't match the image, so it carries the video's computed box styles: `FrameSnapshot.vstyle` `[[id, "prop:value;..."], ...]`, read from the engine at every state read, and their changes in `mut.vstyle`. Its media attributes (`src`, `controls`, `autoplay`, ...) don't apply; `poster` is its image until the first frame. An element with packed media shows them, not any pixel tiles of it.
+
+### 4.3 Forward compatibility
+
+v1 is frozen; later writers add to it only in ways a v1 reader survives, and v1 readers keep what
+they don't understand, so an older tool never erases a newer writer's data.
+
+- **Unknown event codes.** Readers MUST accept an event `[t, code, payload]` whose `code` they
+  don't know (`payload` any JSON value), skip it when playing or building state, and write it back
+  unchanged (code, payload and its place in the timeline) on every rewrite: `opt`, `patch`,
+  `annotate`, `edit`, `concat`. Timeline edits move its `t` like any event's and drop it when its
+  time is cut away. A text rule (`patch --redact-regex`, `--replace`) reaches its strings too.
+- **Unknown object fields.** Every object of the format (the document, `meta`, asset entries,
+  audio tracks, annotations, frames and their records, every event payload) may carry fields a
+  reader doesn't know. Readers MUST keep them and write them back unchanged with the object they
+  belong to. A rewrite that drops an object drops its unknown fields with it. (A stylesheet text
+  asset's entry keeps them while its text is unchanged.) DOM node tuples (§3) are positional
+  and closed: new node data goes in a new event or object field, never a new tuple position.
+- **Enumerations** (`k`, `op`, `lvl`, ...) are closed: a new value is a new event code or field,
+  so a v1 reader never mis-reads an event it thinks it knows.
+- **Time.** `t` never decreases along `events`; `verify` reports a regression
+  (`NON_MONOTONIC_TIMESTAMP`) and fails.
+- **Must-understand features.** A feature an older reader would silently misplay (rather than
+  skip) sets one of header bits `16..31` (§1) and is defined with its bit. A reader that sees a
+  must-understand bit it does not implement refuses the file with `UNSUPPORTED_FEATURE` and
+  writes nothing. Bits `3..15` are for features an older reader can safely ignore.
 
 ---
 

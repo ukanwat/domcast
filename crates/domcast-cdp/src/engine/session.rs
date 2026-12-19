@@ -76,6 +76,12 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
         self.engine.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Packs the platform fonts the page's text is rendered with (see
+    /// [`RecorderEngine::enable_platform_fonts`]).
+    pub fn enable_platform_fonts(&self, files: Box<dyn super::FontFiles>) {
+        self.engine().enable_platform_fonts(files);
+    }
+
     /// Runs `f` on the sink (e.g. to read a live sink's state).
     pub async fn with_sink_mut<R>(&self, f: impl FnOnce(&mut S) -> R) -> R {
         f(self.engine().sink_mut())

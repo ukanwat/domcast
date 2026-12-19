@@ -50,6 +50,7 @@ fn base_archive(tree: DomNode, sheets: Vec<StyleSheetRecord>) -> DcastArchive {
                     anims: Vec::new(),
                     trans: Vec::new(),
                     vstyle: Vec::new(),
+                    fonts: None,
                     url: "https://app.example.com".into(),
                     title: "Opt Test".into(),
                     vp: Viewport {
@@ -235,9 +236,17 @@ fn optimize_dedup_gc_webp_css_fonts_and_keyframes() {
     assert!(stats.deduped_assets >= 1, "should dedup duplicate asset");
     assert_eq!(stats.font_faces_pruned, 1, "should prune UnusedFont");
     assert!(stats.keyframes_inserted >= 2, "should insert periodic keyframes: {stats:?}");
-    // A font with layout tables (kerning, ligatures) renders differently subset: kept whole.
+    // A font with layout tables (kerning, ligatures): HarfBuzz's subsetter keeps its rendering
+    // (the `harfbuzz` feature); without it, it is kept whole.
     if let Ok(arial) = std::fs::read("/System/Library/Fonts/Supplemental/Arial.ttf") {
-        assert!(subset_font(&arial, "font/ttf", &collect_used_codepoints(&archive.doc)).is_none());
+        let sub = subset_font(&arial, "font/ttf", &collect_used_codepoints(&archive.doc));
+        if cfg!(feature = "harfbuzz") {
+            let (bytes, _) = sub.expect("layout-preserving subset");
+            let face = ttf_parser::Face::parse(&bytes, 0).unwrap();
+            assert!(face.tables().gpos.is_some() && face.tables().gsub.is_some(), "layout tables kept");
+        } else {
+            assert!(sub.is_none());
+        }
     }
     assert!(opt.is_sanitized());
 

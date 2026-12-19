@@ -46,18 +46,25 @@ Arguments:
   [CMD]...  Optional command to run while recording (stops automatically when command exits)
 
 Options:
-  -o, --out <OUT>                    Output .dcast path
-      --cdp <CDP>                    Attach to existing Chrome/BrowserOS/Playwright CDP endpoint (port, http://, or ws://)
-      --target <TARGET>              Page to record on --cdp: target id or URL/title substring (default: active/first page)
-      --viewport <VIEWPORT>          Viewport size WxH (default 1280x800)
-      --dpr <DPR>                    Device pixel ratio
-      --color-scheme <COLOR_SCHEME>  Emulated color scheme: light or dark
-      --trace                        Enable console & network trace capture (auth/cookie headers stripped)
-      --audio <AUDIO>                Optional audio file to attach after recording
-      --opt                          Run optimization pass automatically after stopping
-      --duration <DURATION>          Maximum recording duration (e.g. 10s, 1m)
-      --headed                       Show visible browser window instead of headless
-      --allow-error-pages            Record Chrome's error page when the page fails to load (default: fail with exit 5)
+  -o, --out <OUT>                      Output .dcast path
+      --cdp <CDP>                      Attach to existing Chrome/BrowserOS/Playwright CDP endpoint (port, http://, or ws://)
+      --target <TARGET>                Page to record on --cdp: target id or URL/title substring (default: active/first page)
+      --viewport <VIEWPORT>            Viewport size WxH (default 1280x800)
+      --dpr <DPR>                      Device pixel ratio
+      --color-scheme <COLOR_SCHEME>    Emulated color scheme: light or dark
+      --trace                          Enable console & network trace capture (auth/cookie headers stripped)
+      --audio <AUDIO>                  Optional audio file to attach after recording
+      --opt                            Run optimization pass automatically after stopping
+      --duration <DURATION>            Maximum recording duration (e.g. 10s, 1m)
+      --headed                         Show visible browser window instead of headless
+      --stream [<ADDR>]                Stream live over WebSocket ([addr:]port; default 127.0.0.1:4174, or 0.0.0.0:4174 with --token). Without -o no file is written; with -o the same recording is also saved (streaming never changes what is recorded)
+      --token <TOKEN>                  Viewer token for --stream (default: a random one, printed in the viewer URL). Every viewer needs it
+      --control-token <CONTROL_TOKEN>  Token for the control scope of --stream (takeover), different from the viewer token; without it takeover is off
+      --allow-origin <ORIGIN>          A browser origin (scheme://host[:port]) whose pages may connect to --stream, besides pages on the stream's own host (repeatable)
+      --redact <RULES_JSON>            Redaction rules (patches.json, same format as `patch --spec`) applied before frames leave the machine and to the file
+      --allow-error-pages              Record Chrome's error page when the page fails to load (default: fail with exit 5)
+      --no-platform-fonts              Don't pack the platform (system) fonts the page's text used: replays then lay text out with the viewer's own fonts for names like Verdana or system-ui (SCHEMA.md §3.3)
+      --allow-any-scheme               Allow a page URL that is not http(s) (file://, data:, chrome://, ...): its content (e.g. a local file) goes into a shareable recording, so it is refused by default
 ```
 
 ```text
@@ -77,6 +84,7 @@ Options:
       --dpr <DPR>                    Device pixel ratio
       --color-scheme <COLOR_SCHEME>  Emulated color scheme: light or dark
       --trace                        Enable console & network trace capture
+      --allow-any-scheme             Allow a page URL that is not http(s) (file://, data:, chrome://, ...): its content (e.g. a local file) goes into a shareable recording, so it is refused by default
 ```
 
 ```text

@@ -23,7 +23,7 @@ stream = []
 domcast-viewer = { path = "../domcast-viewer", optional = true }
 regex.workspace = true
 domcast-format = { path = "../domcast-format" }
-domcast-opt = { path = "../domcast-opt" }
+domcast-opt = { path = "../domcast-opt", features = ["harfbuzz"] }
 domcast-cdp = { path = "../domcast-cdp", default-features = false, features = ["native"] }
 domcast-stream = { path = "../domcast-stream" }
 clap.workspace = true

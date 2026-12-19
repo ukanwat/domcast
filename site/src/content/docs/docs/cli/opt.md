@@ -21,7 +21,7 @@ domcast opt raw.dcast --dry-run --json      # {"bytes_before": …, "bytes_after
 
 ```text
 $ domcast opt --help
-Optimize a .dcast archive (dedup, WebP, font subsetting, keyframe rebalancing)
+Optimize a .dcast archive (dedup, WebP, font subsetting, keyframes); never makes it bigger
 
 Usage: domcast opt [OPTIONS] <INPUT>
 
