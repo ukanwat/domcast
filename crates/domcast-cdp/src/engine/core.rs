@@ -227,6 +227,9 @@ pub struct ReadStats {
     pub lag_bound_ms: u64,
     /// Full reads that found structure the event-driven reads had missed (corrected there).
     pub drift: u64,
+    /// Child frames given up as unreadable (a read on their session failed); each shows as
+    /// unavailable until it attaches again.
+    pub unreadable_frames: u64,
     /// Child-frame reads whose structure changed between their two `getDocument` calls
     /// (retried once).
     pub retries: u64,
@@ -470,6 +473,8 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     last_release_t: u64,
 
     captured: HashSet<String>,
+    /// Child sessions given up as unreadable (until they attach again).
+    unreadable: HashSet<String>,
     /// URLs whose latest response was an error (the resource tree still lists their bodies).
     unsuccessful: HashSet<String>,
     pending_requests: HashMap<String, (String, Option<String>, String)>,
@@ -590,6 +595,7 @@ impl<S: EventSink> RecorderEngine<S> {
             last_release_t: 0,
             captured: HashSet::new(),
             unsuccessful: HashSet::new(),
+            unreadable: HashSet::new(),
             pending_requests: HashMap::new(),
             net: HashMap::new(),
         }
@@ -1640,7 +1646,8 @@ impl<S: EventSink> RecorderEngine<S> {
             self.top_dirty = false;
             cmds.push(CdpCommand::new("DOM.getTopLayerElements", json!({}), Followup::TopLayer));
         }
-        let child_queue: Vec<String> = d.children.into_iter().filter(|s| self.child_sessions.contains_key(s)).collect();
+        let child_queue: Vec<String> =
+            d.children.into_iter().filter(|s| self.child_sessions.contains_key(s) && !self.unreadable.contains(s)).collect();
         if let Some(first) = child_queue.first() {
             self.child_attempt = 0;
             self.child_first_hash = None;
@@ -2333,9 +2340,14 @@ impl<S: EventSink> RecorderEngine<S> {
             }
             Followup::ChildA { session } => match result.ok().and_then(|r| r.get("root")) {
                 Some(root) => self.structure_received(Slot::ChildA(session), root, now_ms),
-                None => Vec::new(),
+                // The rest of this child's read is already queued; its structure read decides.
+                None => {
+                    self.give_up_child(&session, now_ms);
+                    Vec::new()
+                }
             },
             Followup::ChildB { session } => match result.ok().and_then(|r| r.get("root")) {
+                Some(_) if self.unreadable.contains(&session) => self.child_read_done(&session, None, now_ms),
                 Some(root) => self.structure_received(Slot::ChildB(session), root, now_ms),
                 None => self.child_read_done(&session, None, now_ms),
             },
@@ -2758,7 +2770,7 @@ impl<S: EventSink> RecorderEngine<S> {
         let Some(read) = self.read.take() else {
             return Vec::new();
         };
-        let child_queue: Vec<String> = self.child_sessions.keys().cloned().collect();
+        let child_queue: Vec<String> = self.child_sessions.keys().filter(|s| !self.unreadable.contains(*s)).cloned().collect();
         self.read = Some(ReadInFlight { accepted: Some(mirror), child_queue, ..read });
         self.next_child_read(now_ms)
     }
@@ -2778,11 +2790,35 @@ impl<S: EventSink> RecorderEngine<S> {
         self.child_read_done(&session, Some((frame, mirror, values)), now_ms)
     }
 
+    /// A read on child `session` failed: the frame is gone or unreadable. It is not read again
+    /// (nothing retries in a loop) and shows as unavailable until the session attaches again.
+    fn give_up_child(&mut self, session: &str, now_ms: u64) {
+        if !self.unreadable.insert(session.to_string()) {
+            return;
+        }
+        self.stats.unreadable_frames += 1;
+        self.dirty.children.remove(session);
+        if let Some(frame) = self.child_sessions.get(session).cloned() {
+            if let Some(old) = self.child_frames.remove(&frame) {
+                for id in old.nodes.keys() {
+                    self.forget_values(*id);
+                }
+            }
+            if let Some(owner) = self.frame_owner(&frame) {
+                self.dirty.reserialize.insert(owner);
+                self.dirty.since.get_or_insert(now_ms);
+            }
+        }
+    }
+
     /// One child frame read finished (`None`: failed); continues with the next one.
     fn child_read_done(&mut self, session: &str, state: Option<(String, Mirror, Option<Value>)>, now_ms: u64) -> Vec<CdpCommand> {
         self.child_attempt = 0;
         self.child_first_hash = None;
         self.child_values = None;
+        if state.is_none() {
+            self.give_up_child(session, now_ms);
+        }
         if self.read.is_some() {
             if let Some(read) = self.read.as_mut() {
                 if let Some((frame, m, v)) = state {
@@ -2862,6 +2898,8 @@ impl<S: EventSink> RecorderEngine<S> {
         let mut cmds = Vec::new();
         if str_at(p, "/targetInfo/type") == "iframe" {
             self.child_sessions.insert(session.clone(), str_at(p, "/targetInfo/targetId"));
+            // A (re)attach is a fresh chance to read it.
+            self.unreadable.remove(&session);
             self.dirty.children.insert(session.clone());
             self.dirty.since.get_or_insert(now_ms);
             cmds.extend([
@@ -2877,6 +2915,7 @@ impl<S: EventSink> RecorderEngine<S> {
     }
 
     fn on_detached(&mut self, p: &Value, now_ms: u64) -> Vec<CdpCommand> {
+        self.unreadable.remove(&str_at(p, "/sessionId"));
         if let Some(frame) = self.child_sessions.remove(&str_at(p, "/sessionId")) {
             if let Some(old) = self.child_frames.remove(&frame) {
                 for id in old.nodes.keys() {
@@ -2905,7 +2944,7 @@ impl<S: EventSink> RecorderEngine<S> {
             "Target.attachedToTarget" => self.on_attached(p, now_ms),
             "Target.detachedFromTarget" => self.on_detached(p, now_ms),
             // The frame is re-read as a whole (it has its own document and node ids).
-            m if m.starts_with("DOM.") && m != "DOM.setChildNodes" => {
+            m if m.starts_with("DOM.") && m != "DOM.setChildNodes" && !self.unreadable.contains(session) => {
                 self.dirty.children.insert(session.to_string());
                 self.dirty.since.get_or_insert(now_ms);
                 Vec::new()

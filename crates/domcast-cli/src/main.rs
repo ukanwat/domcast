@@ -866,12 +866,13 @@ async fn cmd_rec(
         return Err(CliError::policy(
             "CAPTURE_NOT_FAITHFUL",
             format!(
-                "saved {}, but the recording is not faithful to the page (self_check ok={}, late_reads={} over {} ms, drift={})",
+                "saved {}, but the recording is not faithful to the page (self_check ok={}, late_reads={} over {} ms, drift={}, unreadable_frames={})",
                 out_path.display(),
                 report.self_check.as_ref().is_some_and(|c| c.ok),
                 report.reads.late_reads,
                 report.reads.lag_bound_ms,
-                report.reads.drift
+                report.reads.drift,
+                report.reads.unreadable_frames
             ),
             "The page changed faster than it could be read, or a change was missed; see `capture` and report the URL.",
         )
@@ -1958,9 +1959,10 @@ async fn cmd_play(args: PlayArgs) -> Result<(), CliError> {
     play::run_play_server(args.input, args.wrapper, args.port, args.open, args.watch).await
 }
 
-/// No state was coalesced away beyond the lag bound and the event-driven reads missed nothing.
+/// No state was coalesced away beyond the lag bound, the event-driven reads missed nothing, and
+/// no frame was given up as unreadable.
 fn capture_faithful(reads: &domcast_cdp::engine::ReadStats) -> bool {
-    reads.late_reads == 0 && reads.drift == 0
+    reads.late_reads == 0 && reads.drift == 0 && reads.unreadable_frames == 0
 }
 
 /// Stop failures: no captured state is its own error (exit 5) rather than an empty file.

@@ -236,3 +236,49 @@ fn archive_sink_self_check_replays_to_final_state() {
     assert!(check.ok && !check.corrected, "{check:?}");
     assert_eq!(check.expected_nodes, check.replayed_nodes);
 }
+
+/// A child session whose reads fail (gone or unreachable) never makes the engine spin: the
+/// frame is marked unavailable until it attaches again, and the failure is counted.
+#[test]
+fn failing_child_session_reads_do_not_spin() {
+    let mut page = Page { body: vec![(10, "p", "a".into())], input_value: String::new() };
+    let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    let setup = engine.setup_commands();
+    answer(&mut engine, &mut page, setup, 0);
+    tick(&mut engine, &mut page, 10);
+    tick(&mut engine, &mut page, 60);
+    assert!(engine.has_keyframe());
+
+    let attached = json!({ "sessionId": "S1", "targetInfo": { "type": "iframe", "targetId": "F1" }, "waitingForDebugger": true });
+    let cmds = engine.handle_event("Target.attachedToTarget", &attached, 100);
+    let mut child_sends = 0;
+    // Every command on the child session fails.
+    let mut run = |engine: &mut RecorderEngine<Collect>, cmds: Vec<CdpCommand>, now: u64, sends: &mut usize| {
+        let mut q = cmds;
+        while !q.is_empty() {
+            let cmd = q.remove(0);
+            let more = if cmd.session.is_some() {
+                *sends += 1;
+                engine.handle_response(cmd.followup, Err(()), now)
+            } else {
+                let mut sub = vec![cmd];
+                answer(engine, &mut page, std::mem::take(&mut sub), now);
+                Vec::new()
+            };
+            for (i, c) in more.into_iter().enumerate() {
+                q.insert(i, c);
+            }
+        }
+    };
+    run(&mut engine, cmds, 100, &mut child_sends);
+    // Child DOM events keep arriving (e.g. queued before it went away).
+    for now in (150..1650).step_by(50) {
+        engine.handle_event_from(Some("S1"), "DOM.childNodeInserted", &json!({}), now);
+        let cmds = engine.tick(now);
+        run(&mut engine, cmds, now, &mut child_sends);
+    }
+    eprintln!("child sends in 1.5 s: {child_sends}, stats {:?}", engine.read_stats());
+    assert!(child_sends <= 12, "{child_sends} child sends in 1.5 s");
+    assert_eq!(engine.read_stats().unreadable_frames, 1);
+}
