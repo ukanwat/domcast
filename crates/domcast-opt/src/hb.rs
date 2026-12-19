@@ -17,6 +17,7 @@ struct Input(c_void);
 struct Set(c_void);
 
 const MEMORY_MODE_READONLY: c_uint = 1;
+const SETS_GLYPH_INDEX: c_uint = 0;
 const SETS_UNICODE: c_uint = 1;
 const SETS_DROP_TABLE_TAG: c_uint = 3;
 const SETS_NAME_ID: c_uint = 4;
@@ -46,8 +47,13 @@ unsafe extern "C" {
     fn hb_set_invert(set: *mut Set);
 }
 
-/// `sfnt` subset to the glyphs `chars` reach; `None` if HarfBuzz fails.
+/// `sfnt` subset to the glyphs `chars` reach; `None` if HarfBuzz fails or the glyphs its layout
+/// can produce are not known (the font is then kept whole).
 pub fn subset(sfnt: &[u8], chars: &BTreeSet<char>) -> Option<Vec<u8>> {
+    // HarfBuzz follows GSUB from the characters to every glyph they can become, but not Apple's
+    // `morx` (macOS faces: ligatures, alternates): those glyphs are named here.
+    let glyphs = crate::aat::substitutes(sfnt, chars)?;
+    let sfnt = &*unicode_cmap(sfnt)?;
     let len = c_uint::try_from(sfnt.len()).ok()?;
     // SAFETY: every object is created and destroyed here; `sfnt` outlives the read-only blob
     // (the source face reads it, the subset is copied out before anything is destroyed).
@@ -60,6 +66,10 @@ pub fn subset(sfnt: &[u8], chars: &BTreeSet<char>) -> Option<Vec<u8>> {
             let unicodes = hb_subset_input_set(input, SETS_UNICODE);
             for c in chars {
                 hb_set_add(unicodes, *c as u32);
+            }
+            let gids = hb_subset_input_set(input, SETS_GLYPH_INDEX);
+            for g in &glyphs {
+                hb_set_add(gids, u32::from(*g));
             }
             // Keep every table (none dropped), layout feature, name and name language.
             hb_set_clear(hb_subset_input_set(input, SETS_DROP_TABLE_TAG));
@@ -88,6 +98,31 @@ pub fn subset(sfnt: &[u8], chars: &BTreeSet<char>) -> Option<Vec<u8>> {
     }
 }
 
+/// HarfBuzz's subsetter reads Unicode character maps of encodings (0,3), (0,4), (3,1) and (3,10)
+/// only, and writes a font without any for one that has just the older Unicode ids (0,0..2)
+/// (macOS's Helvetica Neue Regular and Bold). Such a map is relabelled (0,3): the same map, by
+/// its current name.
+fn unicode_cmap(sfnt: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
+    let u16_at = |o: usize| Some(u16::from_be_bytes(sfnt.get(o..o + 2)?.try_into().ok()?));
+    let u32_at = |o: usize| Some(u32::from_be_bytes(sfnt.get(o..o + 4)?.try_into().ok()?) as usize);
+    let Some(rec) = (0..u16_at(4)? as usize).map(|i| 12 + 16 * i).find(|r| sfnt.get(*r..r + 4) == Some(b"cmap")) else {
+        return Some(sfnt.into());
+    };
+    let cmap = u32_at(rec + 8)?;
+    let mut old = None;
+    for r in (0..u16_at(cmap + 2)? as usize).map(|i| cmap + 4 + 8 * i) {
+        match (u16_at(r)?, u16_at(r + 2)?) {
+            (0, 3 | 4) | (3, 1 | 10) => return Some(sfnt.into()),
+            (0, 0..=2) => old = Some(r),
+            _ => {}
+        }
+    }
+    let Some(r) = old else { return Some(sfnt.into()) };
+    let mut out = sfnt.to_vec();
+    out[r + 2..r + 4].copy_from_slice(&3u16.to_be_bytes());
+    Some(out.into())
+}
+
 #[cfg(test)]
 mod tests {
     /// A host font with layout tables (GSUB/GPOS/kern) subsets: smaller, every kept character
@@ -113,3 +148,4 @@ mod tests {
         assert!(b.tables().gpos.is_some() == a.tables().gpos.is_some() && b.tables().gsub.is_some() == a.tables().gsub.is_some());
     }
 }
+

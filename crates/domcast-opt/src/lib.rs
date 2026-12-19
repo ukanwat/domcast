@@ -2,6 +2,8 @@
 //! file-level DOM patching / PII redaction, timeline editing, and concatenation
 //! for `.dcast` v1 archives.
 
+#[cfg(feature = "harfbuzz")]
+mod aat;
 pub mod css;
 pub mod data_urls;
 pub mod edit;
