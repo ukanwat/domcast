@@ -497,7 +497,8 @@ export function create(host: MediaHost): MediaExt {
         if (el && el.nodeType === 1 && (idx >= 0 || tr.frames[0].tile)) tr.show(el as Element, Math.max(0, idx), playing);
       }
       // CSS animations: timed from their record at t (the player timed every animation from the
-      // timeline before this; a recorded one runs from its engine start and rate).
+      // timeline before this; a recorded one runs from its engine start and rate). Only one on
+      // the document timeline has a time: a scroll- or view-driven one follows the scroll state.
       for (const [key, list] of anims) {
         let rec: number[] | undefined;
         for (const x of list) if (x[0] <= ms) rec = x;
@@ -505,12 +506,16 @@ export function create(host: MediaHost): MediaExt {
         const el = rec && (host.byId(+key.slice(0, i)) as Element | null);
         if (!rec || !el?.getAnimations) continue;
         for (const a of el.getAnimations()) {
-          if ((a as CSSAnimation).animationName !== key.slice(i + 1)) continue;
-          if (playing && rec[2]) {
-            a.playbackRate = rate * rec[2];
-            if (a.playState === "paused") a.play();
-          } else a.pause();
-          a.currentTime = rec[2] ? Math.max(0, (ms - rec[1]) * rec[2]) : rec[1];
+          if ((a as CSSAnimation).animationName !== key.slice(i + 1) || a.timeline !== el.ownerDocument.timeline) continue;
+          try {
+            if (playing && rec[2]) {
+              a.playbackRate = rate * rec[2];
+              if (a.playState === "paused") a.play();
+            } else a.pause();
+            a.currentTime = rec[2] ? Math.max(0, (ms - rec[1]) * rec[2]) : rec[1];
+          } catch (e) {
+            console.debug("domcast: animation not timed", key, e);
+          }
         }
       }
       for (const [key, tr] of trans.get(epoch) || []) {

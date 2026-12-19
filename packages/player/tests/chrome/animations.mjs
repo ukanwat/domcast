@@ -14,6 +14,10 @@
 // - #delay runs `fade` after a 1000 ms delay with no fill: while the replay is paused in that
 //   delay it must stay an animation the player can time, so a later seek forward (no rebuild)
 //   reaches 0.5 at t=1500, as playback and a rebuild do.
+// A scroll-driven animation (tests/fixtures/scroll-timeline.mjs) has no time: the player leaves it
+// to the engine, which drives it from the replayed scroll offset (after a frame samples it), on
+// every path, never paused, even with an `anims` record for it.
+import { scrollTimelineFile } from "../fixtures/scroll-timeline.mjs";
 import { dcast, expect, makeDoc, run } from "./harness.mjs";
 
 const css =
@@ -55,4 +59,23 @@ expect("animations", result, {
   late: [0.05, 0.05],
   own2: [0.6, 0.6],
   delay: [0.5, 0.5, 0.5],
+});
+
+const scroll = await run({
+  file: scrollTimelineFile(),
+  body: `const frame=()=>new Promise((k)=>requestAnimationFrame(()=>requestAnimationFrame(k)));
+const sc=()=>d.getElementById("sc");
+const o=async()=>{await frame();return [sc().scrollTop,Math.round(parseFloat(w.getComputedStyle(sc()).opacity)*100)/100,sc().getAnimations()[0].playState];};
+await p.seek(0);r.start=await o();
+await p.playUntil(800);r.play=await o();
+await p.seek(2000);await p.seek(800);r.seek=await o();
+await p.seek(300);await p.seek(1500);r.forward=await o();
+await p.seek(0);await p.playUntil(1500);r.play2=await o();`,
+});
+expect("animations scroll-timeline", scroll.result, {
+  start: [0, 0, "running"],
+  play: [100, 0.25, "running"],
+  seek: [100, 0.25, "running"],
+  forward: [300, 0.75, "running"],
+  play2: [300, 0.75, "running"],
 });

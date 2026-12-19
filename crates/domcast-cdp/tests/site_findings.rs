@@ -388,6 +388,46 @@ async fn recorded_scroll_matches_the_live_page_at_rest() {
     assert!((scrolls.last().unwrap().1 - at_rest.last().unwrap()).abs() < 1.0, "{scrolls:?} vs {samples:?}");
 }
 
+/// Only animations on the document timeline are timed: a scroll-driven one (`animation-timeline:
+/// scroll()`) follows its scroller's offset, which is recorded state, so it is never in `anims`.
+#[tokio::test]
+async fn scroll_driven_animations_are_not_timed() {
+    if find_chrome_binary().is_err() {
+        return;
+    }
+    let page = r#"<!doctype html><title>anims</title><style>
+@keyframes spin{to{transform:rotate(360deg)}} @keyframes reveal{from{opacity:0}to{opacity:1}}
+#t{width:50px;height:50px;background:#000;animation:spin 2s linear infinite}
+#s{width:200px;height:100px;overflow:auto;animation:reveal linear both;animation-timeline:scroll(self)}
+#s div{height:500px}
+</style><body><div id=t></div><div id=s><div></div></div></body>"#;
+    let server = EphemeralServer::start(routes(&[("/", "text/html; charset=utf-8", page)])).await.unwrap();
+    let recorder = CdpRecorder::start(RecordOpts {
+        url: Some(format!("{}/", server.base_url)),
+        viewport_w: 800,
+        viewport_h: 600,
+        canvas_fps: 0,
+        ..Default::default()
+    })
+    .await
+    .expect("start");
+    let user = user_of(&recorder).await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    eval(&user, "document.getElementById('s').scrollTop = 200").await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let (archive, _) = recorder.stop_with_report().await.expect("stop");
+    let mut names = Vec::new();
+    for e in &archive.doc.events {
+        match &e.payload {
+            EventPayload::Kf(k) => names.extend(k.frame.anims.iter().map(|a| a.1.clone())),
+            EventPayload::Mut(m) => names.extend(m.anim.iter().map(|a| a.1.clone())),
+            _ => {}
+        }
+    }
+    assert!(names.iter().any(|n| n == "spin"), "time-based animation not recorded: {names:?}");
+    assert!(!names.iter().any(|n| n == "reveal"), "scroll-driven animation timed: {names:?}");
+}
+
 /// 8 kHz mono 8-bit PCM WAV of `secs` seconds (a quiet tone).
 fn wav(secs: u32) -> Vec<u8> {
     let n = 8000 * secs;

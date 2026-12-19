@@ -6,6 +6,7 @@
 // "blob:". DCAST_FILES=a.dcast,b.dcast adds recordings (e.g. fresh real-site ones).
 import fs from "node:fs";
 import path from "node:path";
+import { scrollTimelineFile } from "../fixtures/scroll-timeline.mjs";
 import { expect, run } from "./harness.mjs";
 
 const here = path.dirname(new URL(import.meta.url).pathname);
@@ -32,7 +33,9 @@ const snap = (d) => {
       if (n.scrollTop || n.scrollLeft) s += " .scroll=" + n.scrollLeft + "," + n.scrollTop;
       if ("offsetTop" in n) s += " .box=" + [n.offsetLeft, n.offsetTop, n.offsetWidth, n.offsetHeight];
       // Its animations at t, from the recording timeline (not from when this player saw them).
-      const an = n.getAnimations ? n.getAnimations().map((a) => (a.animationName || a.transitionProperty || "") + "@" + Math.round(a.currentTime)) : [];
+      // A scroll-driven one has no time (its progress is the scroll offset compared here, sampled
+      // only when a frame renders): it compares by name.
+      const an = n.getAnimations ? n.getAnimations().map((a) => (a.animationName || a.transitionProperty || "") + "@" + (a.timeline === n.ownerDocument.timeline ? Math.round(a.currentTime) : "scroll")) : [];
       if (an.length) s += " .anims=" + an.join(",");
       out.push(s);
       if (n.shadowRoot) for (const c of n.shadowRoot.childNodes) walk(c, dep + 2);
@@ -61,7 +64,9 @@ for (let i = 1; i <= ${SAMPLES}; i++) {
   if (k < a.length || a.length !== c.length) r.diffs.push({ t, play: (a[k] || "").slice(0, 300), seek: (c[k] || "").slice(0, 300) });
 }`;
 
-for (const file of files) {
-  const { result } = await run({ file: fs.readFileSync(file), body });
-  expect(`play-seek ${path.basename(file)}`, result, { diffs: [] });
+// Plus synthetic recordings of what real ones may hold: a scroll-driven animation.
+const synthetic = [["scroll-timeline", scrollTimelineFile()]];
+for (const [name, file] of [...files.map((f) => [path.basename(f), fs.readFileSync(f)]), ...synthetic]) {
+  const { result } = await run({ file, body });
+  expect(`play-seek ${name}`, result, { diffs: [] });
 }

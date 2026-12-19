@@ -230,7 +230,8 @@ export async function createPlayer(
   let lastWallMs = 0;
   let currentMs = 0;
   let playUntilTarget: number | null = null;
-  let playUntilResolve: (() => void) | null = null;
+  /** Ends the pending playUntil(): resolves it, or rejects it with the error that stopped playback. */
+  let playUntilResolve: ((e?: unknown) => void) | null = null;
 
   const durationMs =
     doc.meta.durationMs > 0
@@ -431,14 +432,25 @@ export async function createPlayer(
     }
   };
 
-  const finishPlayUntil = (): void => {
+  const finishPlayUntil = (e?: unknown): void => {
     const resolve = playUntilResolve;
     playUntilResolve = null;
     playUntilTarget = null;
-    if (resolve) resolve();
+    if (resolve) resolve(e);
   };
 
+  // A frame that throws stops playback and fails the pending playUntil(): it never hangs.
   const tick = (now: number): void => {
+    try {
+      step(now);
+    } catch (e) {
+      playing = false;
+      stopRaf();
+      finishPlayUntil(e || new Error("playback failed"));
+    }
+  };
+
+  const step = (now: number): void => {
     if (destroyed || !playing) return;
     const from = currentMs;
     const dt = Math.max(0, now - lastWallMs);
@@ -521,8 +533,8 @@ export async function createPlayer(
     }
     finishPlayUntil();
     playUntilTarget = clamped;
-    return new Promise<void>((resolve) => {
-      playUntilResolve = resolve;
+    return new Promise<void>((resolve, reject) => {
+      playUntilResolve = (e) => (e ? reject(e) : resolve());
       play();
     });
   };

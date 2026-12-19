@@ -2459,6 +2459,17 @@ impl<S: EventSink> RecorderEngine<S> {
             return Vec::new();
         }
         let name = a.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+        // A scroll- or view-driven animation (`animation-timeline: scroll()/view()`) has no time:
+        // its progress is its scroller's offset, which is recorded state. Only animations on the
+        // document timeline are timed.
+        if a.get("viewOrScrollTimeline").is_some_and(|v| !v.is_null()) {
+            self.anim_keys.remove(aid);
+            if self.anims.remove(&(node as u32, name)).is_some() {
+                self.dirty.other = true;
+                self.dirty.since.get_or_insert(now_ms);
+            }
+            return Vec::new();
+        }
         let ct = a.get("currentTime").and_then(|c| c.as_f64());
         let rate = a.get("playbackRate").and_then(|r| r.as_f64()).unwrap_or(1.0);
         let paused = a.get("pausedState").and_then(|p| p.as_bool()).unwrap_or(false)

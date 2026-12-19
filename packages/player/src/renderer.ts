@@ -1479,7 +1479,9 @@ export class DcastRenderer {
       // animations are then timed from their engine record (`anims`, media.min.js).
       // The player freezes with pause(), not a zero rate: one in its delay (before phase) at a
       // zero rate is not current, so getAnimations() would drop it and no later seek could time it.
-      if (anim.playState === "paused" && !this.frozen.has(anim)) continue;
+      // Only an animation on the document timeline has a time: a scroll- or view-driven one
+      // (`animation-timeline: scroll()/view()`) follows the scroll state, so it is left alone.
+      if (anim.timeline !== doc.timeline || (anim.playState === "paused" && !this.frozen.has(anim))) continue;
       let start = 0;
       for (let n: Node | null = (anim.effect as KeyframeEffect | null)?.target || null; n; n = n.parentNode || (n as ShadowRoot).host) start = Math.max(start, this.touched.get(n) ?? 0);
       try {
@@ -1489,8 +1491,8 @@ export class DcastRenderer {
           anim.play();
         } else anim.pause();
         anim.currentTime = Math.max(0, ms - start);
-      } catch {
-        // Ignore non-scrubbable animations
+      } catch (e) {
+        console.debug("domcast: animation not timed", e);
       }
     }
   }

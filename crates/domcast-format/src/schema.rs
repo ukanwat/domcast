@@ -645,6 +645,8 @@ pub struct FrameSnapshot {
     /// `name` the animation name, `start`
     /// its start in recording ms, `rate` its playback rate; rate 0 = paused, `start` then its current
     /// time (ms). A replay times each one from this, never from when it happened to start there.
+    /// Only animations on the document timeline: a scroll- or view-driven one has no time (its
+    /// progress is its scroller's recorded offset).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub anims: Vec<(u32, String, f64, f64)>,
     /// CSS transitions running in this document's tree (see [`Transition`]).

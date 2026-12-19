@@ -179,6 +179,8 @@ export interface FrameSnapshot {
                                                // depends on what it last rendered); players set it as the element's box
   anims?: [number, string, number, number][];  // [id, animationName, start (timeline ms), playbackRate]: running CSS animations;
                                                // rate 0 = paused, start = its currentTime. Players set currentTime = (t - start) * rate
+                                               // Only document-timeline (time-based) ones: a scroll-/view-driven one follows the recorded
+                                               // scroll offset; players never time it (setting a time on it throws)
   trans?: Transition[];        // running CSS transitions; players run each as a Web Animation at t - t0 (the replay starts none itself)
   vstyle?: [number, string][]; // [id, "prop:value;..."]: computed box styles of each <video> (see 4.2)
 }
