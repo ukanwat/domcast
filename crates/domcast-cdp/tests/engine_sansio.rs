@@ -134,8 +134,8 @@ fn state_reads_stream_kf_diffs_and_self_check() {
         &json!({ "context": { "id": 7, "name": "domcast", "auxData": { "frameId": "" } } }),
         5,
     );
-    tick(&mut engine, &mut page, 10); // fonts become ready
-    assert_eq!(tick(&mut engine, &mut page, 100), 1, "first state read");
+    // Fonts become ready while the first state read is in flight: that read is the keyframe.
+    assert_eq!(tick(&mut engine, &mut page, 10), 1, "first state read");
     assert!(engine.has_keyframe(), "ready page: first state read is the keyframe");
 
     // App changes: text edit, a new subtree, a typed value. Events say where; the engine
@@ -603,4 +603,46 @@ fn a_new_document_with_the_same_root_id_is_a_new_document() {
     let epochs: Vec<u32> = sink.events.iter().filter_map(|e| match &e.payload { EventPayload::Kf(k) => Some(k.epoch), _ => None }).collect();
     assert_eq!(epochs.len(), 2);
     assert_ne!(epochs[0], epochs[1], "a new epoch");
+}
+
+/// A readiness signal (load, fonts, the first sheets read) only asks for the read that shows
+/// the document. One that arrives while that read is in flight is moot once it shows the
+/// first keyframe: the changes that follow are read as subtrees, never behind a second full
+/// read (on a large page that full read held a child frame's change past the lag bound).
+#[test]
+fn a_readiness_signal_during_the_first_read_does_not_force_another_full_read() {
+    let mut page = Page { body: vec![(10, "p", "a".into())], input_value: String::new() };
+    let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    // The page is still loading: the first read cannot show it.
+    for cmd in engine.setup_commands() {
+        if cmd.followup == Followup::ReadyState {
+            engine.handle_response(cmd.followup, Ok(&json!({ "result": { "value": "loading" } })), 0);
+        } else {
+            answer(&mut engine, &mut page, vec![cmd], 0);
+        }
+    }
+    tick(&mut engine, &mut page, 10);
+    assert!(!engine.has_keyframe(), "not loaded yet");
+    // The load event asks for the read that shows the page; a second readiness signal lands
+    // while that read is in flight.
+    engine.handle_event("Page.loadEventFired", &json!({}), 50);
+    let mut q = engine.tick(60);
+    let mut in_flight = Vec::new();
+    while let Some(cmd) = q.pop() {
+        if cmd.followup == Followup::StructureA {
+            engine.handle_event("Page.loadEventFired", &json!({}), 70);
+        }
+        in_flight.insert(0, cmd);
+    }
+    answer(&mut engine, &mut page, in_flight, 80);
+    assert!(engine.has_keyframe());
+    let full = engine.read_stats().full_reads;
+
+    page.body[0].2 = "b".into();
+    engine.handle_event("DOM.characterDataModified", &json!({ "nodeId": 1010 }), 100);
+    tick(&mut engine, &mut page, 110);
+    let stats = engine.read_stats();
+    assert_eq!(stats.full_reads, full, "no second full read: {stats:?}");
+    assert_eq!(stats.mutations, 1, "the change is read (as a subtree): {stats:?}");
 }

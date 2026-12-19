@@ -357,7 +357,7 @@ struct Shown {
 struct Dirty {
     /// Time of the oldest unread change.
     since: Option<u64>,
-    /// Read everything (new document, resync, unknown node, readiness).
+    /// Read everything (new document, resync, unknown node).
     full: bool,
     /// Subtrees to re-read (structure changed below them).
     trees: BTreeSet<u32>,
@@ -454,6 +454,10 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     drift_check: bool,
     /// The current document was read but is not ready for its first keyframe yet.
     awaiting_ready: bool,
+    /// A readiness signal (load, fonts, first sheets, the timeout) asks for the read that can
+    /// show the document. Not a change: once the document is shown it is moot, so it never puts
+    /// a full read in front of the changes that follow the first keyframe.
+    ready_kick: bool,
     synth: SynthIds,
     shown: Option<Shown>,
     read: Option<ReadInFlight>,
@@ -618,6 +622,7 @@ impl<S: EventSink> RecorderEngine<S> {
             known_tags: HashSet::new(),
             drift_check: false,
             awaiting_ready: false,
+            ready_kick: false,
             child_sessions: BTreeMap::new(),
             child_frames: HashMap::new(),
             id_map: IdMap::default(),
@@ -1309,7 +1314,7 @@ impl<S: EventSink> RecorderEngine<S> {
             "Page.loadEventFired" => {
                 self.loaded = true;
                 if !self.shown_current() {
-                    self.trigger(now_ms);
+                    self.ready_kick = true;
                 }
                 Vec::new()
             }
@@ -1489,7 +1494,7 @@ impl<S: EventSink> RecorderEngine<S> {
             self.reserialize_owner(sheet.owner, now_ms);
         }
         if self.awaiting_ready && !self.first_sheet_reads_pending() && self.loaded && self.fonts_ok {
-            self.trigger(now_ms);
+            self.ready_kick = true;
         }
         // Changed while it was read: the next tick reads it again. Not a follow-up here: a sheet
         // that changes continuously (an animation editing its rules) would otherwise chain reads
@@ -1767,6 +1772,7 @@ impl<S: EventSink> RecorderEngine<S> {
         // is drift.
         let heartbeat = self.dirty.is_empty();
         self.dirty = Dirty::default();
+        self.ready_kick = false;
         self.building = None;
         self.read = Some(ReadInFlight {
             doc_gen: self.doc_gen,
@@ -2628,9 +2634,9 @@ impl<S: EventSink> RecorderEngine<S> {
         if self.read.is_none() && self.subtree.is_none() {
             self.flush_held();
             if self.awaiting_ready && now_ms >= self.doc_started + READY_TIMEOUT_MS {
-                self.trigger(now_ms);
+                self.ready_kick = true;
             }
-            if self.dirty.full || (!self.shown_current() && now_ms >= self.last_full_end + HEARTBEAT_MS) {
+            if self.dirty.full || (!self.shown_current() && (self.ready_kick || now_ms >= self.last_full_end + HEARTBEAT_MS)) {
                 cmds.extend(self.begin_read(now_ms));
             } else if self.shown_current() && !self.dirty.is_empty() {
                 cmds.extend(self.begin_subtree(now_ms));
@@ -2742,7 +2748,7 @@ impl<S: EventSink> RecorderEngine<S> {
                     self.fonts_ok = true;
                     // Readiness only gates a document's first keyframe.
                     if !self.shown_current() {
-                        self.trigger(now_ms);
+                        self.ready_kick = true;
                     }
                 }
                 Vec::new()
