@@ -147,7 +147,24 @@ pub fn subset_font(bytes: &[u8], mime: &str, chars: &BTreeSet<char>) -> Option<(
     Some(result)
 }
 
+/// Tables the subsetter carries over (or `subset_sfnt` rebuilds), plus `DSIG`, which no
+/// renderer reads. A font with any other table (layout: GSUB/GPOS/kern; variations:
+/// fvar/gvar/CFF2/...; color; vertical metrics) would render differently after subsetting, so
+/// it is kept whole: replay must stay identical.
+const SUBSET_KEEPS: [&[u8; 4]; 16] = [
+    b"glyf", b"loca", b"cvt ", b"fpgm", b"prep", b"CFF ", b"head", b"hhea", b"hmtx", b"maxp", b"name", b"post",
+    b"cmap", b"OS/2", b"gasp", b"DSIG",
+];
+
+fn subset_keeps_rendering(sfnt: &[u8]) -> bool {
+    ttf_parser::RawFace::parse(sfnt, 0)
+        .is_ok_and(|f| f.table_records.into_iter().all(|r| SUBSET_KEEPS.iter().any(|t| r.tag.to_bytes() == **t)))
+}
+
 fn subset_sfnt(sfnt: &[u8], chars: &BTreeSet<char>) -> Option<(Vec<u8>, String)> {
+    if !subset_keeps_rendering(sfnt) {
+        return None;
+    }
     let face = Face::parse(sfnt, 0).ok()?;
     let mut remapper = GlyphRemapper::new();
     // Always include glyph 0 (.notdef).

@@ -22,6 +22,8 @@ pub struct OptimizeOpts {
     pub prune_font_faces: bool,
     /// Transcode raster PNG/JPEG assets to WebP when smaller.
     pub transcode_webp: bool,
+    /// Pack `data:` URLs as assets (files written before the recorder did).
+    pub migrate_data_urls: bool,
 }
 
 impl Default for OptimizeOpts {
@@ -32,6 +34,7 @@ impl Default for OptimizeOpts {
             subset_fonts: true,
             prune_font_faces: true,
             transcode_webp: true,
+            migrate_data_urls: true,
         }
     }
 }
@@ -50,6 +53,7 @@ pub struct OptimizeStats {
     pub font_bytes_saved: i64,
     pub font_faces_pruned: usize,
     pub keyframes_inserted: usize,
+    pub data_urls_migrated: usize,
 }
 
 /// Optimizes a `.dcast` archive:
@@ -66,6 +70,11 @@ pub fn optimize(archive: &DcastArchive, opts: &OptimizeOpts) -> Result<(DcastArc
         asset_bytes_before: out.total_asset_bytes(),
         ..Default::default()
     };
+
+    // 0. `data:` URLs become assets (SCHEMA.md §2), as the recorder writes them now.
+    if opts.migrate_data_urls {
+        stats.data_urls_migrated = crate::lean::migrate_data_urls(&mut out);
+    }
 
     // 1. Prune unused @font-face rules.
     if opts.prune_font_faces {
@@ -170,18 +179,19 @@ pub fn optimize(archive: &DcastArchive, opts: &OptimizeOpts) -> Result<(DcastArc
     Ok((out, stats))
 }
 
+/// Lossless WebP only where the browser draws the same pixels from it: an opaque PNG with no
+/// colour space other than sRGB. A JPEG decodes differently in Chrome than here (IDCT), a
+/// colour-managed PNG (iCCP/cHRM/gAMA without sRGB) loses its profile, and translucent pixels
+/// round differently through premultiplied alpha (measured: 1,312 px on a stripe.com hero).
 fn transcode_raster_to_webp(bytes: &[u8], mime: &str) -> Option<Vec<u8>> {
-    let lower = mime.to_ascii_lowercase();
-    let format = if lower == "image/png" || bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        ImageFormat::Png
-    } else if lower == "image/jpeg" || lower == "image/jpg" || bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        ImageFormat::Jpeg
-    } else {
-        // Explicitly skip SVG, GIF, WebP, fonts, audio, etc.
+    let _ = mime;
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") || !png_is_plain_srgb(bytes) {
         return None;
-    };
-
-    let img = image::load_from_memory_with_format(bytes, format).ok()?;
+    }
+    let img = image::load_from_memory_with_format(bytes, ImageFormat::Png).ok()?;
+    if img.color().has_alpha() && img.to_rgba8().pixels().any(|p| p.0[3] != 255) {
+        return None;
+    }
     let w = img.width();
     let h = img.height();
     let mut out = Cursor::new(Vec::new());
@@ -196,6 +206,23 @@ fn transcode_raster_to_webp(bytes: &[u8], mime: &str) -> Option<Vec<u8>> {
     };
     encoded.ok()?;
     Some(out.into_inner())
+}
+
+/// A PNG whose chunks name no colour space other than sRGB.
+fn png_is_plain_srgb(b: &[u8]) -> bool {
+    let (mut i, mut srgb, mut gama, mut other) = (8usize, false, false, false);
+    while i + 8 <= b.len() {
+        let len = u32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]) as usize;
+        match &b[i + 4..i + 8] {
+            b"sRGB" => srgb = true,
+            b"gAMA" => gama = true,
+            b"iCCP" | b"cHRM" | b"cICP" | b"mDCV" => other = true,
+            b"IEND" => break,
+            _ => {}
+        }
+        i = i.saturating_add(12).saturating_add(len);
+    }
+    !other && (srgb || !gama)
 }
 
 /// Collects every asset hash referenced anywhere in `doc` (DOM, CSS, canvas, audio).
@@ -556,7 +583,12 @@ pub fn rebalance_keyframes(doc: &mut DcastDocument, every_ms: u64) -> Result<usi
         ) {
             has_dom_change_since_kf = true;
         }
-        if has_dom_change_since_kf && ev.t.saturating_sub(last_kf_t) >= every_ms {
+        // A keyframe the recorder already wrote at this time resets the run: never a duplicate.
+        let kf_at_same_t = doc.events[idx + 1..]
+            .iter()
+            .take_while(|e| e.t == ev.t)
+            .any(|e| matches!(e.payload, EventPayload::Kf(_)));
+        if has_dom_change_since_kf && !kf_at_same_t && ev.t.saturating_sub(last_kf_t) >= every_ms {
             let dom = reconstruct_at(doc, ev.t)?;
             let kf_ev = DcastEvent::new(
                 ev.t,

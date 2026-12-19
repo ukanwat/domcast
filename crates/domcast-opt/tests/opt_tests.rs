@@ -91,8 +91,9 @@ fn optimize_dedup_gc_webp_css_fonts_and_keyframes() {
     let svg_bytes = b"<svg xmlns='http://www.w3.org/2000/svg'><circle r='5'/></svg>".to_vec();
 
     // Load a real system TTF font if present on this machine.
+    // Only fonts whose tables all survive subsetting are subset (no GSUB/GPOS/kern/fvar...).
     let font_candidates = [
-        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/System/Library/Fonts/Supplemental/Andale Mono.ttf",
         "/System/Library/Fonts/Supplemental/Georgia.ttf",
         "/System/Library/Fonts/Geneva.ttf",
         "/System/Library/Fonts/Monaco.ttf",
@@ -224,6 +225,10 @@ fn optimize_dedup_gc_webp_css_fonts_and_keyframes() {
     assert!(stats.deduped_assets >= 1, "should dedup duplicate asset");
     assert_eq!(stats.font_faces_pruned, 1, "should prune UnusedFont");
     assert!(stats.keyframes_inserted >= 2, "should insert periodic keyframes: {stats:?}");
+    // A font with layout tables (kerning, ligatures) renders differently subset: kept whole.
+    if let Ok(arial) = std::fs::read("/System/Library/Fonts/Supplemental/Arial.ttf") {
+        assert!(subset_font(&arial, "font/ttf", &collect_used_codepoints(&archive.doc)).is_none());
+    }
     assert!(opt.is_sanitized());
 
     // Verify SVG was NOT transcoded to WebP.

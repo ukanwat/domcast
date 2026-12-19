@@ -28,7 +28,7 @@ use domcast_format::{
 };
 use domcast_opt::{
     AudioAddition, EditOpts, OptimizeOpts, PatchOp, PatchOpts, PatchSpec, compress_idle_opts,
-    concat, edit, optimize, patch, pattern_matches, verify_no_pii, verify_patterns,
+    concat, edit, optimize_no_bigger, patch, pattern_matches, verify_no_pii, verify_patterns,
 };
 use error::{CliError, EXIT_OK};
 use export::{HtmlBundleOpts, build_standalone_html};
@@ -78,7 +78,7 @@ enum Commands {
     Mark(MarkArgs),
     /// Stop a background recording session and finalize the .dcast file
     Stop(StopArgs),
-    /// Optimize a .dcast archive (dedup, WebP, font subsetting, keyframe rebalancing)
+    /// Optimize a .dcast archive (dedup, WebP, font subsetting, keyframes); never makes it bigger
     Opt(OptArgs),
     /// Rewrite or permanently redact DOM nodes, attributes, inputs, and traces
     Patch(PatchArgs),
@@ -833,6 +833,10 @@ fn write_archive(path: &Path, archive: &DcastArchive) -> Result<usize, CliError>
     let encoded = archive.encode().map_err(|e| {
         CliError::bad_args("ENCODE_FAILED", format!("Failed to encode archive: {e}"), "")
     })?;
+    write_bytes(path, &encoded)
+}
+
+fn write_bytes(path: &Path, encoded: &[u8]) -> Result<usize, CliError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -840,7 +844,7 @@ fn write_archive(path: &Path, archive: &DcastArchive) -> Result<usize, CliError>
             CliError::bad_args("IO_ERROR", format!("Failed to create parent dir: {e}"), "")
         })?;
     }
-    std::fs::write(path, &encoded).map_err(|e| {
+    std::fs::write(path, encoded).map_err(|e| {
         CliError::bad_args(
             "IO_ERROR",
             format!("Failed to write '{}': {e}", path.display()),
@@ -1060,9 +1064,9 @@ async fn cmd_rec(
     }
 
     if args.opt {
-        let (opt_arch, _) = optimize(&archive, &OptimizeOpts::default())
-            .map_err(|e| CliError::bad_args("OPT_FAILED", e.to_string(), ""))?;
-        archive = opt_arch;
+        archive = optimize_no_bigger(&archive, None, &OptimizeOpts::default())
+            .map_err(|e| CliError::bad_args("OPT_FAILED", e.to_string(), ""))?
+            .archive;
     }
 
     let bytes = write_archive(&out_path, &archive)?;
@@ -1290,7 +1294,7 @@ fn cmd_opt(
         check_output_path(&out_path, force, args.in_place)?;
     }
 
-    let archive = read_archive(&args.input)?;
+    let mut archive = read_archive(&args.input)?;
     let kf_ms = match args.keyframe_every.as_deref().or(cfg.keyframe_every.as_deref()) {
         Some(s) => parse_duration_ms(s)?,
         None => 5000,
@@ -1303,21 +1307,22 @@ fn cmd_opt(
         ..Default::default()
     };
 
-    let (mut optimized, stats) = optimize(&archive, &opts)
-        .map_err(|e| CliError::bad_args("OPT_FAILED", e.to_string(), ""))?;
-
+    // Never bigger than the input file (or, with provenance stripped, than the stripped input).
+    let input_bytes = std::fs::read(&args.input).map_err(|e| CliError::not_found("FILE_NOT_FOUND", e.to_string(), ""))?;
     if args.strip_provenance {
-        for entry in optimized.doc.assets.values_mut() {
+        for entry in archive.doc.assets.values_mut() {
             entry.orig_url = None;
         }
     }
+    let lean = optimize_no_bigger(&archive, (!args.strip_provenance).then_some(input_bytes.as_slice()), &opts)
+        .map_err(|e| CliError::bad_args("OPT_FAILED", e.to_string(), ""))?;
+    let stats = &lean.stats;
 
-    let bytes_before = std::fs::metadata(&args.input).map(|m| m.len()).unwrap_or(0);
-    let bytes_after = if args.dry_run {
-        optimized.encode().map(|b| b.len() as u64).unwrap_or(0)
-    } else {
-        write_archive(&out_path, &optimized)? as u64
-    };
+    let bytes_before = input_bytes.len() as u64;
+    let bytes_after = lean.bytes.len() as u64;
+    if !args.dry_run {
+        write_bytes(&out_path, &lean.bytes)?;
+    }
 
     if json_mode {
         println!(
@@ -1328,6 +1333,8 @@ fn cmd_opt(
                 "dry_run": args.dry_run,
                 "bytes_before": bytes_before,
                 "bytes_after": bytes_after,
+                "kept_input": lean.kept_input,
+                "skipped": lean.skipped,
                 "stats": stats,
             }))
             .unwrap()

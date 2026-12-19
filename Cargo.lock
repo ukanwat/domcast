@@ -857,6 +857,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "domcast-format",
+ "domcast-opt",
  "domcast-tiles",
  "futures-util",
  "hex",
@@ -935,6 +936,7 @@ dependencies = [
 name = "domcast-opt"
 version = "1.0.0"
 dependencies = [
+ "base64 0.22.1",
  "domcast-format",
  "flate2",
  "hex",

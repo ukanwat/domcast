@@ -47,6 +47,7 @@ image = { workspace = true, optional = true }
 libc = "0.2"
 
 [dev-dependencies]
+domcast-opt = { path = "../domcast-opt" }
 tempfile.workspace = true
 tokio.workspace = true
 image.workspace = true

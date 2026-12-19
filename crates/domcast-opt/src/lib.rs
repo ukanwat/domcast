@@ -3,8 +3,10 @@
 //! for `.dcast` v1 archives.
 
 pub mod css;
+pub mod data_urls;
 pub mod edit;
 pub mod font;
+pub mod lean;
 pub mod optimize;
 pub mod patch;
 pub mod normalize;
@@ -12,6 +14,8 @@ mod rewrite;
 
 pub use css::{collect_used_font_families, prune_unused_font_faces, rewrite_css_asset_urls};
 pub use edit::{AudioAddition, EditOpts, compress_idle_opts, concat, edit};
+pub use data_urls::{DataUrls, decode_data_url, is_data_url};
+pub use lean::{Lean, SIZE_TRANSFORMS, migrate_data_urls, optimize_no_bigger};
 pub use font::{collect_used_codepoints, is_font_asset, subset_font};
 pub use optimize::{
     OptimizeOpts, OptimizeStats, collect_referenced_assets, optimize, rebalance_keyframes,

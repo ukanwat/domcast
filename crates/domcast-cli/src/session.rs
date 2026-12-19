@@ -1,7 +1,7 @@
 use crate::error::CliError;
 use domcast_cdp::{CdpRecorder, RecordOpts};
 use domcast_format::{ColorScheme, DcastArchive};
-use domcast_opt::{OptimizeOpts, optimize};
+use domcast_opt::{OptimizeOpts, optimize_no_bigger};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -405,9 +405,9 @@ async fn handle_control_conn(
                 Some(rec) => match rec.stop().await {
                     Ok(mut archive) => {
                         if do_opt
-                            && let Ok((opt_arch, _)) = optimize(&archive, &OptimizeOpts::default())
+                            && let Ok(lean) = optimize_no_bigger(&archive, None, &OptimizeOpts::default())
                         {
-                            archive = opt_arch;
+                            archive = lean.archive;
                         }
                         let save_res = finalize_write(&archive, out_str);
                         let _ = std::fs::remove_file(&sf_path);

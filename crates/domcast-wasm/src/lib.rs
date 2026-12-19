@@ -20,7 +20,7 @@ use domcast_opt::{
     verify_no_pii as scan_pii,
 };
 #[cfg(feature = "opt")]
-use domcast_opt::{OptimizeOpts, optimize};
+use domcast_opt::{OptimizeOpts, optimize_no_bigger};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -287,16 +287,20 @@ pub fn opt_bytes(bytes: &[u8], opts_json: &str) -> CoreResult<Output> {
         transcode_webp: opts.webp.unwrap_or(true),
         ..defaults
     };
-    let (mut optimized, stats) =
-        optimize(&archive, &opt_opts).map_err(|e| CoreError::new("OPT_FAILED", e.to_string()))?;
-    if opts.strip_provenance.unwrap_or(false) {
-        for entry in optimized.doc.assets.values_mut() {
+    // As `domcast opt`: never bigger than the input (or, with provenance stripped, than the
+    // stripped input).
+    let mut archive = archive;
+    let strip = opts.strip_provenance.unwrap_or(false);
+    if strip {
+        for entry in archive.doc.assets.values_mut() {
             entry.orig_url = None;
         }
     }
+    let lean = optimize_no_bigger(&archive, (!strip).then_some(bytes), &opt_opts)
+        .map_err(|e| CoreError::new("OPT_FAILED", e.to_string()))?;
     Ok(Output {
-        bytes: write(&optimized)?,
-        report: serde_json::to_value(&stats).unwrap_or(Value::Null),
+        report: serde_json::to_value(&lean.stats).unwrap_or(Value::Null),
+        bytes: lean.bytes,
     })
 }
 
