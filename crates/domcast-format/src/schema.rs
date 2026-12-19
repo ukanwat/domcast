@@ -1,0 +1,980 @@
+use serde::de::{self, SeqAccess, Visitor};
+use serde::ser::SerializeSeq;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::BTreeMap;
+use std::fmt;
+
+/// Format version for `.dcast` v1.
+pub const FORMAT_VERSION: u32 = 1;
+
+/// 8-byte file magic + version header: `b"DCAST\x01\x00\x00"`.
+pub const MAGIC: &[u8; 8] = b"DCAST\x01\x00\x00";
+
+/// Header flag: archive contains at least one audio track.
+pub const FLAG_HAS_AUDIO: u32 = 0x01;
+/// Header flag: archive contains console/network trace events.
+pub const FLAG_HAS_TRACE: u32 = 0x02;
+/// Header flag: archive has passed the zero-trust sanitizer.
+pub const FLAG_SANITIZED: u32 = 0x04;
+
+/// URL scheme prefix used for internal asset references.
+pub const ASSET_URL_PREFIX: &str = "dcast://a/";
+
+/// Deserialize a JS number (int or float) into `u64`, rounding fractional values.
+fn de_u64_round<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct U64RoundVisitor;
+    impl<'de> Visitor<'de> for U64RoundVisitor {
+        type Value = u64;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a non-negative number")
+        }
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<u64, E> {
+            Ok(v)
+        }
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<u64, E> {
+            if v < 0 {
+                Ok(0)
+            } else {
+                Ok(v as u64)
+            }
+        }
+        fn visit_f64<E: de::Error>(self, v: f64) -> Result<u64, E> {
+            if !v.is_finite() || v <= 0.0 {
+                Ok(0)
+            } else {
+                Ok(v.round() as u64)
+            }
+        }
+    }
+    deserializer.deserialize_any(U64RoundVisitor)
+}
+
+fn de_opt_u64_round<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<serde_json::Number>::deserialize(deserializer)?;
+    Ok(opt.map(|n| {
+        if let Some(u) = n.as_u64() {
+            u
+        } else if let Some(i) = n.as_i64() {
+            i.max(0) as u64
+        } else if let Some(f) = n.as_f64() {
+            if f.is_finite() && f > 0.0 {
+                f.round() as u64
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    }))
+}
+
+fn de_u32_round<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let v = de_u64_round(deserializer)?;
+    Ok(v.min(u32::MAX as u64) as u32)
+}
+
+/// Top-level JSON document stored in the gzipped metadata section of a `.dcast` v1 file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DcastDocument {
+    pub v: u32,
+    pub meta: DcastMeta,
+    #[serde(default)]
+    pub assets: BTreeMap<String, AssetEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio: Vec<AudioTrack>,
+    #[serde(default)]
+    pub events: Vec<DcastEvent>,
+}
+
+impl DcastDocument {
+    /// Returns true if the document contains any console or network trace events.
+    pub fn has_trace(&self) -> bool {
+        self.events
+            .iter()
+            .any(|e| matches!(e.payload, EventPayload::Log(_) | EventPayload::Net(_)))
+    }
+
+    /// Returns true if the document contains any audio tracks.
+    pub fn has_audio(&self) -> bool {
+        !self.audio.is_empty()
+    }
+
+    /// Computes duration in milliseconds from events or `meta.duration_ms`.
+    pub fn computed_duration_ms(&self) -> u64 {
+        self.events
+            .last()
+            .map(|e| e.t)
+            .unwrap_or(self.meta.duration_ms)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DcastMeta {
+    #[serde(rename = "createdAt")]
+    pub created_at: String,
+    pub generator: String,
+    pub title: String,
+    pub url: String,
+    pub viewport: Viewport,
+    #[serde(rename = "colorScheme")]
+    pub color_scheme: ColorScheme,
+    #[serde(rename = "durationMs", deserialize_with = "de_u64_round")]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub pages: Vec<PageEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<MarkerEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Viewport {
+    #[serde(deserialize_with = "de_u32_round")]
+    pub w: u32,
+    #[serde(deserialize_with = "de_u32_round")]
+    pub h: u32,
+    pub dpr: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ColorScheme {
+    #[default]
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PageEntry {
+    #[serde(deserialize_with = "de_u64_round")]
+    pub t: u64,
+    pub url: String,
+    pub title: String,
+    pub epoch: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MarkerEntry {
+    #[serde(deserialize_with = "de_u64_round")]
+    pub t: u64,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(rename = "targetId", default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetEntry {
+    pub off: u64,
+    pub len: u64,
+    pub mime: String,
+    #[serde(rename = "origUrl", default, skip_serializing_if = "Option::is_none")]
+    pub orig_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioTrack {
+    pub id: String,
+    pub asset: String,
+    #[serde(rename = "startMs", deserialize_with = "de_u64_round")]
+    pub start_ms: u64,
+    #[serde(
+        rename = "offsetMs",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_opt_u64_round"
+    )]
+    pub offset_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gain: Option<f64>,
+    pub kind: AudioKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioKind {
+    Mic,
+    Tab,
+    Narration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShadowMode {
+    Open,
+    Closed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Namespace {
+    Svg,
+    Math,
+}
+
+/// Tuple-encoded DOM node matching `SCHEMA.md` §3 exactly.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DomNode {
+    /// `[id, "#d", name]`
+    Doctype { id: u32, name: String },
+    /// `[id, "#t", text]`
+    Text { id: u32, text: String },
+    /// `[id, "#c", text]`
+    Comment { id: u32, text: String },
+    /// `[id, "#s", mode, sheets?, children?]`
+    ShadowRoot {
+        id: u32,
+        mode: ShadowMode,
+        sheets: Vec<u32>,
+        children: Vec<DomNode>,
+    },
+    /// `[id, "#f", frame]`
+    Frame {
+        id: u32,
+        frame: Box<FrameSnapshot>,
+    },
+    /// `[id, tag, attrs?, children?, ns?]`
+    Element {
+        id: u32,
+        tag: String,
+        attrs: BTreeMap<String, String>,
+        children: Vec<DomNode>,
+        ns: Option<Namespace>,
+    },
+}
+
+impl DomNode {
+    pub fn id(&self) -> u32 {
+        match self {
+            DomNode::Doctype { id, .. }
+            | DomNode::Text { id, .. }
+            | DomNode::Comment { id, .. }
+            | DomNode::ShadowRoot { id, .. }
+            | DomNode::Frame { id, .. }
+            | DomNode::Element { id, .. } => *id,
+        }
+    }
+
+    pub fn set_id(&mut self, new_id: u32) {
+        match self {
+            DomNode::Doctype { id, .. }
+            | DomNode::Text { id, .. }
+            | DomNode::Comment { id, .. }
+            | DomNode::ShadowRoot { id, .. }
+            | DomNode::Frame { id, .. }
+            | DomNode::Element { id, .. } => *id = new_id,
+        }
+    }
+
+    pub fn element(id: u32, tag: impl Into<String>) -> Self {
+        DomNode::Element {
+            id,
+            tag: tag.into(),
+            attrs: BTreeMap::new(),
+            children: Vec::new(),
+            ns: None,
+        }
+    }
+
+    pub fn text(id: u32, text: impl Into<String>) -> Self {
+        DomNode::Text {
+            id,
+            text: text.into(),
+        }
+    }
+
+    pub fn children_mut(&mut self) -> Option<&mut Vec<DomNode>> {
+        match self {
+            DomNode::Element { children, .. } | DomNode::ShadowRoot { children, .. } => {
+                Some(children)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn children(&self) -> Option<&[DomNode]> {
+        match self {
+            DomNode::Element { children, .. } | DomNode::ShadowRoot { children, .. } => {
+                Some(children)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Serialize for DomNode {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            DomNode::Doctype { id, name } => {
+                let mut seq = serializer.serialize_seq(Some(3))?;
+                seq.serialize_element(id)?;
+                seq.serialize_element("#d")?;
+                seq.serialize_element(name)?;
+                seq.end()
+            }
+            DomNode::Text { id, text } => {
+                let mut seq = serializer.serialize_seq(Some(3))?;
+                seq.serialize_element(id)?;
+                seq.serialize_element("#t")?;
+                seq.serialize_element(text)?;
+                seq.end()
+            }
+            DomNode::Comment { id, text } => {
+                let mut seq = serializer.serialize_seq(Some(3))?;
+                seq.serialize_element(id)?;
+                seq.serialize_element("#c")?;
+                seq.serialize_element(text)?;
+                seq.end()
+            }
+            DomNode::ShadowRoot {
+                id,
+                mode,
+                sheets,
+                children,
+            } => {
+                let len = if !children.is_empty() {
+                    5
+                } else if !sheets.is_empty() {
+                    4
+                } else {
+                    3
+                };
+                let mut seq = serializer.serialize_seq(Some(len))?;
+                seq.serialize_element(id)?;
+                seq.serialize_element("#s")?;
+                seq.serialize_element(mode)?;
+                if len >= 4 {
+                    seq.serialize_element(sheets)?;
+                }
+                if len >= 5 {
+                    seq.serialize_element(children)?;
+                }
+                seq.end()
+            }
+            DomNode::Frame { id, frame } => {
+                let mut seq = serializer.serialize_seq(Some(3))?;
+                seq.serialize_element(id)?;
+                seq.serialize_element("#f")?;
+                seq.serialize_element(frame)?;
+                seq.end()
+            }
+            DomNode::Element {
+                id,
+                tag,
+                attrs,
+                children,
+                ns,
+            } => {
+                let len = if ns.is_some() {
+                    5
+                } else if !children.is_empty() {
+                    4
+                } else if !attrs.is_empty() {
+                    3
+                } else {
+                    2
+                };
+                let mut seq = serializer.serialize_seq(Some(len))?;
+                seq.serialize_element(id)?;
+                seq.serialize_element(tag)?;
+                if len >= 3 {
+                    seq.serialize_element(attrs)?;
+                }
+                if len >= 4 {
+                    seq.serialize_element(children)?;
+                }
+                if len >= 5 {
+                    seq.serialize_element(ns)?;
+                }
+                seq.end()
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for DomNode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct DomNodeVisitor;
+        impl<'de> Visitor<'de> for DomNodeVisitor {
+            type Value = DomNode;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a DomNode tuple array")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<DomNode, A::Error> {
+                let id: u32 = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+                let tag: String = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+
+                match tag.as_str() {
+                    "#d" => {
+                        let name: String = seq
+                            .next_element()?
+                            .ok_or_else(|| de::Error::invalid_length(2, &self))?;
+                        Ok(DomNode::Doctype { id, name })
+                    }
+                    "#t" => {
+                        let text: String = seq
+                            .next_element()?
+                            .ok_or_else(|| de::Error::invalid_length(2, &self))?;
+                        Ok(DomNode::Text { id, text })
+                    }
+                    "#c" => {
+                        let text: String = seq
+                            .next_element()?
+                            .ok_or_else(|| de::Error::invalid_length(2, &self))?;
+                        Ok(DomNode::Comment { id, text })
+                    }
+                    "#s" => {
+                        let mode: ShadowMode = seq
+                            .next_element()?
+                            .ok_or_else(|| de::Error::invalid_length(2, &self))?;
+                        let sheets: Vec<u32> = seq
+                            .next_element::<Option<Vec<u32>>>()?
+                            .flatten()
+                            .unwrap_or_default();
+                        let children: Vec<DomNode> = seq
+                            .next_element::<Option<Vec<DomNode>>>()?
+                            .flatten()
+                            .unwrap_or_default();
+                        Ok(DomNode::ShadowRoot {
+                            id,
+                            mode,
+                            sheets,
+                            children,
+                        })
+                    }
+                    "#f" => {
+                        let frame: FrameSnapshot = seq
+                            .next_element()?
+                            .ok_or_else(|| de::Error::invalid_length(2, &self))?;
+                        Ok(DomNode::Frame {
+                            id,
+                            frame: Box::new(frame),
+                        })
+                    }
+                    _ => {
+                        let attrs: BTreeMap<String, String> = seq
+                            .next_element::<Option<BTreeMap<String, String>>>()?
+                            .flatten()
+                            .unwrap_or_default();
+                        let children: Vec<DomNode> = seq
+                            .next_element::<Option<Vec<DomNode>>>()?
+                            .flatten()
+                            .unwrap_or_default();
+                        let ns: Option<Namespace> =
+                            seq.next_element::<Option<Namespace>>()?.flatten();
+                        Ok(DomNode::Element {
+                            id,
+                            tag,
+                            attrs,
+                            children,
+                            ns,
+                        })
+                    }
+                }
+            }
+        }
+        deserializer.deserialize_seq(DomNodeVisitor)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StyleSheetRecord {
+    pub id: u32,
+    pub css: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adopted: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InputState {
+    pub id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub val: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chk: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sel: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopLayerState {
+    pub id: u32,
+    pub kind: TopLayerKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TopLayerKind {
+    #[serde(rename = "dialog-modal")]
+    DialogModal,
+    #[serde(rename = "popover")]
+    Popover,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FrameSnapshot {
+    pub url: String,
+    pub title: String,
+    pub vp: Viewport,
+    #[serde(rename = "colorScheme", default, skip_serializing_if = "Option::is_none")]
+    pub color_scheme: Option<ColorScheme>,
+    #[serde(default)]
+    pub scroll: [f64; 2],
+    #[serde(default)]
+    pub sheets: Vec<StyleSheetRecord>,
+    #[serde(
+        rename = "adoptedSheets",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub adopted_sheets: Vec<u32>,
+    pub tree: DomNode,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<InputState>,
+    #[serde(rename = "topLayer", default, skip_serializing_if = "Vec::is_empty")]
+    pub top_layer: Vec<TopLayerState>,
+}
+
+/// A single timeline event serialized as `[t_ms, code, payload]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DcastEvent {
+    pub t: u64,
+    pub payload: EventPayload,
+}
+
+impl DcastEvent {
+    pub fn new(t: u64, payload: EventPayload) -> Self {
+        Self { t, payload }
+    }
+
+    pub fn code(&self) -> &'static str {
+        self.payload.code()
+    }
+}
+
+impl Serialize for DcastEvent {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(3))?;
+        seq.serialize_element(&self.t)?;
+        seq.serialize_element(self.payload.code())?;
+        match &self.payload {
+            EventPayload::Kf(p) => seq.serialize_element(p)?,
+            EventPayload::Mut(p) => seq.serialize_element(p)?,
+            EventPayload::Css(p) => seq.serialize_element(p)?,
+            EventPayload::Inp(p) => seq.serialize_element(p)?,
+            EventPayload::Scr(p) => seq.serialize_element(p)?,
+            EventPayload::Ptr(p) => seq.serialize_element(p)?,
+            EventPayload::Sel(p) => seq.serialize_element(p)?,
+            EventPayload::Vp(p) => seq.serialize_element(p)?,
+            EventPayload::Can(p) => seq.serialize_element(p)?,
+            EventPayload::Nav(p) => seq.serialize_element(p)?,
+            EventPayload::Log(p) => seq.serialize_element(p)?,
+            EventPayload::Net(p) => seq.serialize_element(p)?,
+            EventPayload::Mark(p) => seq.serialize_element(p)?,
+        }
+        seq.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for DcastEvent {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EventVisitor;
+        impl<'de> Visitor<'de> for EventVisitor {
+            type Value = DcastEvent;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a 3-element event tuple [t_ms, code, payload]")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<DcastEvent, A::Error> {
+                let t_num: serde_json::Number = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+                let t = if let Some(u) = t_num.as_u64() {
+                    u
+                } else if let Some(f) = t_num.as_f64() {
+                    if f.is_finite() && f > 0.0 {
+                        f.round() as u64
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                let code: String = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+                let payload_val: serde_json::Value = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(2, &self))?;
+
+                let payload = match code.as_str() {
+                    "kf" => EventPayload::Kf(
+                        serde_json::from_value(payload_val).map_err(de::Error::custom)?,
+                    ),
+                    "mut" => EventPayload::Mut(
+                        serde_json::from_value(payload_val).map_err(de::Error::custom)?,
+                    ),
+                    "css" => EventPayload::Css(
+                        serde_json::from_value(payload_val).map_err(de::Error::custom)?,
+                    ),
+                    "inp" => EventPayload::Inp(
+                        serde_json::from_value(payload_val).map_err(de::Error::custom)?,
+                    ),
+                    "scr" => EventPayload::Scr(
+                        serde_json::from_value(payload_val).map_err(de::Error::custom)?,
+                    ),
+                    "ptr" => EventPayload::Ptr(
+                        serde_json::from_value(payload_val).map_err(de::Error::custom)?,
+                    ),
+                    "sel" => EventPayload::Sel(
+                        serde_json::from_value(payload_val).map_err(de::Error::custom)?,
+                    ),
+                    "vp" => EventPayload::Vp(
+                        serde_json::from_value(payload_val).map_err(de::Error::custom)?,
+                    ),
+                    "can" => EventPayload::Can(
+                        serde_json::from_value(payload_val).map_err(de::Error::custom)?,
+                    ),
+                    "nav" => EventPayload::Nav(
+                        serde_json::from_value(payload_val).map_err(de::Error::custom)?,
+                    ),
+                    "log" => EventPayload::Log(
+                        serde_json::from_value(payload_val).map_err(de::Error::custom)?,
+                    ),
+                    "net" => EventPayload::Net(
+                        serde_json::from_value(payload_val).map_err(de::Error::custom)?,
+                    ),
+                    "mark" => EventPayload::Mark(
+                        serde_json::from_value(payload_val).map_err(de::Error::custom)?,
+                    ),
+                    other => {
+                        return Err(de::Error::unknown_variant(
+                            other,
+                            &[
+                                "kf", "mut", "css", "inp", "scr", "ptr", "sel", "vp", "can", "nav",
+                                "log", "net", "mark",
+                            ],
+                        ));
+                    }
+                };
+                Ok(DcastEvent { t, payload })
+            }
+        }
+        deserializer.deserialize_seq(EventVisitor)
+    }
+}
+
+/// All 13 `.dcast` v1 event payload variants.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EventPayload {
+    Kf(KfEvent),
+    Mut(MutEvent),
+    Css(CssEvent),
+    Inp(InpEvent),
+    Scr(ScrEvent),
+    Ptr(PtrEvent),
+    Sel(SelEvent),
+    Vp(VpEvent),
+    Can(CanEvent),
+    Nav(NavEvent),
+    Log(LogEvent),
+    Net(NetEvent),
+    Mark(MarkEvent),
+}
+
+impl EventPayload {
+    pub fn code(&self) -> &'static str {
+        match self {
+            EventPayload::Kf(_) => "kf",
+            EventPayload::Mut(_) => "mut",
+            EventPayload::Css(_) => "css",
+            EventPayload::Inp(_) => "inp",
+            EventPayload::Scr(_) => "scr",
+            EventPayload::Ptr(_) => "ptr",
+            EventPayload::Sel(_) => "sel",
+            EventPayload::Vp(_) => "vp",
+            EventPayload::Can(_) => "can",
+            EventPayload::Nav(_) => "nav",
+            EventPayload::Log(_) => "log",
+            EventPayload::Net(_) => "net",
+            EventPayload::Mark(_) => "mark",
+        }
+    }
+
+    pub fn epoch(&self) -> Option<u32> {
+        match self {
+            EventPayload::Kf(e) => Some(e.epoch),
+            EventPayload::Mut(e) => Some(e.epoch),
+            EventPayload::Css(e) => Some(e.epoch),
+            EventPayload::Inp(e) => Some(e.epoch),
+            EventPayload::Scr(e) => Some(e.epoch),
+            EventPayload::Ptr(e) => Some(e.epoch),
+            EventPayload::Sel(e) => Some(e.epoch),
+            EventPayload::Can(e) => Some(e.epoch),
+            EventPayload::Nav(e) => Some(e.epoch),
+            EventPayload::Vp(_)
+            | EventPayload::Log(_)
+            | EventPayload::Net(_)
+            | EventPayload::Mark(_) => None,
+        }
+    }
+
+    pub fn epoch_mut(&mut self) -> Option<&mut u32> {
+        match self {
+            EventPayload::Kf(e) => Some(&mut e.epoch),
+            EventPayload::Mut(e) => Some(&mut e.epoch),
+            EventPayload::Css(e) => Some(&mut e.epoch),
+            EventPayload::Inp(e) => Some(&mut e.epoch),
+            EventPayload::Scr(e) => Some(&mut e.epoch),
+            EventPayload::Ptr(e) => Some(&mut e.epoch),
+            EventPayload::Sel(e) => Some(&mut e.epoch),
+            EventPayload::Can(e) => Some(&mut e.epoch),
+            EventPayload::Nav(e) => Some(&mut e.epoch),
+            EventPayload::Vp(_)
+            | EventPayload::Log(_)
+            | EventPayload::Net(_)
+            | EventPayload::Mark(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KfEvent {
+    pub epoch: u32,
+    pub frame: FrameSnapshot,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MutAdd {
+    pub p: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev: Option<u32>,
+    pub n: DomNode,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct MutEvent {
+    pub epoch: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub add: Vec<MutAdd>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rem: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub txt: Vec<(u32, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attr: Vec<(u32, String, Option<String>)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top: Option<Vec<TopLayerState>>,
+}
+
+impl MutEvent {
+    pub fn is_empty(&self) -> bool {
+        self.add.is_empty()
+            && self.rem.is_empty()
+            && self.txt.is_empty()
+            && self.attr.is_empty()
+            && self.top.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CssOp {
+    Add,
+    Replace,
+    Insert,
+    Delete,
+    Adopted,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CssEvent {
+    pub epoch: u32,
+    pub op: CssOp,
+    #[serde(rename = "sheetId", default, skip_serializing_if = "Option::is_none")]
+    pub sheet_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub css: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idx: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    #[serde(rename = "ownerId", default, skip_serializing_if = "Option::is_none")]
+    pub owner_id: Option<u32>,
+    #[serde(rename = "sheetIds", default, skip_serializing_if = "Option::is_none")]
+    pub sheet_ids: Option<Vec<u32>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InpEvent {
+    pub epoch: u32,
+    pub id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub val: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chk: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sel: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScrEvent {
+    pub epoch: u32,
+    pub id: u32,
+    pub x: f64,
+    pub y: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PtrKind {
+    #[serde(rename = "m")]
+    Move,
+    #[serde(rename = "d")]
+    Down,
+    #[serde(rename = "u")]
+    Up,
+    #[serde(rename = "c")]
+    Click,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PtrEvent {
+    pub epoch: u32,
+    pub k: PtrKind,
+    pub x: f64,
+    pub y: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hover: Option<Vec<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelEvent {
+    pub epoch: u32,
+    #[serde(rename = "aId")]
+    pub a_id: u32,
+    #[serde(rename = "aOff")]
+    pub a_off: usize,
+    #[serde(rename = "fId")]
+    pub f_id: u32,
+    #[serde(rename = "fOff")]
+    pub f_off: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct VpEvent {
+    #[serde(deserialize_with = "de_u32_round")]
+    pub w: u32,
+    #[serde(deserialize_with = "de_u32_round")]
+    pub h: u32,
+    pub dpr: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanEvent {
+    pub epoch: u32,
+    pub id: u32,
+    pub asset: String,
+    #[serde(deserialize_with = "de_u32_round")]
+    pub w: u32,
+    #[serde(deserialize_with = "de_u32_round")]
+    pub h: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NavKind {
+    Load,
+    Spa,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NavEvent {
+    pub epoch: u32,
+    pub url: String,
+    pub title: String,
+    pub kind: NavKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    Log,
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogEvent {
+    pub lvl: LogLevel,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetEvent {
+    pub method: String,
+    pub url: String,
+    pub status: u16,
+    #[serde(rename = "durMs", deserialize_with = "de_u64_round")]
+    pub dur_ms: u64,
+    #[serde(
+        rename = "reqBytes",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_opt_u64_round"
+    )]
+    pub req_bytes: Option<u64>,
+    #[serde(
+        rename = "resBytes",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_opt_u64_round"
+    )]
+    pub res_bytes: Option<u64>,
+    #[serde(rename = "reqBody", default, skip_serializing_if = "Option::is_none")]
+    pub req_body: Option<String>,
+    #[serde(rename = "resBody", default, skip_serializing_if = "Option::is_none")]
+    pub res_body: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MarkEvent {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+}

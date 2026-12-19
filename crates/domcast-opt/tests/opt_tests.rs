@@ -1,0 +1,683 @@
+use domcast_format::*;
+use domcast_opt::*;
+use image::{ImageBuffer, ImageFormat, Rgb};
+use std::collections::BTreeMap;
+use std::io::Cursor;
+use std::path::Path;
+
+fn base_archive(tree: DomNode, sheets: Vec<StyleSheetRecord>) -> DcastArchive {
+    let doc = DcastDocument {
+        v: 1,
+        meta: DcastMeta {
+            created_at: "2026-12-21T00:00:00Z".into(),
+            generator: "domcast/1.0.0".into(),
+            title: "Opt Test".into(),
+            url: "https://app.example.com".into(),
+            viewport: Viewport {
+                w: 1280,
+                h: 800,
+                dpr: 1.0,
+            },
+            color_scheme: ColorScheme::Light,
+            duration_ms: 12000,
+            pages: vec![PageEntry {
+                t: 0,
+                url: "https://app.example.com".into(),
+                title: "Opt Test".into(),
+                epoch: 0,
+            }],
+            markers: vec![MarkerEntry {
+                t: 2000,
+                name: "step-1".into(),
+                label: Some("Start".into()),
+                target_id: None,
+                data: None,
+            }],
+        },
+        assets: BTreeMap::new(),
+        audio: vec![],
+        events: vec![DcastEvent::new(
+            0,
+            EventPayload::Kf(KfEvent {
+                epoch: 0,
+                frame: FrameSnapshot {
+                    url: "https://app.example.com".into(),
+                    title: "Opt Test".into(),
+                    vp: Viewport {
+                        w: 1280,
+                        h: 800,
+                        dpr: 1.0,
+                    },
+                    color_scheme: Some(ColorScheme::Light),
+                    scroll: [0.0, 0.0],
+                    sheets,
+                    adopted_sheets: vec![],
+                    tree,
+                    inputs: vec![],
+                    top_layer: vec![],
+                },
+            }),
+        )],
+    };
+    DcastArchive::new(doc)
+}
+
+fn make_test_png(w: u32, h: u32) -> Vec<u8> {
+    let img: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_fn(w, h, |x, y| {
+        let band = ((x / 16) + (y / 16)) % 3;
+        match band {
+            0 => Rgb([20, 40, 200]),
+            1 => Rgb([240, 240, 245]),
+            _ => Rgb([30, 180, 120]),
+        }
+    });
+    let mut buf = Cursor::new(Vec::new());
+    img.write_to(&mut buf, ImageFormat::Png).expect("encode png");
+    buf.into_inner()
+}
+
+#[test]
+fn optimize_dedup_gc_webp_css_fonts_and_keyframes() {
+    let png_bytes = make_test_png(256, 256);
+    let unused_bytes = vec![42u8; 1024];
+    let svg_bytes = b"<svg xmlns='http://www.w3.org/2000/svg'><circle r='5'/></svg>".to_vec();
+
+    // Load a real system TTF font if present on this machine.
+    let font_candidates = [
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/System/Library/Fonts/Supplemental/Georgia.ttf",
+        "/System/Library/Fonts/Geneva.ttf",
+        "/System/Library/Fonts/Monaco.ttf",
+    ];
+    let real_font = font_candidates
+        .iter()
+        .find(|p| Path::new(p).exists())
+        .and_then(|p| std::fs::read(p).ok());
+
+    let mut archive = base_archive(DomNode::element(0, "#doc"), vec![]);
+    let h_png = archive.add_asset(png_bytes.clone(), "image/png", None);
+    let h_svg = archive.add_asset(svg_bytes.clone(), "image/svg+xml", None);
+    let _h_unused = archive.add_asset(unused_bytes, "image/png", None);
+
+    // Insert a deliberate duplicate under a non-canonical key to exercise SHA-256 dedup.
+    let dup_key = "deadbeefdeadbeef".to_string();
+    archive.assets.insert(dup_key.clone(), png_bytes.clone());
+    archive.doc.assets.insert(
+        dup_key.clone(),
+        AssetEntry {
+            off: 0,
+            len: png_bytes.len() as u64,
+            mime: "image/png".into(),
+            orig_url: None,
+        },
+    );
+
+    let h_font = real_font
+        .as_ref()
+        .map(|bytes| archive.add_asset(bytes.clone(), "font/ttf", None));
+
+    let mut css = format!(
+        r#"
+        @font-face {{ font-family: "UsedFont"; src: url({}); }}
+        @font-face {{ font-family: "UnusedFont"; src: url("dcast://a/0000000000000000"); }}
+        body {{ font-family: "UsedFont", sans-serif; }}
+        .btn:hover {{ background: #333; }}
+        .btn:focus-visible {{ outline: 2px solid blue; }}
+        "#,
+        h_font
+            .as_deref()
+            .map(DcastArchive::asset_url)
+            .unwrap_or_else(|| "local(sans-serif)".into())
+    );
+    // Keep unused font's dummy ref out of final invariants check after pruning.
+    if h_font.is_none() {
+        css = css.replace("src: url(local(sans-serif));", "");
+    }
+
+    let tree = DomNode::Element {
+        id: 0,
+        tag: "#doc".into(),
+        attrs: BTreeMap::new(),
+        children: vec![DomNode::Element {
+            id: 1,
+            tag: "body".into(),
+            attrs: BTreeMap::new(),
+            children: vec![
+                DomNode::Element {
+                    id: 2,
+                    tag: "p".into(),
+                    attrs: BTreeMap::new(),
+                    children: vec![DomNode::Text {
+                        id: 3,
+                        text: "Hello domcast!".into(),
+                    }],
+                    ns: None,
+                },
+                DomNode::Element {
+                    id: 4,
+                    tag: "img".into(),
+                    attrs: BTreeMap::from([("src".into(), DcastArchive::asset_url(&h_png))]),
+                    children: vec![],
+                    ns: None,
+                },
+                DomNode::Element {
+                    id: 5,
+                    tag: "img".into(),
+                    attrs: BTreeMap::from([("src".into(), DcastArchive::asset_url(&dup_key))]),
+                    children: vec![],
+                    ns: None,
+                },
+                DomNode::Element {
+                    id: 6,
+                    tag: "img".into(),
+                    attrs: BTreeMap::from([("src".into(), DcastArchive::asset_url(&h_svg))]),
+                    children: vec![],
+                    ns: None,
+                },
+            ],
+            ns: None,
+        }],
+        ns: None,
+    };
+
+    if let EventPayload::Kf(ref mut kf) = archive.doc.events[0].payload {
+        kf.frame.tree = tree;
+        kf.frame.sheets = vec![StyleSheetRecord {
+            id: 1,
+            css,
+            media: None,
+            disabled: None,
+            adopted: None,
+        }];
+    }
+
+    // Add a late mutation so keyframe rebalancing inserts a periodic keyframe at >= 5000ms.
+    archive.doc.events.push(DcastEvent::new(
+        6000,
+        EventPayload::Mut(MutEvent {
+            epoch: 0,
+            txt: vec![(3, "Updated text!".into())],
+            ..Default::default()
+        }),
+    ));
+    archive.doc.events.push(DcastEvent::new(
+        12000,
+        EventPayload::Mut(MutEvent {
+            epoch: 0,
+            txt: vec![(3, "Final text!".into())],
+            ..Default::default()
+        }),
+    ));
+
+    let (opt, stats) = optimize(&archive, &OptimizeOpts::default()).expect("optimize");
+
+    assert!(stats.gc_removed_assets >= 1, "should GC unreferenced asset");
+    assert!(stats.deduped_assets >= 1, "should dedup duplicate asset");
+    assert_eq!(stats.font_faces_pruned, 1, "should prune UnusedFont");
+    assert!(stats.keyframes_inserted >= 2, "should insert periodic keyframes: {stats:?}");
+    assert!(opt.is_sanitized());
+
+    // Verify SVG was NOT transcoded to WebP.
+    assert!(
+        opt.doc.assets.values().any(|a| a.mime == "image/svg+xml"),
+        "SVG asset must be preserved verbatim"
+    );
+
+    // Verify pseudo-state CSS rewriting.
+    if let EventPayload::Kf(kf) = &opt.doc.events[0].payload {
+        let out_css = &kf.frame.sheets[0].css;
+        assert!(out_css.contains(".btn.dc-hover"), "missing .dc-hover: {out_css}");
+        assert!(out_css.contains(".btn.dc-focus"), "missing .dc-focus: {out_css}");
+        assert!(!out_css.contains("UnusedFont"), "UnusedFont should be pruned");
+        assert!(out_css.contains("UsedFont"), "UsedFont should remain");
+    } else {
+        panic!("expected kf at 0");
+    }
+
+    // If a real system font was loaded, verify native subsetting dramatically shrunk it
+    // AND produced a valid OpenType font mapping our exact recorded chars!
+    if let Some(orig_font) = real_font {
+        assert_eq!(stats.fonts_subsetted, 1, "real system font should subset cleanly");
+        assert!(stats.font_bytes_saved > 0);
+        let sub_entry = opt
+            .doc
+            .assets
+            .iter()
+            .find(|(_, a)| a.mime == "font/ttf" || a.mime == "font/otf")
+            .expect("subsetted font asset present");
+        let sub_bytes = &opt.assets[sub_entry.0];
+        assert!(
+            sub_bytes.len() < orig_font.len() / 5,
+            "subset ({}) should be dramatically smaller than orig ({})",
+            sub_bytes.len(),
+            orig_font.len()
+        );
+        let face = ttf_parser::Face::parse(sub_bytes, 0).expect("subsetted font must parse");
+        for ch in ['H', 'e', 'l', 'o', 'd', 'm', 'c', 'a', 's', 't', '!'] {
+            assert!(
+                face.glyph_index(ch).is_some(),
+                "subsetted font must map recorded char '{ch}'"
+            );
+        }
+    }
+
+    // Verify corrupt font bytes never crash and safely return None.
+    let chars = collect_used_codepoints(&opt.doc);
+    assert!(subset_font(b"not a real font at all", "font/ttf", &chars).is_none());
+    assert!(subset_font(b"wOF2\x00\x01corrupt", "font/woff2", &chars).is_none());
+
+    // Verify all invariants pass on the optimized archive AND it round-trips cleanly.
+    let violations = verify_invariants(&opt);
+    assert!(violations.is_empty(), "invariant violations: {violations:?}");
+    let encoded = opt.encode().expect("encode");
+    let decoded = DcastArchive::decode(&encoded).expect("decode");
+    assert_eq!(decoded.doc.assets.len(), opt.doc.assets.len());
+
+    // Verify state reconstruction after rebalancing matches final text at 12000ms.
+    let dom = reconstruct_at(&decoded.doc, 12000).unwrap();
+    assert_eq!(dom.text_content(2), "Final text!");
+}
+
+#[test]
+fn css_pseudo_and_unused_font_face_unit_checks() {
+    let input = "a:hover, button:active { color: red; } @media (min-width: 600px) { .x:focus { outline: none; } }";
+    let out = rewrite_pseudo_states(input);
+    assert!(out.contains("a:hover, a.dc-hover"));
+    assert!(out.contains("button:active, button.dc-active"));
+    assert!(out.contains(".x:focus, .x.dc-focus"));
+}
+
+#[test]
+fn patch_pii_redaction_remove_set_dry_run_and_verify_no_pii() {
+    let tree = DomNode::Element {
+        id: 0,
+        tag: "#doc".into(),
+        attrs: BTreeMap::new(),
+        children: vec![DomNode::Element {
+            id: 1,
+            tag: "body".into(),
+            attrs: BTreeMap::new(),
+            children: vec![
+                DomNode::Element {
+                    id: 2,
+                    tag: "div".into(),
+                    attrs: BTreeMap::from([("class".into(), "user-email".into())]),
+                    children: vec![DomNode::Text {
+                        id: 3,
+                        text: "alice@secretcorp.com".into(),
+                    }],
+                    ns: None,
+                },
+                DomNode::Element {
+                    id: 4,
+                    tag: "span".into(),
+                    attrs: BTreeMap::from([("class".into(), "api-key".into())]),
+                    children: vec![DomNode::Text {
+                        id: 5,
+                        text: "sk-proj1234567890abcdefghijklmnop".into(),
+                    }],
+                    ns: None,
+                },
+                DomNode::Element {
+                    id: 6,
+                    tag: "div".into(),
+                    attrs: BTreeMap::from([("class".into(), "cookie-banner".into())]),
+                    children: vec![DomNode::Text {
+                        id: 7,
+                        text: "Accept cookies".into(),
+                    }],
+                    ns: None,
+                },
+                DomNode::Element {
+                    id: 8,
+                    tag: "div".into(),
+                    attrs: BTreeMap::from([("class".into(), "pricing-card".into())]),
+                    children: vec![DomNode::Text {
+                        id: 9,
+                        text: "Pro $99.00".into(),
+                    }],
+                    ns: None,
+                },
+                DomNode::Element {
+                    id: 10,
+                    tag: "p".into(),
+                    attrs: BTreeMap::new(),
+                    children: vec![DomNode::Text {
+                        id: 11,
+                        text: "Card 4532 0151 1283 0366".into(),
+                    }],
+                    ns: None,
+                },
+            ],
+            ns: None,
+        }],
+        ns: None,
+    };
+
+    let mut archive = base_archive(tree, vec![]);
+    archive.doc.events.push(DcastEvent::new(
+        1000,
+        EventPayload::Log(LogEvent {
+            lvl: LogLevel::Info,
+            text: "token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U".into(),
+        }),
+    ));
+    archive.doc.events.push(DcastEvent::new(
+        2000,
+        EventPayload::Net(NetEvent {
+            method: "POST".into(),
+            url: "https://api.example.com/auth".into(),
+            status: 200,
+            dur_ms: 35,
+            req_bytes: None,
+            res_bytes: None,
+            req_body: Some("ghp_1234567890abcdefghij123456".into()),
+            res_body: Some("aws=AKIAIOSFODNN7EXAMPLE".into()),
+        }),
+    ));
+
+    // Confirm verify_no_pii catches all leak classes.
+    let leaks = verify_no_pii(&archive);
+    let kinds: Vec<PiiKind> = leaks.iter().map(|f| f.kind).collect();
+    assert!(kinds.contains(&PiiKind::Email), "should catch email: {leaks:?}");
+    assert!(kinds.contains(&PiiKind::Jwt), "should catch JWT: {leaks:?}");
+    assert!(kinds.contains(&PiiKind::ApiKey), "should catch API keys: {leaks:?}");
+    assert!(kinds.contains(&PiiKind::CreditCard), "should catch Luhn card: {leaks:?}");
+
+    let spec = PatchSpec {
+        ops: vec![
+            PatchOp::Redact {
+                selector: Some(".api-key".into()),
+                pattern: None,
+                placeholder: Some("••••-••••".into()),
+                blur_class: Some("dc-redacted".into()),
+                range: None,
+            },
+            PatchOp::Replace {
+                pattern: "alice@secretcorp.com".into(),
+                with: "demo@acme.dev".into(),
+                selector: None,
+                range: None,
+            },
+            PatchOp::Replace {
+                pattern: "re:/eyJ[A-Za-z0-9_-]+\\.eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+/".into(),
+                with: "[JWT-REDACTED]".into(),
+                selector: None,
+                range: None,
+            },
+            PatchOp::Replace {
+                pattern: "re:/(?:ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})/".into(),
+                with: "[KEY-REDACTED]".into(),
+                selector: None,
+                range: None,
+            },
+            PatchOp::Redact {
+                selector: None,
+                pattern: Some("re:/4532[ -]?0151[ -]?1283[ -]?0366/".into()),
+                placeholder: Some("•••• •••• •••• 0000".into()),
+                blur_class: None,
+                range: None,
+            },
+            PatchOp::Remove {
+                selector: ".cookie-banner".into(),
+                range: None,
+            },
+            PatchOp::Set {
+                selector: ".pricing-card".into(),
+                attr: "data-featured".into(),
+                value: Some("true".into()),
+                range: None,
+            },
+        ],
+    };
+
+    // Dry run must NOT mutate archive!
+    let dry = patch(&mut archive, &spec, &PatchOpts { dry_run: true }).unwrap();
+    assert!(!dry.applied);
+    assert!(dry.total_matches >= 7);
+    assert!(!verify_no_pii(&archive).is_empty(), "dry_run must not mutate archive");
+
+    // Apply patch for real.
+    let real = patch(&mut archive, &spec, &PatchOpts { dry_run: false }).unwrap();
+    assert!(real.applied);
+    assert_eq!(real.total_matches, dry.total_matches);
+
+    // Replace demo@acme.dev? Wait: demo@acme.dev IS an email so verify_no_pii will flag it!
+    // Redact it cleanly to prove verify_no_pii returns 0 findings.
+    let final_spec = PatchSpec {
+        ops: vec![PatchOp::Redact {
+            selector: Some(".user-email".into()),
+            pattern: None,
+            placeholder: Some("[email]".into()),
+            blur_class: None,
+            range: None,
+        }],
+    };
+    patch(&mut archive, &final_spec, &PatchOpts::default()).unwrap();
+
+    let after = verify_no_pii(&archive);
+    assert!(after.is_empty(), "expected 0 PII findings after redaction, got: {after:?}");
+
+    // Confirm cookie banner removed and pricing card attribute set.
+    let dom = reconstruct_at(&archive.doc, 0).unwrap();
+    assert!(dom.query_selector_all(".cookie-banner").unwrap().is_empty());
+    let featured = dom.query_selector_all(".pricing-card[data-featured='true']").unwrap();
+    assert_eq!(featured, vec![8]);
+}
+
+#[test]
+fn edit_trim_cut_compress_idle_speed_and_audio() {
+    let tree = DomNode::Element {
+        id: 0,
+        tag: "#doc".into(),
+        attrs: BTreeMap::new(),
+        children: vec![DomNode::Text {
+            id: 1,
+            text: "t0".into(),
+        }],
+        ns: None,
+    };
+    let mut archive = base_archive(tree, vec![]);
+    archive.doc.events.push(DcastEvent::new(
+        1000,
+        EventPayload::Mut(MutEvent {
+            epoch: 0,
+            txt: vec![(1, "t1".into())],
+            ..Default::default()
+        }),
+    ));
+    archive.doc.events.push(DcastEvent::new(
+        5000,
+        EventPayload::Mut(MutEvent {
+            epoch: 0,
+            txt: vec![(1, "t5".into())],
+            ..Default::default()
+        }),
+    ));
+    archive.doc.events.push(DcastEvent::new(
+        9000,
+        EventPayload::Mut(MutEvent {
+            epoch: 0,
+            txt: vec![(1, "t9".into())],
+            ..Default::default()
+        }),
+    ));
+
+    // Trim 1000..9000 -> length 8000, start kf synthesized with "t1".
+    let trimmed = edit(
+        &archive,
+        &EditOpts {
+            trim: Some((1000, 9000)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(trimmed.doc.meta.duration_ms, 8000);
+    assert_eq!(reconstruct_at(&trimmed.doc, 0).unwrap().text_content(1), "t1");
+    assert_eq!(reconstruct_at(&trimmed.doc, 8000).unwrap().text_content(1), "t9");
+
+    // Cut 2000..6000 from trimmed -> length 4000, bridge kf preserves "t5" at t=2000.
+    let cut = edit(
+        &trimmed,
+        &EditOpts {
+            cuts: vec![(2000, 6000)],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(cut.doc.meta.duration_ms, 4000);
+    assert_eq!(reconstruct_at(&cut.doc, 2000).unwrap().text_content(1), "t5");
+    assert_eq!(reconstruct_at(&cut.doc, 4000).unwrap().text_content(1), "t9");
+
+    // Compress idle pauses > 1500ms down to 500ms.
+    let compressed = edit(
+        &archive,
+        &EditOpts {
+            compress_idle: Some((1500, 500)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Gaps were 1000, 4000 (->500), 4000 (->500) => total 2000.
+    assert_eq!(compressed.doc.meta.duration_ms, 2000);
+
+    // Global 2x speed + add audio track.
+    let fast = edit(
+        &archive,
+        &EditOpts {
+            speed: Some(2.0),
+            audio_additions: vec![AudioAddition {
+                bytes: vec![1, 2, 3, 4],
+                mime: "audio/ogg; codecs=opus".into(),
+                start_ms: 0,
+                kind: AudioKind::Narration,
+                gain: Some(1.0),
+            }],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(fast.doc.meta.duration_ms, 4500);
+    assert!(fast.has_audio());
+    assert_eq!(fast.doc.audio.len(), 1);
+    assert!(verify_invariants(&fast).is_empty());
+}
+
+#[test]
+fn concat_stitches_epochs_timestamps_and_dedups_assets() {
+    let shared = vec![7u8; 32];
+    let mut a1 = base_archive(DomNode::text(1, "Part One"), vec![]);
+    a1.doc.meta.duration_ms = 3000;
+    let h = a1.add_asset(shared.clone(), "image/webp", None);
+    a1.sanitize();
+
+    let mut a2 = base_archive(DomNode::text(1, "Part Two"), vec![]);
+    a2.doc.meta.duration_ms = 4000;
+    let h2 = a2.add_asset(shared, "image/webp", None);
+    assert_eq!(h, h2);
+    a2.doc.audio.push(AudioTrack {
+        id: "nar".into(),
+        asset: h2,
+        start_ms: 500,
+        offset_ms: None,
+        gain: None,
+        kind: AudioKind::Mic,
+    });
+    a2.sanitize();
+
+    let stitched = concat(vec![a1, a2]).expect("concat");
+    assert_eq!(stitched.doc.meta.duration_ms, 7000);
+    assert_eq!(stitched.doc.assets.len(), 1, "shared asset must be deduplicated");
+    assert_eq!(stitched.doc.meta.pages.len(), 2);
+    assert_eq!(stitched.doc.meta.pages[1].t, 3000);
+    assert_eq!(stitched.doc.meta.pages[1].epoch, 1);
+    assert_eq!(stitched.doc.audio[0].start_ms, 3500);
+    assert!(stitched.is_sanitized());
+    assert!(stitched.has_audio());
+
+    assert_eq!(reconstruct_at(&stitched.doc, 0).unwrap().text_content(1), "Part One");
+    assert_eq!(reconstruct_at(&stitched.doc, 3000).unwrap().text_content(1), "Part Two");
+    assert!(verify_invariants(&stitched).is_empty());
+}
+
+#[test]
+fn verify_no_pii_ignores_non_luhn_and_patch_handles_range_scoped_mutation() {
+    let tree = DomNode::Element {
+        id: 0,
+        tag: "#doc".into(),
+        attrs: BTreeMap::new(),
+        children: vec![DomNode::Element {
+            id: 1,
+            tag: "span".into(),
+            attrs: BTreeMap::from([("class".into(), "secret".into())]),
+            children: vec![DomNode::Text {
+                id: 2,
+                text: "Order 1234567890123456".into(), // fails Luhn check
+            }],
+            ns: None,
+        }],
+        ns: None,
+    };
+    let mut archive = base_archive(tree, vec![]);
+    assert!(
+        verify_no_pii(&archive).is_empty(),
+        "non-Luhn 16-digit order number must not trigger credit card finding"
+    );
+
+    archive.doc.events.push(DcastEvent::new(
+        3000,
+        EventPayload::Mut(MutEvent {
+            epoch: 0,
+            txt: vec![(2, "Order LEAK".into())],
+            ..Default::default()
+        }),
+    ));
+    let spec = PatchSpec {
+        ops: vec![PatchOp::Replace {
+            pattern: "LEAK".into(),
+            with: "SAFE".into(),
+            selector: Some(".secret".into()),
+            range: Some([2000, 4000]),
+        }],
+    };
+    let report = patch(&mut archive, &spec, &PatchOpts::default()).unwrap();
+    assert_eq!(report.total_matches, 1);
+    assert_eq!(reconstruct_at(&archive.doc, 3000).unwrap().text_content(1), "Order SAFE");
+}
+
+#[test]
+fn edit_piecewise_speed_ranges() {
+    let mut archive = base_archive(DomNode::text(1, "start"), vec![]);
+    archive.doc.events.push(DcastEvent::new(
+        4000,
+        EventPayload::Mark(MarkEvent {
+            name: "mid".into(),
+            label: None,
+            id: None,
+            sel: None,
+            data: None,
+        }),
+    ));
+    archive.doc.events.push(DcastEvent::new(
+        8000,
+        EventPayload::Mark(MarkEvent {
+            name: "end".into(),
+            label: None,
+            id: None,
+            sel: None,
+            data: None,
+        }),
+    ));
+    // 0..4000 at 1x -> 4000ms; 4000..8000 at 4x -> 1000ms; total 5000ms.
+    let sped = edit(
+        &archive,
+        &EditOpts {
+            speed_ranges: vec![(4000, 8000, 4.0)],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(sped.doc.events[1].t, 4000);
+    assert_eq!(sped.doc.events[2].t, 5000);
+    assert_eq!(sped.doc.meta.duration_ms, 5000);
+}
