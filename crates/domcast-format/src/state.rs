@@ -193,7 +193,12 @@ impl VirtualDom {
             EventPayload::Kf(kf) => {
                 let logs = std::mem::take(&mut self.logs);
                 let net = std::mem::take(&mut self.net);
-                let cursor = self.cursor.take();
+                let mut cursor = self.cursor.take();
+                // A new document (navigation) has none of the old one's hover or focus.
+                if let Some(c) = cursor.as_mut().filter(|_| kf.epoch != self.epoch) {
+                    c.hover.clear();
+                    c.focus = None;
+                }
                 *self = VirtualDom::from_frame(kf.epoch, &kf.frame);
                 self.logs = logs;
                 self.net = net;
@@ -416,7 +421,8 @@ impl VirtualDom {
                     sel: ptr.sel.clone(),
                     label: ptr.label.clone(),
                     hover: ptr.hover.clone().unwrap_or(prev_hover),
-                    focus: ptr.focus.or(prev_focus),
+                    // `focus: 0` = the document: nothing focused (a blur).
+                    focus: ptr.focus.or(prev_focus).filter(|f| *f != 0),
                 });
             }
             EventPayload::Sel(_) => {}
@@ -849,9 +855,12 @@ pub fn reconstruct_at(doc: &DcastDocument, t_ms: u64) -> Result<VirtualDom> {
     };
 
     let mut dom = VirtualDom::from_frame(kf.epoch, &kf.frame);
-    // Preserve trace events prior to start_idx for complete inspection context.
+    // Preserve trace events prior to start_idx for complete inspection context, and the pointer
+    // state of this document (hover, focus) as playback has it at the keyframe.
     for ev in &doc.events[..start_idx] {
-        if matches!(ev.payload, EventPayload::Log(_) | EventPayload::Net(_)) {
+        if matches!(&ev.payload, EventPayload::Log(_) | EventPayload::Net(_))
+            || matches!(&ev.payload, EventPayload::Ptr(p) if p.epoch == kf.epoch)
+        {
             dom.apply_event(ev);
         }
     }

@@ -2393,11 +2393,12 @@ impl<S: EventSink> RecorderEngine<S> {
             .collect()
     }
 
-    /// The focus state (`focus` + `fv`) as a pointer-move event at `t`.
+    /// The focus state (`focus` + `fv`) as a pointer-move event at `t`. Nothing focused is stated
+    /// as the document (`focus: 0`): a pointer event without `focus` leaves it unchanged.
     fn emit_focus(&mut self, t: u64) {
         let (x, y) = self.last_ptr;
         let epoch = self.epoch;
-        let (focus, fv) = (self.focus, self.focus_visible);
+        let (focus, fv) = (Some(self.focus.unwrap_or(0)), self.focus_visible);
         self.push(
             t,
             EventPayload::Ptr(PtrEvent {

@@ -388,6 +388,7 @@ export class DcastRenderer {
       if (kfEvent[1] === "kf") {
         this.nowMs = kfEvent[0];
         this.applyKeyframe(kfEvent[2].frame);
+        this.restoreFocus(kfIdx);
       }
       this.currentKfIdx = kfIdx;
       this.currentEventIdx = kfIdx + 1;
@@ -1383,11 +1384,27 @@ export class DcastRenderer {
     if (p.hover !== undefined) {
       this.setState("dc-hover", p.hover.map((id) => this.nodeMap.get(id) as Element).filter((n) => n?.nodeType === 1));
     }
-    if (p.focus !== undefined) {
-      const chain = this.chain(p.focus);
-      this.setState("dc-focus", chain.slice(0, 1));
-      this.setState("dc-focus-visible", p.fv ? chain.slice(0, 1) : []);
-      this.setState("dc-focus-within", chain);
+    if (p.focus !== undefined) this.setFocus(p);
+  }
+
+  /** Focus is state: `focus` names the focused element (0 = the document: none); a ptr without it
+   *  leaves the focus as it is. */
+  private setFocus(p: PtrPayload): void {
+    const chain = this.chain(p.focus);
+    this.setState("dc-focus", chain.slice(0, 1));
+    this.setState("dc-focus-visible", p.fv ? chain.slice(0, 1) : []);
+    this.setState("dc-focus-within", chain);
+  }
+
+  /** After a rebuild from keyframe `kfIdx`, the focus as of it: the last focus or blur before it
+   *  in its document (as playback has it), whether or not the recording re-states it there. */
+  private restoreFocus(kfIdx: number): void {
+    const events = this.dcast.events;
+    const epoch = (events[kfIdx][2] as { epoch: number }).epoch;
+    for (let i = kfIdx; i--; ) {
+      const [, code, p] = events[i] as [number, string, PtrPayload];
+      if (p.epoch !== epoch && code === "kf") return;
+      if (p.epoch === epoch && code === "ptr" && p.focus !== undefined) return this.setFocus(p);
     }
   }
 

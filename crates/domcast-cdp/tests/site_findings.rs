@@ -428,6 +428,48 @@ async fn scroll_driven_animations_are_not_timed() {
     assert!(!names.iter().any(|n| n == "reveal"), "scroll-driven animation timed: {names:?}");
 }
 
+/// Focus is state: a focus is recorded as the element, a blur as the document (`focus: 0`), so a
+/// pointer event without `focus` (it says nothing about focus) is never mistaken for a blur.
+#[tokio::test]
+async fn blur_is_recorded_as_the_document() {
+    if find_chrome_binary().is_err() {
+        return;
+    }
+    let page = "<!doctype html><title>focus</title><body style='margin:8px'><input id=a style='width:150px;height:20px'><input id=b></body>";
+    let server = EphemeralServer::start(routes(&[("/", "text/html; charset=utf-8", page)])).await.unwrap();
+    let recorder = CdpRecorder::start(RecordOpts {
+        url: Some(format!("{}/", server.base_url)),
+        viewport_w: 800,
+        viewport_h: 600,
+        canvas_fps: 0,
+        ..Default::default()
+    })
+    .await
+    .expect("start");
+    let user = user_of(&recorder).await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    // Click into #a, then on the empty page (a blur), as a person does.
+    for (x, y) in [(40, 18), (400, 400)] {
+        for ty in ["mousePressed", "mouseReleased"] {
+            user.call("Input.dispatchMouseEvent", json!({ "type": ty, "x": x, "y": y, "button": "left", "clickCount": 1 }))
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    let (archive, _) = recorder.stop_with_report().await.expect("stop");
+    let focus: Vec<u32> = archive
+        .doc
+        .events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::Ptr(p) => p.focus,
+            _ => None,
+        })
+        .collect();
+    assert!(focus.len() >= 2 && focus[focus.len() - 2] != 0 && focus[focus.len() - 1] == 0, "focus then blur: {focus:?}");
+}
+
 /// 8 kHz mono 8-bit PCM WAV of `secs` seconds (a quiet tone).
 fn wav(secs: u32) -> Vec<u8> {
     let n = 8000 * secs;

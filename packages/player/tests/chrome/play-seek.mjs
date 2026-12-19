@@ -6,6 +6,7 @@
 // "blob:". DCAST_FILES=a.dcast,b.dcast adds recordings (e.g. fresh real-site ones).
 import fs from "node:fs";
 import path from "node:path";
+import { focusFile } from "../fixtures/focus.mjs";
 import { scrollTimelineFile } from "../fixtures/scroll-timeline.mjs";
 import { expect, run } from "./harness.mjs";
 
@@ -25,7 +26,12 @@ const snap = (d) => {
   const walk = (n, dep) => {
     const pad = " ".repeat(dep);
     if (n.nodeType === 3 || n.nodeType === 8) { out.push(pad + n.nodeName + " " + JSON.stringify(n.nodeValue)); return; }
-    if (n.nodeType === 9) out.push(pad + "#doc scroll=" + n.defaultView.scrollX + "," + n.defaultView.scrollY);
+    if (n.nodeType === 9) {
+      out.push(pad + "#doc scroll=" + n.defaultView.scrollX + "," + n.defaultView.scrollY);
+      // Focus is state: the focused element (and whether it shows a ring), and the document's own.
+      const fe = n.querySelector(".dc-focus"), ae = n.activeElement;
+      out.push(pad + "#focus " + (fe ? fe.localName + "#" + fe.id + " fv=" + fe.classList.contains("dc-focus-visible") + " within=" + n.querySelectorAll(".dc-focus-within").length : "none") + " active=" + (ae ? ae.localName : "none"));
+    }
     if (n.nodeType === 1) {
       const a = [...n.attributes].map((x) => x.name + "=" + JSON.stringify(x.value)).sort().join(" ");
       let s = pad + "<" + n.localName + " " + a + ">";
@@ -64,8 +70,9 @@ for (let i = 1; i <= ${SAMPLES}; i++) {
   if (k < a.length || a.length !== c.length) r.diffs.push({ t, play: (a[k] || "").slice(0, 300), seek: (c[k] || "").slice(0, 300) });
 }`;
 
-// Plus synthetic recordings of what real ones may hold: a scroll-driven animation.
-const synthetic = [["scroll-timeline", scrollTimelineFile()]];
+// Plus recordings of what real ones may hold: a scroll-driven animation, focus changes.
+// tests/fixtures/focus-take.dcast: a real take whose focus moves in a ptr with no id or x/y.
+const synthetic = [["scroll-timeline", scrollTimelineFile()], ["focus", focusFile()], ["focus-take.dcast", fs.readFileSync(path.join(here, "../fixtures/focus-take.dcast"))]];
 for (const [name, file] of [...files.map((f) => [path.basename(f), fs.readFileSync(f)]), ...synthetic]) {
   const { result } = await run({ file, body });
   expect(`play-seek ${name}`, result, { diffs: [] });

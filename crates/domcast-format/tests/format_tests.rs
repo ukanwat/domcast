@@ -1009,3 +1009,53 @@ fn search_ignores_binary_data_url_payloads() {
     assert!(search_timeline(&doc, "xyzzy").is_empty(), "{:?}", search_timeline(&doc, "xyzzy"));
     assert_eq!(search_timeline(&doc, "pricing-card").len(), 1);
 }
+
+/// Focus is state: at t it is the last focus or blur at or before t in that document, whether a
+/// keyframe re-states it or not; `focus: 0` (the document) is a blur; a navigation drops it.
+#[test]
+fn focus_at_t_is_the_last_focus_or_blur_in_its_document() {
+    let mut doc = make_base_doc(simple_tree(), vec![]);
+    let kf = doc.events[0].payload.clone();
+    let EventPayload::Kf(mut kf1) = kf.clone() else { unreachable!() };
+    kf1.epoch = 1;
+    let ptr = |epoch: u32, focus: Option<u32>| {
+        EventPayload::Ptr(PtrEvent {
+            epoch,
+            k: PtrKind::Move,
+            x: 1.0,
+            y: 1.0,
+            id: None,
+            sel: None,
+            label: None,
+            hover: None,
+            focus,
+            tx: None,
+            ty: None,
+            loc: None,
+            fv: focus.filter(|f| *f != 0).map(|_| true),
+        })
+    };
+    for (t, p) in [
+        (100, ptr(0, Some(10))),
+        (200, ptr(0, None)),
+        (500, kf),
+        (700, ptr(0, Some(11))),
+        (900, ptr(0, Some(0))),
+        (1000, ptr(0, Some(10))),
+        (1200, EventPayload::Kf(kf1)),
+        (1300, ptr(1, None)),
+    ] {
+        doc.events.push(DcastEvent::new(t, p));
+    }
+    let focus = |t: u64| reconstruct_at(&doc, t).unwrap().cursor.and_then(|c| c.focus);
+    let got: Vec<_> = [150, 300, 600, 800, 950, 1100, 1250, 1400].into_iter().map(focus).collect();
+    assert_eq!(got, [Some(10), Some(10), Some(10), Some(11), None, Some(10), None, None]);
+    // Applying every event in order (playback) agrees, across the navigation too.
+    let EventPayload::Kf(k0) = &doc.events[0].payload else { unreachable!() };
+    let mut dom = VirtualDom::from_frame(0, &k0.frame);
+    for ev in &doc.events[1..] {
+        dom.apply_event(ev);
+        let t = ev.t;
+        assert_eq!(dom.cursor.as_ref().and_then(|c| c.focus), focus(t), "at {t}");
+    }
+}

@@ -1040,6 +1040,7 @@ pub struct PtrEvent {
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hover: Option<Vec<u32>>,
+    /// The focused element; `Some(0)` (the document) = nothing focused. `None` leaves it unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<u32>,
     /// The focused element matches `:focus-visible` (keyboard focus ring); absent = not visible.
