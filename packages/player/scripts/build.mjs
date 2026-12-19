@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync, rmSync } from "node:fs";
+import { readFileSync, readdirSync, rmSync } from "node:fs";
 import { gzipSync } from "node:zlib";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,11 +12,48 @@ const MAX_GZIP_BYTES = 15 * 1024; // 15,360 bytes strict gate
 
 rmSync(distDir, { recursive: true, force: true });
 
+// Private members keep their full names through minification (TypeScript `private` is invisible
+// to esbuild), which costs ~500 B gzip. Rename them: `_`-prefixed element fields and the
+// renderer/element private members below. A name is only listed if every property access to it
+// in src/ is `this.<name>` (checked below), so no DOM, public-API or recorded-data property
+// (e.g. `muted`, `load`, `viewport`, `colorScheme`, `copyMode`, `assetUrls`) can be renamed.
+const PRIVATE = (
+  "animStartMs applyAdoptedSheets applyCss applyDoctype applyEvent applyInputState applyKeyframe " +
+  "applyMut applyPtr applyScroll applySelection applyTopLayer audioEntries audioInitialized " +
+  "baseStyleEl buildNode canvasDue canvasLatest canvasOverlays canvasRules chain createSheetStyleEl " +
+  "currentEventIdx currentKfIdx currentMs cursorState dcast docUrl ensureSafeHead frameDocs initAudio " +
+  "injectedCss injectedSeq injectedStyleEls jumpMatch kfIndices mountInjectedStyle nodeMap nodeToId " +
+  "onClick paintCanvas pending populateHtmlNode registerNode renderFrameIntoDocument resetEpochState " +
+  "resolveUrl rootGutter runSearch scrubAnimations setActive setState setViewport sheetCssText " +
+  "sheetMap stateEls syncAttributes syncAudio teardown toggleSearch topLayerIds unregisterSubtree " +
+  "updateBaseStyle"
+).split(" ");
+{
+  const srcDir = path.join(root, "src");
+  const bad = [];
+  for (const f of readdirSync(srcDir)) {
+    // Strip comments and string literals: only code property accesses matter.
+    const code = readFileSync(path.join(srcDir, f), "utf8")
+      .replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "")
+      .replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/g, '""');
+    for (const n of [...PRIVATE, "_\\w+"]) {
+      for (const m of code.matchAll(new RegExp(`([\\w$\\])?]+)\\s*\\??\\.\\s*(${n})\\b`, "g"))) {
+        if (m[1] !== "this") bad.push(`${f}: ${m[0]}`);
+      }
+    }
+  }
+  if (bad.length) {
+    console.error(`ERROR: mangled private names used outside \`this.\`:\n  ${bad.join("\n  ")}`);
+    process.exit(1);
+  }
+}
+
 const common = {
   bundle: true,
   minify: true,
   target: ["es2022"],
   legalComments: "none",
+  mangleProps: new RegExp(`^(?:_[a-zA-Z]+|${PRIVATE.join("|")})$`),
 };
 
 await Promise.all([

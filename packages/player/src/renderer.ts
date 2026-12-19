@@ -50,6 +50,7 @@ export interface RendererOptions {
   muted?: boolean;
   onViewportChange?: (vp: DcastViewport) => void;
   onEmitEvent?: (ev: DcastEvent) => void;
+  onLink?: (href: string, nodeId: number | undefined, ms: number) => void;
 }
 
 interface PendingFrame {
@@ -69,19 +70,25 @@ function sheetCtor(doc: Document): typeof CSSStyleSheet | undefined {
   return C && typeof C.prototype.replaceSync === "function" ? C : undefined;
 }
 
-/** Realm-safe ShadowRoot check: replay nodes live in the iframe's realm, so `instanceof
- *  ShadowRoot` (the host page's constructor) is always false for them. */
-/** Player base style: recorded color scheme, copy-mode selection and, when the recorded
- *  layout had no scrollbar gutter (overlay/hidden scrollbars), no replay scrollbars either so
- *  the layout width matches. */
-function baseCss(scheme: string, select: string, hideScrollbars: boolean): string {
+/** Player base style of one replayed document: copy-mode selection, canvas layout, and that
+ *  document's recorded scrollbar gutter (`gutter` px; 0 = the recording had none, so no replay
+ *  scrollbars either; undefined = not recorded, so the browser default). The recorded color
+ *  scheme is not set here: it is the page's preference, applied once on the replay <iframe>
+ *  element, from which every document and nested frame inherits it exactly as live. */
+function baseCss(select: string, gutter: number | undefined): string {
   return (
-    `:root{color-scheme:${scheme};scrollbar-gutter:stable;}` +
     `html,body{user-select:${select};-webkit-user-select:${select};}` +
-    (hideScrollbars ? `html{scrollbar-width:none;}::-webkit-scrollbar{display:none;}` : "")
+    // Without scripts a <canvas> renders as its fallback content (an empty inline box). Lay it out
+    // like the live replaced canvas: natural size and ratio from its width/height attributes
+    // (author CSS still wins), baseline at its bottom, fallback content invisible, and no new
+    // stacking context (so no paint/content-visibility containment). Its pixels are its background.
+    "canvas{display:inline-block;contain:size;contain-intrinsic-size:attr(width px,300px) attr(height px,150px);aspect-ratio:attr(width type(<number>),300)/attr(height type(<number>),150);width:fit-content;min-width:0;min-height:0;overflow:hidden;white-space:nowrap;text-indent:-99in}canvas>*{display:none!important}" +
+    (gutter === undefined ? "" : gutter ? ":root{scrollbar-gutter:stable}" : "html{scrollbar-width:none}::-webkit-scrollbar{display:none}")
   );
 }
 
+/** Realm-safe ShadowRoot check: replay nodes live in the iframe's realm, so `instanceof
+ *  ShadowRoot` (the host page's constructor) is always false for them. */
 function isShadowRoot(n: unknown): n is ShadowRoot {
   return !!n && (n as Node).nodeType === 11 && "host" in (n as object);
 }
@@ -139,6 +146,9 @@ function setElementAttr(
     }
   }
 
+  // A replay holds its images in memory: load them eagerly so seek() can wait for them.
+  if (lowerName === "loading") return;
+
   const val = sanitizeAttrValue(tag, name, rawValue, resolveUrl);
   if (val === null) return;
 
@@ -154,7 +164,7 @@ function setElementAttr(
 }
 
 export class DcastRenderer {
-  private hideScrollbars = false;
+  private rootGutter: number | undefined;
   readonly iframe: HTMLIFrameElement;
   private readonly dcast: DcastDocument;
   private readonly assetUrls: Map<string, string>;
@@ -177,9 +187,15 @@ export class DcastRenderer {
   private topLayerIds = new Set<number>();
   private canvasOverlays = new Map<number, HTMLImageElement>();
 
-  private hoverIds = new Set<number>();
-  private focusId: number | null = null;
-  private activeId: number | null = null;
+  /** Elements currently carrying each recorded-state class (`dc-hover`, `dc-focus`, ...). */
+  private stateEls = new Map<string, Element[]>();
+  /** Latest `can` frame per canvas not yet painted, and work seek() must wait for. */
+  private canvasDue = new Map<number, CanPayload>();
+  private canvasLatest = new Map<number, CanPayload>();
+  private canvasRules = new Map<number, string>();
+  private pending: Promise<unknown>[] = [];
+  private docUrl = new WeakMap<Document, string>();
+  private readonly onLink?: RendererOptions["onLink"];
 
   private injectedSeq = 0;
   private injectedCss = new Map<number, string>();
@@ -211,6 +227,7 @@ export class DcastRenderer {
     this.muted = opts.muted ?? false;
     this.onViewportChange = opts.onViewportChange;
     this.onEmitEvent = opts.onEmitEvent;
+    this.onLink = opts.onLink;
     this.resolveUrl = (u: string) => resolveAssetUrl(u, this.assetUrls);
 
     this.viewport = { ...opts.doc.meta.viewport };
@@ -335,6 +352,7 @@ export class DcastRenderer {
     const ms = Math.max(0, Math.min(targetMs, duration > 0 ? duration : targetMs));
     const events = this.dcast.events;
     const kfIdx = findKeyframeIndex(this.kfIndices, events, ms);
+    this.pending = [];
 
     if (kfIdx === -1) {
       // No keyframe at or before ms — ensure empty sandboxed CSP document exists
@@ -369,6 +387,8 @@ export class DcastRenderer {
       const ev = events[this.currentEventIdx++];
       this.applyEvent(ev, emit);
     }
+    for (const c of this.canvasDue.values()) this.pending.push(this.paintCanvas(c));
+    this.canvasDue.clear();
 
     this.currentMs = ms;
 
@@ -376,6 +396,25 @@ export class DcastRenderer {
       this.scrubAnimations(ms);
     }
     this.syncAudio(ms);
+  }
+
+  /**
+   * Resolves once the frame of the last seek() is complete: canvas frames drawn, images decoded
+   * and fonts loaded, so the next paint (any screenshot) shows exactly that frame. It does not wait
+   * for requestAnimationFrame, which never fires in hidden or frameless (headless --dump-dom) views.
+   */
+  async settle(): Promise<void> {
+    const doc = this.getDoc();
+    const waits = this.pending;
+    if (doc) {
+      void doc.body?.offsetWidth; // style + layout, so the fonts the frame uses start loading
+      for (const n of this.nodeMap.values()) {
+        const img = n as HTMLImageElement;
+        if (n.nodeName === "IMG" && !img.complete && img.decode) waits.push(img.decode().catch(() => {}));
+      }
+      if (doc.fonts) waits.push(doc.fonts.ready);
+    }
+    await Promise.all(waits);
   }
 
   syncPlaybackState(playing: boolean, rate: number, ms: number): void {
@@ -430,7 +469,7 @@ export class DcastRenderer {
   private updateBaseStyle(): void {
     if (!this.baseStyleEl) return;
     const select = this.copyMode ? "text" : "none";
-    this.baseStyleEl.textContent = baseCss(this.colorScheme, select, this.hideScrollbars);
+    this.baseStyleEl.textContent = baseCss(select, this.rootGutter);
   }
 
   private mountInjectedStyle(id: number, css: string): void {
@@ -453,9 +492,10 @@ export class DcastRenderer {
     this.sheetCssText.clear();
     this.topLayerIds.clear();
     this.canvasOverlays.clear();
-    this.hoverIds.clear();
-    this.focusId = null;
-    this.activeId = null;
+    this.stateEls.clear();
+    this.canvasDue.clear();
+    this.canvasLatest.clear();
+    this.canvasRules.clear();
     this.injectedStyleEls.clear();
   }
 
@@ -495,6 +535,12 @@ export class DcastRenderer {
       }
     }
 
+    // A replay is a closed document: clicks never navigate it or change its recorded state (links
+    // are reported via onLink). document.open() drops listeners, so (re)add them on every render.
+    doc.addEventListener("click", this.onClick, true);
+    doc.addEventListener("auxclick", this.onClick, true);
+    this.docUrl.set(doc, frame.url);
+
     const head = this.ensureSafeHead(doc);
     let body = doc.body;
     if (!body) {
@@ -519,13 +565,14 @@ export class DcastRenderer {
     csp.setAttribute("content", CSP_POLICY);
     head.appendChild(csp);
 
-    // Base style locks color-scheme, scrollbar gutter, and copy-mode user-select
+    // Base style: this document's own recorded gutter (the top document predates the field in
+    // older files: keep a stable gutter there) and copy-mode user-select
     const baseStyle = doc.createElement("style");
     baseStyle.setAttribute("data-dc-base", "");
-    const scheme = frame.colorScheme || this.colorScheme;
     const select = isRoot && this.copyMode ? "text" : "none";
-    if (isRoot) this.hideScrollbars = frame.scrollbar === 0;
-    baseStyle.textContent = baseCss(scheme, select, frame.scrollbar === 0);
+    const gutter = isRoot ? frame.scrollbar ?? 1 : frame.scrollbar;
+    if (isRoot) this.rootGutter = gutter;
+    baseStyle.textContent = baseCss(select, gutter);
     head.appendChild(baseStyle);
     if (isRoot) this.baseStyleEl = baseStyle;
 
@@ -560,12 +607,12 @@ export class DcastRenderer {
     // Build DOM tree
     const rootTree = frame.tree;
     if (rootTree && rootTree[1] === "#doc") {
-      if (isRoot) this.registerNode(rootTree[0], doc);
+      this.registerNode(rootTree[0], doc);
       const children = (rootTree[3] as DomNode[] | undefined) || [];
       for (const child of children) {
         if (child[1] === "#d") {
           this.applyDoctype(doc, child[2] as string);
-          if (isRoot) this.registerNode(child[0], doc.doctype || doc);
+          this.registerNode(child[0], doc.doctype || doc);
         } else if (child[1].toLowerCase() === "html") {
           this.populateHtmlNode(doc, head, body, child, isRoot, pendingFrames, adoptedMap);
         } else {
@@ -577,17 +624,6 @@ export class DcastRenderer {
       const built = this.buildNode(doc, rootTree, undefined, isRoot, pendingFrames, adoptedMap);
       if (built) body.appendChild(built);
     }
-
-    // The recorded color scheme, ahead of the page's own color-scheme meta (the first wins);
-    // the CSP meta stays the head's first child.
-    const docHead = doc.head || head;
-    docHead.querySelector("meta[data-dc-scheme]")?.remove();
-    const schemeMeta = doc.createElement("meta");
-    schemeMeta.setAttribute("name", "color-scheme");
-    schemeMeta.setAttribute("content", frame.colorScheme || this.colorScheme);
-    schemeMeta.setAttribute("data-dc-scheme", "");
-    const cspMeta = docHead.querySelector('meta[http-equiv="Content-Security-Policy"]');
-    docHead.insertBefore(schemeMeta, cspMeta ? cspMeta.nextSibling : docHead.firstChild);
 
     // Apply document-level adoptedStyleSheets in exact order
     // Absent = the document adopts nothing (shadow roots list their own adopted sheets).
@@ -629,7 +665,7 @@ export class DcastRenderer {
     }
 
     // Restore live form input states
-    if (isRoot && frame.inputs) {
+    if (frame.inputs) {
       for (const inp of frame.inputs) {
         this.applyInputState(inp);
       }
@@ -684,7 +720,7 @@ export class DcastRenderer {
       Record<string, string>?,
       DomNode[]?,
     ];
-    if (isRoot) this.registerNode(id, doc.documentElement);
+    this.registerNode(id, doc.documentElement);
     if (rawAttrs) {
       for (const [k, v] of Object.entries(rawAttrs)) {
         setElementAttr(doc.documentElement, "html", k, v, this.resolveUrl);
@@ -700,7 +736,7 @@ export class DcastRenderer {
           Record<string, string>?,
           DomNode[]?,
         ];
-        if (isRoot) this.registerNode(hid, head);
+        this.registerNode(hid, head);
         if (hAttrs) {
           for (const [k, v] of Object.entries(hAttrs)) {
             setElementAttr(head, "head", k, v, this.resolveUrl);
@@ -719,7 +755,7 @@ export class DcastRenderer {
           Record<string, string>?,
           DomNode[]?,
         ];
-        if (isRoot) this.registerNode(bid, body);
+        this.registerNode(bid, body);
         if (bAttrs) {
           for (const [k, v] of Object.entries(bAttrs)) {
             setElementAttr(body, "body", k, v, this.resolveUrl);
@@ -753,13 +789,13 @@ export class DcastRenderer {
 
     if (node[1] === "#t") {
       const txt = doc.createTextNode(node[2] as string);
-      if (isRoot) this.registerNode(id, txt);
+      this.registerNode(id, txt);
       return txt;
     }
 
     if (node[1] === "#c") {
       const cmt = doc.createComment(node[2] as string);
-      if (isRoot) this.registerNode(id, cmt);
+      this.registerNode(id, cmt);
       return cmt;
     }
 
@@ -801,7 +837,7 @@ export class DcastRenderer {
       return null;
     }
 
-    if (isRoot) this.registerNode(id, el);
+    this.registerNode(id, el);
 
     // Apply sanitized attributes
     if (attrs) {
@@ -849,7 +885,7 @@ export class DcastRenderer {
               target = el;
             }
           }
-          if (isRoot) this.registerNode(sId, target);
+          this.registerNode(sId, target);
           if (sChildren) {
             for (const sc of sChildren) {
               const built = this.buildNode(doc, sc, undefined, isRoot, pendingFrames, adoptedMap);
@@ -956,11 +992,11 @@ export class DcastRenderer {
         break;
       case "scr": {
         const s = payload as ScrPayload;
-        if (s.id === 0) {
-          const doc = this.getDoc();
-          if (doc) this.applyScroll(doc, s.x, s.y);
+        const target = s.id === 0 ? this.getDoc() : this.nodeMap.get(s.id);
+        if (target?.nodeType === 9) {
+          this.applyScroll(target as Document, s.x, s.y);
         } else {
-          const el = this.nodeMap.get(s.id) as HTMLElement | undefined;
+          const el = target as HTMLElement | undefined;
           if (el) {
             el.scrollLeft = s.x;
             el.scrollTop = s.y;
@@ -978,7 +1014,7 @@ export class DcastRenderer {
         this.setViewport(payload as DcastViewport);
         break;
       case "can":
-        this.applyCanvas(payload as CanPayload);
+        this.canvasDue.set(payload.id, payload as CanPayload);
         break;
       case "nav":
       case "log":
@@ -1055,7 +1091,7 @@ export class DcastRenderer {
           : parentEl?.namespaceURI === MATH_NS
             ? "math"
             : undefined;
-        const built = this.buildNode(doc, n, pNs, true, pendingFrames, emptyAdopted);
+        const built = this.buildNode(parent.ownerDocument || doc, n, pNs, true, pendingFrames, emptyAdopted);
         if (!built) continue;
 
         // Protect CSP meta: never let mutations insert before it in <head>
@@ -1216,17 +1252,23 @@ export class DcastRenderer {
       if (!nextIds.has(oldId)) {
         const el = this.nodeMap.get(oldId) as (HTMLDialogElement & { hidePopover?: () => void }) | undefined;
         if (!el) continue;
+        // Leave the top layer, then keep the recorded `open` attribute (a non-modal show()).
+        // close() needs `open`, and removing the attribute alone leaves a modal in the top layer.
+        const wasOpen = el.hasAttribute("open");
         try {
-          if (typeof el.close === "function" && el.open) el.close();
-          else el.removeAttribute("open");
+          if (el.matches(":modal")) {
+            el.setAttribute("open", "");
+            el.close();
+          }
         } catch {
-          el.removeAttribute("open");
+          // No dialog/:modal support
         }
+        if (wasOpen) el.setAttribute("open", "");
+        else el.removeAttribute("open");
         try {
-          if (typeof el.hidePopover === "function") el.hidePopover();
-          el.removeAttribute("data-dc-popover-open");
+          el.hidePopover?.();
         } catch {
-          el.removeAttribute("data-dc-popover-open");
+          // Not a showing popover
         }
       }
     }
@@ -1236,6 +1278,8 @@ export class DcastRenderer {
       if (item.kind === "dialog-modal") {
         try {
           if (typeof el.showModal === "function") {
+            // Captured DOM carries open="" (set by showModal), which would leave it non-modal.
+            if (el.open && !el.matches(":modal")) el.removeAttribute("open");
             if (!el.open) el.showModal();
           } else {
             el.setAttribute("open", "");
@@ -1245,10 +1289,9 @@ export class DcastRenderer {
         }
       } else {
         try {
-          if (typeof el.showPopover === "function") el.showPopover();
-          else el.setAttribute("data-dc-popover-open", "");
+          el.showPopover?.();
         } catch {
-          el.setAttribute("data-dc-popover-open", "");
+          // Already showing
         }
       }
     }
@@ -1295,54 +1338,36 @@ export class DcastRenderer {
     }
 
     if (p.hover !== undefined) {
-      this.setHoverSet(p.hover);
+      this.setState("dc-hover", p.hover.map((id) => this.nodeMap.get(id) as Element).filter((n) => n?.nodeType === 1));
     }
     if (p.focus !== undefined) {
-      this.setFocus(p.focus);
+      const chain = this.chain(p.focus);
+      this.setState("dc-focus", chain.slice(0, 1));
+      this.setState("dc-focus-visible", p.fv ? chain.slice(0, 1) : []);
+      this.setState("dc-focus-within", chain);
     }
   }
 
-  private setHoverSet(ids: number[]): void {
-    const next = new Set(ids);
-    for (const old of this.hoverIds) {
-      if (!next.has(old)) {
-        const el = this.nodeMap.get(old);
-        if (el && el.nodeType === 1) (el as Element).classList.remove("dc-hover");
-      }
+  /** The element and its flat-tree ancestors (`:active` and `:focus-within` match the whole chain). */
+  private chain(id: number | null | undefined): Element[] {
+    const out: Element[] = [];
+    let n: Node | undefined | null = id == null ? null : this.nodeMap.get(id);
+    while (n) {
+      if (n.nodeType === 1) out.push(n as Element);
+      n = n.parentNode || (n as ShadowRoot).host;
     }
-    for (const id of next) {
-      if (!this.hoverIds.has(id)) {
-        const el = this.nodeMap.get(id);
-        if (el && el.nodeType === 1) (el as Element).classList.add("dc-hover");
-      }
-    }
-    this.hoverIds = next;
+    return out;
   }
 
-  private setFocus(id: number | null): void {
-    if (this.focusId === id) return;
-    if (this.focusId !== null) {
-      const prev = this.nodeMap.get(this.focusId);
-      if (prev && prev.nodeType === 1) (prev as Element).classList.remove("dc-focus");
-    }
-    this.focusId = id;
-    if (id !== null) {
-      const el = this.nodeMap.get(id);
-      if (el && el.nodeType === 1) (el as Element).classList.add("dc-focus");
-    }
+  /** Recorded interaction state as classes; the player maps `:hover` etc. onto them (sanitize.ts). */
+  private setState(cls: string, els: Element[]): void {
+    for (const el of this.stateEls.get(cls) || []) el.classList.remove(cls);
+    for (const el of els) el.classList.add(cls);
+    this.stateEls.set(cls, els);
   }
 
   private setActive(id: number | null): void {
-    if (this.activeId === id) return;
-    if (this.activeId !== null) {
-      const prev = this.nodeMap.get(this.activeId);
-      if (prev && prev.nodeType === 1) (prev as Element).classList.remove("dc-active");
-    }
-    this.activeId = id;
-    if (id !== null) {
-      const el = this.nodeMap.get(id);
-      if (el && el.nodeType === 1) (el as Element).classList.add("dc-active");
-    }
+    this.setState("dc-active", this.chain(id));
   }
 
   private applySelection(sel: SelPayload): void {
@@ -1368,35 +1393,37 @@ export class DcastRenderer {
     }
   }
 
-  private applyCanvas(c: CanPayload): void {
+  /** Paints the latest frame of a canvas once its bitmap is decoded (an older frame never wins). */
+  private async paintCanvas(c: CanPayload): Promise<void> {
     const node = this.nodeMap.get(c.id);
     const doc = this.getDoc();
     if (!node || node.nodeType !== 1 || !doc) return;
     const blobUrl = this.assetUrls.get(c.asset) || this.resolveUrl(c.asset);
     if (!blobUrl) return;
+    this.canvasLatest.set(c.id, c);
 
-    const el = node as HTMLCanvasElement;
-    if (el.tagName.toLowerCase() === "canvas" && typeof el.getContext === "function") {
+    const el = node as Element;
+    if (el.localName === "canvas") {
+      // A rule in the canvas's document, not its style attribute (which recorded mutations own).
+      const img = new Image();
+      img.src = blobUrl;
       try {
-        const ctx = el.getContext("2d");
-        if (ctx) {
-          if (c.w > 0 && el.width !== c.w) el.width = c.w;
-          if (c.h > 0 && el.height !== c.h) el.height = c.h;
-          const img = new Image();
-          img.onload = () => {
-            try {
-              ctx.clearRect(0, 0, el.width, el.height);
-              ctx.drawImage(img, 0, 0, el.width, el.height);
-            } catch {
-              // Ignore draw errors
-            }
-          };
-          img.src = blobUrl;
-          return;
-        }
+        await img.decode();
       } catch {
-        // Fallback to overlay <img> below
+        return;
       }
+      if (this.canvasLatest.get(c.id) !== c || this.nodeMap.get(c.id) !== el) return;
+      el.setAttribute("data-dc-canvas", String(c.id));
+      this.canvasRules.set(c.id, `[data-dc-canvas="${c.id}"]{background:url("${blobUrl}") 0 0/100% 100% no-repeat!important}`);
+      const d = el.ownerDocument;
+      let st = d.querySelector("style[data-dc-canvas]");
+      if (!st) {
+        st = d.createElement("style");
+        st.setAttribute("data-dc-canvas", "");
+        d.head.appendChild(st);
+      }
+      st.textContent = [...this.canvasRules.values()].join("");
+      return;
     }
 
     // Fallback: sized <img> overlay preserving layout (e.g. <video> or headless canvas)
@@ -1417,6 +1444,26 @@ export class DcastRenderer {
     }
     overlay.src = blobUrl;
   }
+
+  /** Capture-phase guard on every replay document (see renderFrameIntoDocument). */
+  private onClick = (e: Event): void => {
+    e.preventDefault();
+    for (const t of e.composedPath()) {
+      const a = t as Element;
+      let href = a.nodeType === 1 && (a.localName === "a" || a.localName === "area")
+        ? a.getAttribute("href") ?? a.getAttribute("xlink:href")
+        : null;
+      if (href !== null) {
+        try {
+          href = new URL(href, this.docUrl.get(a.ownerDocument) || undefined).href;
+        } catch {
+          // Keep the recorded value
+        }
+        this.onLink?.(href, this.nodeToId.get(a), this.getCurrentMs());
+        return;
+      }
+    }
+  };
 
   private setViewport(vp: DcastViewport): void {
     this.viewport = { ...vp };
@@ -1515,7 +1562,6 @@ export class DcastRenderer {
     if (id !== undefined) {
       this.nodeMap.delete(id);
       this.topLayerIds.delete(id);
-      this.hoverIds.delete(id);
       this.canvasOverlays.delete(id);
     }
     if (node.nodeType === 1) {

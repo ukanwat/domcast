@@ -60,7 +60,7 @@ const checks={
   "height:100% resolves against the viewport in quirks mode":r.fullB>=380,
   "light recording is light inside a dark host":r.frameDark===false&&r.color==="rgb(0, 0, 255)",
   "prefers-color-scheme CSS kept intact":r.cssKept===true,
-  "first color-scheme meta is the recorded scheme":r.meta==="light",
+  "no color-scheme meta is forced into the replay (the iframe element carries it)":r.meta===undefined,
   "shadow root adopted sheet applies inside the shadow root":r.shadowColor==="rgb(0, 128, 0)",
   "document adopted sheet survives shadow adoption":r.docBold==="700",
   "no adoptedSheets = document adopts nothing (shadow sheets stay scoped)":r.docBoldB==="400",

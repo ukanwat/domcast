@@ -75,7 +75,10 @@ describe("DcastRenderer & deterministic seek()", () => {
 
     // t=0 initial keyframe
     expect(idoc.getElementById("title")?.textContent).toBe("Hello World");
-    expect(idoc.querySelector("style[data-dc-base]")?.textContent).toContain("color-scheme:dark");
+    // The recorded scheme is the page's preference: carried by the replay <iframe> element, never
+    // forced into the document (tests/chrome/color-scheme.mjs checks the rendering).
+    expect(iframe.style.colorScheme).toBe("dark");
+    expect(idoc.querySelector("style[data-dc-base]")?.textContent).not.toContain("color-scheme");
     expect(idoc.querySelector("style[data-dc-base]")?.textContent).toContain("scrollbar-gutter:stable");
 
     // Forward incremental delta within same keyframe (DOM node identity preserved!)
@@ -95,7 +98,7 @@ describe("DcastRenderer & deterministic seek()", () => {
     // Cross keyframe forward -> epoch 1
     await player.seek(6500);
     expect(idoc.getElementById("title")?.textContent).toBe("Page Two Updated");
-    expect(idoc.querySelector("style[data-dc-base]")?.textContent).toContain("color-scheme:light");
+    expect(iframe.style.colorScheme).toBe("light");
 
     // Backward seek across keyframe boundary -> rebuilds epoch 0 + replays up to 2200ms
     await player.seek(2200);
@@ -291,10 +294,8 @@ describe("DcastRenderer & deterministic seek()", () => {
     expect(btn.classList.contains("dc-focus")).toBe(true);
     expect(btn.classList.contains("dc-active")).toBe(true);
 
-    // Canvas overlay fallback (jsdom lacks 2d canvas context)
-    const overlay = idoc.querySelector('img[data-dc-canvas-overlay="60"]') as HTMLImageElement;
-    expect(overlay).not.toBeNull();
-    expect(overlay.src).toMatch(/^blob:/);
+    // Canvas frames are painted as the canvas's background once decoded; jsdom can't decode
+    // images, so that path is covered in real Chrome by tests/chrome/seek-paint.mjs.
 
     player.destroy();
     // Blob URLs revoked cleanly on destroy
