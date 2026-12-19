@@ -21,11 +21,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 /// With state-based capture it is just another "something changed" trigger.
 pub const RESYNC_EVENT: &str = "Domcast.resync";
 
-/// A full state read (whole document) happens at least this often, and at most once per
-/// `FULL_READ_SPACING` x its own cost: it catches what no event reports (values set by
+/// Before a document's first keyframe, a full read repeats at least this often (readiness).
+/// After it, the heartbeat is a round-robin of bounded chunks: it catches what no event reports (values set by
 /// script, media sources) and checks the event-driven path (drift).
 const HEARTBEAT_MS: u64 = 1000;
-const FULL_READ_SPACING: u64 = 20;
+/// Largest heartbeat chunk (nodes): the most a subtree read can wait behind a heartbeat.
+const HEARTBEAT_CHUNK_NODES: usize = 2000;
 /// A change that waited longer than this for its read is reported (`ReadStats::late_reads`):
 /// states in between were coalesced away and the recording fails its self-check.
 pub const LAG_BOUND_MS: u64 = 500;
@@ -393,6 +394,9 @@ struct SubtreeRead {
     reserialize: BTreeSet<u32>,
     child_queue: Vec<String>,
     children: HashMap<String, (Mirror, Option<Value>)>,
+    /// A heartbeat chunk: nothing was marked dirty, so what it finds changed is checked for
+    /// drift.
+    heartbeat: bool,
 }
 
 struct ReadInFlight {
@@ -450,6 +454,8 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     subtree: Option<SubtreeRead>,
     /// A structure being completed chunk by chunk: slot, partial state, chunks in flight.
     building: Option<(Slot, Mirror, usize)>,
+    /// Heartbeat units still to verify in this cycle (popped from the end).
+    hb_queue: Vec<u32>,
     /// Child-frame read in progress: attempt, first structure hash, snapshot values.
     child_attempt: u8,
     child_first_hash: Option<u64>,
@@ -605,6 +611,7 @@ impl<S: EventSink> RecorderEngine<S> {
             read: None,
             subtree: None,
             building: None,
+            hb_queue: Vec::new(),
             child_attempt: 0,
             child_first_hash: None,
             child_values: None,
@@ -1750,6 +1757,77 @@ impl<S: EventSink> RecorderEngine<S> {
     fn begin_subtree(&mut self, now_ms: u64) -> Vec<CdpCommand> {
         self.account_lag(now_ms);
         let d = std::mem::take(&mut self.dirty);
+        self.begin_subtree_with(d, now_ms, false)
+    }
+
+    /// One heartbeat chunk: the next unit of the round-robin re-read (at most
+    /// [`HEARTBEAT_CHUNK_NODES`] nodes), as an ordinary subtree read with its values. A cycle
+    /// starts by re-reading sheets, the top layer and child frames.
+    fn begin_heartbeat_chunk(&mut self, now_ms: u64) -> Vec<CdpCommand> {
+        if self.hb_queue.is_empty() {
+            self.hb_queue = self.heartbeat_units();
+            self.hb_queue.reverse();
+            self.top_dirty = true;
+            self.sheets_dirty.extend(self.sheets.keys().cloned());
+            self.dirty.children.extend(self.child_sessions.keys().filter(|s| !self.unreadable.contains(*s)).cloned());
+            if !self.dirty.children.is_empty() {
+                self.dirty.since.get_or_insert(now_ms);
+            }
+        }
+        let Some(unit) = std::iter::from_fn(|| self.hb_queue.pop()).find(|u| self.mirror.nodes.contains_key(u)) else {
+            return Vec::new();
+        };
+        let mut values = BTreeSet::new();
+        let mut stack = vec![unit];
+        while let Some(id) = stack.pop() {
+            if self.mirror.tag(id).is_some_and(is_value_bearing) {
+                values.insert(id);
+            }
+            if let Some(n) = self.mirror.nodes.get(&id) {
+                stack.extend(Mirror::kids_of_pub(n));
+            }
+        }
+        let d = Dirty { trees: [unit].into_iter().collect(), values, ..Default::default() };
+        self.begin_subtree_with(d, now_ms, true)
+    }
+
+    /// The heartbeat's units: subtrees of at most [`HEARTBEAT_CHUNK_NODES`] nodes covering the
+    /// document (a larger element is split into its children; a same-process frame is one unit).
+    fn heartbeat_units(&self) -> Vec<u32> {
+        let Some(root) = self.mirror.root else { return Vec::new() };
+        // Subtree sizes, post-order without recursion.
+        let mut size: HashMap<u32, usize> = HashMap::new();
+        let mut stack = vec![(root, false)];
+        while let Some((id, done)) = stack.pop() {
+            let Some(n) = self.mirror.nodes.get(&id) else { continue };
+            let kids = Mirror::kids_of_pub(n);
+            if done {
+                let s = 1 + kids.iter().map(|k| size.get(k).copied().unwrap_or(0)).sum::<usize>();
+                size.insert(id, s);
+            } else {
+                stack.push((id, true));
+                stack.extend(kids.into_iter().map(|k| (k, false)));
+            }
+        }
+        let mut units = Vec::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            let Some(n) = self.mirror.nodes.get(&id) else { continue };
+            let frame = matches!(&n.kind, Kind::Element { content_doc: Some(_), .. });
+            let element = matches!(&n.kind, Kind::Element { .. });
+            if element && (frame || size.get(&id).copied().unwrap_or(0) <= HEARTBEAT_CHUNK_NODES) {
+                units.push(id);
+            } else {
+                // Text, comments and a too-large element's own content are reported by events.
+                let mut kids = Mirror::kids_of_pub(n);
+                kids.reverse();
+                stack.extend(kids);
+            }
+        }
+        units
+    }
+
+    fn begin_subtree_with(&mut self, d: Dirty, now_ms: u64, heartbeat: bool) -> Vec<CdpCommand> {
         self.building = None;
         let mut roots: Vec<u32> = d.trees.iter().filter_map(|id| self.mirror.diff_root(*id)).collect();
         roots.sort_unstable();
@@ -1798,6 +1876,7 @@ impl<S: EventSink> RecorderEngine<S> {
             reserialize: d.reserialize,
             child_queue,
             children: HashMap::new(),
+            heartbeat,
         });
         cmds
     }
@@ -1941,7 +2020,7 @@ impl<S: EventSink> RecorderEngine<S> {
         {
             self.emit_kf(KfReason::Refresh, t);
         } else {
-            self.emit_subtree_diff(&units, &alone, t);
+            self.emit_subtree_diff(&units, &alone, t, read.heartbeat && !self.dirty.full);
         }
         self.flush_held();
         let mut cmds = self.read_unread_sheets();
@@ -2070,6 +2149,20 @@ impl<S: EventSink> RecorderEngine<S> {
                 fv,
             }),
         );
+    }
+
+    /// Some of `changed` is not explained (at or below it) by a change that events handled so
+    /// far marked: the event-driven reads would have missed it.
+    fn unexplained(&self, changed: &HashSet<u32>) -> bool {
+        let marks: Vec<u32> = self
+            .dirty
+            .trees
+            .iter()
+            .chain(self.dirty.nodes.iter())
+            .copied()
+            .chain(self.dirty.children.iter().filter_map(|s| self.child_sessions.get(s)).filter_map(|f| self.frame_owner(f)))
+            .collect();
+        changed.iter().any(|c| !marks.iter().any(|m| self.mirror.is_within(*m, *c)))
     }
 
     /// Drops the live values of a node that left the state.
@@ -2298,40 +2391,31 @@ impl<S: EventSink> RecorderEngine<S> {
         let Some(next) = self.serialize_root() else {
             return;
         };
-        // Changes the events handled before this read reported (they explain what it finds).
-        let marks: Vec<u32> = self
-            .dirty
-            .trees
-            .iter()
-            .chain(self.dirty.nodes.iter())
-            .copied()
-            .chain(self.dirty.children.iter().filter_map(|s| self.child_sessions.get(s)).filter_map(|f| self.frame_owner(f)))
-            .collect();
         let Some(shown) = self.shown.as_mut() else {
             return;
         };
         let m: MutEvent = diff_trees(&shown.tree, &next, self.epoch);
-        if check_drift && !(m.add.is_empty() && m.rem.is_empty() && m.txt.is_empty()) {
-            // The read's result is handled only after every event that preceded it on the wire
-            // (ordered sends): each change it found must be explained by a change those events
-            // marked (at the node or below it). Whatever is unexplained, the event-driven reads
-            // missed: drift (this diff corrects it). No clock involved, only the wire order.
+        // The read's result is handled only after every event that preceded it on the wire
+        // (ordered sends): each change it found must be explained by a change those events
+        // marked (at the node or below it). Whatever is unexplained, the event-driven reads
+        // missed: drift (this diff corrects it). No clock involved, only the wire order.
+        let changed: Option<HashSet<u32>> = (check_drift && !(m.add.is_empty() && m.rem.is_empty() && m.txt.is_empty())).then(|| {
             let mut changed: HashSet<u32> = m.add.iter().map(|a| a.p).collect();
             changed.extend(m.txt.iter().map(|(id, _)| *id));
             let removed: HashSet<u32> = m.rem.iter().copied().collect();
             changed.extend(parents_of(&shown.tree, &removed));
-            let mirror = &self.mirror;
-            if changed.iter().any(|c| !marks.iter().any(|m| mirror.is_within(*m, *c))) {
-                self.stats.drift += 1;
-            }
-        }
+            changed
+        });
         shown.tree = next;
+        if changed.is_some_and(|c| self.unexplained(&c)) {
+            self.stats.drift += 1;
+        }
         self.emit_changes(m, t);
     }
 
     /// Diff of a subtree read: only `units` are serialized and diffed (each replaces its
     /// counterpart in the shown tree), and `alone` nodes only by their own content.
-    fn emit_subtree_diff(&mut self, units: &[u32], alone: &[u32], t: u64) {
+    fn emit_subtree_diff(&mut self, units: &[u32], alone: &[u32], t: u64, check_drift: bool) {
         // Decided before anything is touched: a unit missing from the shown tree or the state,
         // or units nested in the shown tree (a move the shown tree does not reflect yet), diff
         // the whole document instead.
@@ -2417,6 +2501,16 @@ impl<S: EventSink> RecorderEngine<S> {
         }
         m.rem.sort_unstable();
         m.rem.dedup();
+        if check_drift && !(m.add.is_empty() && m.rem.is_empty() && m.txt.is_empty()) {
+            // A heartbeat chunk found structure that no event handled before its result marked
+            // (same rule as full reads): drift.
+            let mut changed: HashSet<u32> = m.add.iter().map(|a| a.p).collect();
+            changed.extend(m.txt.iter().map(|(id, _)| *id));
+            changed.extend(m.rem.iter().filter_map(|id| self.mirror.node(*id).and_then(|n| n.parent)));
+            if self.unexplained(&changed) {
+                self.stats.drift += 1;
+            }
+        }
         self.emit_changes(m, t);
     }
 
@@ -2494,20 +2588,17 @@ impl<S: EventSink> RecorderEngine<S> {
         }
         if self.read.is_none() && self.subtree.is_none() {
             self.flush_held();
-            let heartbeat = now_ms >= self.last_full_end + HEARTBEAT_MS.max(self.last_full_ms * FULL_READ_SPACING);
             if self.awaiting_ready && now_ms >= self.doc_started + READY_TIMEOUT_MS {
                 self.trigger(now_ms);
             }
-            if self.dirty.full || heartbeat {
-                if heartbeat && !self.dirty.full && self.shown_current() {
-                    // The heartbeat re-reads every state class, not only the DOM: an event that
-                    // was missed (or never sent) cannot leave sheets or the top layer stale.
-                    self.top_dirty = true;
-                    self.sheets_dirty.extend(self.sheets.keys().cloned());
-                }
+            if self.dirty.full || (!self.shown_current() && now_ms >= self.last_full_end + HEARTBEAT_MS) {
                 cmds.extend(self.begin_read(now_ms));
             } else if self.shown_current() && !self.dirty.is_empty() {
                 cmds.extend(self.begin_subtree(now_ms));
+            } else if self.shown_current() {
+                // The heartbeat: one bounded chunk per idle tick, never a whole-page read, so a
+                // subtree read waits behind at most one chunk whatever the page size.
+                cmds.extend(self.begin_heartbeat_chunk(now_ms));
             }
         }
         // Sheets that changed while they were read (or that the heartbeat re-reads): once per
@@ -2555,13 +2646,14 @@ impl<S: EventSink> RecorderEngine<S> {
 
     /// Final state read plus the bytes renderers still hold that no network event reported
     /// (e.g. served from cache before attach). Nothing is ever fetched outside the browser.
-    pub fn finalize_commands(&mut self) -> Vec<CdpCommand> {
+    pub fn finalize_commands(&mut self, now_ms: u64) -> Vec<CdpCommand> {
         self.read = None;
         if self.subtree.take().is_some() {
             self.flush_held();
         }
-        let now = self.last_t;
-        let mut cmds = self.begin_read(now);
+        // The final read starts now (not at the last emitted event: on a quiet page that was the
+        // first keyframe, which misdated the final state and its read cost).
+        let mut cmds = self.begin_read(now_ms.max(self.last_t));
         // Events are no longer processed at stop: changes it finds are not drift.
         if let Some(read) = self.read.as_mut() {
             read.heartbeat = false;

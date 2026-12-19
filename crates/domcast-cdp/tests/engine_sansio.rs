@@ -167,7 +167,7 @@ fn state_reads_stream_kf_diffs_and_self_check() {
     // No event before the read marked it: drift, decided by order (no window, no clock).
     assert_eq!(engine.read_stats().drift, 1);
 
-    let fin = engine.finalize_commands();
+    let fin = engine.finalize_commands(1600);
     answer(&mut engine, &mut page, fin, 1600);
     engine.end(1600);
 
@@ -229,7 +229,7 @@ fn archive_sink_self_check_replays_to_final_state() {
         let cmds = engine.tick(t);
         run(&mut engine, cmds, &mut page, t);
     }
-    let fin = engine.finalize_commands();
+    let fin = engine.finalize_commands(700);
     run(&mut engine, fin, &mut page, 700);
     engine.end(700);
     let pending = engine.sink_mut().take().expect("archive");
@@ -381,7 +381,7 @@ fn a_move_read_in_two_batches_is_never_duplicated() {
     engine.handle_event("DOM.childNodeRemoved", &json!({ "parentNodeId": 10, "nodeId": 30 }), 160);
     let c = engine.tick(200);
     run(&mut engine, c, 200);
-    let fin = engine.finalize_commands();
+    let fin = engine.finalize_commands(300);
     run(&mut engine, fin, 300);
     engine.end(300);
 
@@ -424,15 +424,17 @@ fn drift_is_decided_by_event_order_not_time() {
         let mut q = engine.tick(2000);
         while !q.is_empty() {
             let cmd = q.remove(0);
-            if matches!(cmd.followup, Followup::StructureA) && event_before_response {
+            if matches!(cmd.followup, Followup::StructureA | Followup::Subtree { .. }) && event_before_response {
                 // On the wire the insertion event precedes this response: it is handled first.
                 let ins = json!({ "parentNodeId": 6, "previousNodeId": 10, "node": { "nodeId": 40, "backendNodeId": 40, "nodeType": 1, "localName": "p", "childNodeCount": 1 } });
                 engine.handle_event("DOM.childNodeInserted", &ins, 2000);
             }
             let r = match cmd.followup {
                 Followup::StructureA => Some(page.document()),
+                Followup::Subtree { root } => find_node(&page.document()["root"], u64::from(root)).map(|n| json!({ "node": n })),
                 Followup::Values => Some(page.snapshot()),
-                Followup::Metrics => Some(json!({})),
+                Followup::Metrics | Followup::SubtreeStructureDone => Some(json!({})),
+                Followup::SubtreeDone => Some(json!({ "result": { "value": 0 } })),
                 _ => None,
             };
             let more = match &r {
@@ -484,6 +486,14 @@ fn a_continuously_changing_sheet_never_starves_the_state_read() {
                     reads += 1;
                     engine.handle_response(cmd.followup, Ok(&page.document()), now)
                 }
+                // A heartbeat chunk (bounded subtree read).
+                Followup::Subtree { root } => {
+                    reads += 1;
+                    let node = find_node(&page.document()["root"], u64::from(root)).map(|n| json!({ "node": n })).unwrap_or(json!({}));
+                    engine.handle_response(cmd.followup, Ok(&node), now)
+                }
+                Followup::SubtreeStructureDone => engine.handle_response(cmd.followup, Ok(&json!({})), now),
+                Followup::SubtreeDone => engine.handle_response(cmd.followup, Ok(&json!({ "result": { "value": 0 } })), now),
                 Followup::Values => engine.handle_response(cmd.followup, Ok(&page.snapshot()), now),
                 Followup::SheetSource { .. } => engine.handle_response(cmd.followup, Ok(&json!({ "text": format!("p{{color:#{:06x}}}", now) })), now),
                 Followup::Fonts => engine.handle_response(cmd.followup, Ok(&json!({ "result": { "value": "loaded" } })), now),
@@ -495,9 +505,9 @@ fn a_continuously_changing_sheet_never_starves_the_state_read() {
         }
         (sent, reads)
     };
-    // The heartbeat: a full read plus a re-read of every sheet. It completes.
+    // The heartbeat: a bounded chunk read plus a re-read of every sheet. It completes.
     let (sent, reads) = run_tick(&mut engine, 2000);
-    assert_eq!(reads, 1, "the full read ran ({sent} commands)");
+    assert_eq!(reads, 1, "the heartbeat read ran ({sent} commands)");
     assert!(!engine.read_in_flight(), "and completed");
     // Later ticks keep reading the sheet once each, and state reads keep completing.
     let before = engine.read_stats().reads;
@@ -507,4 +517,24 @@ fn a_continuously_changing_sheet_never_starves_the_state_read() {
         assert!(!engine.read_in_flight(), "tick {t}: read completed");
     }
     assert!(engine.read_stats().reads >= before + 20, "{:?}", engine.read_stats());
+}
+
+/// The heartbeat never reads a whole large page at once: an idle tick verifies one unit of at
+/// most 2000 nodes, so a subtree read waits behind at most one such chunk, by construction.
+#[test]
+fn the_heartbeat_reads_bounded_chunks_on_large_pages() {
+    let body: Vec<(u64, &'static str, String)> = (0..3000).map(|i| (10 + i * 2, "p", format!("row {i}"))).collect();
+    let mut page = Page { body, input_value: String::new() };
+    let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    let setup = engine.setup_commands();
+    answer(&mut engine, &mut page, setup, 0);
+    tick(&mut engine, &mut page, 10);
+    tick(&mut engine, &mut page, 60);
+    assert!(engine.has_keyframe());
+    let cmds = engine.tick(2000);
+    let structure: Vec<&CdpCommand> = cmds.iter().filter(|c| c.method == "DOM.describeNode" || c.method == "DOM.getDocument").collect();
+    assert_eq!(structure.len(), 1, "one chunk per tick: {:?}", cmds.iter().map(|c| &c.method).collect::<Vec<_>>());
+    let root = structure[0].params["backendNodeId"].as_u64().expect("a subtree read, not getDocument");
+    assert!(![1, 2, 6].contains(&root), "a unit below the 6000-node body, not the document/html/body: {root}");
 }

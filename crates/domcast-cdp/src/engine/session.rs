@@ -156,7 +156,8 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
     /// Stop calling `run`/`tick` first.
     pub async fn end(&self) {
         self.pump().await;
-        let cmds = self.engine().finalize_commands();
+        let now = self.now_ms();
+        let cmds = self.engine().finalize_commands(now);
         let _ = self.execute(cmds).await;
         let now = self.now_ms();
         self.engine().end(now);
