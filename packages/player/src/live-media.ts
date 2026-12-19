@@ -13,7 +13,7 @@
  * and the sound never waits for pictures). Every other picture (canvas, WebGL, a muted video)
  * shows as soon as it is decoded, in capture order. A run that lands after its time moves the anchor later by
  * that much: the playout delay is the largest lateness seen, and it shrinks again when every
- * run of a while arrived with room to spare. A late run of silence is skipped instead: it has
+ * run of a while arrived with room to spare (the sound skips ahead by that much, crossfaded). A late run of silence is skipped instead: it has
  * nothing to hear, so it never adds delay (a page without sound keeps the least delay). Without
  * any sound (none captured, or the audio clock not started), frames show as soon as decoded.
  *
@@ -152,6 +152,22 @@ export function createLiveMedia(host: LiveMediaHost) {
   let indexedMedia = 0;
   let ctx: AudioContext | null = null;
   let gain: GainNode | null = null;
+  /** What runs play into, on its way to `gain`: a new one from each time the sound skips ahead. */
+  let bus: GainNode | null = null;
+  /** From `at` on, only runs scheduled from now on are heard: those before, some of which play
+   *  past it, fade out as the new ones fade in (5 ms: no click, and never one over the other). */
+  const skipTo = (at: number): void => {
+    const c = ctx!;
+    const old = bus;
+    bus = c.createGain();
+    bus.connect(gain!);
+    if (!old) return;
+    for (const [b, from] of [[old, 1], [bus, 0]] as const) {
+      b.gain.setValueAtTime(from, at);
+      b.gain.linearRampToValueAtTime(1 - from, at + 0.005);
+    }
+    setTimeout(() => old.disconnect(), (at - c.currentTime) * 1000 + 100); // silent by then
+  };
   let adec: AudioDecoder | null = null;
   let aconf = "";
   /** Times (ms) of the packets given to the audio decoder whose output has not come yet. */
@@ -283,6 +299,7 @@ export function createLiveMedia(host: LiveMediaHost) {
           ctx = new AudioContext({ latencyHint: "interactive", sampleRate: r.sr });
           gain = ctx.createGain();
           gain.connect(ctx.destination);
+          skipTo(0);
           resume();
         }
         const conf = `${r.codec}/${r.sr}/${r.ch}`;
@@ -358,6 +375,8 @@ export function createLiveMedia(host: LiveMediaHost) {
           cushion = Math.max(0.04, cushion - back);
           stats.delayMs = cushion * 1000;
           at = anchor + t / 1000;
+          // The last `back` of the runs before this one would play over it: skipped.
+          skipTo(at);
         }
         room = Infinity;
         roomSince = c.currentTime;
@@ -365,7 +384,7 @@ export function createLiveMedia(host: LiveMediaHost) {
     }
     const src = c.createBufferSource();
     src.buffer = buf;
-    src.connect(gain!);
+    src.connect(bus!);
     src.start(at);
     stats.runs++;
     tap()?.("a", t, heardAt(t), buf.getChannelData(0));
