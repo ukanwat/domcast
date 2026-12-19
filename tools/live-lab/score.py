@@ -150,13 +150,20 @@ def main():
         mr, ar = measure(real, rs, reg)
         ml, al = measure(live, ls, reg)
         fb = blocks(ar, al)
+        # Mid-change: the real and live region 150 ms after the input (transitions in flight).
+        def at(run, s, dt):
+            t = (s.get("at") or s.get("press")) + dt
+            i = max(0, np.searchsorted(run.ts, t, side="right") - 1)
+            return run.crop(run.frames[i], reg)
+        mb = blocks(at(real, rs, 150), at(live, ls, 150))
+        mid = float((mb > T_CHANGE).mean()) if mb.size else 0.0
         final = float((fb > T_STRONG).mean()) if fb.size else 0.0
         la, ra = (ls.get("lab") or {}).get("lab") or {}, (rs.get("lab") or {}).get("lab") or {}
         # A missing effect: a key the real step changed that the live page does not have now.
         # (A key that differed before the step is a carried-over miss, not this step's.)
         missing = [k for k in EFFECT_KEYS if ra.get(k) != prev_real.get(k) and ra.get(k) != la.get(k)] if prev_real else [k for k in EFFECT_KEYS if ra.get(k) != la.get(k)]
         prev_real, prev_live = ra, la
-        rows.append({"name": rs["name"], "kind": rs["kind"], "scope": rs.get("scope", "lab"), "real": mr, "live": ml, "final": round(final, 4), "missing": missing,
+        rows.append({"name": rs["name"], "kind": rs["kind"], "scope": rs.get("scope", "lab"), "real": mr, "live": ml, "final": round(final, 4), "mid": round(mid, 4), "missing": missing,
                      "live_state": {k: la.get(k) for k in missing}, "real_state": {k: ra.get(k) for k in missing},
                      "stages": stages(ls, clock_off) if ls["kind"] in ("click", "hover", "type", "nav") else None})
 
@@ -179,12 +186,12 @@ def main():
     for r in rows:
         r["severity"] = round(severity(r))
     fmt = lambda v: "-" if v is None else str(v)
-    lines = ["| # | step | scope | real first/settle ms | live first/settle ms | live flicker (rev/foreign) | real flicker | final diff | missing effect | sev |", "|---|---|---|---|---|---|---|---|---|---|"]
+    lines = ["| # | step | scope | real first/settle ms | live first/settle ms | live flicker (rev/foreign) | real flicker | diff at +150 ms | final diff | missing effect | sev |", "|---|---|---|---|---|---|---|---|---|---|---|"]
     def miss(r):
         return ", ".join("%s: live %r real %r" % (k, r["live_state"][k], r["real_state"][k]) for k in r["missing"]) or "-"
 
     for i, r in enumerate(sorted(rows, key=lambda r: -r["severity"]), 1):
-        lines.append(f"| {i} | {r['name']} | {r['scope']} | {fmt(r['real']['first'])}/{fmt(r['real']['settle'])} | {fmt(r['live']['first'])}/{fmt(r['live']['settle'])} | {r['live']['revert']}/{r['live']['foreign']} | {r['real']['revert']}/{r['real']['foreign']} | {r['final']*100:.1f}% | {miss(r)} | {r['severity']} |")
+        lines.append(f"| {i} | {r['name']} | {r['scope']} | {fmt(r['real']['first'])}/{fmt(r['real']['settle'])} | {fmt(r['live']['first'])}/{fmt(r['live']['settle'])} | {r['live']['revert']}/{r['live']['foreign']} | {r['real']['revert']}/{r['real']['foreign']} | {r['mid']*100:.1f}% | {r['final']*100:.1f}% | {miss(r)} | {r['severity']} |")
     st = [r for r in rows if r["stages"] and r["kind"] == "click"]
     stage_lines = ["", "Live click stages (ms after the viewer sent the release; server times on the viewer clock; first visible is from the press):", "", "| step | recv | disp | page handler | frame emit | arrived | applied | painted | first visible |", "|---|---|---|---|---|---|---|---|---|"]
     for r in st:
@@ -207,6 +214,7 @@ def main():
         "click_settle_lag_median_ms": med([lag(r) for r in lab_rows if r["kind"] == "click"]),
         "click_settle_lag_max_ms": max([lag(r) for r in lab_rows if r["kind"] == "click" and lag(r) is not None], default=None),
         "final_diff_lab_mean_pct": round(100 * sum(r["final"] for r in lab_rows) / max(1, len(lab_rows)), 2),
+        "mid_diff_hover_mean_pct": round(100 * sum(r["mid"] for r in lab_rows if r["kind"] == "hover") / max(1, sum(1 for r in lab_rows if r["kind"] == "hover")), 2),
         "never_settled_lab": sum(1 for r in lab_rows if r["live"]["settle"] is None and r["real"]["changed_blocks"]),
     }
     card = ["# domcast live lab scorecard", "", f"real: {sys.argv[1]}  live: {sys.argv[2]}", "", "Summary (lab scope = clicks/hovers/typing on stable pages):", ""]

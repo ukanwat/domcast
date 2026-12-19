@@ -59,3 +59,6 @@ form.f input[type=text], form.f select, form.f input[type=date] { font: inherit;
 .ovf { height: 22px; width: 260px; line-height: 22px; background: #eef; cursor: pointer; }
 button.grow { transition: transform 200ms ease; }
 button.grow:hover { transform: scale(1.15); }
+/* A hover that fades (Chrome animates it; the live replica must too). */
+#fadeBtn { font: inherit; padding: 10px 18px; border-radius: 8px; border: 1px solid #3a4466; background: rgb(255, 255, 255); color: #20263a; transition: background-color 300ms linear; }
+#fadeBtn:hover { background: rgb(60, 90, 220); }

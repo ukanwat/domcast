@@ -23,6 +23,9 @@ export async function script(api, step) {
   await step("hover JS menu item", { kind: "hover", region: jsMenu }, () => hover("#d-api", 200));
   await step("click JS menu item", { kind: "click", region: [".item.js .dropdown", "#picked"] }, () => click(null));
   await step("leave JS menu", { kind: "hover", region: jsMenu }, () => leave(640, 470, [".item.js .dropdown"]));
+  // A 300 ms linear hover fade: Chrome animates it, so must the replica (compare at +150 ms).
+  await step("hover fade button (300 ms transition)", { kind: "hover", region: ["#fadeBtn"] }, () => hover("#fadeBtn", 250));
+  await step("leave fade button (300 ms transition)", { kind: "hover", region: ["#fadeBtn"] }, () => leave(640, 470, ["#fadeBtn"]));
   for (const i of [1, 2, 3]) await step(`click counter + #${i}`, { kind: "click", region: ["#count", "#inc"] }, () => click("#inc", i === 1 ? 250 : 60));
   await step("double click counter (2 clicks 180 ms)", { kind: "click", region: ["#count", "#inc"] }, async () => {
     const a = await click(null);

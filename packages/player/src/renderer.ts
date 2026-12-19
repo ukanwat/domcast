@@ -103,13 +103,15 @@ function barsCss(bars: Bars): string {
  *  scrollbars (`bars`, see `barsCss`). The recorded color scheme is not set here: it is the
  *  page's preference, applied once on the replay <iframe> element, from which every document
  *  and nested frame inherits it exactly as live. */
-function baseCss(select: string, gutter: number | undefined, bars: string): string {
+function baseCss(select: string, gutter: number | undefined, bars: string, live?: boolean): string {
   return (
     // Scroll offsets are recorded state (`scroll`, `scr`): the replay never moves them by itself,
     // so no scroll anchoring (the live page's anchoring is already in the recorded offsets).
     // CSS transitions are history (they start from the style before a change, which a seek never
-    // had): a replay starts none, so every path shows a change's end state.
-    `*{overflow-anchor:none!important}*,::before,::after{transition:none!important}html,body{user-select:${select};-webkit-user-select:${select};}` +
+    // had): a replay starts none, so every path shows a change's end state. In live control the
+    // viewer's own pointer state is a real change in the replica and transitions as in a browser
+    // (the live player ends at once every transition a recorded change starts).
+    `*{overflow-anchor:none!important}${live ? "" : "*,::before,::after{transition:none!important}"}html,body{user-select:${select};-webkit-user-select:${select};}` +
     // Without scripts a <canvas> renders as its fallback content (an empty inline box). Lay it out
     // like the live replaced canvas: natural size and ratio from its width/height attributes
     // (author CSS still wins), baseline at its bottom, fallback content invisible, and no new
@@ -542,7 +544,7 @@ export class DcastRenderer {
   #updateBaseStyle(): void {
     if (!this.#baseStyleEl) return;
     const select = this.#copyMode ? "text" : this.#localPointer ? "auto" : "none";
-    this.#baseStyleEl.textContent = baseCss(select, this.#rootGutter, this.#bars);
+    this.#baseStyleEl.textContent = baseCss(select, this.#rootGutter, this.#bars, this.#localPointer);
   }
 
   #mountInjectedStyle(id: number, css: string): void {
@@ -654,7 +656,7 @@ export class DcastRenderer {
       this.#rootGutter = gutter;
       this.#bars = bars;
     }
-    baseStyle.textContent = baseCss(select, gutter, bars);
+    baseStyle.textContent = baseCss(select, gutter, bars, this.#localPointer);
     head.appendChild(baseStyle);
     if (isRoot) this.#baseStyleEl = baseStyle;
 
@@ -1499,7 +1501,8 @@ export class DcastRenderer {
       // zero rate is not current, so getAnimations() would drop it and no later seek could time it.
       // Only an animation on the document timeline has a time: a scroll- or view-driven one
       // (`animation-timeline: scroll()/view()`) follows the scroll state, so it is left alone.
-      if (anim.timeline !== doc.timeline || (anim.playState === "paused" && !this.#frozen.has(anim))) continue;
+      // A CSS transition is the live viewer's own pointer state running (files have none): not timed.
+      if (anim.timeline !== doc.timeline || "transitionProperty" in anim || (anim.playState === "paused" && !this.#frozen.has(anim))) continue;
       let start = 0;
       for (let n: Node | null = (anim.effect as KeyframeEffect | null)?.target || null; n; n = n.parentNode || (n as ShadowRoot).host) start = Math.max(start, this.#touched.get(n) ?? 0);
       try {
