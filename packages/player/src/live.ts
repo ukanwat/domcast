@@ -258,6 +258,28 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   let chain: Promise<void> = Promise.resolve();
   let player: (DomcastPlayer & LiveHooks) | null = null;
   let afterApply: () => void = () => {};
+  // In live control the replica runs CSS transitions (see the renderer's baseCss) for the
+  // viewer's own pointer state only, as a browser fades a hover. A recorded change is the page's
+  // state and shows at once: every transition it starts is ended at once (the page's own
+  // transitions come recorded). Those a local change starts are kept, and run to their end.
+  const localT = new WeakSet<Animation>();
+  const transitions = (): Animation[] => {
+    if (!player) return [];
+    const renderer = player.renderer;
+    const out: Animation[] = [];
+    // The shown document (the viewer's pointer) and the newest one (recorded changes), if a
+    // next document is being built, with the newest one's frames.
+    for (const d of new Set([renderer.onScreen.contentDocument, renderer.getDoc(), ...renderer.frameDocs()])) {
+      if (!d) continue;
+      // Style is computed first, so the transitions what was just applied starts exist.
+      if (d.documentElement) getComputedStyle(d.documentElement).color;
+      for (const a of d.getAnimations?.() ?? []) if ("transitionProperty" in a) out.push(a);
+    }
+    return out;
+  };
+  const settle = (): void => {
+    for (const a of transitions()) if (!localT.has(a)) a.finish();
+  };
   let firstState: () => void = () => {};
   const gotState = new Promise<void>((ok) => (firstState = ok));
 
@@ -289,6 +311,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     if (assetUrls.has(hash)) {
       // Sent again because we asked (WANT): whatever waits for it is redone.
       assets.arrived(hash);
+      settle();
       if (gated()) requestAnimationFrame(() => requestAnimationFrame(styleGate));
       return;
     }
@@ -297,6 +320,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     if (/^(video\/x-dcast-tile|audio\/x-dcast-opus)$/.test(blob.type)) return void player?.renderer.media?.pump?.();
     if (blob.type.startsWith("text/css")) cssTexts.set(hash, bytes ? new TextDecoder().decode(bytes) : await blob.text());
     assets.arrived(hash);
+    settle();
     landed();
     if (gated()) requestAnimationFrame(() => requestAnimationFrame(styleGate));
   };
@@ -621,6 +645,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     if (live) void player.seek(head());
     if (gated()) styleGate();
     if (!wantRaf) wantRaf = requestAnimationFrame(askWant);
+    settle();
     afterApply();
     // The page's values just landed: apply an ack that names this frame, then re-apply the
     // ops still pending on top of them (atomically, before the next paint).
@@ -1026,13 +1051,36 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     let down = false;
     // The local pointer, in replica coordinates (null: outside it).
     let pt: { x: number; y: number; down: boolean } | null = null;
-    // The page changed under a still pointer: what is under it now is hovered, as in a browser.
+    // The viewer's pointer state in the replica (hover, :active): a change is local, so the
+    // transitions it starts run (recorded changes are settled first, so theirs never count).
+    let ptState: [Node | null, boolean] = [null, false];
+    const local = (el: Node | null, down: boolean): void => {
+      if (el === ptState[0] && down === ptState[1]) return player?.renderer.pointer(el, down);
+      ptState = [el, down];
+      settle();
+      player?.renderer.pointer(el, down);
+      for (const a of transitions()) localT.add(a);
+    };
+    // The page changed under a still pointer: what is under it now is hovered, as in a browser,
+    // down through shadow roots and frames (a frame's element is never the one hovered: what
+    // is under the pointer in its document is, as the pointer's own events say).
     const hoverAt = (): void => {
       const rd = shownDoc();
       if (!pt || !rd) return;
-      let el = rd.elementFromPoint?.(pt.x, pt.y) ?? null;
-      for (let inner; el?.shadowRoot && (inner = el.shadowRoot.elementFromPoint(pt.x, pt.y)) && inner !== el; ) el = inner;
-      player?.renderer.pointer(el, pt.down);
+      let [x, y] = [pt.x, pt.y];
+      let el = rd.elementFromPoint?.(x, y) ?? null;
+      for (let inner: Element | null | undefined; el; el = inner) {
+        const d = /^i?frame$/i.test(el.tagName) ? (el as HTMLIFrameElement).contentDocument : null;
+        if (d) {
+          const b = el.getBoundingClientRect();
+          const cs = getComputedStyle(el);
+          x -= b.left + el.clientLeft + parseFloat(cs.paddingLeft);
+          y -= b.top + el.clientTop + parseFloat(cs.paddingTop);
+          inner = d.elementFromPoint?.(x, y);
+        } else inner = el.shadowRoot?.elementFromPoint(x, y);
+        if (!inner || inner === el) break;
+      }
+      local(el, pt.down);
     };
     // A press says what it was aimed at: the node under the pointer and where in its box, so
     // the page can be hit there even if its layout differs from the replica's (it is loading).
@@ -1123,16 +1171,22 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       const r = (type: string, fn: (e: never) => void, passive = true): void => w.addEventListener(type, fn as EventListener, { capture: true, signal, passive });
       const at = (e: MouseEvent): [number, number] => toTop(rd, top, e.clientX, e.clientY);
       // A press on a scrollbar drags the replica's own (its scrolls are sent as offsets).
+      // Only a scrollbar that is there: the strip between the target's padding box and its border,
+      // in its own (untransformed) box. A press elsewhere outside the padding box is the page's
+      // (overflowing text, a stretched link's ::after, a scaled element's edge).
       const onBar = (e: MouseEvent): boolean => {
-        const t = origin(e);
-        const b = t === rd.documentElement ? { left: 0, top: 0 } : t.getBoundingClientRect();
-        return t.clientWidth > 0 && (e.clientX - b.left - t.clientLeft >= t.clientWidth || e.clientY - b.top - t.clientTop >= t.clientHeight);
+        const t = origin(e) as HTMLElement;
+        if (t === rd.documentElement) return e.clientX >= t.clientWidth || e.clientY >= t.clientHeight;
+        const cs = rd.defaultView?.getComputedStyle(t);
+        if (!cs || !(t.offsetWidth > 0)) return false;
+        const bar = (x: number, client: number, offset: number, start: number, end: string): boolean => x >= client && x < offset - start - parseFloat(end) && client < offset - start - parseFloat(end);
+        return bar(e.offsetX, t.clientWidth, t.offsetWidth, t.clientLeft, cs.borderRightWidth) || bar(e.offsetY, t.clientHeight, t.offsetHeight, t.clientTop, cs.borderBottomWidth);
       };
       // Hover and :active are where the viewer's pointer is: local state, at once.
       r("mousemove", (e: MouseEvent) => {
         const [x, y] = at(e);
         pt = { x, y, down: e.buttons > 0 };
-        player?.renderer.pointer(origin(e), pt.down);
+        local(origin(e), pt.down);
         if (!hasControl) return;
         move = { x, y, buttons: e.buttons, mods: mods(e) };
         later();
@@ -1142,7 +1196,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         (e: MouseEvent) => {
           const [x, y] = at(e);
           pt = { x, y, down: true };
-          player?.renderer.pointer(origin(e), true);
+          local(origin(e), true);
           if (!hasControl || onBar(e)) return;
           // A <select>'s (or a colour or date input's) picker is browser UI, never in the
           // page's DOM: the replica's own element opens the viewer's native picker, and the
@@ -1167,7 +1221,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         (e: MouseEvent) => {
           const [x, y] = at(e);
           pt = { x, y, down: false };
-          player?.renderer.pointer(origin(e), false);
+          local(origin(e), false);
           if (!hasControl || !down) return;
           down = false;
           press("mouseReleased", e, [x, y]);
@@ -1196,7 +1250,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       r("mouseout", (e: MouseEvent) => {
         if (e.relatedTarget) return;
         pt = null;
-        player?.renderer.pointer(null, false);
+        local(null, false);
       });
       // Default actions that would change the replica's state: the page decides those.
       for (const t of ["click", "auxclick", "dblclick", "contextmenu", "dragstart", "drop", "submit"])

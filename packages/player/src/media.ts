@@ -582,7 +582,10 @@ export function create(host: MediaHost): MediaExt {
       for (const [key, tr] of trans.get(epoch) || []) {
         const el = host.byId(tr.id) as Element | null;
         let a = running.get(key);
-        if (!el || ms < tr.t || ms > tr.t + (tr.delay || 0) + tr.d) {
+        // A CSS transition running on its property is the live viewer's own pointer state (files
+        // run none): that is what shows, never the page's recorded one on top of it.
+        const p = tr.p.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase());
+        if (!el || ms < tr.t || ms > tr.t + (tr.delay || 0) + tr.d || el.getAnimations?.().some((x) => (x as CSSTransition).transitionProperty === p)) {
           a?.cancel();
           running.delete(key);
           continue;
