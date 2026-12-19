@@ -98,12 +98,13 @@ const { driven: d, errors } = await runLive({
     "emoji, then keys": async (c) => { await start("ab", 1)(c); await c.call("Input.insertText", { text: "é" }); await c.key("x"); await c.key("y"); },
     // The character just before the caret again: where it went is the caret's, not a guess.
     "the same letter": async (c) => { await start("aab", 1)(c); await c.call("Input.insertText", { text: "a" }); await c.key("x"); },
-    // Press and hold: an accent replaces the letter typed.
+    // Press and hold: an accent replaces the letter typed (the browser selects it by itself: the
+    // page's caret is still after it).
     accent: async (c) => {
       await start("caf", 3)(c);
       await c.key("e");
       await c.ev(`(() => { ${doc} i.setSelectionRange(3, 4); })()`);
-      await c.ev(`(() => { ${doc} window.__sent.length = 0; d.execCommand("insertText", false, "é"); })()`);
+      await c.call("Input.insertText", { text: "é" });
     },
     // A spelling suggestion: insertReplacementText for a word in the middle.
     suggestion: async (c) => {

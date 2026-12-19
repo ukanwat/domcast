@@ -1561,9 +1561,10 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         reconcile();
       };
       /** An edit no key made (emoji picker, input method, suggestion, paste, drop, autofill): the
-       *  page gets it as the text that changed. Text put in place of the selection goes to the
-       *  page's own; otherwise it says where it went (`away`: a field that may not be the
-       *  focused one). A field no `beforeinput` announced was set whole. */
+       *  page gets it as the text that changed. Text put in at the caret goes to the page's own;
+       *  otherwise it says where it went: the browser may have selected by itself what it replaced
+       *  (an accent over its letter), or the field may not be the focused one (`away`). A field
+       *  no `beforeinput` announced was set whole. */
       const edit = (el: HTMLInputElement | HTMLTextAreaElement, was?: Field, away = false, word = false): void => {
         const id = rid(el);
         const to = el.value;
@@ -1572,7 +1573,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         const { p, q } = splice(from, to, el.selectionEnd);
         const [a, b] = was && was.a !== null && was.b !== null ? (was.b === from.length - q && was.a <= p ? [was.a, was.b] : [p, from.length - q]) : [0, from.length];
         const text = to.slice(a, to.length - (from.length - b));
-        const own = !away && text && a === was?.a && b === was.b && deepActive(rd) === el;
+        const own = !away && a === b && a === was?.a && deepActive(rd) === el;
         now(own ? { k: "text", text } : { k: "text", text, id, sel: [a, b] });
         record(el, inputSeq, from, word);
       };
