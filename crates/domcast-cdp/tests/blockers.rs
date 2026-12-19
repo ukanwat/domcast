@@ -233,3 +233,115 @@ async fn b2_large_page() {
     assert_eq!(reads.drift, 0, "{reads:?}");
     assert!(report.self_check.unwrap().ok);
 }
+
+/// Regression (integrator, mdn-iframe): a replay must never duplicate a subtree. A page that
+/// replaces a large table, moves a block between containers, and has a same-process iframe
+/// and a cross-site iframe that keep reloading their own large tables. The final replay equals
+/// the engine's final state element for element; no `add` re-adds a live node; no drift.
+#[test]
+fn reloading_iframes_and_replaced_tables_never_duplicate() {
+    const STACK: usize = 512 * 1024 * 1024;
+    let runs: usize = std::env::var("DOMCAST_DUP_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(STACK)
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    for run in 0..runs {
+                        reload_run(run).await;
+                    }
+                })
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn count_elements(n: &domcast_format::DomNode) -> usize {
+    use domcast_format::DomNode;
+    match n {
+        // Scripts are removed by the sanitizer by design.
+        DomNode::Element { tag, .. } if tag == "script" => 0,
+        DomNode::Element { children, .. } | DomNode::ShadowRoot { children, .. } => 1 + children.iter().map(count_elements).sum::<usize>(),
+        DomNode::Frame { frame, .. } => count_elements(&frame.tree),
+        _ => 0,
+    }
+}
+
+fn tags(n: &domcast_format::DomNode, out: &mut std::collections::BTreeMap<String, usize>) {
+    use domcast_format::DomNode;
+    match n {
+        DomNode::Element { tag, .. } if tag == "script" => {}
+        DomNode::Element { tag, children, .. } => {
+            *out.entry(tag.clone()).or_default() += 1;
+            children.iter().for_each(|c| tags(c, out));
+        }
+        DomNode::ShadowRoot { children, .. } => children.iter().for_each(|c| tags(c, out)),
+        DomNode::Frame { frame, .. } => {
+            *out.entry("#f".into()).or_default() += 1;
+            tags(&frame.tree, out)
+        }
+        _ => {}
+    }
+}
+
+async fn reload_run(run: usize) {
+    if find_chrome_binary().is_err() {
+        return;
+    }
+    let table = |n: usize, tag: &str| -> String {
+        format!("<table id=t>{}</table>", (0..n).map(|i| format!("<tr><td>{tag}{i}</td><td>x</td></tr>")).collect::<String>())
+    };
+    let frame_page = format!(
+        "<!doctype html><body>{}<script>setTimeout(() => location.reload(), 450)</script></body>",
+        table(400, "f")
+    );
+    let child = EphemeralServer::start(routes(&[("/frame", "text/html; charset=utf-8", &frame_page)])).await.unwrap();
+    let cross = child.base_url.replace("127.0.0.1", "localhost");
+    let page = format!(
+        r#"<!doctype html><title>reloads</title><body>
+<div id=a><section id=moving>{}</section></div><div id=b></div>
+<div id=main>{}</div>
+<iframe id=same src="/frame" width=400 height=200></iframe>
+<iframe id=cross src="{cross}/frame" width=400 height=200></iframe>
+<script>
+let n = 0;
+setInterval(() => {{
+  n++;
+  const rows = Array.from({{length: 300}}, (_, i) => '<tr><td>r' + n + '-' + i + '</td></tr>').join('');
+  document.getElementById('main').innerHTML = '<table id=t>' + rows + '</table>';
+  (n % 2 ? document.getElementById('b') : document.getElementById('a')).appendChild(document.getElementById('moving'));
+}}, 230);
+</script></body>"#,
+        table(50, "m"),
+        table(300, "p")
+    );
+    let mut r = routes(&[("/", "text/html; charset=utf-8", &page)]);
+    r.insert("/frame".into(), ("text/html; charset=utf-8".into(), frame_page.clone().into_bytes()));
+    let server = EphemeralServer::start(r).await.unwrap();
+    let (archive, report) = record(&format!("{}/", server.base_url), 3500).await;
+    let truth = report.final_frame.as_ref().expect("final state");
+    let end = reconstruct_at(&archive.doc, archive.doc.meta.duration_ms).unwrap();
+    let replay = end.to_frame_snapshot();
+    let check = report.self_check.clone().unwrap();
+    let violations = domcast_format::verify_invariants(&archive);
+    let ctx = format!(
+        "run {run}: truth {} vs replay {} elements, check {check:?}, reads {:?}, violations {violations:?}",
+        count_elements(&truth.tree),
+        count_elements(&replay.tree),
+        report.reads
+    );
+    assert!(violations.is_empty(), "{ctx}");
+    assert!(check.ok, "{ctx}");
+    let (mut tt, mut rt) = (std::collections::BTreeMap::new(), std::collections::BTreeMap::new());
+    tags(&truth.tree, &mut tt);
+    tags(&replay.tree, &mut rt);
+    let diff: Vec<_> = tt.keys().chain(rt.keys()).collect::<std::collections::BTreeSet<_>>().into_iter().filter(|k| tt.get(*k) != rt.get(*k)).map(|k| (k.clone(), tt.get(k).copied(), rt.get(k).copied())).collect();
+    assert_eq!(count_elements(&truth.tree), count_elements(&replay.tree), "{ctx} tag diff (tag, truth, replay) {diff:?}");
+    assert_eq!(report.reads.drift, 0, "{ctx}");
+    eprintln!("ok {ctx}");
+}

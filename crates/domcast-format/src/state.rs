@@ -203,9 +203,14 @@ impl VirtualDom {
                 }
                 for add in &m.add {
                     let node_id = add.n.id();
-                    // Detach if moving an existing node.
-                    if self.nodes.contains_key(&node_id) {
-                        self.detach_node(node_id);
+                    // An add of an existing node id is a move, never a duplicate: every node of
+                    // the added subtree that is live elsewhere leaves its old place first.
+                    let mut ids = BTreeSet::new();
+                    collect_dom_node_ids(&add.n, &mut ids);
+                    for id in ids {
+                        if self.nodes.contains_key(&id) {
+                            self.detach_node(id);
+                        }
                     }
                     insert_dom_node(&mut self.nodes, &add.n, Some(add.p));
                     if let Some(parent_node) = self.nodes.get_mut(&add.p)
@@ -1932,6 +1937,8 @@ pub fn verify_invariants(archive: &DcastArchive) -> Vec<InvariantViolation> {
         }
     }
 
+    violations.extend(verify_mutation_consistency(&archive.doc));
+
     // Walk events for security & offline subresource invariants.
     let mut elements = crate::urls::ElementIndex::default();
     for ev in &doc.events {
@@ -2130,6 +2137,55 @@ fn verify_node_invariants(
         }
         DomNode::Doctype { .. } | DomNode::Text { .. } | DomNode::Comment { .. } => {}
     }
+}
+
+/// An `add` of a node that is still live (attached, and not removed by the same mutation) would
+/// duplicate it in a player that builds the subtree anew: recorders must emit a move as
+/// `rem` + `add`. Checked by replaying the timeline.
+pub fn verify_mutation_consistency(doc: &DcastDocument) -> Vec<InvariantViolation> {
+    let mut out = Vec::new();
+    let mut vd: Option<VirtualDom> = None;
+    for ev in &doc.events {
+        if let (EventPayload::Mut(m), Some(dom)) = (&ev.payload, vd.as_ref())
+            && m.epoch == dom.epoch
+        {
+            let removed: BTreeSet<u32> = m.rem.iter().copied().collect();
+            let live = |mut id: u32| -> bool {
+                // Attached to the document root, with no ancestor-or-self removed by this `mut`.
+                loop {
+                    if removed.contains(&id) {
+                        return false;
+                    }
+                    if id == dom.root_id {
+                        return true;
+                    }
+                    match dom.nodes.get(&id).and_then(|n| n.parent()) {
+                        Some(p) => id = p,
+                        None => return false,
+                    }
+                }
+            };
+            for add in &m.add {
+                let mut ids = BTreeSet::new();
+                collect_dom_node_ids(&add.n, &mut ids);
+                if let Some(id) = ids.into_iter().find(|id| dom.nodes.contains_key(id) && live(*id)) {
+                    out.push(InvariantViolation::new(
+                        "ADD_EXISTING_NODE",
+                        format!("@{:.2}s mut adds n{id}, which is still live (a move must remove it first)", ev.t as f64 / 1000.0),
+                    ));
+                }
+            }
+        }
+        match &ev.payload {
+            EventPayload::Kf(kf) => vd = Some(VirtualDom::from_frame(kf.epoch, &kf.frame)),
+            _ => {
+                if let Some(dom) = vd.as_mut() {
+                    dom.apply_event(ev);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn verify_dcast_refs_in_str(

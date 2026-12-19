@@ -45,5 +45,5 @@ pub use state::{
     InspectAtResult, InvariantViolation, SearchHit, SizeStats, TimelineDiff, TimelineSummary,
     VNode, VerifyReport, VirtualDom, filter_summary_fields, format_diff, format_summary,
     generate_playwright_test, inspect_at, inspect_diff, inspect_summary, reconstruct_at,
-    search_timeline, verify_archive, verify_invariants,
+    search_timeline, verify_archive, verify_invariants, verify_mutation_consistency,
 };
