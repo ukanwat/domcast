@@ -1,5 +1,6 @@
-/* Self-hosted fonts (bundled into /domcast/_astro/ at build time; no external requests). */
-@import "@fontsource-variable/inter";
+/* Self-hosted fonts (bundled into /domcast/_astro/ at build time; no external requests).
+   Inter with its optical-size axis, so headlines get the tighter display cut automatically. */
+@import "@fontsource-variable/inter/opsz.css";
 @import "@fontsource-variable/jetbrains-mono";
 
 :root {

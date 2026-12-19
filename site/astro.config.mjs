@@ -44,7 +44,6 @@ export default defineConfig({
       title: "domcast",
       description: "Screen recordings you can edit like code.",
       favicon: "/favicon.svg",
-      logo: { dark: "./src/assets/mark-dark.svg", light: "./src/assets/mark-light.svg", replacesTitle: false },
       social: [{ icon: "github", label: "GitHub", href: "https://github.com/ukanwat/domcast" }],
       customCss: ["./src/styles/fonts.css", "./src/styles/starlight.css"],
       components: {

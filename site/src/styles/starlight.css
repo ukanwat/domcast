@@ -1,29 +1,32 @@
-/* Docs theme: same palette as the landing page. */
+/* Docs theme: the landing page's palette (src/styles/landing.css), so docs and landing read
+   as one site. One accent, "rec" orange; neutral greys; light first. */
 :root {
-  --sl-color-accent-low: #18203d;
-  --sl-color-accent: #6d8cff;
-  --sl-color-accent-high: #c9d4ff;
-  --sl-color-white: #f4f5f8;
-  --sl-color-gray-1: #e2e4ea;
-  --sl-color-gray-2: #b8bcc8;
-  --sl-color-gray-3: #8a90a0;
-  --sl-color-gray-4: #555b6b;
-  --sl-color-gray-5: #2c303b;
-  --sl-color-gray-6: #1a1d25;
-  --sl-color-black: #0e1015;
+  --sl-color-accent-low: #3a1a0e;
+  --sl-color-accent: #ff5b1f;
+  --sl-color-accent-high: #ffc4ad;
+  --sl-color-white: #ededef;
+  --sl-color-gray-1: #d9d9dd;
+  --sl-color-gray-2: #b4b4bb;
+  --sl-color-gray-3: #8b8b93;
+  --sl-color-gray-4: #5b5b63;
+  --sl-color-gray-5: #2a2a2f;
+  --sl-color-gray-6: #18181b;
+  --sl-color-black: #0a0a0b;
 }
 :root[data-theme="light"] {
-  --sl-color-accent-low: #e3e9ff;
-  --sl-color-accent: #3557d6;
-  --sl-color-accent-high: #1c2f78;
-  --sl-color-white: #0e1015;
-  --sl-color-gray-1: #1a1d25;
-  --sl-color-gray-2: #2c303b;
-  --sl-color-gray-3: #555b6b;
-  --sl-color-gray-4: #8a90a0;
-  --sl-color-gray-5: #d5d8e0;
-  --sl-color-gray-6: #eef0f4;
-  --sl-color-gray-7: #f7f8fa;
+  --sl-color-accent-low: #fde3d7;
+  --sl-color-accent: #c43d07;
+  --sl-color-accent-high: #5c1c03;
+  --sl-color-white: #111113;
+  --sl-color-gray-1: #1f1f23;
+  --sl-color-gray-2: #35353b;
+  --sl-color-gray-3: #55555c;
+  --sl-color-gray-4: #8b8b93;
+  --sl-color-gray-5: #d6d6d2;
+  --sl-color-gray-6: #efefec;
+  --sl-color-gray-7: #f7f7f5;
   --sl-color-black: #ffffff;
 }
-.site-title { font-weight: 650; letter-spacing: -0.01em; }
+/* The landing's wordmark: mono, with the rec-orange playhead caret. */
+.site-title { font-family: var(--sl-font-mono); font-weight: 600; font-size: 15px; letter-spacing: -0.02em; color: var(--sl-color-white); gap: 0; }
+.site-title::after { content: ""; order: -1; width: 2px; height: 1.05em; margin-right: 7px; background: var(--sl-color-accent); border-radius: 1px; }
