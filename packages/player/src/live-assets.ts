@@ -76,6 +76,9 @@ export class LateAssets implements AssetTracker {
   private edits = new WeakSet<object>();
 
   /** `assetUrls`: blob URLs of the assets here, by hash. */
+  /** Runs the writes redone together when assets land (live.ts: what they restyle shows at once). */
+  redo: (writes: () => void) => void = (writes) => writes();
+
   constructor(private readonly assetUrls: Map<string, string>) {}
 
   track(target: object, write: () => void, again?: () => void, sheet?: object): void {
@@ -190,7 +193,9 @@ export class LateAssets implements AssetTracker {
         this.raf = 0;
         const due = [...this.due.values()];
         this.due.clear();
-        for (const again of due) again();
+        this.redo(() => {
+          for (const again of due) again();
+        });
       });
     }
   }

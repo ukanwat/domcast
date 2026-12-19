@@ -392,7 +392,11 @@ export function create(host: MediaHost): MediaExt {
   /** What the last sync showed: pixel tracks and host videos (by node id). */
   const touched = new Map<PixelTrack | Host, number>();
   const running = new Map<string, Animation>();
+  // A live replica runs its transitions natively, as the page does (live.ts): the page's recorded
+  // ones are the same transitions (or mirror the viewer's own pointer state, one RTT late), so
+  // they are not run on top. (Files run no CSS transitions: theirs are the recorded ones.)
   const addTrans = (epoch: number, list: Transition[] | undefined): void => {
+    if (host.live) return;
     let m = trans.get(epoch);
     if (!m) trans.set(epoch, (m = new Map()));
     for (const tr of list || []) m.set(`${tr.id} ${tr.p} ${tr.t}`, tr);
@@ -582,10 +586,7 @@ export function create(host: MediaHost): MediaExt {
       for (const [key, tr] of trans.get(epoch) || []) {
         const el = host.byId(tr.id) as Element | null;
         let a = running.get(key);
-        // A CSS transition running on its property is the live viewer's own pointer state (files
-        // run none): that is what shows, never the page's recorded one on top of it.
-        const p = tr.p.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase());
-        if (!el || ms < tr.t || ms > tr.t + (tr.delay || 0) + tr.d || el.getAnimations?.().some((x) => (x as CSSTransition).transitionProperty === p)) {
+        if (!el || ms < tr.t || ms > tr.t + (tr.delay || 0) + tr.d) {
           a?.cancel();
           running.delete(key);
           continue;

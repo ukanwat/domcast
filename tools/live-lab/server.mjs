@@ -34,8 +34,9 @@ const page = (title, body, cls = "") => `<!doctype html><html lang="en"><head><m
 
 const home = page("Lab home", `<h1>Lab home</h1><p id="picked">picked: none</p>
 <div class="row card"><button class="b" id="dec">−</button><span class="count" id="count">0</span><button class="b" id="inc">+</button>
-<button class="b" id="toggle">Off</button><button class="b" id="openModal">Open modal</button><button class="b" id="addRow">Add row</button><button id="fadeBtn">Fade</button></div>
-<div class="card"><div class="tabs"><button aria-selected="true" id="tab0">Overview</button><button aria-selected="false" id="tab1">Details</button><button aria-selected="false" id="tab2">Settings</button></div>
+<button class="b" id="toggle">Off</button><button class="b" id="openModal">Open modal</button><button class="b" id="addRow">Add row</button><button id="fadeBtn">Fade</button>
+<p class="inl" id="inlP">Read <a href="#welcome" id="inlLink">Welcome to the lab</a>, or <span id="inlSpan">tap here</span>: <span id="inlN">inline 0</span></p></div>
+<div class="card tabcard"><div class="slide"><button class="b" id="slideBtn">Slide</button><div id="drawer">Drawer: slid in by a class the page toggles</div></div><div class="tabs"><button aria-selected="true" id="tab0">Overview</button><button aria-selected="false" id="tab1">Details</button><button aria-selected="false" id="tab2">Settings</button></div>
 <div class="panel">Overview: the first tab's panel text.</div></div>
 <div id="rows" class="row"></div>
 <div class="row"><button class="b slow" id="slowBtn">Slow hover</button><button class="b grow" id="growBtn">Grow</button><span id="growN">grow 0</span>

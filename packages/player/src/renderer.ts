@@ -108,9 +108,9 @@ function baseCss(select: string, gutter: number | undefined, bars: string, live?
     // Scroll offsets are recorded state (`scroll`, `scr`): the replay never moves them by itself,
     // so no scroll anchoring (the live page's anchoring is already in the recorded offsets).
     // CSS transitions are history (they start from the style before a change, which a seek never
-    // had): a replay starts none, so every path shows a change's end state. In live control the
-    // viewer's own pointer state is a real change in the replica and transitions as in a browser
-    // (the live player ends at once every transition a recorded change starts).
+    // had): a replay starts none, so every path shows a change's end state. A live replica is
+    // changed forward only, as the page is: its transitions run natively, for the page's changes
+    // and the viewer's own pointer state alike, as in a browser (live.ts).
     `*{overflow-anchor:none!important}${__LIVE__ && live ? "" : "*,::before,::after{transition:none!important}"}html,body{user-select:${select};-webkit-user-select:${select};}` +
     // Without scripts a <canvas> renders as its fallback content (an empty inline box). Lay it out
     // like the live replaced canvas: natural size and ratio from its width/height attributes

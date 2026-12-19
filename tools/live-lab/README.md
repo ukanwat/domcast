@@ -5,7 +5,8 @@ Chrome loading the site directly, and through `domcast live` — and prints a sc
 differences (latency, flicker, final pixels, missing effects). Results: `LIVE-LAB.md` (research notes).
 
 - `server.mjs`, `site/`: the site (menus with CSS and JS hover, buttons, tabs, modal, SPA routing,
-  a long lazy list, a form, canvas and video, a same-origin frame, stretched-link cards, a ticker).
+  a long lazy list, a form, canvas and video, a same-origin frame, stretched-link cards, a ticker,
+  an inline link and span in running text, a panel a click slides in by toggling a class).
   No randomness; fixed webfonts (the sandbox's Inter and Noto Sans Mono, served as `LabSans` and
   `LabMono`); fixed transition timings; the canvas and ticker are time-locked to the wall clock.
 - `probe.mjs`: on the sandbox, the remote page's DOM checkpoint (`window.__lab()`) and handler log.
