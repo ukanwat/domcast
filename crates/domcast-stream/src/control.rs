@@ -24,6 +24,8 @@ pub trait PageControl: Send + Sync + 'static {
     fn settle(&self) -> BoxFuture<'_, ()>;
     /// State reads begun so far; the next read's index is one more.
     fn reads_started(&self) -> BoxFuture<'_, u64>;
+    /// The engine's read state, for the trace log.
+    fn engine_state(&self) -> BoxFuture<'_, Value>;
 }
 
 /// Longest an input waits for the read in flight before it is dispatched anyway.
@@ -84,6 +86,10 @@ where
 
     fn reads_started(&self) -> BoxFuture<'_, u64> {
         Box::pin(async move { self.read_stats().await.started })
+    }
+
+    fn engine_state(&self) -> BoxFuture<'_, Value> {
+        Box::pin(self.read_debug())
     }
 }
 

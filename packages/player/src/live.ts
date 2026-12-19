@@ -103,6 +103,8 @@ export interface LivePlayer extends DomcastPlayer {
   url(): string;
   /** A navigation this viewer started has not committed yet. */
   loading(): boolean;
+  /** Diagnostics: the pending navigation and the current document epoch. */
+  debugNav(): unknown;
   /** Stops the page's loading (the browser's stop button). */
   stop(): boolean;
   /** Why the last navigation failed, if it did. */
@@ -1054,6 +1056,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       return pendingNav?.url ?? pageUrl;
     },
     loading: () => !!pendingNav,
+    debugNav: () => ({ pendingNav, epoch }),
     stop: () => nav("stop"),
     navError: () => navError,
     onControl: (fn) => {

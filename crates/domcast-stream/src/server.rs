@@ -185,10 +185,16 @@ async fn handle(tcp: TcpStream, opts: Arc<ServerOpts>, hub: Arc<Mutex<Hub>>, con
     let ping_client = client.clone();
     let ping_hub = hub.clone();
     let every = opts.ping_every;
+    let ping_control = control.clone();
     let pinger = tokio::spawn(async move {
         let mut tick = tokio::time::interval(every);
+        let mut n = 0u64;
         loop {
             tick.tick().await;
+            n += 1;
+            if crate::trace_on() && n.is_multiple_of(2) && let Some(ctl) = ping_control.get() {
+                crate::trace(json!({ "ev": "engine", "t": wall_ms(), "state": ctl.engine_state().await, "q": ping_client.queue_state() }));
+            }
             let t0 = ping_hub.lock().unwrap().t0();
             ping_client.push_urgent(frame::encode_json(frame::PING, 0, &json!({ "serverTime": wall_ms(), "t0": t0 })));
         }
@@ -376,11 +382,9 @@ async fn handle(tcp: TcpStream, opts: Arc<ServerOpts>, hub: Arc<Mutex<Hub>>, con
             _ => {}
         }
     }
+    // A dispatcher stopped mid-pause leaves a pause that expires by itself (the engine's
+    // pause is a lease), so there is nothing to undo here.
     dispatcher.abort();
-    // The dispatcher may have stopped with reads paused.
-    if let Some(ctl) = control.get() {
-        ctl.resume_reads().await;
-    }
     close(&hub, &client.id, &control, writer, pinger).await;
 }
 
