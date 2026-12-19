@@ -31,18 +31,15 @@ impl<T: CdpTransport> RecordingSession<T, ArchiveSink> {
         Self::with_sink(transport, opts, created_at, clock, ArchiveSink::new())
     }
 
-    /// Ends the recording and returns the archive to pack (with the page's fetch hints).
+    /// Ends the recording and returns the archive to pack.
     pub async fn finish(&self) -> PendingArchive {
         self.end().await;
-        let mut engine = self.engine.lock().await;
-        let (cookies, user_agent) = engine.fetch_hints();
-        let mut pending = engine
+        self.engine
+            .lock()
+            .await
             .sink_mut()
             .take()
-            .expect("ArchiveSink receives on_end from RecorderEngine::end");
-        pending.cookies = cookies;
-        pending.user_agent = user_agent;
-        pending
+            .expect("ArchiveSink receives on_end from RecorderEngine::end")
     }
 }
 

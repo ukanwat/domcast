@@ -145,8 +145,6 @@ impl ArchiveSink {
         Some(PendingArchive {
             archive: DcastArchive::new(doc),
             assets: std::mem::take(&mut self.assets),
-            cookies: None,
-            user_agent: None,
             self_check,
             final_frame,
         })
@@ -176,15 +174,12 @@ impl EventSink for ArchiveSink {
     }
 }
 
-/// A recorded document whose external URLs are not yet packed. The host may fetch
-/// [`missing_urls`](Self::missing_urls) (natively over HTTP, in an extension via `fetch`) and
-/// [`add_asset`](Self::add_asset) them before [`finalize`](Self::finalize).
+/// A recorded document whose external URLs are not yet packed. Bytes come only from what the
+/// browser loaded; [`missing_urls`](Self::missing_urls) lists references it never loaded, which
+/// [`finalize`](Self::finalize) strips (they were not rendered).
 pub struct PendingArchive {
     archive: DcastArchive,
     assets: HashMap<String, Asset>,
-    /// `Cookie` header of the recorded page, for an authenticated fetch fallback.
-    pub cookies: Option<String>,
-    pub user_agent: Option<String>,
     /// Replay of the stream vs. the page's final state (`None` if no final state was read).
     pub self_check: Option<SelfCheck>,
     /// The page's final state read at stop (before packing/sanitizing).

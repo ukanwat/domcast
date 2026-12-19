@@ -90,6 +90,8 @@ pub(crate) struct Mirror {
     pub adopted: HashMap<u32, Vec<String>>,
     /// Order-sensitive hash of the structure (ids, types, names, values, attributes).
     pub hash: u64,
+    /// Nodes whose children were cut off by the read's depth bound (to be grafted in).
+    pub truncated: Vec<u32>,
 }
 
 impl Mirror {
@@ -170,6 +172,10 @@ impl Mirror {
                 children: Vec::new(),
             },
         );
+        let declared = v.get("childNodeCount").and_then(|c| c.as_u64()).unwrap_or(0);
+        if v.get("children").is_none() && declared > 0 && matches!(node_type, 1 | 9 | 11) {
+            self.truncated.push(id);
+        }
         let mut kids = Vec::new();
         for c in v.get("children").and_then(|c| c.as_array()).into_iter().flatten() {
             if let Some(cid) = self.ingest(c, Some(id), h, map) {
@@ -207,6 +213,18 @@ impl Mirror {
                 *f = None;
             }
         }
+    }
+
+    /// Grafts a `DOM.describeNode` subtree onto the node it describes (which was cut off by
+    /// the read's depth bound), folding it into the structure hash.
+    pub fn graft(&mut self, v: &Value, map: &mut dyn FnMut(u32) -> u32) {
+        let Some(id) = v.get("backendNodeId").and_then(|b| b.as_u64()).map(|b| map(b as u32)) else {
+            return;
+        };
+        let parent = self.nodes.get(&id).and_then(|n| n.parent);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.ingest(v, parent, &mut h, map);
+        self.hash = self.hash.rotate_left(7) ^ h.finish();
     }
 
     pub fn tag(&self, id: u32) -> Option<&str> {
@@ -382,6 +400,13 @@ impl Mirror {
                     });
                 }
                 let mut attrs = attrs.clone();
+                if lower == "input"
+                    && attrs.contains_key("value")
+                    && is_sensitive(attrs.get("type").map(|s| s.as_str()), attrs.get("autocomplete").map(|s| s.as_str()))
+                {
+                    // Secrets never leave the engine, whichever form they take.
+                    attrs.insert("value".into(), "••••".into());
+                }
                 if !svg && lower.contains('-') && ctx.undefined_element(&lower) {
                     // State for `:defined` (replays run no scripts; the player maps it).
                     attrs.insert("data-dc-undefined".into(), String::new());
@@ -546,6 +571,20 @@ impl Mirror {
     }
 }
 
+/// Whether an input's `type`/`autocomplete` mark it sensitive (password, payment card, one-time
+/// code): its value is masked in the tree attribute and in live values alike.
+pub(crate) fn is_sensitive(ty: Option<&str>, autocomplete: Option<&str>) -> bool {
+    if ty.is_some_and(|t| t.eq_ignore_ascii_case("password")) {
+        return true;
+    }
+    autocomplete.is_some_and(|ac| {
+        ac.split_whitespace().any(|tok| {
+            let tok = tok.to_ascii_lowercase();
+            tok.starts_with("cc-") || matches!(tok.as_str(), "one-time-code" | "current-password" | "new-password")
+        })
+    })
+}
+
 /// Adopted stylesheet ids of a document or shadow-root `DOM.Node`.
 pub(crate) fn adopted_ids(v: &Value) -> Vec<String> {
     v.get("adoptedStyleSheets")
@@ -634,6 +673,15 @@ mod tests {
         assert!(json.contains("p{color:red}"));
         assert!(json.contains(r#""style",{"media":"screen"}"#), "{json}");
         assert_eq!(m.element_chain(80), vec![60, 30, 20]);
+    }
+
+    #[test]
+    fn sensitive_fields_are_recognised() {
+        assert!(is_sensitive(Some("password"), None));
+        assert!(is_sensitive(Some("text"), Some("cc-number")));
+        assert!(is_sensitive(None, Some("section-pay billing cc-csc")));
+        assert!(is_sensitive(Some("text"), Some("one-time-code")));
+        assert!(!is_sensitive(Some("email"), Some("email")));
     }
 
     #[test]

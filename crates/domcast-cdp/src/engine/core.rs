@@ -29,6 +29,10 @@ const READ_COST_FACTOR: u64 = 3;
 /// A state read happens at least this often, even without triggers (catches anything the
 /// DOM agent does not report).
 const HEARTBEAT_MS: u64 = 1000;
+/// Depth bound of one structure read: Chrome cannot serialize deeper responses (its CBOR->JSON
+/// converter has a nesting limit), so deeper subtrees are read in further chunks and grafted.
+const READ_DEPTH: u32 = 100;
+
 /// Longest a new document's first keyframe waits for load + fonts + stylesheets.
 const READY_TIMEOUT_MS: u64 = 10_000;
 
@@ -75,6 +79,24 @@ impl Default for RecordOpts {
     }
 }
 
+/// Which structure read a chunked (depth-bounded) read belongs to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Slot {
+    PageA,
+    PageB,
+    ChildA(String),
+    ChildB(String),
+}
+
+impl Slot {
+    fn session(&self) -> Option<&str> {
+        match self {
+            Slot::ChildA(s) | Slot::ChildB(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
 /// What an interaction-handle resolution is for.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Purpose {
@@ -110,6 +132,8 @@ pub enum Followup {
     ChildA { session: String },
     ChildValues { session: String },
     ChildB { session: String },
+    /// A subtree cut off by the depth bound, read with `DOM.describeNode` for `slot`.
+    Expand { slot: Slot },
     TopLayer,
     /// Sheet source text (`CSS.getStyleSheetText`).
     SheetSource { sheet: String },
@@ -122,8 +146,6 @@ pub enum Followup {
     /// Resource sweep of the page (`session: None`) or of a child frame session.
     ResourceTree { session: Option<String> },
     ResourceContent { url: String, mime: String, res_type: String },
-    Cookies,
-    UserAgent,
     Pointer { t: u64, k: PtrKind, x: f64, y: f64 },
     PointerBox { t: u64, event: Box<PtrEvent> },
     /// Accessibility role/name of a click target (`Accessibility.getPartialAXTree`).
@@ -279,6 +301,8 @@ struct ReadInFlight {
     child_first_hash: Option<u64>,
     child_values: Option<Value>,
     children: HashMap<String, (Mirror, Option<Value>)>,
+    /// A structure being completed chunk by chunk: slot, partial state, chunks in flight.
+    building: Option<(Slot, Mirror, usize)>,
 }
 
 /// Sans-IO, state-based recorder. CDP events are only *triggers*; the recorded timeline comes
@@ -353,8 +377,6 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     captured: HashSet<String>,
     pending_requests: HashMap<String, (String, Option<String>, String)>,
     net: HashMap<String, NetPending>,
-    user_agent: Option<String>,
-    cookies: Option<String>,
 }
 
 struct Ctx<'a> {
@@ -460,8 +482,6 @@ impl<S: EventSink> RecorderEngine<S> {
             captured: HashSet::new(),
             pending_requests: HashMap::new(),
             net: HashMap::new(),
-            user_agent: None,
-            cookies: None,
         }
     }
 
@@ -482,11 +502,6 @@ impl<S: EventSink> RecorderEngine<S> {
         &self.stats
     }
 
-    /// Cookie header and user agent of the recorded page (after [`Self::finalize_commands`]),
-    /// for a host-side fetch of assets the browser never reported.
-    pub fn fetch_hints(&self) -> (Option<String>, Option<String>) {
-        (self.cookies.clone(), self.user_agent.clone())
-    }
 
     /// Enables the engine domains, applies emulation and installs the isolated-world
     /// interaction reporter. Send in order, before [`Self::start_commands`].
@@ -1267,14 +1282,14 @@ impl<S: EventSink> RecorderEngine<S> {
         }
         vec![
             CdpCommand::new("Runtime.evaluate", sb, Followup::Scrollbar),
-            CdpCommand::new("DOM.getDocument", json!({ "depth": -1, "pierce": true }), Followup::StructureA),
+            CdpCommand::new("DOM.getDocument", json!({ "depth": READ_DEPTH, "pierce": true }), Followup::StructureA),
             CdpCommand::new(
                 "DOMSnapshot.captureSnapshot",
                 json!({ "computedStyles": [], "includeDOMRects": true }),
                 Followup::Values,
             ),
             CdpCommand::new("Page.getLayoutMetrics", json!({}), Followup::Metrics),
-            CdpCommand::new("DOM.getDocument", json!({ "depth": -1, "pierce": true }), Followup::StructureB),
+            CdpCommand::new("DOM.getDocument", json!({ "depth": READ_DEPTH, "pierce": true }), Followup::StructureB),
         ]
     }
 
@@ -1291,6 +1306,7 @@ impl<S: EventSink> RecorderEngine<S> {
             child_first_hash: None,
             child_values: None,
             children: HashMap::new(),
+            building: None,
         });
         self.state_read_cmds()
     }
@@ -1513,19 +1529,14 @@ impl<S: EventSink> RecorderEngine<S> {
         cmds
     }
 
-    /// Final state read plus what events cannot provide (cached resources, cookies, UA).
+    /// Final state read plus the bytes renderers still hold that no network event reported
+    /// (e.g. served from cache before attach). Nothing is ever fetched outside the browser.
     pub fn finalize_commands(&mut self) -> Vec<CdpCommand> {
-        let mut ua = json!({ "expression": "navigator.userAgent", "returnByValue": true });
-        if let Some(ctx) = self.iso_ctx {
-            ua["contextId"] = json!(ctx);
-        }
         self.read = None;
         let now = self.last_t;
         let mut cmds = self.begin_read(now);
         cmds.extend([
             CdpCommand::new("Page.getResourceTree", json!({}), Followup::ResourceTree { session: None }),
-            CdpCommand::new("Network.getCookies", json!({}), Followup::Cookies),
-            CdpCommand::new("Runtime.evaluate", ua, Followup::UserAgent),
         ]);
         // Child frames' renderers hold the exact bytes of what they loaded (e.g. map tiles).
         for session in self.child_sessions.keys() {
@@ -1564,14 +1575,14 @@ impl<S: EventSink> RecorderEngine<S> {
                 }
                 Vec::new()
             }
-            Followup::StructureA => {
-                let hash = result.ok().and_then(|r| r.get("root")).map(|root| Mirror::from_document(root).hash);
-                match (&mut self.read, hash) {
-                    (Some(read), Some(h)) => read.first_hash = Some(h),
-                    _ => self.abort_read(now_ms),
+            Followup::StructureA => match result.ok().and_then(|r| r.get("root")) {
+                Some(root) => self.structure_received(Slot::PageA, root, now_ms),
+                None => {
+                    self.abort_read(now_ms);
+                    Vec::new()
                 }
-                Vec::new()
-            }
+            },
+            Followup::Expand { slot } => self.expand_received(slot, result.ok(), now_ms),
             Followup::Values => {
                 if let (Some(read), Ok(r)) = (&mut self.read, result) {
                     read.values = Some(r.clone());
@@ -1590,74 +1601,34 @@ impl<S: EventSink> RecorderEngine<S> {
                 }
                 Vec::new()
             }
-            Followup::StructureB => {
-                let Some(read) = self.read.take() else {
-                    return Vec::new();
-                };
-                let Some(root) = result.ok().and_then(|r| r.get("root")) else {
+            Followup::StructureB => match result.ok().and_then(|r| r.get("root")) {
+                Some(root) => self.structure_received(Slot::PageB, root, now_ms),
+                None => {
+                    self.read = None;
                     self.last_read_end = now_ms;
                     self.trigger(now_ms);
-                    return Vec::new();
-                };
-                let mirror = Mirror::from_document(root);
-                if read.first_hash != Some(mirror.hash) {
-                    if read.attempt == 0 {
-                        // The DOM changed while values were read: read again.
-                        self.stats.retries += 1;
-                        self.read = Some(ReadInFlight { attempt: 1, first_hash: None, values: None, accepted: None, children: HashMap::new(), ..read });
-                        return self.state_read_cmds();
+                    Vec::new()
+                }
+            },
+            Followup::ChildA { session } => match result.ok().and_then(|r| r.get("root")) {
+                Some(root) => self.structure_received(Slot::ChildA(session), root, now_ms),
+                None => Vec::new(),
+            },
+            Followup::ChildB { session } => match result.ok().and_then(|r| r.get("root")) {
+                Some(root) => self.structure_received(Slot::ChildB(session), root, now_ms),
+                None => {
+                    if let Some(read) = self.read.as_mut() {
+                        read.child_queue.retain(|s| *s != session);
+                        read.child_attempt = 0;
                     }
-                    // Still moving: use the newer structure; values of changed nodes may lag
-                    // one read (the next read is already triggered by the DOM events).
-                    self.stats.unsettled += 1;
-                    self.trigger(now_ms);
+                    self.next_child_read(now_ms)
                 }
-                let child_queue: Vec<String> = self.child_sessions.keys().cloned().collect();
-                self.read = Some(ReadInFlight { accepted: Some(mirror), child_queue, ..read });
-                self.next_child_read(now_ms)
-            }
-            Followup::ChildA { session } => {
-                let frame = self.child_sessions.get(&session).cloned().unwrap_or_default();
-                let hash = result.ok().and_then(|r| r.get("root")).map(|root| {
-                    let map = &mut self.id_map;
-                    Mirror::from_document_mapped(root, &mut |b| map.get_or_alloc(&frame, b)).hash
-                });
-                if let Some(read) = self.read.as_mut() {
-                    read.child_first_hash = hash;
-                }
-                Vec::new()
-            }
+            },
             Followup::ChildValues { session: _ } => {
                 if let (Some(read), Ok(r)) = (self.read.as_mut(), result) {
                     read.child_values = Some(r.clone());
                 }
                 Vec::new()
-            }
-            Followup::ChildB { session } => {
-                let frame = self.child_sessions.get(&session).cloned().unwrap_or_default();
-                let mirror = result.ok().and_then(|r| r.get("root")).map(|root| {
-                    let map = &mut self.id_map;
-                    Mirror::from_document_mapped(root, &mut |b| map.get_or_alloc(&frame, b))
-                });
-                let Some(read) = self.read.as_mut() else {
-                    return Vec::new();
-                };
-                if let Some(mut mirror) = mirror {
-                    // A child document reports its own frame id on its owner-side nodes; it
-                    // must not nest itself.
-                    mirror.unlink_frame(&frame);
-                    if read.child_first_hash != Some(mirror.hash) && read.child_attempt == 0 {
-                        // The frame changed while it was read: read it again.
-                        read.child_attempt = 1;
-                        self.stats.retries += 1;
-                        return Self::child_read_cmds(&session);
-                    }
-                    let values = read.child_values.take();
-                    read.children.insert(frame, (mirror, values));
-                }
-                read.child_queue.retain(|s| *s != session);
-                read.child_attempt = 0;
-                self.next_child_read(now_ms)
             }
             Followup::Defined => {
                 let Some(mut read) = self.read.take() else {
@@ -1821,23 +1792,6 @@ impl<S: EventSink> RecorderEngine<S> {
                 }
                 Vec::new()
             }
-            Followup::Cookies => {
-                if let Ok(r) = result {
-                    let pairs: Vec<String> = r
-                        .get("cookies")
-                        .and_then(|c| c.as_array())
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|c| Some(format!("{}={}", c.get("name")?.as_str()?, c.get("value")?.as_str()?)))
-                        .collect();
-                    self.cookies = (!pairs.is_empty()).then(|| pairs.join("; "));
-                }
-                Vec::new()
-            }
-            Followup::UserAgent => {
-                self.user_agent = result.ok().and_then(|r| r.pointer("/result/value")).and_then(|v| v.as_str()).map(|s| s.to_string());
-                Vec::new()
-            }
             Followup::Pointer { t, k, x, y } => {
                 let id = result
                     .ok()
@@ -1996,9 +1950,138 @@ impl<S: EventSink> RecorderEngine<S> {
         }
     }
 
+    /// A structure read of `slot` arrived: complete it chunk by chunk, then hand it on.
+    fn structure_received(&mut self, slot: Slot, root: &Value, now_ms: u64) -> Vec<CdpCommand> {
+        let frame = slot.session().and_then(|s| self.child_sessions.get(s)).cloned();
+        let mut mirror = match &frame {
+            None => Mirror::from_document(root),
+            Some(f) => {
+                let map = &mut self.id_map;
+                Mirror::from_document_mapped(root, &mut |b| map.get_or_alloc(f, b))
+            }
+        };
+        let truncated = std::mem::take(&mut mirror.truncated);
+        if truncated.is_empty() {
+            return self.structure_done(slot, mirror, now_ms);
+        }
+        let cmds = self.expand_cmds(&slot, &truncated);
+        if let Some(read) = self.read.as_mut() {
+            read.building = Some((slot, mirror, truncated.len()));
+        }
+        cmds
+    }
+
+    fn expand_cmds(&self, slot: &Slot, ids: &[u32]) -> Vec<CdpCommand> {
+        ids.iter()
+            .map(|id| {
+                let raw = self.id_map.raw.get(id).map(|(_, r)| *r).unwrap_or(*id);
+                CdpCommand::new(
+                    "DOM.describeNode",
+                    json!({ "backendNodeId": raw, "depth": READ_DEPTH, "pierce": true }),
+                    Followup::Expand { slot: slot.clone() },
+                )
+                .on(slot.session())
+            })
+            .collect()
+    }
+
+    fn expand_received(&mut self, slot: Slot, result: Option<&Value>, now_ms: u64) -> Vec<CdpCommand> {
+        let frame = slot.session().and_then(|s| self.child_sessions.get(s)).cloned();
+        let Some(read) = self.read.as_mut() else {
+            return Vec::new();
+        };
+        let Some((_, mirror, pending)) = read.building.as_mut() else {
+            return Vec::new();
+        };
+        match result.and_then(|r| r.get("node")) {
+            Some(node) => match &frame {
+                None => mirror.graft(node, &mut |b| b),
+                Some(f) => {
+                    let map = &mut self.id_map;
+                    mirror.graft(node, &mut |b| map.get_or_alloc(f, b));
+                }
+            },
+            // The node went away mid-read: the structure is not settled.
+            None => mirror.hash ^= 0x5eed,
+        }
+        *pending -= 1;
+        let more = std::mem::take(&mut mirror.truncated);
+        *pending += more.len();
+        let done = *pending == 0;
+        let mut cmds = self.expand_cmds(&slot, &more);
+        if done
+            && let Some((slot, mirror, _)) = self.read.as_mut().and_then(|r| r.building.take())
+        {
+            cmds.extend(self.structure_done(slot, mirror, now_ms));
+        }
+        cmds
+    }
+
+    /// A complete structure read of `slot`.
+    fn structure_done(&mut self, slot: Slot, mirror: Mirror, now_ms: u64) -> Vec<CdpCommand> {
+        match slot {
+            Slot::PageA => {
+                if let Some(read) = self.read.as_mut() {
+                    read.first_hash = Some(mirror.hash);
+                }
+                Vec::new()
+            }
+            Slot::PageB => self.page_structure_b(mirror, now_ms),
+            Slot::ChildA(_) => {
+                if let Some(read) = self.read.as_mut() {
+                    read.child_first_hash = Some(mirror.hash);
+                }
+                Vec::new()
+            }
+            Slot::ChildB(session) => self.child_structure_b(session, mirror, now_ms),
+        }
+    }
+
+    fn page_structure_b(&mut self, mirror: Mirror, now_ms: u64) -> Vec<CdpCommand> {
+        let Some(read) = self.read.take() else {
+            return Vec::new();
+        };
+        if read.first_hash != Some(mirror.hash) {
+            if read.attempt == 0 {
+                // The DOM changed while values were read: read again.
+                self.stats.retries += 1;
+                self.read = Some(ReadInFlight { attempt: 1, first_hash: None, values: None, accepted: None, children: HashMap::new(), ..read });
+                return self.state_read_cmds();
+            }
+            // Still moving: use the newer structure; values of changed nodes may lag one read
+            // (the next read is already triggered by the DOM events).
+            self.stats.unsettled += 1;
+            self.trigger(now_ms);
+        }
+        let child_queue: Vec<String> = self.child_sessions.keys().cloned().collect();
+        self.read = Some(ReadInFlight { accepted: Some(mirror), child_queue, ..read });
+        self.next_child_read(now_ms)
+    }
+
+    fn child_structure_b(&mut self, session: String, mut mirror: Mirror, now_ms: u64) -> Vec<CdpCommand> {
+        let frame = self.child_sessions.get(&session).cloned().unwrap_or_default();
+        let Some(read) = self.read.as_mut() else {
+            return Vec::new();
+        };
+        // A child document reports its own frame id on its owner-side nodes; it must not nest
+        // itself.
+        mirror.unlink_frame(&frame);
+        if read.child_first_hash != Some(mirror.hash) && read.child_attempt == 0 {
+            // The frame changed while it was read: read it again.
+            read.child_attempt = 1;
+            self.stats.retries += 1;
+            return Self::child_read_cmds(&session);
+        }
+        let values = read.child_values.take();
+        read.children.insert(frame, (mirror, values));
+        read.child_queue.retain(|s| *s != session);
+        read.child_attempt = 0;
+        self.next_child_read(now_ms)
+    }
+
     fn child_read_cmds(session: &str) -> Vec<CdpCommand> {
         vec![
-            CdpCommand::new("DOM.getDocument", json!({ "depth": -1, "pierce": true }), Followup::ChildA { session: session.to_string() })
+            CdpCommand::new("DOM.getDocument", json!({ "depth": READ_DEPTH, "pierce": true }), Followup::ChildA { session: session.to_string() })
                 .on(Some(session)),
             CdpCommand::new(
                 "DOMSnapshot.captureSnapshot",
@@ -2006,7 +2089,7 @@ impl<S: EventSink> RecorderEngine<S> {
                 Followup::ChildValues { session: session.to_string() },
             )
             .on(Some(session)),
-            CdpCommand::new("DOM.getDocument", json!({ "depth": -1, "pierce": true }), Followup::ChildB { session: session.to_string() })
+            CdpCommand::new("DOM.getDocument", json!({ "depth": READ_DEPTH, "pierce": true }), Followup::ChildB { session: session.to_string() })
                 .on(Some(session)),
         ]
     }
@@ -2237,13 +2320,18 @@ impl<S: EventSink> RecorderEngine<S> {
 
     /// Live values from `DOMSnapshot.captureSnapshot`, keyed by `backendNodeId`.
     fn parse_values(&self, mirror: &Mirror, r: &Value, map: &dyn Fn(u32) -> Option<u32>) -> Values {
-        let mut out = Values::default();
         let strings: Vec<&str> = r
             .get("strings")
             .and_then(|s| s.as_array())
             .map(|a| a.iter().map(|s| s.as_str().unwrap_or("")).collect())
             .unwrap_or_default();
         let s = |i: &Value| i.as_u64().and_then(|i| strings.get(i as usize)).copied().unwrap_or("");
+        // Facts of every snapshot document first (the page and its same-process frames)...
+        let mut texts: Vec<(u32, String)> = Vec::new();
+        let mut checked: HashSet<u32> = HashSet::new();
+        let mut selected: HashSet<u32> = HashSet::new();
+        let mut sources: Vec<(u32, String)> = Vec::new();
+        let mut scrolls: Vec<(u32, f64, f64)> = Vec::new();
         for doc in r.get("documents").and_then(|d| d.as_array()).into_iter().flatten() {
             let nodes = &doc["nodes"];
             let backends: Vec<u32> = nodes
@@ -2265,7 +2353,7 @@ impl<S: EventSink> RecorderEngine<S> {
                     _ => Vec::new(),
                 }
             };
-            let rare_bool = |key: &str| -> HashSet<u32> {
+            let rare_bool = |key: &str| -> Vec<u32> {
                 nodes
                     .pointer(&format!("/{key}/index"))
                     .and_then(|i| i.as_array())
@@ -2274,39 +2362,12 @@ impl<S: EventSink> RecorderEngine<S> {
                     .filter_map(id_of)
                     .collect()
             };
-            let checked = rare_bool("inputChecked");
-            let selected = rare_bool("optionSelected");
-            for (id, val) in rare_strings("inputValue").into_iter().chain(rare_strings("textValue")) {
-                let ty = mirror.attr(id, "type").unwrap_or("").to_ascii_lowercase();
-                if matches!(ty.as_str(), "checkbox" | "radio" | "hidden") {
-                    continue;
-                }
-                let val = if ty == "password" { "••••".to_string() } else { val };
-                out.inputs.insert(id, InputState { id, val: Some(val), chk: None, sel: None });
-            }
-            for id in mirror.elements_by_tag("input") {
-                let ty = mirror.attr(id, "type").unwrap_or("").to_ascii_lowercase();
-                if matches!(ty.as_str(), "checkbox" | "radio") {
-                    out.inputs.insert(id, InputState { id, val: None, chk: Some(checked.contains(&id)), sel: None });
-                }
-            }
-            for select in mirror.elements_by_tag("select") {
-                if let Some(i) = Self::options_of(mirror, select).iter().position(|o| selected.contains(o)) {
-                    out.inputs.insert(select, InputState { id: select, val: None, chk: None, sel: Some(i) });
-                }
-            }
-            for (id, url) in rare_strings("currentSourceURL") {
-                match mirror.tag(id).map(|t| t.to_ascii_lowercase()).as_deref() {
-                    Some("img") if is_http(&url) => {
-                        out.current_src.insert(id, url);
-                    }
-                    Some("video" | "audio") => {
-                        out.media_src.insert(id, url);
-                    }
-                    _ => {}
-                }
-            }
-            // Element scroll offsets: layout.scrollRects = [scrollLeft, scrollTop, w, h].
+            texts.extend(rare_strings("inputValue"));
+            texts.extend(rare_strings("textValue"));
+            checked.extend(rare_bool("inputChecked"));
+            selected.extend(rare_bool("optionSelected"));
+            sources.extend(rare_strings("currentSourceURL"));
+            // Scroll offsets of every scrolling box: layout.scrollRects = [left, top, w, h].
             let layout = &doc["layout"];
             if let (Some(node_index), Some(rects)) = (
                 layout.get("nodeIndex").and_then(|n| n.as_array()),
@@ -2314,18 +2375,55 @@ impl<S: EventSink> RecorderEngine<S> {
             ) {
                 for (ni, rect) in node_index.iter().zip(rects) {
                     let Some(rect) = rect.as_array() else { continue };
-                    let (x, y) = (
-                        rect.first().and_then(|v| v.as_f64()).unwrap_or(0.0),
-                        rect.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0),
-                    );
+                    let x = rect.first().and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let y = rect.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0);
                     if (x != 0.0 || y != 0.0)
                         && let Some(id) = id_of(ni)
-                        && !matches!(mirror.tag(id), Some("html" | "body"))
                     {
-                        out.el_scroll.insert(id, (x, y));
+                        scrolls.push((id, x, y));
                     }
                 }
             }
+        }
+        // ...then the state derived once (a frame's facts never overwrite another's).
+        let mut out = Values::default();
+        for (id, val) in texts {
+            let ty = mirror.attr(id, "type").unwrap_or("").to_ascii_lowercase();
+            if matches!(ty.as_str(), "checkbox" | "radio" | "hidden") {
+                continue;
+            }
+            let val = if is_sensitive_field(mirror, id) { MASK.to_string() } else { val };
+            out.inputs.insert(id, InputState { id, val: Some(val), chk: None, sel: None });
+        }
+        for id in mirror.elements_by_tag("input") {
+            let ty = mirror.attr(id, "type").unwrap_or("").to_ascii_lowercase();
+            if matches!(ty.as_str(), "checkbox" | "radio") {
+                out.inputs.insert(id, InputState { id, val: None, chk: Some(checked.contains(&id)), sel: None });
+            }
+        }
+        for select in mirror.elements_by_tag("select") {
+            if let Some(i) = Self::options_of(mirror, select).iter().position(|o| selected.contains(o)) {
+                out.inputs.insert(select, InputState { id: select, val: None, chk: None, sel: Some(i) });
+            }
+        }
+        for (id, url) in sources {
+            match mirror.tag(id).map(|t| t.to_ascii_lowercase()).as_deref() {
+                Some("img") if is_http(&url) => {
+                    out.current_src.insert(id, url);
+                }
+                Some("video" | "audio") => {
+                    out.media_src.insert(id, url);
+                }
+                _ => {}
+            }
+        }
+        for (id, x, y) in scrolls {
+            // The root scroller's offset is the window scroll (recorded as `scroll`); a
+            // scrolling <body> (or an html that differs) is a box of its own.
+            if mirror.tag(id) == Some("html") && (x, y) == self.win_scroll {
+                continue;
+            }
+            out.el_scroll.insert(id, (x, y));
         }
         out
     }
@@ -2384,31 +2482,8 @@ impl<S: EventSink> RecorderEngine<S> {
             .unwrap_or_else(|| self.opts.url.clone().unwrap_or_default());
         let title = self.mirror.title();
         let viewport = self.vp();
-        if self.origin_t.is_none() {
-            // Nothing was ever rendered (e.g. the page never committed): an empty document.
-            let el = |id, tag: &str, children| DomNode::Element {
-                id,
-                tag: tag.into(),
-                attrs: BTreeMap::new(),
-                children,
-                ns: None,
-            };
-            let frame = FrameSnapshot {
-                url: url.clone(),
-                title: title.clone(),
-                vp: viewport,
-                color_scheme: Some(self.opts.color_scheme),
-                scroll: [0.0, 0.0],
-                sheets: Vec::new(),
-                adopted_sheets: Vec::new(),
-                tree: el(0, "#doc", vec![el(1, "html", vec![el(2, "body", Vec::new())])]),
-                inputs: Vec::new(),
-                top_layer: Vec::new(),
-                scrollbar: None,
-                opaque: Vec::new(),
-            };
-            self.emit(DcastEvent::new(now, EventPayload::Kf(KfEvent { epoch: 0, frame })));
-        }
+        // Nothing is fabricated: if no state was ever read the stream has no keyframe, and
+        // hosts must treat the recording as failed (see `has_keyframe`).
         let origin = self.origin_t.unwrap_or(now);
         let mut pages = std::mem::take(&mut self.pages);
         for p in &mut pages {
@@ -2452,6 +2527,14 @@ fn box_fraction(r: &Value, x: f64, y: f64) -> Option<(f64, f64)> {
     }
     let round = |v: f64| (v.clamp(0.0, 1.0) * 10_000.0).round() / 10_000.0;
     Some((round((x - x0) / (x1 - x0)), round((y - y0) / (y1 - y0))))
+}
+
+/// What a sensitive field's value becomes, wherever it appears (attribute or live value).
+pub(crate) const MASK: &str = "••••";
+
+/// Passwords, payment card fields and one-time codes: never recorded.
+pub(crate) fn is_sensitive_field(mirror: &Mirror, id: u32) -> bool {
+    super::mirror::is_sensitive(mirror.attr(id, "type"), mirror.attr(id, "autocomplete"))
 }
 
 /// Auto-attach child targets (out-of-process iframes) flattened onto this connection, paused
