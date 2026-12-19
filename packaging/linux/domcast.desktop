@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Domcast
+GenericName=Web Recording Player
+Comment=Play .dcast web recordings
+Exec=domcast play %f
+TryExec=domcast
+Icon=domcast
+Terminal=false
+NoDisplay=false
+Categories=Development;Viewer;
+MimeType=application/x-dcast;
+Keywords=dcast;recording;replay;
+StartupNotify=true

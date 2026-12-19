@@ -1,0 +1,40 @@
+Windows Registry Editor Version 5.00
+
+; UNTESTED: written from the Windows file-association docs, never run on Windows.
+;
+; Per-user .dcast association (no admin): double-click runs `domcast play "<file>"`.
+; Replace C:\\Users\\YOU\\AppData\\Local\\Programs\\domcast\\domcast.exe with the
+; real install path (keep the doubled backslashes), then double-click this file or
+; run:  reg import domcast.reg
+; Remove with domcast-uninstall.reg. The NSIS script installer.nsi writes the same keys.
+
+[HKEY_CURRENT_USER\Software\Classes\.dcast]
+@="Domcast.Recording"
+"Content Type"="application/x-dcast"
+"PerceivedType"="document"
+
+[HKEY_CURRENT_USER\Software\Classes\.dcast\OpenWithProgids]
+"Domcast.Recording"=""
+
+[HKEY_CURRENT_USER\Software\Classes\Domcast.Recording]
+@="Domcast Recording"
+"FriendlyTypeName"="Domcast Recording"
+
+[HKEY_CURRENT_USER\Software\Classes\Domcast.Recording\DefaultIcon]
+@="\"C:\\Users\\YOU\\AppData\\Local\\Programs\\domcast\\domcast.exe\",0"
+
+[HKEY_CURRENT_USER\Software\Classes\Domcast.Recording\shell]
+@="open"
+
+[HKEY_CURRENT_USER\Software\Classes\Domcast.Recording\shell\open]
+@="Play"
+
+[HKEY_CURRENT_USER\Software\Classes\Domcast.Recording\shell\open\command]
+@="\"C:\\Users\\YOU\\AppData\\Local\\Programs\\domcast\\domcast.exe\" play \"%1\""
+
+; "Open with" list entry for the executable itself.
+[HKEY_CURRENT_USER\Software\Classes\Applications\domcast.exe\SupportedTypes]
+".dcast"=""
+
+[HKEY_CURRENT_USER\Software\Classes\Applications\domcast.exe\shell\open\command]
+@="\"C:\\Users\\YOU\\AppData\\Local\\Programs\\domcast\\domcast.exe\" play \"%1\""

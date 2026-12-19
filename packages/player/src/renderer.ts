@@ -74,6 +74,11 @@ function supportsAdoptedSheets(target: Document | ShadowRoot): boolean {
   return !!sheetCtor(doc) && "adoptedStyleSheets" in target;
 }
 
+/** Realm-independent ShadowRoot check (`instanceof ShadowRoot` is always false for the replay iframe's nodes). */
+function isShadowRoot(x: unknown): x is ShadowRoot {
+  return !!x && (x as Node).nodeType === 11 && "host" in (x as object);
+}
+
 /** Realm-independent check (instanceof fails across the replay iframe boundary). */
 function isConstructedSheet(x: unknown): x is CSSStyleSheet {
   return !!x && typeof (x as CSSStyleSheet).replaceSync === "function";
@@ -812,7 +817,7 @@ export class DcastRenderer {
             }
           }
           if (sheetIds && sheetIds.length > 0) {
-            if (target instanceof ShadowRoot) {
+            if (isShadowRoot(target)) {
               this.applyAdoptedSheets(target, target, sheetIds, adoptedMap, isRoot);
             } else {
               this.applyAdoptedSheets(doc, target, sheetIds, adoptedMap, isRoot);
@@ -989,7 +994,7 @@ export class DcastRenderer {
               if (built) target.appendChild(built);
             }
           }
-          if (sheetIds && sheetIds.length > 0 && target instanceof ShadowRoot) {
+          if (sheetIds && sheetIds.length > 0 && isShadowRoot(target)) {
             this.applyAdoptedSheets(target, target, sheetIds, emptyAdopted, true);
           }
           continue;
@@ -1149,7 +1154,7 @@ export class DcastRenderer {
 
     if (c.op === "adopted" && c.sheetIds) {
       const ownerNode = c.ownerId ? this.nodeMap.get(c.ownerId) : doc;
-      if (ownerNode === doc || ownerNode instanceof ShadowRoot) {
+      if (ownerNode === doc || isShadowRoot(ownerNode)) {
         const target = ownerNode as Document | ShadowRoot;
         this.applyAdoptedSheets(target, target, c.sheetIds, new Map(), true);
       }
@@ -1191,6 +1196,8 @@ export class DcastRenderer {
       if (item.kind === "dialog-modal") {
         try {
           if (typeof el.showModal === "function") {
+            // Captured DOM carries open="" (set by showModal), which would leave it non-modal.
+            if (el.open && !el.matches(":modal")) el.removeAttribute("open");
             if (!el.open) el.showModal();
           } else {
             el.setAttribute("open", "");
