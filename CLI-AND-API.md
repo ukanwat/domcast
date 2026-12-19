@@ -99,6 +99,23 @@ domcast edit demo.dcast -o tight.dcast \
 domcast concat part1.dcast part2.dcast -o full.dcast
 ```
 
+**Selector rules apply to the page's state at every moment.** `patch` replays the timeline with
+the reconstructor and evaluates each selector after every keyframe and every mutation batch. An
+element that matches at any moment (inside `--range`/`--from`/`--to`, if given) is in scope, and so is
+every node that is ever inside it. Every place such a node's content is carried is rewritten:
+keyframe trees, nodes added later by mutations, later text and attribute changes, form values,
+and click labels/locators. That covers nodes that appear after the first keyframe, text that
+changes inside them, and elements that only start matching after an attribute change.
+`--redact`/`--blur`/`--set-text` replace text nodes and text-bearing attributes (`value`,
+`title`, `alt`, `placeholder`, `label`, `aria-label`, …) with the placeholder. Redaction is
+permanent: an element that matches during the range is erased everywhere it appears in the file.
+`--remove` drops matching elements and everything later added inside them. `--set-attr`
+sets the attribute on every representation of a matching element. Text rules without a selector
+(`--replace`, `--redact-regex`, and `preset:pii` as a match value, e.g. `--replace
+'preset:pii=[REDACTED]'`) also cover console and network traces, markers, page titles and URLs,
+stylesheets, and annotation text. `--verify-no-pii` scans DOM text and attributes, form values,
+click labels, traces and annotations.
+
 **Declarative `patches.json` (for reproducible CI & agent edits):**
 ```json
 {
@@ -172,7 +189,7 @@ recording; `3` for a missing file or a timestamp before the first keyframe.
 # Data-only annotations track (immutable by default: -o out.dcast or --in-place; --dry-run)
 domcast annotate demo.dcast add --at 3.2s [--dur 2s] [--kind note|chapter|callout] --text "Click Save" \
   [--target n42 | --selector "#save"] [--id step-2] [--meta '{"step":2}'] (-o out.dcast | --in-place)
-domcast annotate demo.dcast list [--kind chapter] [--range 1s..5s] [--json]
+domcast annotate demo.dcast list [--kind chapter] [--range 1s..5s] [--json]   # -> { "annotations": [...] }
 domcast annotate demo.dcast rm a1 a3 (-o out.dcast | --in-place)
 # `inspect` lists annotations in its summary. Exit 2: bad kind/time/selector/--meta JSON,
 # duplicate id, or neither -o nor --in-place; 3: --target node not present at --at, unknown id; 4: -o exists.
@@ -181,6 +198,10 @@ domcast annotate demo.dcast rm a1 a3 (-o out.dcast | --in-place)
 ---
 
 ### 2.4 Export, Preview & Agent Skill
+
+`domcast mcp` serves these commands as MCP tools over stdio (`record_start`, `record_mark`,
+`record_stop`, `inspect`, `diff`, `annotate`, `search`, `patch`, `export`). Each tool result is
+the CLI's `--json` output.
 
 **Frozen pages (`export --at`).** Same guarantees as replay (`SCHEMA.md` §5): sanitized, every
 asset inlined as a `data:` URL, remote subresource URLs dropped (hyperlinks kept), iframes

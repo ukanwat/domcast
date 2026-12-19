@@ -814,7 +814,7 @@ fn mcp_stdio_initialize_list_and_call_match_cli_json() {
 
     let list = rpc(serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).unwrap();
     let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["record_start", "record_mark", "record_stop", "inspect", "search", "patch", "export"]);
+    assert_eq!(names, ["record_start", "record_mark", "record_stop", "inspect", "diff", "annotate", "search", "patch", "export"]);
 
     // A tool result is exactly the CLI's --json output.
     let call = rpc(serde_json::json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {

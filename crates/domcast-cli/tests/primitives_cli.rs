@@ -83,7 +83,7 @@ fn annotate_add_list_rm_and_inspect() {
     assert_eq!(code, 2);
 
     let (code, v) = run(&["annotate", out, "list", "--kind", "chapter"]);
-    assert_eq!((code, v.as_array().unwrap().len()), (0, 1));
+    assert_eq!((code, v["annotations"].as_array().unwrap().len()), (0, 1));
     let (_, v) = run(&["inspect", out]);
     assert_eq!(v["annotations"].as_array().unwrap().len(), 2);
 
@@ -130,4 +130,50 @@ fn export_at_writes_a_frozen_page() {
     let doc = DcastArchive::decode(&bytes).unwrap().doc;
     assert_eq!((doc.meta.viewport.w, doc.meta.viewport.h), (390, 844));
     assert_eq!(doc.meta.color_scheme, domcast_format::ColorScheme::Dark);
+}
+
+#[test]
+fn mcp_exposes_diff_and_annotate() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let a = write_rec(dir.path(), "a.dcast", &["Milk", "Dog"]);
+    let b = write_rec(dir.path(), "b.dcast", &["Milk"]);
+    let out = dir.path().join("ann.dcast");
+    let calls = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "diff", "arguments": {"a": a, "b": b}}}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "annotate", "arguments": {
+            "file": a, "action": "add", "at": "1s", "text": "mail bob@corp.io", "kind": "callout", "out": out}}}),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "annotate", "arguments": {"file": out, "action": "list"}}}),
+        json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "patch", "arguments": {
+            "file": out, "in_place": true, "replace": ["preset:pii=[REDACTED]"], "verify_no_pii": true}}}),
+        json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "annotate", "arguments": {"file": out, "action": "rm", "ids": ["a1"], "in_place": true}}}),
+    ];
+    let mut child = Command::new(env!("CARGO_BIN_EXE_domcast"))
+        .arg("mcp")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        for c in &calls {
+            writeln!(stdin, "{c}").unwrap();
+        }
+    }
+    let output = child.wait_with_output().unwrap();
+    let replies: Vec<Value> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let names: Vec<&str> = replies[0]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(names.contains(&"diff") && names.contains(&"annotate"), "{names:?}");
+    let diff = &replies[1]["result"];
+    assert_eq!((diff["isError"].clone(), diff["structuredContent"]["summary"]["removed"].clone()), (json!(false), json!(1)));
+    assert_eq!(replies[2]["result"]["structuredContent"]["annotation"]["id"], "a1");
+    assert_eq!(replies[3]["result"]["structuredContent"]["annotations"][0]["text"], "mail bob@corp.io");
+    assert_eq!(replies[4]["result"]["isError"], false, "{}", replies[4]);
+    let doc = DcastArchive::decode(&std::fs::read(&out).unwrap()).unwrap().doc;
+    assert!(doc.annotations.is_empty(), "removed by the last call");
+    assert_eq!(replies[5]["result"]["structuredContent"]["removed"][0]["text"], "mail [REDACTED]");
 }

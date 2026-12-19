@@ -27,6 +27,7 @@ Which workflow do you need?
 3. **Always run PII verification before publishing or sharing:**
    - Run `domcast patch raw.dcast -o clean.dcast --spec patches.json --verify-no-pii` (or inline `--replace`/`--redact`/`--remove`).
    - Exit code `6` means residual email, JWT, API key, or card patterns were detected — fix the patch rules and re-run until exit code `0`.
+   - Selector rules (`--redact`, `--remove`, `--set-*`) apply to the page state at every moment, including elements added later by the app; `--replace 'preset:pii=[REDACTED]'` scrubs every email/JWT/API key/card number, including in traces and annotations.
    - Use `--dry-run --json` to preview mutating transforms safely. Commands never prompt on non-TTY stdin and refuse to overwrite existing outputs without `--force` or `--in-place`.
 4. **Use non-blocking sessions when driving a live browser (BrowserOS / Playwright / CDP):**
    - Prefer `start` → drive browser + `mark` → `stop` over juggling background subshells, `SIGINT`, or timing races.

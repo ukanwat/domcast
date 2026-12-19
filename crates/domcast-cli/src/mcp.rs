@@ -13,6 +13,8 @@ const PROTOCOL_VERSION: &str = "2025-06-18";
 enum Arg {
     /// Positional argument.
     Pos,
+    /// Positional arguments, one per array item.
+    PosMany,
     /// `--flag <value>` (string or number).
     Opt(&'static str),
     /// `--flag` when true.
@@ -88,6 +90,41 @@ const TOOLS: &[Tool] = &[
         ],
     },
     Tool {
+        name: "diff",
+        description: "Semantic diff of two recordings (or two moments of one): added/removed/changed elements (matched by id, test id, role + accessible name, not node ids), text, form state, assets and stylesheets. Read `identical`, then `summary`, then `changes`.",
+        subcommand: &["diff"],
+        params: &[
+            ("a", "string", "Recording A (before)", Arg::Pos, true),
+            ("b", "string", "Recording B (after); may equal `a` with different times", Arg::Pos, true),
+            ("at_a", "string", "Moment of A, e.g. 3s (default: final state)", Arg::Opt("--at-a"), false),
+            ("at_b", "string", "Moment of B (default: final state)", Arg::Opt("--at-b"), false),
+            ("max_changes", "integer", "Cap on listed DOM changes (default 200)", Arg::Opt("--max-changes"), false),
+        ],
+    },
+    Tool {
+        name: "annotate",
+        description: "Data-only annotations on a recording's timeline (note | chapter | callout). `action`: add (needs `at` and `text`, plus `out` or `in_place`), list, or rm (needs `ids`, plus `out` or `in_place`).",
+        subcommand: &["annotate"],
+        params: &[
+            ("file", "string", ".dcast file", Arg::Pos, true),
+            ("action", "string", "add | list | rm", Arg::Pos, true),
+            ("ids", "array", "Annotation ids to remove (rm)", Arg::PosMany, false),
+            ("at", "string", "Start time, e.g. 3.2s (add)", Arg::Opt("--at"), false),
+            ("dur", "string", "Duration, e.g. 2s (add)", Arg::Opt("--dur"), false),
+            ("kind", "string", "note | chapter | callout (add; list filter)", Arg::Opt("--kind"), false),
+            ("text", "string", "Annotation text (add)", Arg::Opt("--text"), false),
+            ("target", "string", "Target node id at `at`, e.g. n42 (add)", Arg::Opt("--target"), false),
+            ("selector", "string", "Target CSS selector (add)", Arg::Opt("--selector"), false),
+            ("id", "string", "Explicit annotation id (add)", Arg::Opt("--id"), false),
+            ("meta", "object", "Free-form JSON metadata (add)", Arg::Json("--meta"), false),
+            ("range", "string", "Only annotations active in start..end (list)", Arg::Opt("--range"), false),
+            ("out", "string", "Output .dcast (add/rm)", Arg::Opt("--out"), false),
+            ("in_place", "boolean", "Rewrite the input (add/rm)", Arg::Flag("--in-place"), false),
+            ("dry_run", "boolean", "Report without writing (add/rm)", Arg::Flag("--dry-run"), false),
+            ("force", "boolean", "Overwrite an existing output", Arg::Flag("--force"), false),
+        ],
+    },
+    Tool {
         name: "search",
         description: "Find text across the whole recording timeline (time, node id, snippet per hit).",
         subcommand: &["inspect"],
@@ -110,6 +147,7 @@ const TOOLS: &[Tool] = &[
             ("remove", "array", "Selectors to remove", Arg::Many("--remove"), false),
             ("set_text", "array", "'selector=text' replacements", Arg::Many("--set-text"), false),
             ("set_attr", "array", "'selector@attr=value' replacements", Arg::Many("--set-attr"), false),
+            ("replace", "array", "'match=replacement' everywhere ('re:/x/=y'; 'preset:pii=[REDACTED]')", Arg::Many("--replace"), false),
             ("range", "string", "Limit to time range start..end", Arg::Opt("--range"), false),
             ("verify_no_pii", "boolean", "Fail (policy gate) if PII remains", Arg::Flag("--verify-no-pii"), false),
             ("dry_run", "boolean", "Report what would change", Arg::Flag("--dry-run"), false),
@@ -131,6 +169,9 @@ const TOOLS: &[Tool] = &[
             ("autoplay", "boolean", "HTML autoplay", Arg::Flag("--autoplay"), false),
             ("loop", "boolean", "HTML loop", Arg::Flag("--loop"), false),
             ("copy_mode", "boolean", "HTML copy mode", Arg::Flag("--copy-mode"), false),
+            ("at", "string", "Freeze this moment as a static, script-free page (.html only), e.g. 3.2s", Arg::Opt("--at"), false),
+            ("viewport", "string", "EXPERIMENTAL: replay at another viewport WxH (.html only)", Arg::Opt("--viewport"), false),
+            ("theme", "string", "EXPERIMENTAL: replay as light or dark (.html only)", Arg::Opt("--theme"), false),
             ("force", "boolean", "Overwrite an existing output", Arg::Flag("--force"), false),
         ],
     },
@@ -144,7 +185,7 @@ fn tool_list() -> Value {
             let mut required = Vec::new();
             for (name, ty, desc, arg, req) in t.params {
                 let mut schema = json!({ "type": ty, "description": desc });
-                if matches!(arg, Arg::Many(_)) {
+                if matches!(arg, Arg::Many(_) | Arg::PosMany) {
                     schema["items"] = json!({ "type": "string" });
                 }
                 props.insert((*name).to_string(), schema);
@@ -185,6 +226,14 @@ fn argv(tool: &Tool, args: &Value) -> Result<Vec<String>, String> {
         let bad = || format!("argument '{name}' has the wrong type");
         match arg {
             Arg::Pos => out.push(scalar(v).ok_or_else(bad)?),
+            Arg::PosMany => match v {
+                Value::Array(a) => {
+                    for i in a {
+                        out.push(scalar(i).ok_or_else(bad)?);
+                    }
+                }
+                other => out.push(scalar(other).ok_or_else(bad)?),
+            },
             Arg::Opt(flag) => {
                 out.push((*flag).into());
                 out.push(scalar(v).ok_or_else(bad)?);
@@ -312,5 +361,13 @@ mod tests {
         let a = argv(mark, &json!({ "name": "s1", "data": { "k": 1 } })).unwrap();
         assert_eq!(a, ["mark", "--json", "s1", "--data", r#"{"k":1}"#]);
         assert!(argv(mark, &json!({})).is_err());
+        let ann = TOOLS.iter().find(|t| t.name == "annotate").unwrap();
+        let a = argv(ann, &json!({ "file": "a.dcast", "action": "rm", "ids": ["a1", "a2"], "in_place": true })).unwrap();
+        assert_eq!(a, ["annotate", "--json", "a.dcast", "rm", "a1", "a2", "--in-place"]);
+        let a = argv(ann, &json!({ "file": "a.dcast", "action": "add", "at": "1s", "text": "Hi", "meta": { "n": 1 }, "out": "b.dcast" })).unwrap();
+        assert_eq!(a, ["annotate", "--json", "a.dcast", "add", "--at", "1s", "--text", "Hi", "--meta", r#"{"n":1}"#, "--out", "b.dcast"]);
+        let diff = TOOLS.iter().find(|t| t.name == "diff").unwrap();
+        let a = argv(diff, &json!({ "a": "x.dcast", "b": "y.dcast", "at_b": "2s" })).unwrap();
+        assert_eq!(a, ["diff", "--json", "x.dcast", "y.dcast", "--at-b", "2s"]);
     }
 }

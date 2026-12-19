@@ -154,7 +154,7 @@ pub fn cmd_annotate(args: AnnotateArgs, force: bool, json_mode: bool) -> Result<
             };
             let list = list_annotations(&archive.doc, from, to, kind.as_deref());
             if json_mode {
-                print_json(&list);
+                print_json(&json!({ "annotations": list }));
             } else if list.is_empty() {
                 println!("no annotations");
             } else {
