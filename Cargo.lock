@@ -506,6 +506,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "domcast-cdp-wasm"
+version = "1.0.0"
+dependencies = [
+ "domcast-cdp",
+ "domcast-format",
+ "futures-channel",
+ "futures-util",
+ "hex",
+ "js-sys",
+ "serde",
+ "serde_json",
+ "sha2",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+]
+
+[[package]]
 name = "domcast-cli"
 version = "1.0.0"
 dependencies = [

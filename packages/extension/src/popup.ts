@@ -1,174 +1,79 @@
-import type { RecordingStatus, RuntimeMessage } from "./messages";
+import type { Message, Status } from "./background";
 
-const badgeEl = document.getElementById("status-badge") as HTMLSpanElement;
-const errorEl = document.getElementById("error-banner") as HTMLDivElement;
-const idleView = document.getElementById("idle-view") as HTMLElement;
-const recView = document.getElementById("rec-view") as HTMLElement;
+const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+const badge = $("status-badge");
+const errorEl = $("error-banner");
+const idleView = $("idle-view");
+const recView = $("rec-view");
+const tabTitle = $("tab-title");
+const tabUrl = $("tab-url");
+const optTrace = $<HTMLInputElement>("opt-trace");
+const btnStart = $<HTMLButtonElement>("btn-start");
+const btnStop = $<HTMLButtonElement>("btn-stop");
+const timer = $("timer");
+const markerForm = $<HTMLFormElement>("marker-form");
+const markerInput = $<HTMLInputElement>("marker-input");
+const lastEl = $("last");
 
-const tabTitleEl = document.getElementById("tab-title") as HTMLDivElement;
-const tabUrlEl = document.getElementById("tab-url") as HTMLDivElement;
-const optMic = document.getElementById("opt-mic") as HTMLInputElement;
-const optTabAudio = document.getElementById("opt-tab-audio") as HTMLInputElement;
-const optTrace = document.getElementById("opt-trace") as HTMLInputElement;
-const btnHostPerm = document.getElementById("btn-host-perm") as HTMLButtonElement;
-const btnStart = document.getElementById("btn-start") as HTMLButtonElement;
-const btnOpenLast = document.getElementById("btn-open-last") as HTMLButtonElement;
-
-const timerEl = document.getElementById("timer") as HTMLSpanElement;
-const statEvents = document.getElementById("stat-events") as HTMLSpanElement;
-const statAssets = document.getElementById("stat-assets") as HTMLSpanElement;
-const statPages = document.getElementById("stat-pages") as HTMLSpanElement;
-const statMarkers = document.getElementById("stat-markers") as HTMLSpanElement;
-const markerForm = document.getElementById("marker-form") as HTMLFormElement;
-const markerInput = document.getElementById("marker-input") as HTMLInputElement;
-const btnStop = document.getElementById("btn-stop") as HTMLButtonElement;
-
-let pollTimer: number | null = null;
-let rafTimer: number | null = null;
-let currentStartedAt: number | null = null;
-
-function fmtTimer(ms: number): string {
-  const safe = Math.max(0, ms);
-  const tenths = Math.floor(safe / 100) % 10;
-  const totalSec = Math.floor(safe / 1000);
-  const sec = totalSec % 60;
-  const min = Math.floor(totalSec / 60);
-  return `${String(min).padStart(2, "0")}:${String(sec).padStart(2, "0")}.${tenths}`;
+async function send<T>(msg: Message): Promise<T> {
+  const res = (await chrome.runtime.sendMessage(msg)) as { ok: boolean; value?: T; error?: string };
+  if (!res?.ok) throw new Error(res?.error ?? "no response");
+  return res.value as T;
 }
 
-function sendMsg<R = RecordingStatus>(msg: RuntimeMessage): Promise<R> {
-  return chrome.runtime.sendMessage<RuntimeMessage, R>(msg);
+function fmt(ms: number): string {
+  const s = Math.max(0, ms) / 1000;
+  return `${String(Math.floor(s / 60)).padStart(2, "0")}:${(s % 60).toFixed(1).padStart(4, "0")}`;
 }
 
-function startLiveClock(startedAt: number): void {
-  currentStartedAt = startedAt;
-  if (rafTimer !== null) return;
-  const tick = () => {
-    if (currentStartedAt === null) {
-      rafTimer = null;
-      return;
-    }
-    timerEl.textContent = fmtTimer(Date.now() - currentStartedAt);
-    rafTimer = requestAnimationFrame(tick);
-  };
-  rafTimer = requestAnimationFrame(tick);
-}
-
-function stopLiveClock(): void {
-  currentStartedAt = null;
-  if (rafTimer !== null) {
-    cancelAnimationFrame(rafTimer);
-    rafTimer = null;
+let clock = 0;
+function render(s: Status): void {
+  const recording = s.state !== "idle";
+  idleView.hidden = recording;
+  recView.hidden = !recording;
+  badge.textContent = s.state === "idle" ? "Idle" : s.state === "recording" ? "Recording" : s.state === "starting" ? "Starting" : "Saving";
+  badge.classList.toggle("badge-rec", recording);
+  btnStop.disabled = s.state !== "recording";
+  clearInterval(clock);
+  if (recording) {
+    const tick = () => (timer.textContent = fmt(Date.now() - s.startedAt));
+    tick();
+    clock = setInterval(tick, 100) as unknown as number;
+  }
+  errorEl.hidden = !(s.state === "idle" && s.error);
+  if (s.state === "idle") {
+    errorEl.textContent = s.error ?? "";
+    lastEl.hidden = !s.last;
+    if (s.last) lastEl.textContent = `Saved ${s.last.name} (${(s.last.bytes / 1024).toFixed(0)} KB)`;
   }
 }
 
-function renderStatus(status: RecordingStatus): void {
-  if (status.error) {
-    errorEl.textContent = status.error;
+async function run(action: () => Promise<Status | unknown>): Promise<void> {
+  try {
+    const s = await action();
+    if (s && typeof s === "object" && "state" in s) render(s as Status);
+  } catch (e) {
     errorEl.hidden = false;
-  } else {
-    errorEl.hidden = true;
-  }
-
-  const isRec = status.state === "recording";
-  idleView.hidden = isRec;
-  recView.hidden = !isRec;
-
-  badgeEl.textContent = isRec ? "Recording" : "Idle";
-  badgeEl.classList.toggle("recording", isRec);
-
-  if (isRec) {
-    if (status.startedAt !== null) {
-      startLiveClock(status.startedAt);
-    } else {
-      timerEl.textContent = fmtTimer(status.elapsedMs);
-    }
-    statEvents.textContent = String(status.eventCount);
-    statAssets.textContent = String(status.assetCount);
-    statPages.textContent = String(status.epoch + 1);
-    statMarkers.textContent = String(status.markerCount);
-  } else {
-    stopLiveClock();
-    tabTitleEl.textContent = status.tabTitle || "Current tab";
-    tabUrlEl.textContent = status.tabUrl || "";
-    btnHostPerm.hidden = status.hostPermissionGranted;
-    btnOpenLast.hidden = !status.lastRecordingId;
-    btnOpenLast.dataset.recordingId = status.lastRecordingId ?? "";
+    errorEl.textContent = e instanceof Error ? e.message : String(e);
   }
 }
 
-async function refresh(): Promise<void> {
-  try {
-    const status = await sendMsg<RecordingStatus>({ type: "popup:get-status" });
-    renderStatus(status);
-  } catch (err) {
-    errorEl.textContent = err instanceof Error ? err.message : String(err);
-    errorEl.hidden = false;
-  }
-}
-
-btnHostPerm.addEventListener("click", async () => {
-  try {
-    const granted = await chrome.permissions.request({ origins: ["<all_urls>"] });
-    btnHostPerm.hidden = granted;
-  } catch {
-    // ignore
-  }
-});
-
-btnStart.addEventListener("click", async () => {
-  btnStart.disabled = true;
-  try {
-    const status = await sendMsg<RecordingStatus>({
-      type: "popup:start",
-      options: {
-        mic: optMic.checked,
-        tabAudio: optTabAudio.checked,
-        trace: optTrace.checked,
-      },
-    });
-    renderStatus(status);
-  } finally {
-    btnStart.disabled = false;
-  }
-});
-
-btnStop.addEventListener("click", async () => {
-  btnStop.disabled = true;
-  try {
-    await sendMsg({ type: "popup:stop" });
-    window.close();
-  } finally {
-    btnStop.disabled = false;
-  }
-});
-
-markerForm.addEventListener("submit", async (e) => {
+btnStart.addEventListener("click", () =>
+  run(async () => {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (tab?.id === undefined) throw new Error("no active tab");
+    return send<Status>({ type: "start", tabId: tab.id, trace: optTrace.checked });
+  }),
+);
+btnStop.addEventListener("click", () => run(() => send<Status>({ type: "stop" })));
+markerForm.addEventListener("submit", (e) => {
   e.preventDefault();
-  const label = markerInput.value.trim();
-  markerInput.value = "";
-  const status = await sendMsg<RecordingStatus>({
-    type: "popup:mark",
-    label: label || undefined,
-  });
-  renderStatus(status);
+  void run(() => send({ type: "mark", label: markerInput.value || undefined }).then(() => (markerInput.value = "")));
 });
 
-btnOpenLast.addEventListener("click", async () => {
-  const id = btnOpenLast.dataset.recordingId || undefined;
-  await sendMsg({ type: "popup:open-studio", recordingId: id });
-  window.close();
-});
-
-void refresh();
-pollTimer = window.setInterval(() => {
-  void refresh();
-}, 600);
-
-window.addEventListener("unload", () => {
-  stopLiveClock();
-  if (pollTimer !== null) {
-    window.clearInterval(pollTimer);
-    pollTimer = null;
-  }
-});
+void (async () => {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  tabTitle.textContent = tab?.title ?? "—";
+  tabUrl.textContent = tab?.url ?? "";
+  render(await send<Status>({ type: "status" }));
+})();

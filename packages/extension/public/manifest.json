@@ -2,18 +2,12 @@
   "manifest_version": 3,
   "name": "domcast",
   "version": "1.0.0",
-  "description": "Zero-backend DOM session recorder with offline .dcast v1 export, optional Opus audio, and local PII redaction studio.",
+  "description": "Record any tab to an offline .dcast with domcast's CDP engine (the same recorder as the CLI), then trim and redact it locally.",
+  "minimum_chrome_version": "125",
   "permissions": [
-    "activeTab",
-    "scripting",
-    "webNavigation",
-    "storage",
-    "offscreen",
-    "tabCapture",
-    "downloads"
-  ],
-  "optional_host_permissions": [
-    "<all_urls>"
+    "debugger",
+    "downloads",
+    "tabs"
   ],
   "background": {
     "service_worker": "background.js",
@@ -36,6 +30,6 @@
     "128": "icons/icon-128.png"
   },
   "content_security_policy": {
-    "extension_pages": "script-src 'self'; object-src 'self';"
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';"
   }
 }

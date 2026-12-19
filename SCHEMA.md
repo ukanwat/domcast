@@ -1,6 +1,6 @@
 # `.dcast` v1 Wire Format & Interface Contract
 
-**Single Source of Truth** shared by all Rust crates (`domcast-format`, `domcast-opt`, `domcast-cdp`, `domcast-cli`) and TypeScript packages (`@domcast/capture`, `@domcast/player`, `@domcast/extension`, `@domcast/remotion`, `@domcast/playwright`, `@domcast/react`).
+**Single Source of Truth** shared by all Rust crates (`domcast-format`, `domcast-opt`, `domcast-cdp`, `domcast-cli`) and TypeScript packages (`@domcast/engine`, `@domcast/player`, `@domcast/extension`, `@domcast/remotion`, `@domcast/playwright`, `@domcast/react`).
 
 Any change to this contract requires updating BOTH Rust and TypeScript codecs and passing round-trip tests.
 

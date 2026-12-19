@@ -18,7 +18,7 @@ const common = {
   sourcemap: false,
   target: ["es2022"],
   platform: "node",
-  external: ["@domcast/capture", "playwright", "playwright-core"],
+  external: ["@domcast/engine", "playwright", "playwright-core"],
 };
 
 await Promise.all([
@@ -26,13 +26,11 @@ await Promise.all([
     ...common,
     outfile: path.join(distDir, "index.js"),
     format: "esm",
-    define: { __DOMCAST_MODULE_URL__: "undefined" },
   }),
   build({
     ...common,
     outfile: path.join(distDir, "index.cjs"),
     format: "cjs",
-    define: { __DOMCAST_MODULE_URL__: '""' },
   }),
 ]);
 

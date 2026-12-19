@@ -16,13 +16,8 @@ const root = dirname(fileURLToPath(import.meta.url));
 const distDir = join(root, "dist");
 const iconsDir = join(distDir, "icons");
 
-const playerEntry = resolve(root, "../player/src/index.ts");
-const playerStandaloneEntry = resolve(root, "../player/src/standalone.ts");
-const playerBuiltBundle = resolve(root, "../player/dist/player.min.js");
-
-const captureEntry = resolve(root, "../capture/src/index.ts");
-const captureIifeEntry = resolve(root, "../capture/src/iife.ts");
-const captureBuiltBundle = resolve(root, "../capture/dist/capture-hook.iife.js");
+const engineDir = resolve(root, "node_modules/@domcast/engine");
+const editorDist = resolve(root, "../editor/dist");
 
 // Minimal CRC32 + PNG encoder for crisp zero-dependency extension icons
 const CRC_TABLE = new Uint32Array(256);
@@ -161,122 +156,48 @@ function renderIconPng(size) {
 rmSync(distDir, { recursive: true, force: true });
 mkdirSync(iconsDir, { recursive: true });
 
-// 1. Copy static public files (manifest.json, HTML, CSS)
 cpSync(join(root, "public"), distDir, { recursive: true });
 
-// 2. Generate crisp PNG icons (16, 32, 48, 128) + copy SVG
 for (const size of [16, 32, 48, 128]) {
   writeFileSync(join(iconsDir, `icon-${size}.png`), renderIconPng(size));
 }
 copyFileSync(join(root, "icons/icon.svg"), join(iconsDir, "icon.svg"));
-
-// 3. Bundle extension entry points with esbuild
-const alias = {
-  "@domcast/player": playerEntry,
-  "@domcast/capture": captureEntry,
-};
 
 const shared = {
   bundle: true,
   minify: true,
   target: ["es2022"],
   platform: "browser",
+  conditions: ["browser"],
   legalComments: "none",
-  alias,
+  format: "esm",
 };
 
 await Promise.all([
-  build({
-    ...shared,
-    entryPoints: [join(root, "src/background.ts")],
-    outfile: join(distDir, "background.js"),
-    format: "esm",
-  }),
-  build({
-    ...shared,
-    entryPoints: [join(root, "src/content.ts")],
-    outfile: join(distDir, "content.js"),
-    format: "iife",
-  }),
-  build({
-    ...shared,
-    entryPoints: [join(root, "src/page-bridge.ts")],
-    outfile: join(distDir, "page-bridge.js"),
-    format: "iife",
-  }),
-  build({
-    ...shared,
-    entryPoints: [join(root, "src/popup.ts")],
-    outfile: join(distDir, "popup.js"),
-    format: "esm",
-  }),
-  build({
-    ...shared,
-    entryPoints: [join(root, "src/offscreen.ts")],
-    outfile: join(distDir, "offscreen.js"),
-    format: "esm",
-  }),
-  build({
-    ...shared,
-    entryPoints: [join(root, "src/studio.ts")],
-    outfile: join(distDir, "studio.js"),
-    format: "esm",
-  }),
+  build({ ...shared, entryPoints: [join(root, "src/background.ts")], outfile: join(distDir, "background.js") }),
+  build({ ...shared, entryPoints: [join(root, "src/popup.ts")], outfile: join(distDir, "popup.js") }),
 ]);
 
-// 4. Include capture-hook.iife.js (copy if prebuilt, else bundle from source without touching ../capture)
-if (existsSync(captureBuiltBundle)) {
-  copyFileSync(captureBuiltBundle, join(distDir, "capture-hook.iife.js"));
-} else {
-  await build({
-    bundle: true,
-    minify: true,
-    target: ["es2022"],
-    platform: "browser",
-    legalComments: "none",
-    entryPoints: [captureIifeEntry],
-    outfile: join(distDir, "capture-hook.iife.js"),
-    format: "iife",
-    globalName: "__domcastCapture",
-    footer: {
-      js: "if(typeof window!=='undefined'){window.__domcastCapture=__domcastCapture;}",
-    },
-  });
+// The recording engine (crates/domcast-cdp-wasm) and the standalone editor (packages/editor).
+copyFileSync(join(engineDir, "dist/engine_bg.wasm"), join(distDir, "engine_bg.wasm"));
+if (!existsSync(join(editorDist, "index.html"))) {
+  throw new Error("packages/editor is not built (run its build first)");
 }
-
-// 5. Include player.min.js (copy if prebuilt, else bundle from source without touching ../player)
-if (existsSync(playerBuiltBundle)) {
-  copyFileSync(playerBuiltBundle, join(distDir, "player.min.js"));
-} else {
-  await build({
-    bundle: true,
-    minify: true,
-    target: ["es2022"],
-    platform: "browser",
-    legalComments: "none",
-    entryPoints: [playerStandaloneEntry],
-    outfile: join(distDir, "player.min.js"),
-    format: "iife",
-    globalName: "__domcast__",
-  });
-}
+copyFileSync(join(editorDist, "index.html"), join(distDir, "editor.html"));
+for (const f of ["editor.css", "editor.js", "core_bg.wasm"]) copyFileSync(join(editorDist, f), join(distDir, f));
 
 console.log("\nBuilt @domcast/extension -> dist/");
 const files = [
   "manifest.json",
   "background.js",
-  "content.js",
-  "page-bridge.js",
-  "capture-hook.iife.js",
-  "player.min.js",
+  "engine_bg.wasm",
   "popup.html",
   "popup.css",
   "popup.js",
-  "offscreen.html",
-  "offscreen.js",
-  "studio.html",
-  "studio.css",
-  "studio.js",
+  "editor.html",
+  "editor.css",
+  "editor.js",
+  "core_bg.wasm",
   "icons/icon-16.png",
   "icons/icon-32.png",
   "icons/icon-48.png",
@@ -284,5 +205,5 @@ const files = [
 ];
 for (const f of files) {
   const bytes = statSync(join(distDir, f)).size;
-  console.log(`  ${f.padEnd(22)} ${String(bytes).padStart(7)} B`);
+  console.log(`  ${f.padEnd(22)} ${String(bytes).padStart(8)} B`);
 }
