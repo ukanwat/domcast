@@ -241,6 +241,12 @@ Hover, menu, typing, backspace and scroll use 15 reps; navigation uses 8, with 1
   - fonts whose bytes are on the way, of a family, weight, style and `unicode-range` used by text in the viewport.
   - A face no visible text uses swaps in later, as in a browser. A new document's frames are no longer held per frame for every font referenced.
 - **Server.** A new document sets aside the old one's part-sent asset. A `WANT` whose first asset is a stylesheet or font sets aside a part-sent image or video.
+- **A new document supersedes the old one's delivery (23 Dec, fix/live-navdelivery).**
+  - A new document's keyframe is always a `KF` frame of its own, also when it comes in a state read (it used to ride inside the read's `EVENTS` frame, so the viewer took it for the shown document and held it for every stylesheet and every font they reference: arrived→applied p90 2.2 s).
+  - Queued for the viewer when it is: the old document's state frames not yet sent are dropped, a part-sent one too (the viewer drops its pieces). Acks, `MISSING` and `END` stay.
+  - The old document's bulk (images, media, pixel-tile frames: all assets) stops when its load commits (the `nav`) and at the latest at the new keyframe; a part-sent asset is set aside and resumes only if asked for again or used by the new document. Once the new keyframe exists, a `WANT` for an asset only dead documents used sends nothing.
+  - A `WANT` moves assets to the front of their class (stylesheets, fonts, the rest): a viewer that asks for an image first still gets the fonts of its first paint first. The viewer asks for the fonts of visible text right after the stylesheet texts.
+  - Backpressure never discards a part-sent frame, and frames waiting behind one are not counted as stale: on a link slower than a keyframe per 2 s, the reset used to cut each keyframe off and queue a fresh one of the same size, forever (stripe.com after a page with a video: 12 s with no frame).
 
 ### Stylesheet text as assets (22 Dec, third pass)
 
