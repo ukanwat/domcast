@@ -516,3 +516,7 @@ html, body { overflow-x: clip; }
 .dbox.removed::before { background: var(--del); }
 .dbox.text::before { background: var(--accent); }
 .dbox.text + .dbox.text::before { display: none; }
+.rp-steps button.err { border-color: color-mix(in srgb, var(--del) 45%, var(--line-2)); color: var(--del); font-family: var(--mono); font-size: 12px; }
+.rp-steps button.err b { background: var(--del); color: #fff; }
+.rp.native .rp-stage, .rp.native .tl { max-width: 800px; }
+.rp.native .rp-cap { max-width: 800px; }

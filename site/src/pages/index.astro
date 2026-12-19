@@ -92,6 +92,28 @@ const install = [
         </div>
       </section>
 
+      <section class="sec" id="bugs">
+        <div class="wrap wide">
+          <figure class="rp" data-marks="rec/vercel.marks.json" data-poster="5600">
+            <div class="rp-cap"><span><b>Bug reports with the failed request inside</b></span><span class="hide-sm">vercel.com, recorded with --trace</span></div>
+            <div class="rp-stage"><domcast-player data-src="rec/vercel.dcast" copy-mode></domcast-player></div>
+              <div class="tl">
+                <button class="play" type="button" aria-label="Play or pause" aria-pressed="false">
+                  <svg class="i-play" viewBox="0 0 12 12" aria-hidden="true"><path fill="currentColor" d="M3 1.8v8.4L10 6z" /></svg>
+                  <svg class="i-pause" viewBox="0 0 12 12" aria-hidden="true"><path fill="currentColor" d="M2.5 1.5h2.5v9H2.5zM7 1.5h2.5v9H7z" /></svg>
+                </button>
+                <div class="ruler" role="slider" tabindex="0" aria-label="Recording time"></div>
+                <span class="time">0:00.0</span>
+              </div>
+            <div class="rp-steps" aria-label="Moments"></div>
+            <div class="rp-foot">
+              <a href={rec("vercel.dcast")} download>↓ vercel.dcast <span data-size-of="rec/vercel.dcast"></span></a>
+              <span class="cmdline"><span class="pr">$</span> domcast rec vercel.dcast https://vercel.com/pricing --trace</span>
+            </div>
+          </figure>
+        </div>
+      </section>
+
       <section class="sec" id="demos">
         <div class="wrap wide">
           <figure class="rp" data-steps="clicks" data-poster="4200" data-variants='[{"label":"as recorded","file":"bun.dcast"},{"label":"patched","file":"bun.v16.dcast"}]'>
@@ -117,7 +139,7 @@ const install = [
 
       <section class="sec" id="redact">
         <div class="wrap wide">
-          <figure class="rp" data-poster="7400" data-variants='[{"label":"as recorded","file":"signup.dcast"},{"label":"redacted","file":"signup.redacted.dcast"}]'>
+          <figure class="rp" data-poster="6800" data-variants='[{"label":"as recorded","file":"signup.dcast"},{"label":"redacted","file":"signup.redacted.dcast"}]'>
             <div class="rp-cap"><span><b>Share without leaking what was typed</b></span>
               <span class="tabs" role="tablist" aria-label="Version"><button role="tab" aria-selected="false" data-variant="signup.dcast">as recorded</button><button role="tab" aria-selected="true" data-variant="signup.redacted.dcast">redacted</button></span></div>
             <div class="rp-stage"><domcast-player data-src="rec/signup.redacted.dcast" copy-mode></domcast-player></div>
@@ -161,6 +183,27 @@ const install = [
       </section>
 
       {/* TODO(recorder): "Bug reports" with vercel.com/pricing --trace once Geist Mono fonts are captured. */}
+
+      <section class="sec" id="pixels">
+        <div class="wrap wide">
+          <figure class="rp native" data-poster="2500">
+            <div class="rp-cap"><span><b>WebGL and canvas, as real pixels</b></span><span class="hide-sm">threejs.org · Littlest Tokyo by Glen Fox, CC-BY</span></div>
+            <div class="rp-stage"><domcast-player data-src="rec/tokyo.dcast"></domcast-player></div>
+              <div class="tl">
+                <button class="play" type="button" aria-label="Play or pause" aria-pressed="false">
+                  <svg class="i-play" viewBox="0 0 12 12" aria-hidden="true"><path fill="currentColor" d="M3 1.8v8.4L10 6z" /></svg>
+                  <svg class="i-pause" viewBox="0 0 12 12" aria-hidden="true"><path fill="currentColor" d="M2.5 1.5h2.5v9H2.5zM7 1.5h2.5v9H7z" /></svg>
+                </button>
+                <div class="ruler" role="slider" tabindex="0" aria-label="Recording time"></div>
+                <span class="time">0:00.0</span>
+              </div>
+            <div class="rp-foot">
+              <a href={rec("tokyo.dcast")} download>↓ tokyo.dcast <span data-size-of="rec/tokyo.dcast"></span></a>
+              <span class="cmdline"><span class="pr">$</span> domcast rec tokyo.dcast https://threejs.org/examples/webgl_animation_keyframes.html</span>
+            </div>
+          </figure>
+        </div>
+      </section>
 
       <section class="sec" id="get">
         <div class="wrap wide">

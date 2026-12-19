@@ -6,7 +6,7 @@
 // Plays once when it scrolls into view.
 import { loaded, type PlayerEl } from "./bench";
 
-type Mark = { ms: number; label: string };
+type Mark = { ms: number; label: string; kind?: string };
 const fmt = (ms: number) => {
   const s = Math.max(0, ms) / 1000;
   return `${Math.floor(s / 60)}:${(s % 60).toFixed(1).padStart(4, "0")}`;
@@ -22,6 +22,7 @@ export function mountReplay(fig: HTMLElement, url: (p: string) => string) {
   const steps = fig.querySelector<HTMLElement>(".rp-steps");
   const variants: { label: string; file: string }[] = JSON.parse(fig.dataset.variants || "[]");
   let dur = 1, ms = 0, playing = false, first = true, marks: Mark[] = [];
+  let marksFile: Promise<void> | null = null;
   let diff: { changes: { op: string; a_id?: number; b_id?: number }[] } | null = null;
   const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
 
@@ -91,6 +92,16 @@ export function mountReplay(fig: HTMLElement, url: (p: string) => string) {
       : (meta.markers || []).map((m: any) => ({ ms: m.ms, label: m.label || m.name }));
     build();
     renderSteps(p);
+    // data-marks: moments from `domcast inspect --json` (failed requests, console errors,
+    // clicks), written next to the file by make.sh.
+    if (fig.dataset.marks && !marksFile) {
+      marksFile = fetch(url(fig.dataset.marks)).then((r) => r.json()).then((m: Mark[]) => {
+        marks = m.sort((a, b) => a.ms - b.ms);
+        build();
+        renderSteps(p);
+        set(ms);
+      });
+    }
     p.onFrame((_t, ctx) => { byId = ctx.byId; });
     p.on("time", (e) => { set(e.ms); if (diff) outline(); });
     p.on("state", (e) => { playing = e.playing; play.setAttribute("aria-pressed", String(playing)); });
@@ -113,10 +124,13 @@ export function mountReplay(fig: HTMLElement, url: (p: string) => string) {
   });
   loaded(el).then(() => {}); // the load listener above also covers variant switches
 
+  // Steps are numbered 1, 2, 3…; errors are "!".
+  const num = (i: number) => (marks[i].kind === "err" ? "!" : String(marks.slice(0, i + 1).filter((m) => m.kind !== "err").length));
+
   function build() {
     ruler.innerHTML =
       '<div class="ticks"></div><div class="fill"></div>' +
-      marks.map((m, i) => `<button type="button" class="mk step" style="left:${(m.ms / dur) * 100}%" data-ms="${m.ms}" data-label="${esc(m.label)}" aria-label="Go to step ${i + 1}: ${esc(m.label)}">${i + 1}</button>`).join("") +
+      marks.map((m, i) => `<button type="button" class="mk ${m.kind === "err" ? "err" : "step"}" style="left:${(m.ms / dur) * 100}%" data-ms="${m.ms}" data-label="${esc(m.label)}" aria-label="Go to ${esc(m.label)}">${num(i)}</button>`).join("") +
       '<div class="head"></div>';
     const w = ruler.clientWidth || 800;
     ruler.style.setProperty("--major", `${w / (dur / 1000)}px`);
@@ -129,7 +143,8 @@ export function mountReplay(fig: HTMLElement, url: (p: string) => string) {
     steps.replaceChildren(...marks.map((m, i) => {
       const b = document.createElement("button");
       b.type = "button";
-      b.innerHTML = `<b>${i + 1}</b>${esc(m.label)}`;
+      b.className = m.kind === "err" ? "err" : "";
+      b.innerHTML = `<b>${num(i)}</b>${esc(m.label)}`;
       b.addEventListener("click", () => { p.pause(); p.seek(m.ms + 300); });
       return b;
     }));

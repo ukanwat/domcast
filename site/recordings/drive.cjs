@@ -69,6 +69,20 @@ const scenes = {
     await page.keyboard.type("Jane Doe", { delay: 60 });
     await wait(1200);
   },
+  // vercel.com/pricing: look at the plans, then search the feature table.
+  async pricing(page) {
+    await wait(1200);
+    await page.mouse.move(900, 400, { steps: 14 });
+    await wait(900);
+    const q = page.getByPlaceholder("Search feature…").first();
+    await q.scrollIntoViewIfNeeded();
+    await wait(700);
+    await click(page, q);
+    await page.keyboard.type("SAML", { delay: 90 });
+    await wait(1600);
+    for (let i = 0; i < 10; i++) { await page.mouse.wheel(0, 30); await wait(50); }
+    await wait(1500);
+  },
   // Let the page settle; used for the two releases that get diffed.
   async still() {
     await wait(1500);

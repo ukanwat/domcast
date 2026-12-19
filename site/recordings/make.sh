@@ -24,8 +24,12 @@ fi
 export DOMCAST="$domcast"
 
 # Player: the standalone bundle plus media.min.js (pixel tiles and media), served side by side.
-(cd "$root/packages/player" && pnpm build >/dev/null)
-cp "$root/packages/player/dist/player.min.js" "$root/packages/player/dist/media.min.js" "$assets/"
+# PLAYER_DIST=<dir> uses an already-built player instead (e.g. another checkout's packages/player/dist).
+if [ -z "${PLAYER_DIST:-}" ]; then
+  (cd "$root/packages/player" && pnpm build >/dev/null)
+  PLAYER_DIST="$root/packages/player/dist"
+fi
+cp "$PLAYER_DIST/player.min.js" "$PLAYER_DIST/media.min.js" "$assets/"
 
 rec() { # rec <name> <url> <scene> [extra rec flags]
   local name=$1 url=$2 scene=$3; shift 3
@@ -52,7 +56,9 @@ rec bun https://bun.sh bun
 
 # 3. A sign-up with made-up details typed in, then redacted everywhere in the timeline.
 rec signup https://dashboard.stripe.com/register signup
-"$domcast" edit "$out/signup.dcast" --in-place --trim 0.6s..8.52s --force --json >/dev/null  # drop the blank first paint
+# Start just before the first click: the page has painted by then, so no frame is empty.
+window=$("$domcast" inspect "$out/signup.dcast" --json | node -e 'const d=JSON.parse(require("fs").readFileSync(0));process.stdout.write(`${Math.max(0,d.clicks[0].t_ms-400)/1000}s..${d.duration_ms/1000}s`)')
+"$domcast" edit "$out/signup.dcast" --in-place --trim "$window" --force --json >/dev/null
 # Regex rules match per field across time: a match at any moment redacts that field at every
 # moment (so keystroke prefixes go too), on decoded text (so URL-encoded copies go too).
 "$domcast" patch "$out/signup.dcast" -o "$out/signup.redacted.dcast" --force --json --verify-no-pii \
@@ -73,7 +79,28 @@ rec astro-v7 https://docs.astro.build/en/getting-started/ still
     .map(({ op, a_id, b_id, path }) => ({ op, a_id, b_id, path }));
   process.stdout.write(JSON.stringify({ summary: d.summary, changes }));' >"$out/astro.diff.json"
 
-# 5. The README GIF: a tiny local app, rendered from its recording by domcast itself.
+# 5. A bug report: a real failed request, captured with --trace; its moments go next to it.
+rec vercel https://vercel.com/pricing pricing --trace
+"$domcast" inspect "$out/vercel.dcast" --json | node -e '
+  const d = JSON.parse(require("fs").readFileSync(0));
+  const marks = [...d.failed_network.map((n) => ({ ms: n.t_ms, kind: "err", label: `${n.method} ${new URL(n.url).pathname} → ${n.status}` })),
+    ...d.console_errors.map((c) => ({ ms: c.t_ms, kind: "err", label: String(c.text).slice(0, 60) })),
+    ...d.clicks.map((c) => ({ ms: c.t_ms, kind: "step", label: c.label || c.selector }))];
+  process.stdout.write(JSON.stringify(marks));' >"$out/vercel.marks.json"
+
+# 6. WebGL as pixel tiles. Headless Chrome has no GPU, so render with SwiftShader, and let the
+#    model load before recording.
+port=9334
+profile="$(mktemp -d)"
+"$chrome" --headless=new ${CHROME_NO_SANDBOX:+--no-sandbox} --remote-debugging-port=$port --user-data-dir="$profile" \
+  --window-size=800,500 --use-angle=swiftshader --enable-unsafe-swiftshader --hide-scrollbars --no-first-run \
+  https://threejs.org/examples/webgl_animation_keyframes.html >/dev/null 2>&1 &
+chrome_pid=$!
+sleep 25
+"$domcast" rec "$out/tokyo.dcast" --cdp $port --target three --viewport 800x500 --duration 5s --opt --force --json >/dev/null
+kill $chrome_pid 2>/dev/null || true
+
+# 7. The README GIF: a tiny local app, rendered from its recording by domcast itself.
 python3 -m http.server 8731 --bind 127.0.0.1 --directory "$here/todo-app" >/dev/null 2>&1 &
 server=$!
 trap 'kill $server 2>/dev/null || true' EXIT
