@@ -226,6 +226,9 @@ pub struct ReadStats {
     pub reads: u64,
     pub full_reads: u64,
     pub subtree_reads: u64,
+    /// Time spent in full reads / in subtree reads.
+    pub full_ms: u64,
+    pub subtree_ms: u64,
     /// Longest time a change waited between its event and the start of its read.
     pub max_lag_ms: u64,
     /// Reads whose oldest change waited longer than [`LAG_BOUND_MS`].
@@ -1785,6 +1788,7 @@ impl<S: EventSink> RecorderEngine<S> {
         let cost = now_ms.saturating_sub(read.started);
         self.stats.reads += 1;
         self.stats.subtree_reads += 1;
+        self.stats.subtree_ms += cost;
         self.stats.total_ms += cost;
         self.stats.max_ms = self.stats.max_ms.max(cost);
         self.stats.last_ms = cost;
@@ -3026,6 +3030,7 @@ impl<S: EventSink> RecorderEngine<S> {
         let cost = now_ms.saturating_sub(read.started);
         self.stats.reads += 1;
         self.stats.full_reads += 1;
+        self.stats.full_ms += cost;
         self.stats.total_ms += cost;
         self.stats.max_ms = self.stats.max_ms.max(cost);
         self.stats.last_ms = cost;

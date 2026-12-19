@@ -218,14 +218,16 @@ async fn b2_large_page() {
     eprintln!("B2: {} of {span} counter states, reads {reads:?}", seen.len());
     // Between the first and the last diff (the first keyframe's read is excluded).
     assert!(span >= 25, "the counter ran: {span}");
-    // States can only be coalesced while a keyframe is serialized (O(page), several times
-    // slower in a debug build).
-    let need = if cfg!(debug_assertions) { 8 } else { 9 };
-    assert!(seen.len() * 10 >= span as usize * need, "{} of {span} states recorded", seen.len());
-    assert!(reads.subtree_reads > reads.full_reads, "{reads:?}");
-    // The lag bound holds for the shipped (optimized) engine; a debug build parses the
-    // keyframe read several times slower.
+    // Changes are read where they happen: one subtree read per change, each a small fraction
+    // of a whole-page read (a ratio, so it holds however loaded the machine is).
+    assert!(reads.subtree_reads + reads.full_reads >= seen.len() as u64, "{reads:?}");
+    assert!(reads.subtree_reads > 4 * reads.full_reads, "{reads:?}");
+    let per_subtree = reads.subtree_ms as f64 / reads.subtree_reads.max(1) as f64;
+    let per_full = reads.full_ms as f64 / reads.full_reads.max(1) as f64;
+    assert!(per_subtree * 10.0 < per_full, "subtree read {per_subtree:.1} ms vs full read {per_full:.1} ms");
+    // Capture rate and lag bound: properties of the shipped (optimized) engine.
     if !cfg!(debug_assertions) {
+        assert!(seen.len() * 10 >= span as usize * 9, "{} of {span} states recorded", seen.len());
         assert_eq!(reads.late_reads, 0, "{reads:?}");
     }
     assert_eq!(reads.drift, 0, "{reads:?}");
