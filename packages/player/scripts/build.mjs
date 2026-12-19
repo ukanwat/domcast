@@ -69,6 +69,15 @@ await Promise.all([
     outfile: path.join(distDir, "element.js"),
     format: "esm",
   }),
+  // Optional presentation add-on (smoothed pointer, click ripples, auto-zoom); its own bundle,
+  // so it never counts against the core player's gate.
+  build({
+    ...common,
+    entryPoints: [path.join(root, "src/studio.ts")],
+    outfile: path.join(distDir, "studio.min.js"),
+    format: "iife",
+    globalName: "DomcastStudio",
+  }),
   build({
     ...common,
     entryPoints: [path.join(root, "src/extras.ts")],
@@ -98,7 +107,7 @@ execFileSync(tscBin, ["-p", path.join(root, "tsconfig.json")], {
   stdio: "inherit",
 });
 
-const targets = ["index.js", "element.js", "player.min.js", "extras.js", "media.min.js"];
+const targets = ["index.js", "element.js", "player.min.js", "extras.js", "media.min.js", "studio.min.js"];
 let failed = false;
 
 console.log("\n@domcast/player bundle sizes (gate: <= 15,360 B gzipped):");

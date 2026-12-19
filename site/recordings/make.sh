@@ -23,13 +23,14 @@ if [ ! -x "$domcast" ]; then
 fi
 export DOMCAST="$domcast"
 
-# Player: the standalone bundle plus media.min.js (pixel tiles and media), served side by side.
+# Player: the standalone bundle plus media.min.js (pixel tiles and media) and studio.min.js (the
+# page's presentation add-on), served side by side. All three come from this repo's build.
 # PLAYER_DIST=<dir> uses an already-built player instead (e.g. another checkout's packages/player/dist).
 if [ -z "${PLAYER_DIST:-}" ]; then
   (cd "$root/packages/player" && pnpm build >/dev/null)
   PLAYER_DIST="$root/packages/player/dist"
 fi
-cp "$PLAYER_DIST/player.min.js" "$PLAYER_DIST/media.min.js" "$assets/"
+cp "$PLAYER_DIST/player.min.js" "$PLAYER_DIST/media.min.js" "$PLAYER_DIST/studio.min.js" "$assets/"
 
 rec() { # rec <name> <url> <scene> [extra rec flags]
   local name=$1 url=$2 scene=$3; shift 3
@@ -101,6 +102,13 @@ chrome_pid=$!
 sleep 25
 "$domcast" rec "$out/tokyo.dcast" --cdp $port --target three --viewport 800x500 --duration 5s --opt --force --json >/dev/null
 kill $chrome_pid 2>/dev/null || true
+
+# What the explanatory sections show, all about the agent run: its inspect output, one moment
+# frozen as static HTML, and the same run as an MP4 (the page compares their sizes honestly).
+"$domcast" inspect "$out/stripe.dcast" >"$out/stripe.inspect.txt"
+"$domcast" inspect "$out/stripe.dcast" --json >"$out/stripe.inspect.json"
+"$domcast" export "$out/stripe.dcast" --at 7.5s -o "$out/stripe.frozen.html" --force --json >/dev/null
+"$domcast" export "$out/stripe.dcast" -o "$out/stripe.mp4" --fps 30 --force --json >/dev/null
 
 # 7. The README GIF: a tiny local app, rendered from its recording by domcast itself.
 python3 -m http.server 8731 --bind 127.0.0.1 --directory "$here/todo-app" >/dev/null 2>&1 &

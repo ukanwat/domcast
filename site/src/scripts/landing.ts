@@ -1,10 +1,9 @@
-// Landing page behaviour. Every replay is a <domcast-player> (public/assets/player.min.js)
-// playing a real file under rec/, made by the CLI. All URLs are built from the base path,
-// so the page only ever requests files under /domcast/.
-import { mountReplay } from "./replay";
+// Landing page behaviour. The hero player (show.ts) plays real files under rec/, made by the
+// CLI (recordings/make.sh). All URLs are built from the base path, so the page only ever
+// requests files under /domcast/.
+import { mountShow } from "./show";
+import { mountOps } from "./ops";
 
-const base = document.body.dataset.base || "/";
-const url = (path: string) => base + path;
 const $$ = <T extends Element = HTMLElement>(sel: string) => [...document.querySelectorAll<T>(sel)];
 
 // Theme toggle (shares the docs' key).
@@ -48,13 +47,32 @@ for (const b of $$("[data-get]")) {
   });
 }
 
-// File sizes come from the files, so the page can't drift from rec/.
-const kb = (n: number) => (n < 10240 ? `${(n / 1024).toFixed(1)} KB` : n < 1048576 ? `${Math.round(n / 1024)} KB` : `${(n / 1048576).toFixed(1)} MB`);
-for (const s of $$("[data-size-of]")) {
-  fetch(url(s.dataset.sizeOf!), { method: "HEAD" })
-    .then((r) => Number(r.headers.get("content-length")))
-    .then((n) => { if (n) s.textContent = kb(n); })
-    .catch(() => {});
+mountShow(document.getElementById("show")!);
+mountOps(document.getElementById("bench2")!);
+
+// Agent setup tabs.
+for (const b of $$("[data-agent]")) {
+  b.addEventListener("click", () => {
+    for (const o of $$("[data-agent]")) o.setAttribute("aria-selected", String(o === b));
+    for (const p of $$("[data-agent-pane]")) p.hidden = p.dataset.agentPane !== b.dataset.agent;
+  });
 }
 
-for (const fig of $$("figure.rp:not(.slot)")) mountReplay(fig, url);
+// "How it works": the record step types itself out once, when it scrolls into view.
+const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
+for (const term of $$("[data-type-lines]")) {
+  const lines: string[] = JSON.parse(term.dataset.typeLines!);
+  const out = term.querySelector(".tx")!;
+  if (reduce) { out.textContent = lines.join("\n"); continue; }
+  new IntersectionObserver(async (e, o) => {
+    if (!e[0].isIntersecting) return;
+    o.disconnect();
+    const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    out.textContent = "";
+    for (const [i, line] of lines.entries()) {
+      if (i === 0) for (const ch of line) { out.textContent += ch; await wait(28); }
+      else { await wait(i === 1 ? 500 : 1400); out.textContent += line; }
+      if (i < lines.length - 1) out.textContent += "\n";
+    }
+  }, { threshold: 0.6 }).observe(term);
+}
