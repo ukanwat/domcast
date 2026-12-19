@@ -93,8 +93,9 @@ fn stopping_or_killing_live_leaves_no_chrome() {
     }
 }
 
-/// A navigation that fails (unresolvable host, a 204, a download) ends the start at once with
-/// a clear error, and leaves no browser behind.
+/// `rec`: a navigation that fails (unresolvable host, a 204, a download) ends the recording at
+/// once with a clear error, and leaves no browser behind. (`live` shows the error page
+/// instead, like a browser: see below.)
 #[test]
 fn a_failed_navigation_ends_the_start_at_once() {
     // A local server: /204 answers No Content, /dl a download.
@@ -117,8 +118,10 @@ fn a_failed_navigation_ends_the_start_at_once() {
     let tag = format!("--dc-test-{}", std::process::id());
     for url in ["https://nonexistent-host.invalid/".to_string(), format!("http://127.0.0.1:{port}/204"), format!("http://127.0.0.1:{port}/dl")] {
         let began = Instant::now();
+        let file = std::env::temp_dir().join(format!("dc-fail-{}.dcast", std::process::id()));
+        let _ = std::fs::remove_file(&file);
         let out = Command::new(env!("CARGO_BIN_EXE_domcast"))
-            .args(["live", &url, "--host", "127.0.0.1", "--port", "0"])
+            .args(["rec", &url, "-o", file.to_str().unwrap(), "--duration", "2s"])
             .env("CHROME_ARGS", &tag)
             .output()
             .expect("run domcast live");
@@ -133,4 +136,19 @@ fn a_failed_navigation_ends_the_start_at_once() {
         let stray = Command::new("pgrep").args(["-f", &tag]).output().unwrap();
         assert!(String::from_utf8_lossy(&stray.stdout).trim().is_empty(), "{url}: browser left behind");
     }
+}
+
+/// `live`: a page that fails to load is a page (the browser's error page), not the end of the
+/// session: it serves, and the viewer can reload or go elsewhere.
+#[test]
+fn live_serves_a_page_that_fails_to_load() {
+    let Some((mut live, chrome)) = start("https://nonexistent-host.invalid/") else {
+        eprintln!("skipped: domcast live did not start (see above)");
+        return;
+    };
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(live.try_wait().unwrap().is_none(), "still serving");
+    unsafe { libc_kill(live.id() as i32, 15) };
+    let _ = live.wait();
+    assert!(gone_within(chrome, Duration::from_secs(10)));
 }

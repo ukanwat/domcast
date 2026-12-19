@@ -290,7 +290,9 @@ impl Client {
     }
 
     /// The viewer needs these assets now, most urgent first: they go to the front of its asset
-    /// lane (after the one being chunked).
+    /// lane (after the one being chunked). A WANT is authoritative: the viewer knows what it
+    /// holds, so even an asset sent before is sent again, and one the hub lacks is `MISSING`.
+    /// Never silence.
     pub fn want(&self, hub: &Mutex<Hub>, hashes: &[String]) {
         let hub = hub.lock().unwrap();
         let mut l = self.lanes.lock().unwrap();
@@ -298,9 +300,10 @@ impl Client {
         let mut front = Vec::new();
         let mut missing = Vec::new();
         for h in hashes {
-            if l.sent.contains(h) || l.assets.iter().take(keep).any(|a| &a.hash == h) || front.iter().any(|a: &Asset| &a.hash == h) {
+            if l.assets.iter().take(keep).any(|a| &a.hash == h) || front.iter().any(|a: &Asset| &a.hash == h) {
                 continue;
             }
+            l.sent.remove(h);
             if let Some(i) = l.assets.iter().position(|a| &a.hash == h) {
                 front.extend(l.assets.remove(i));
             } else if let Some(a) = hub.assets.get(h) {
@@ -315,6 +318,13 @@ impl Client {
         }
         if !missing.is_empty() {
             l.urgent.push_back(hub.missing_frame(&missing));
+        }
+        if crate::trace_on() {
+            let state = |h: &String| {
+                let a = hub.assets.get(h).map(|a| a.mime.as_str()).unwrap_or("-");
+                format!("{h}:{a}:{}", if l.sent.contains(h) { "sent" } else if missing.contains(h) { "missing" } else if l.assets.iter().any(|q| &q.hash == h) { "queued" } else { "?" })
+            };
+            crate::trace(json!({ "ev": "want", "t": wall_ms(), "client": self.id, "hashes": hashes.iter().take(12).map(state).collect::<Vec<_>>() }));
         }
         drop(l);
         self.notify.notify_one();
@@ -1382,5 +1392,19 @@ mod tests {
         });
         let css_hash = DcastArchive::asset_hash(css.as_bytes());
         assert_eq!(order, vec![css_hash, font.to_string(), img.to_string()], "stylesheet, its font, then the image");
+    }
+
+    /// A WANT is authoritative: an asset the hub already sent is sent again (the viewer lost
+    /// it, e.g. it could not decode it); never silence.
+    #[test]
+    fn a_want_for_an_asset_already_sent_sends_it_again() {
+        let (mut hub, c) = joined_hub();
+        drain(&c);
+        hub.add_asset("00000000000000aa".into(), "image/png".into(), vec![7; 10]);
+        hub.publish(&[kf(0, mk_frame(page("dcast://a/00000000000000aa"), vec![], vec![]))]);
+        assert_eq!(types(&drain(&c)), vec![frame::KF, frame::ASSET]);
+        let hub = Mutex::new(hub);
+        c.want(&hub, &["00000000000000aa".into()]);
+        assert_eq!(types(&drain(&c)), vec![frame::ASSET], "sent again");
     }
 }

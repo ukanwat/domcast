@@ -43,7 +43,8 @@ pub async fn run(args: LiveArgs) -> Result<(), CliError> {
     .await?;
     let recorder = CdpRecorder::start_with_tap(
         RecordOpts {
-            url: Some(args.url.clone().unwrap_or_else(|| "https://example.com".into())),
+            // The browser starts on its empty page; the page is opened once it is up (below).
+            url: Some("about:blank".into()),
             headless: !args.headed,
             // Someone drives the page and watches the result: read changes as soon as possible.
             read_pacing: ReadPacing::INTERACTIVE,
@@ -56,6 +57,20 @@ pub async fn run(args: LiveArgs) -> Result<(), CliError> {
     .await
     .map_err(crate::session::recorder_start_error)?;
     live.set_control(recorder.session());
+    // Like a browser: a page that fails to load (DNS, TLS, an HTTP error) is a page, Chrome's
+    // error page, streamed with its URL so the viewer can reload; it never ends the session.
+    // Only the infrastructure failing (Chrome, a port) ends `live`.
+    let url = args.url.clone().unwrap_or_else(|| "https://example.com".into());
+    {
+        use domcast_stream::PageControl;
+        match recorder.session().cdp("Page.navigate", serde_json::json!({ "url": url })).await {
+            Ok(r) if r.get("errorText").and_then(|e| e.as_str()).is_some_and(|e| !e.is_empty()) => {
+                eprintln!("domcast live: {url} did not load ({}); the viewer shows the browser's error page", r["errorText"].as_str().unwrap_or(""));
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("domcast live: opening {url}: {e}"),
+        }
+    }
 
     let html = LIVE_HTML.replace("__STREAM_PORT__", &live.local_addr().port().to_string());
     let app = Router::new()

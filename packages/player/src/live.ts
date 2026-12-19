@@ -502,7 +502,16 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         partial.delete(h.hash);
         trace.assets.push({ hash: h.hash, bytes: h.total, first: assetFirst.get(h.hash) ?? arrived, done: arrived });
         if (trace.assets.length > 300) trace.assets.shift();
-        const bytes = await decodeAssetBytes(a.buf, h.enc);
+        let bytes: Uint8Array;
+        try {
+          bytes = await decodeAssetBytes(a.buf, h.enc);
+        } catch (e) {
+          // Bytes that cannot be decoded are missing, said so, never a silent drop.
+          console.warn(`domcast: asset ${h.hash} (${h.mime}) unusable: ${e}`);
+          assets.unavailable(h.hash);
+          if (gated()) styleGate();
+          return;
+        }
         const blob = new Blob([bytes as BlobPart], { type: a.mime });
         await addAsset(h.hash, blob, bytes);
         if (db && !cached.has(h.hash)) {
