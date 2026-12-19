@@ -1547,7 +1547,9 @@ impl<S: EventSink> RecorderEngine<S> {
                         let what = if unreachable.is_empty() { self.nav_url.clone() } else { unreachable };
                         self.nav_error.get_or_insert(format!("{what} (the browser shows its error page)"));
                     }
-                    self.loaded = false;
+                    // A document restored from the back/forward cache is the loaded document it
+                    // was: no load event comes for it.
+                    self.loaded = str_at(p, "/type") == "BackForwardCacheRestore";
                     self.fonts_ok = false;
                     self.doc_started = now_ms;
                     self.trigger(now_ms);

@@ -647,6 +647,26 @@ fn a_new_document_with_the_same_root_id_is_a_new_document() {
     assert_ne!(epochs[0], epochs[1], "a new epoch");
 }
 
+/// Back and Forward restore a document from the back/forward cache: no load event comes for it,
+/// it is the loaded document it was. It shows at once, not after the readiness timeout.
+#[test]
+fn a_document_restored_from_the_back_forward_cache_shows_at_once() {
+    let mut page = Page { body: vec![(10, "p", "first".into())], input_value: String::new() };
+    let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    let setup = engine.setup_commands();
+    answer(&mut engine, &mut page, setup, 0);
+    tick(&mut engine, &mut page, 10);
+    tick(&mut engine, &mut page, 60);
+    assert_eq!(engine.read_stats().keyframes, 1);
+    engine.handle_event("Page.frameNavigated", &json!({ "frame": { "id": "main", "url": "https://other.test/", "loaderId": "L2" }, "type": "BackForwardCacheRestore" }), 100);
+    page.body = vec![(10, "p", "restored".into())];
+    for t in [130u64, 200, 300] {
+        tick(&mut engine, &mut page, t);
+    }
+    assert_eq!(engine.read_stats().keyframes, 2, "the restored document shows within 200 ms, with no load event");
+}
+
 /// A readiness signal (load, fonts, the first sheets read) only asks for the read that shows
 /// the document. One that arrives while that read is in flight is moot once it shows the
 /// first keyframe: the changes that follow are read as subtrees, never behind a second full
