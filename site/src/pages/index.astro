@@ -77,7 +77,7 @@ const chapters = [
 
 // One recording, every operation: the command, one line, and what the panel shows.
 const verbs = [
-  { k: "watch", cmd: "domcast play stripe.dcast", line: "Play it in any browser, or the desktop viewer. Scrub to any moment instantly.", view: "player" },
+  { k: "watch", cmd: "domcast play stripe.dcast", line: "Opens it in the desktop viewer (add --browser for a local page). Scrub to any moment instantly.", view: "player" },
   { k: "search", cmd: "domcast inspect stripe.dcast --search payment", line: "Every time a word was on screen, with the moment and the element.", view: "search" },
   { k: "inspect", cmd: "domcast inspect stripe.dcast", line: "What happened, as text an agent or a terminal can read. Add --json for machines.", view: "inspect" },
   { k: "patch", cmd: "domcast patch bun.dcast --replace '1.5.0=1.6.0'", line: "Change text, attributes or elements in every frame, without re-recording.", view: "patch" },
@@ -235,7 +235,7 @@ const faq = [
             </li>
             <li class="step">
               <span class="num">3</span><h3>Play anywhere</h3>
-              <div class="term static"><span class="tx">&lt;domcast-player src="run.dcast"&gt;{"\n"}$ domcast-viewer run.dcast{"\n"}$ domcast export run.dcast \{"\n"}    -o run.mp4</span></div>
+              <div class="term static"><span class="tx">&lt;domcast-player src="run.dcast"&gt;{"\n"}$ domcast play run.dcast{"\n"}$ domcast export run.dcast \{"\n"}    -o run.mp4</span></div>
               <p>A small player in any page, a desktop window, or a video file when you need pixels.</p>
             </li>
           </ol>
@@ -391,7 +391,7 @@ $ domcast export run.dcast -o run.mp4`}</pre><b>CLI</b><span>Record, inspect, pa
 await cast.mark("checkout");
 await cast.save("test.dcast");`}</pre><b>Playwright</b><span>A recording of every test, from the page you already drive.</span></a>
             <a class="w-card img" href={`${docs}extension/`}><img src={`${base}assets/extension-popup.png`} alt="The domcast Chrome extension's popup, with a Record button" width="320" height="250" loading="lazy" /><b>Chrome extension</b><span>Record the tab you're on, trim and redact. No backend.</span></a>
-            <a class="w-card" href={`${docs}viewer/`}><pre class="code sm">{`$ domcast-viewer run.dcast
+            <a class="w-card" href={`${docs}viewer/`}><pre class="code sm">{`$ domcast play run.dcast
 # a native window on the OS webview:
 # WKWebView, WebView2, WebKitGTK`}</pre><b>Desktop viewer</b><span>Double-click a .dcast. No Electron, no server.</span></a>
             <a class="w-card" href={`${docs}player/`}><pre class="code sm">{`const { ref, ms, activeMarker } =
