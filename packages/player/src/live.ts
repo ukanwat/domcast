@@ -417,6 +417,10 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   // state), so a frame held for its closure stops waiting when one arrives, as a browser
   // abandons the old page's loads on a navigation.
   let latestKf = -1;
+  /** What the frames of the newest document refer to: the server sends nothing for an older one,
+   *  so a font only that one used (its `lacks` stay) must not hold a frame. */
+  let docRefs = new Set<string>();
+  const inDoc = (font: string): boolean => docRefs.has(font) || [...docRefs].some((h) => cssTexts.get(h)?.includes(font));
   const closure = async (text: string, superseded: () => boolean): Promise<void> => {
     const sheets = [...new Set([...text.matchAll(SHEET_REF)].map((m) => m[1]))];
     const faces = (css: string, lacking: string[]): void => {
@@ -429,7 +433,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       faces(text, lacking);
       // New text with a character a font's subset lacks: which font draws it is known only once
       // it is applied, so the larger subsets of all of them come first.
-      for (const [h, chars] of assets.lacks) if ([...chars].some((c) => text.includes(c))) lacking.push(h);
+      for (const [h, chars] of assets.lacks) if ([...chars].some((c) => text.includes(c)) && inDoc(h)) lacking.push(h);
       for (const h of sheets) {
         if (assets.isGone(h)) continue;
         const css = cssTexts.get(h);
@@ -785,7 +789,10 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         // A new document (and what follows it until it is shown) waits at the renderer's gate,
         // out of sight: the page shown is not held. Frames of the document shown wait for their
         // stylesheets and fonts here.
-        if (!(type === KF ? (evs[0][2] as { epoch: number }).epoch !== epoch : swapping())) await closure(text, superseded);
+        const newDoc = type === KF && (evs[0][2] as { epoch: number }).epoch !== epoch;
+        if (newDoc) docRefs = new Set();
+        for (const m of text.matchAll(REF_ANY)) docRefs.add(m[1]);
+        if (!newDoc && !(type === EVENTS && swapping())) await closure(text, superseded);
         if (superseded()) break;
         if (t0 === null && type === KF) t0 = wallNow() + offset - evs[0][0];
         append(evs, seq, b.length, type === EVENTS && seq > joinSeq);

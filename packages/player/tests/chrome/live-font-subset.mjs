@@ -5,6 +5,8 @@
 //   2. Text the subset lacks a character of is held until the larger subset is here.
 //   3. A new page whose missing character is off screen is shown without waiting for it.
 //   4. A new page whose missing character is on screen waits for it. Then the whole file lands.
+//   5. A page left while a larger subset was on its way (the server drops it: nothing for a dead
+//      page goes on the link) holds nothing back on the next pages, which do not use that font.
 // Run: pnpm build && node tests/chrome/live-font-subset.mjs  (CHROME=path, CHROME_NO_SANDBOX=1 inside
 // sandboxes, SUBSET=the built `subset` example of domcast-opt; skipped without it)
 import fs from "node:fs"; import os from "node:os"; import path from "node:path"; import crypto from "node:crypto"; import { execFileSync, spawn } from "node:child_process";
@@ -27,6 +29,8 @@ const doc = (epoch, a, b, far = "far") => [epoch * 10, "kf", { epoch, frame: { u
   fonts: `@font-face{font-family:"Plat";src:url("dcast://a/${hash}");font-weight:400;font-style:normal;font-stretch:100%}`,
   tree: [0, "#doc", {}, [[1, "#d", "html"], [2, "html", {}, [[3, "head", {}, [[4, "style", {}, [[5, "#t", `dcast://a/${cssHash}`]]]]], [6, "body", {}, [[7, "p", { id: "a" }, [[8, "#t", a]]], [9, "p", { id: "b" }, [[10, "#t", b]]], [11, "p", { style: "margin-top:3000px" }, [[12, "#t", far]]]]]]]]] } }];
 const mut = [5, "mut", { epoch: 0, txt: [[10, "AVA Жд То Ш office"]] }];
+const plain = (epoch, a) => { const d = doc(epoch, a, "plain"); d[2].frame.fonts = undefined; d[2].frame.tree[3][1][3][0][3] = []; return d; };
+const mutPlain = [15, "mut", { epoch: 1, txt: [[10, "plain Ж"]] }];
 const S = (x) => JSON.stringify(x);
 const page = (mode) => `<!doctype html><meta charset=utf-8><style>body{margin:0}</style><div id=stage style="width:700px;height:200px"></div>
 <script>
@@ -45,7 +49,16 @@ window.WebSocket = class { constructor() { this.readyState = 0; setTimeout(() =>
     const at = (ms, f) => setTimeout(() => { f(); }, ms);
     const lacks = (seq, sub, chars) => live && this.push(enc(10, seq, json({ hash: "${hash}", sub, lacks: chars })));
     const bytes = (name, v) => { if (live) { window["__" + name] = performance.now(); this.push(font(4, name, v)); } };
-    at(500, () => this.push(live ? font(4, "s1", 1) : font(4, "whole")));
+    if (${mode !== "left"}) at(500, () => this.push(live ? font(4, "s1", 1) : font(4, "whole")));
+    if (${mode === "left"}) {
+      const notice = (seq, sub, chars) => this.push(enc(10, seq, json({ hash: "${hash}", sub, lacks: chars })));
+      at(500, () => this.push(font(4, "s1", 1)));
+      at(1000, () => { notice(1, 2, "ЖдТоШ"); this.push(enc(3, 2, json([${S(mut)}]))); });
+      at(1200, () => this.push(enc(2, 3, json(${S(plain(1, "Next page"))}))));
+      at(1700, () => { window.__mutAt = performance.now(); this.push(enc(3, 4, json([${S(mutPlain)}]))); });
+      at(2700, () => (window.__done = true));
+      return;
+    }
     at(1000, () => { lacks(1, 2, "ЖдТоШ"); this.push(enc(3, 2, json([${S(mut)}]))); });
     at(1300, () => bytes("s2", 2));
     at(1800, () => { lacks(2, 3, "Ω"); this.push(enc(2, 3, json(${S(doc(1, "Page three AVA", "Жд", "Ω far below"))}))); });
@@ -70,7 +83,7 @@ window.WebSocket = class { constructor() { this.readyState = 0; setTimeout(() =>
     }
     if (!window.__done) return requestAnimationFrame(tick);
     const loaded = [...d.fonts].length; const srcs = [...d.styleSheets].flatMap((s) => [...s.cssRules]).filter((r) => r.constructor.name === "CSSFontFaceRule").length;
-    document.title = "RESULT " + JSON.stringify({ seen, first, s2: window.__s2, s3: window.__s3, s4: window.__s4, frames, faces: srcs, loaded, cssAt: window.__cssAt, wantAt: window.__wants.find((w) => w[1].includes("${hash}"))?.[0] ?? null });
+    document.title = "RESULT " + JSON.stringify({ seen, first, mutAt: window.__mutAt, s2: window.__s2, s3: window.__s3, s4: window.__s4, frames, faces: srcs, loaded, cssAt: window.__cssAt, wantAt: window.__wants.find((w) => w[1].includes("${hash}"))?.[0] ?? null });
   };
   requestAnimationFrame(tick);
 })().catch((e) => document.title = "ERR " + e);
@@ -99,7 +112,7 @@ const run = async (mode, port) => {
   } finally { proc.kill(); }
 };
 const port = 9200 + Math.floor(Math.random() * 200);
-const [s, w] = await Promise.all([run("subset", port), run("whole", port + 200)]);
+const [s, w, l] = await Promise.all([run("subset", port), run("whole", port + 200), run("left", port + 400)]);
 const checks = {
   "each text has one width from its first frame to its last": Object.values(s.seen).every((v) => v.length === 1) && Object.keys(s.seen).length === 7,
   "the widths are the whole font's": JSON.stringify(s.seen) === JSON.stringify(w.seen),
@@ -107,10 +120,11 @@ const checks = {
   "new text waits for the subset that has its characters": s.first["AVA Жд То Ш office"] >= s.s2,
   "a new page is not held for a character off screen": s.first["Page three AVA"] < s.s3 - 400,
   "a new page waits for a character on screen, and no longer": s.first["Page four ψΩ"] >= s.s4 && s.first["Page four ψΩ"] < s.s4 + 400,
+  "a font of the page left holds nothing back on the next": l.first["plain Ж"] < l.mutAt + 400,
   "the replaced faces are gone": s.faces === 1 && s.loaded === 1,
   "the font is asked for while the stylesheet is on the way": s.wantAt !== null && s.wantAt < s.cssAt,
 };
 let ok = true;
 for (const [k, v] of Object.entries(checks)) { ok &&= v; console.log(`${v ? "ok  " : "FAIL"} ${k}`); }
-console.log(JSON.stringify({ sizes: [whole.length, s1.length, s2.length], subset: { ...s, png: undefined }, whole: w.seen, shots: tmp }));
+console.log(JSON.stringify({ sizes: [whole.length, s1.length, s2.length], subset: { ...s, png: undefined }, whole: w.seen, left: { ...l, png: undefined }, shots: tmp }));
 process.exit(ok ? 0 : 1);
