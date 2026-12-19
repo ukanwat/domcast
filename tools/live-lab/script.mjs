@@ -42,6 +42,9 @@ export async function script(api, step) {
     return hover("#tile3", 500);
   });
   await step("hover tiles fast sweep back", { kind: "hover", region: [".tiles"] }, () => hover("#tile4", 200));
+  // A click that slides a panel in (the page toggles a class; Chrome runs its 250 ms transition).
+  await step("click slide-in panel open (250 ms transition)", { kind: "click", region: ["#drawer"] }, () => click("#slideBtn", 250));
+  await step("click slide-in panel closed (250 ms transition)", { kind: "click", region: ["#drawer"] }, () => click("#slideBtn", 120));
   await step("open modal", { kind: "click", region: [".modal", "#openModal"] }, () => click("#openModal"));
   await step("close modal", { kind: "click", region: [".modal", "#openModal"] }, () => click("#closeModal"));
   await step("add row", { kind: "click", region: ["#rows", "#addRow"] }, () => click("#addRow"));
@@ -56,6 +59,8 @@ export async function script(api, step) {
     await moveTo(await api.at("#ovf", 0.3, 1.5), 250);
     return click(null);
   });
+  await step("click inline link in a paragraph", { kind: "click", region: ["#inlP"] }, () => click("#inlLink", 250));
+  await step("click inline span in a paragraph", { kind: "click", region: ["#inlP"] }, () => click("#inlSpan", 250));
   await step("click grown button near its edge", { kind: "click", region: ["#growBtn", "#growN"] }, async () => {
     await hover("#growBtn", 250, 0.96, 0.5);
     await sleep(300);

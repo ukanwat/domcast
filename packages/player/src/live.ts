@@ -258,27 +258,30 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   let chain: Promise<void> = Promise.resolve();
   let player: (DomcastPlayer & LiveHooks) | null = null;
   let afterApply: () => void = () => {};
-  // In live control the replica runs CSS transitions (see the renderer's baseCss) for the
-  // viewer's own pointer state only, as a browser fades a hover. A recorded change is the page's
-  // state and shows at once: every transition it starts is ended at once (the page's own
-  // transitions come recorded). Those a local change starts are kept, and run to their end.
-  const localT = new WeakSet<Animation>();
+  // The replica's CSS engine runs transitions natively (see the renderer's baseCss), as Chrome
+  // does on the page: for the viewer's own pointer state and for the page's changes alike (a
+  // class toggled by the page slides in here as there, one RTT later). The page's recorded
+  // transitions are never replayed on top (media.ts), and its pointer state is never applied
+  // (the viewer's own is). Only a write redone because its asset landed late is no change of the
+  // page: the transitions it starts end at once.
   const transitions = (): Animation[] => {
     if (!player) return [];
     const renderer = player.renderer;
     const out: Animation[] = [];
-    // The shown document (the viewer's pointer) and the newest one (recorded changes), if a
-    // next document is being built, with the newest one's frames.
+    // The shown document and the newest one (recorded changes), if a next document is being
+    // built, with the newest one's frames.
     for (const d of new Set([renderer.onScreen.contentDocument, renderer.getDoc(), ...renderer.frameDocs()])) {
       if (!d) continue;
-      // Style is computed first, so the transitions what was just applied starts exist.
+      // Style is computed first, so the transitions what was just written starts exist.
       if (d.documentElement) getComputedStyle(d.documentElement).color;
       for (const a of d.getAnimations?.() ?? []) if ("transitionProperty" in a) out.push(a);
     }
     return out;
   };
-  const settle = (): void => {
-    for (const a of transitions()) if (!localT.has(a)) a.finish();
+  assets.redo = (writes) => {
+    const before = new Set(transitions());
+    writes();
+    for (const a of transitions()) if (!before.has(a)) a.finish();
   };
   let firstState: () => void = () => {};
   const gotState = new Promise<void>((ok) => (firstState = ok));
@@ -311,7 +314,6 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     if (assetUrls.has(hash)) {
       // Sent again because we asked (WANT): whatever waits for it is redone.
       assets.arrived(hash);
-      settle();
       if (gated()) gateSoon();
       return;
     }
@@ -320,7 +322,6 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     if (/^(video\/x-dcast-tile|audio\/x-dcast-opus)$/.test(blob.type)) return void player?.renderer.media?.pump?.();
     if (blob.type.startsWith("text/css")) cssTexts.set(hash, bytes ? new TextDecoder().decode(bytes) : await blob.text());
     assets.arrived(hash);
-    settle();
     landed();
     if (gated()) gateSoon();
   };
@@ -656,7 +657,6 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     if (live) void player.seek(head());
     if (gated()) styleGate();
     if (!wantRaf) wantRaf = requestAnimationFrame(askWant);
-    settle();
     afterApply();
     // The page's values just landed: apply an ack that names this frame, then re-apply the
     // ops still pending on top of them (atomically, before the next paint).
@@ -1062,16 +1062,8 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     let down = false;
     // The local pointer, in replica coordinates (null: outside it).
     let pt: { x: number; y: number; down: boolean } | null = null;
-    // The viewer's pointer state in the replica (hover, :active): a change is local, so the
-    // transitions it starts run (recorded changes are settled first, so theirs never count).
-    let ptState: [Node | null, boolean] = [null, false];
-    const local = (el: Node | null, down: boolean): void => {
-      if (el === ptState[0] && down === ptState[1]) return player?.renderer.pointer(el, down);
-      ptState = [el, down];
-      settle();
-      player?.renderer.pointer(el, down);
-      for (const a of transitions()) localT.add(a);
-    };
+    // The viewer's pointer state in the replica (hover, :active): the transitions it starts run.
+    const local = (el: Node | null, down: boolean): void => player?.renderer.pointer(el, down);
     // The page changed under a still pointer: what is under it now is hovered, as in a browser,
     // down through shadow roots and frames (a frame's element is never the one hovered: what
     // is under the pointer in its document is, as the pointer's own events say).
@@ -1181,17 +1173,29 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       const w = rd.defaultView ?? rd;
       const r = (type: string, fn: (e: never) => void, passive = true): void => w.addEventListener(type, fn as EventListener, { capture: true, signal, passive });
       const at = (e: MouseEvent): [number, number] => toTop(rd, top, e.clientX, e.clientY);
-      // A press on a scrollbar drags the replica's own (its scrolls are sent as offsets).
-      // Only a scrollbar that is there: the strip between the target's padding box and its border,
-      // in its own (untransformed) box. A press elsewhere outside the padding box is the page's
-      // (overflowing text, a stretched link's ::after, a scaled element's edge).
+      // A press on a scrollbar drags the replica's own (its scrolls are sent as offsets). Only on
+      // a scrollbar that is there: the target is a scroll container with a client box (an inline
+      // box has none, and its offsetX/Y are not in its own box), its gutter is not empty, and
+      // the press is in that strip, measured from its border box on screen (scaled back to
+      // its own px). Every other press is the page's (an inline link, overflowing text, a
+      // stretched link's ::after, a scaled element's edge).
       const onBar = (e: MouseEvent): boolean => {
         const t = origin(e) as HTMLElement;
         if (t === rd.documentElement) return e.clientX >= t.clientWidth || e.clientY >= t.clientHeight;
         const cs = rd.defaultView?.getComputedStyle(t);
-        if (!cs || !(t.offsetWidth > 0)) return false;
-        const bar = (x: number, client: number, offset: number, start: number, end: string): boolean => x >= client && x < offset - start - parseFloat(end) && client < offset - start - parseFloat(end);
-        return bar(e.offsetX, t.clientWidth, t.offsetWidth, t.clientLeft, cs.borderRightWidth) || bar(e.offsetY, t.clientHeight, t.offsetHeight, t.clientTop, cs.borderBottomWidth);
+        if (!cs || !(t.clientWidth > 0 && t.clientHeight > 0) || (/^(visible|clip)$/.test(cs.overflowX) && /^(visible|clip)$/.test(cs.overflowY))) return false;
+        const b = t.getBoundingClientRect();
+        const [bl, bt] = [parseFloat(cs.borderLeftWidth), parseFloat(cs.borderTopWidth)];
+        // The gutters: what of the border box is neither border nor client box. A vertical bar
+        // on the left (rtl) widens clientLeft past the left border.
+        const v = t.offsetWidth - t.clientWidth - bl - parseFloat(cs.borderRightWidth);
+        const h = t.offsetHeight - t.clientHeight - bt - parseFloat(cs.borderBottomWidth);
+        const x = ((e.clientX - b.left) * t.offsetWidth) / b.width - t.clientLeft;
+        const y = ((e.clientY - b.top) * t.offsetHeight) / b.height - bt;
+        // (The corner between two bars counts as the vertical bar's.)
+        const inY = y >= 0 && y < t.clientHeight + Math.max(h, 0);
+        const inX = x >= 0 && x < t.clientWidth;
+        return (v > 0 && inY && (t.clientLeft > bl ? x >= bl - t.clientLeft && x < 0 : x >= t.clientWidth && x < t.clientWidth + v)) || (h > 0 && inX && y >= t.clientHeight && y < t.clientHeight + h);
       };
       // Hover and :active are where the viewer's pointer is: local state, at once.
       r("mousemove", (e: MouseEvent) => {

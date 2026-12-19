@@ -56,6 +56,12 @@ form.f input[type=text], form.f select, form.f input[type=date] { font: inherit;
 .lcard:hover { box-shadow: 0 6px 16px rgba(0,0,0,.22); }
 .lcard a { display: block; width: max-content; color: #2346b8; }
 .lcard a::after { content: ""; position: absolute; inset: 0; }
+.inl { margin: 0; }
+/* A panel the page slides in by toggling a class (Chrome runs its transition). */
+.tabcard { position: relative; }
+.slide { position: absolute; right: 16px; top: 12px; display: flex; align-items: center; gap: 12px; }
+#drawer { width: 260px; padding: 10px 14px; border-radius: 8px; background: #3a4466; color: #fff; opacity: 0; transform: translateX(40px); transition: opacity 250ms linear, transform 250ms linear; }
+#drawer.in { opacity: 1; transform: none; }
 .ovf { height: 22px; width: 260px; line-height: 22px; background: #eef; cursor: pointer; }
 button.grow { transition: transform 200ms ease; }
 button.grow:hover { transform: scale(1.15); }

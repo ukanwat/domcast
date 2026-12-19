@@ -19,7 +19,7 @@ import numpy as np
 B = 8          # block size (CSS px)
 T_CHANGE = 10  # mean |delta| per block (0-255) that counts as a change
 T_STRONG = 24  # ... that counts for flicker / final mismatch (JPEG noise is ~2-4)
-EFFECT_KEYS = ["path", "counter", "toggle", "modal", "tab", "jsMenu", "menuPicks", "picked", "rows", "form", "grow", "ovf", "card", "frameClicks"]
+EFFECT_KEYS = ["path", "counter", "toggle", "modal", "tab", "jsMenu", "menuPicks", "picked", "rows", "form", "grow", "ovf", "inl", "drawer", "card", "frameClicks"]
 
 
 def load(d):

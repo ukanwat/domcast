@@ -36,11 +36,15 @@
 
   // Real-site patterns: a time-locked ticker (the page mutates continuously, as real pages do),
   // a stretched card link, overflowing text, a button that grows on hover.
-  S.grow = 0; S.ovf = 0; S.card = null;
+  S.grow = 0; S.ovf = 0; S.card = null; S.inl = 0; S.drawer = false;
   const tick = $("#tick");
   if (tick) setInterval(() => { tick.textContent = "t" + (Math.floor(Date.now() / 200) % 1000); }, 50);
   on("#growBtn", "click", () => { S.grow++; $("#growN").textContent = "grow " + S.grow; note("grow"); });
   on("#ovf", "click", () => { S.ovf++; $("#ovfN").textContent = "ovf " + S.ovf; note("ovf"); });
+  // A click toggles a class that slides a panel in (a CSS transition the page's change starts).
+  on("#slideBtn", "click", () => { S.drawer = !S.drawer; $("#drawer").classList.toggle("in", S.drawer); note("drawer", S.drawer); });
+  // Inline elements in running text (a link, a span with a handler): no client box of their own.
+  for (const s of ["#inlLink", "#inlSpan"]) on(s, "click", (e) => { e.preventDefault(); S.inl++; $("#inlN").textContent = "inline " + S.inl; note("inl", s); });
   for (const a of document.querySelectorAll(".lcard a")) a.addEventListener("click", (e) => { e.preventDefault(); S.card = a.id; $("#cardN").textContent = "card " + a.id; note("card", a.id); });
 
   // SPA routing (history API).
