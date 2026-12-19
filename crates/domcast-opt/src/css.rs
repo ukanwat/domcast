@@ -171,6 +171,8 @@ fn augment_selector_list(header: &str) -> String {
     };
     let core = header.trim();
 
+    // Idempotent: a mapped selector already in the list (a previous pass) is not added again.
+    let existing: std::collections::HashSet<&str> = split_selectors(core).into_iter().map(|s| s.trim()).collect();
     let mut result = Vec::new();
     for sel in split_selectors(core) {
         let s = sel.trim();
@@ -187,12 +189,12 @@ fn augment_selector_list(header: &str) -> String {
                 _ => cap[0].to_string(),
             });
             let mapped_s = mapped.into_owned();
-            if mapped_s != s {
+            if mapped_s != s && !existing.contains(mapped_s.as_str()) && !result.contains(&mapped_s) {
                 result.push(mapped_s);
             }
             if s.contains(":focus-visible") {
                 let focus_fallback = s.replace(":focus-visible", ".dc-focus");
-                if focus_fallback != s && !result.contains(&focus_fallback) {
+                if focus_fallback != s && !existing.contains(focus_fallback.as_str()) && !result.contains(&focus_fallback) {
                     result.push(focus_fallback);
                 }
             }
