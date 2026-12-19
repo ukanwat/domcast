@@ -28,7 +28,7 @@ const FRAME_PART = 0x09;
 
 /** One input for the recorded page, in its CSS pixels (see `domcast_stream::Input`). */
 export type LiveInput =
-  | { k: "mouse"; t: "mousePressed" | "mouseReleased" | "mouseMoved"; x: number; y: number; button?: string; buttons?: number; clicks?: number; mods?: number }
+  | { k: "mouse"; t: "mousePressed" | "mouseReleased" | "mouseMoved"; x: number; y: number; button?: string; buttons?: number; clicks?: number; mods?: number; id?: number; fx?: number; fy?: number }
   | { k: "wheel"; x: number; y: number; dx: number; dy: number; mods?: number }
   | { k: "key"; t: "keyDown" | "keyUp" | "rawKeyDown" | "char"; key?: string; code?: string; text?: string; vk?: number; mods?: number; location?: number; commands?: string[] }
   | { k: "text"; text: string };
@@ -766,8 +766,16 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       return el.isContentEditable || /^(INPUT|TEXTAREA|SELECT|OPTION)$/.test(el.tagName);
     };
     let down = false;
-    const press = (t: "mousePressed" | "mouseReleased", e: MouseEvent): void =>
-      now({ k: "mouse", t, x: e.clientX, y: e.clientY, button: buttons[e.button] || "left", buttons: e.buttons, clicks: e.detail || 1, mods: mods(e) });
+    // A press says what it was aimed at: the node under the pointer and where in its box, so
+    // the page can be hit there even if its layout differs from the replica's (it is loading).
+    const press = (t: "mousePressed" | "mouseReleased", e: MouseEvent): void => {
+      let el: Element | null = origin(e);
+      let id: number | null = null;
+      while (el && (id = rid(el)) === null) el = el.parentElement ?? ((el.getRootNode() as ShadowRoot).host || null);
+      const b = el?.getBoundingClientRect();
+      const at = b && b.width > 0 && b.height > 0 && id !== null ? { id, fx: (e.clientX - b.left) / b.width, fy: (e.clientY - b.top) / b.height } : {};
+      now({ k: "mouse", t, x: e.clientX, y: e.clientY, button: buttons[e.button] || "left", buttons: e.buttons, clicks: e.detail || 1, mods: mods(e), ...at });
+    };
     const key = (t: "keyDown" | "keyUp", keepDefault = false) => (e: KeyboardEvent) => {
       if (!hasControl || e.isComposing || e.keyCode === 229) return;
       const shortcut = (e.metaKey || e.ctrlKey) && !e.altKey ? SHORTCUTS[e.key.toLowerCase()] : undefined;

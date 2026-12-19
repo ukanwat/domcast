@@ -110,6 +110,15 @@ pub enum Input {
         clicks: Option<u32>,
         #[serde(default)]
         mods: Option<u32>,
+        /// Presses and releases: the node the viewer saw under the pointer, and where in its
+        /// border box (`fx`, `fy` in 0..1). Lets the server aim at it when the page's layout
+        /// differs from the replica's (see `aim`).
+        #[serde(default)]
+        id: Option<u32>,
+        #[serde(default)]
+        fx: Option<f64>,
+        #[serde(default)]
+        fy: Option<f64>,
     },
     Wheel {
         x: f64,
@@ -149,7 +158,7 @@ impl Input {
     pub fn to_cdp(&self) -> Result<(&'static str, Value), String> {
         let finite = |v: f64| if v.is_finite() { Ok(v) } else { Err("non-finite coordinate".to_string()) };
         Ok(match self {
-            Input::Mouse { t, x, y, button, buttons, clicks, mods } => {
+            Input::Mouse { t, x, y, button, buttons, clicks, mods, .. } => {
                 if !matches!(t.as_str(), "mousePressed" | "mouseReleased" | "mouseMoved") {
                     return Err(format!("bad mouse event type '{t}'"));
                 }
@@ -323,5 +332,153 @@ mod tests {
         assert_eq!(normalize_url("localhost:8000/a").unwrap(), "https://localhost:8000/a");
         assert_eq!(viewport_size(10.0, 99999.0), (200, 2400));
         assert_eq!(viewport_size(f64::NAN, 700.4), (200, 700));
+    }
+}
+
+/// A press or release is aimed at what the viewer saw: the node under its pointer. The raw
+/// point is hit-tested on the page: on that node (or inside it), it is used as is. Otherwise
+/// (the page's layout differs from the replica's while it loads, or something now covers
+/// the point) the press goes to the same relative place in the node's current border box, if
+/// that point hit-tests to the node; else the raw point stays. Moves, hovers and wheel stay
+/// raw. Returns the point to use and the drift when moved.
+pub async fn aim(ctl: &dyn PageControl, input: &Input) -> Option<((f64, f64), (f64, f64))> {
+    let Input::Mouse { t, x, y, id: Some(id), fx, fy, .. } = input else { return None };
+    if t == "mouseMoved" {
+        return None;
+    }
+    let lands_on = |px: f64, py: f64| async move {
+        let hit = ctl
+            .cdp("DOM.getNodeForLocation", json!({ "x": px.round() as i64, "y": py.round() as i64, "includeUserAgentShadowDOM": false, "ignorePointerEventsNone": true }))
+            .await
+            .ok()?
+            .get("backendNodeId")?
+            .as_u64()? as u32;
+        if hit == *id {
+            return Some(true);
+        }
+        let obj = |b: u32| async move {
+            ctl.cdp("DOM.resolveNode", json!({ "backendNodeId": b, "objectGroup": "domcast" })).await.ok()?.pointer("/object/objectId")?.as_str().map(String::from)
+        };
+        let (target, hit) = (obj(*id).await?, obj(hit).await?);
+        let r = ctl
+            .cdp(
+                "Runtime.callFunctionOn",
+                json!({ "objectId": target, "functionDeclaration": "function(h){for(let n=h;n;n=n.parentNode||n.host)if(n===this)return true;return false}",
+                    "arguments": [{ "objectId": hit }], "returnByValue": true }),
+            )
+            .await
+            .ok()?;
+        r.pointer("/result/value")?.as_bool()
+    };
+    if lands_on(*x, *y).await != Some(false) {
+        return None; // on the node (or nothing to tell): the raw point
+    }
+    let model = ctl.cdp("DOM.getBoxModel", json!({ "backendNodeId": id })).await.ok()?;
+    let q: Vec<f64> = model.pointer("/model/border")?.as_array()?.iter().filter_map(|v| v.as_f64()).collect();
+    if q.len() < 8 {
+        return None;
+    }
+    let (x0, x1) = (q[0].min(q[2]).min(q[4]).min(q[6]), q[0].max(q[2]).max(q[4]).max(q[6]));
+    let (y0, y1) = (q[1].min(q[3]).min(q[5]).min(q[7]), q[1].max(q[3]).max(q[5]).max(q[7]));
+    if x1 - x0 < 1.0 || y1 - y0 < 1.0 {
+        return None;
+    }
+    let nx = (x0 + fx.unwrap_or(0.5).clamp(0.0, 1.0) * (x1 - x0)).clamp(x0 + 0.5, x1 - 0.5);
+    let ny = (y0 + fy.unwrap_or(0.5).clamp(0.0, 1.0) * (y1 - y0)).clamp(y0 + 0.5, y1 - 0.5);
+    if lands_on(nx, ny).await != Some(true) {
+        return None; // covered there too, or off screen: the raw point
+    }
+    Some(((nx, ny), (nx - x, ny - y)))
+}
+
+#[cfg(test)]
+mod aim_tests {
+    use super::*;
+
+    /// A page: node 7 (a button) whose box is `button`; node 9 covers `cover` (a sticky
+    /// header); node 8 is the button's label inside it. Hit-testing answers by those boxes.
+    struct Page {
+        button: (f64, f64, f64, f64),
+        cover: Option<(f64, f64, f64, f64)>,
+    }
+
+    fn inside(b: (f64, f64, f64, f64), x: f64, y: f64) -> bool {
+        x >= b.0 && x <= b.0 + b.2 && y >= b.1 && y <= b.1 + b.3
+    }
+
+    impl PageControl for Page {
+        fn cdp(&self, method: &'static str, p: Value) -> BoxFuture<'_, Result<Value, String>> {
+            Box::pin(async move {
+                Ok(match method {
+                    "DOM.getNodeForLocation" => {
+                        let (x, y) = (p["x"].as_f64().unwrap(), p["y"].as_f64().unwrap());
+                        let hit = if self.cover.is_some_and(|c| inside(c, x, y)) {
+                            9
+                        } else if inside(self.button, x, y) {
+                            8 // the label inside the button
+                        } else {
+                            1 // the body
+                        };
+                        json!({ "backendNodeId": hit })
+                    }
+                    "DOM.resolveNode" => json!({ "object": { "objectId": p["backendNodeId"].to_string() } }),
+                    // Is the hit (argument) the target (this) or inside it? 8 is inside 7.
+                    "Runtime.callFunctionOn" => {
+                        let (this, hit) = (p["objectId"].as_str().unwrap().to_string(), p["arguments"][0]["objectId"].as_str().unwrap().to_string());
+                        json!({ "result": { "value": this == hit || (this == "7" && hit == "8") } })
+                    }
+                    "DOM.getBoxModel" => {
+                        let (x, y, w, h) = self.button;
+                        json!({ "model": { "border": [x, y, x + w, y, x + w, y + h, x, y + h] } })
+                    }
+                    _ => Value::Null,
+                })
+            })
+        }
+        fn set_viewport(&self, _: u32, _: u32) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+        fn mark(&self, _: String, _: Option<String>, _: Option<Value>) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+        fn pause_reads(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+        fn resume_reads(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+        fn settle(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+        fn reads_started(&self) -> BoxFuture<'_, u64> {
+            Box::pin(async { 0 })
+        }
+        fn engine_state(&self) -> BoxFuture<'_, Value> {
+            Box::pin(async { Value::Null })
+        }
+    }
+
+    fn press(x: f64, y: f64) -> Input {
+        Input::Mouse { t: "mousePressed".into(), x, y, button: Some("left".into()), buttons: Some(1), clicks: Some(1), mods: None, id: Some(7), fx: Some(0.25), fy: Some(0.5) }
+    }
+
+    #[tokio::test]
+    async fn a_press_aimed_at_what_the_viewer_saw() {
+        // The replica showed the button at (100, 100); the page's layout put it 40 px lower
+        // (a font or image landed there first): the press goes to the button.
+        let page = Page { button: (100.0, 140.0, 80.0, 20.0), cover: None };
+        let ((x, y), (dx, dy)) = aim(&page, &press(120.0, 110.0)).await.expect("aimed");
+        assert_eq!((x, y), (120.0, 150.0));
+        assert_eq!((dx, dy), (0.0, 40.0));
+        // The raw point is on the button (its label): raw.
+        let same = Page { button: (100.0, 100.0, 80.0, 20.0), cover: None };
+        assert!(aim(&same, &press(120.0, 110.0)).await.is_none());
+        // Inside the button's box but covered (a sticky header moved in), and the button's
+        // other spots covered too: no point hits it, so the raw point stays.
+        let covered = Page { button: (100.0, 100.0, 80.0, 20.0), cover: Some((0.0, 0.0, 1000.0, 130.0)) };
+        assert!(aim(&covered, &press(120.0, 110.0)).await.is_none());
+        // Moves stay raw.
+        let mv = Input::Mouse { t: "mouseMoved".into(), x: 120.0, y: 110.0, button: None, buttons: None, clicks: None, mods: None, id: Some(7), fx: Some(0.5), fy: Some(0.5) };
+        assert!(aim(&page, &mv).await.is_none());
     }
 }

@@ -230,7 +230,14 @@ async fn handle(tcp: TcpStream, opts: Arc<ServerOpts>, hub: Arc<Mutex<Hub>>, con
                         Input::Text { .. } | Input::Wheel { .. } => true,
                         Input::Mouse { .. } => false,
                     };
-                    if let Ok((method, params)) = input.to_cdp() {
+                    if let Ok((method, mut params)) = input.to_cdp() {
+                        // Aimed at the node the viewer saw (layout may differ while loading).
+                        if let Some(((nx, ny), (dx, dy))) = crate::control::aim(ctl.as_ref(), &input).await {
+                            params["x"] = json!(nx);
+                            params["y"] = json!(ny);
+                            crate::trace(json!({ "ev": "GEOMETRY_DRIFT", "t": wall_ms(), "client": disp_client.id, "dx": dx, "dy": dy }));
+                            eprintln!("domcast: GEOMETRY_DRIFT: a press landed {dx:.0},{dy:.0} px off its target; aimed at the target");
+                        }
                         // Bounded: a page that stops answering must not hold later input.
                         if tokio::time::timeout(Duration::from_secs(2), ctl.cdp(method, params)).await.is_err() {
                             crate::trace(json!({ "ev": "dispatch_timeout", "t": wall_ms(), "method": method }));
