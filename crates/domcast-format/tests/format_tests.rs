@@ -889,3 +889,43 @@ fn sanitizer_strips_autofocus() {
     assert!(is_forbidden_attr("input", "AutoFocus"));
     assert!(!is_forbidden_attr("input", "placeholder"));
 }
+
+/// Search covers text, never binary bytes: base64 `data:` payloads (inline fonts in CSS, images
+/// in attributes) are not searched; CSS text and attributes are.
+#[test]
+fn search_ignores_binary_data_url_payloads() {
+    let tree = DomNode::Element {
+        id: 1,
+        tag: "#doc".into(),
+        attrs: BTreeMap::new(),
+        children: vec![DomNode::Element {
+            id: 2,
+            tag: "html".into(),
+            attrs: BTreeMap::new(),
+            children: vec![
+                DomNode::Element {
+                    id: 3,
+                    tag: "style".into(),
+                    attrs: BTreeMap::new(),
+                    children: vec![DomNode::Text {
+                        id: 2_000_000_001,
+                        text: "@font-face{src:url(data:font/woff2;base64,d09GMgABAAAAAQXyzzyQ)} .pricing-card{color:red}".into(),
+                    }],
+                    ns: None,
+                },
+                DomNode::Element {
+                    id: 4,
+                    tag: "img".into(),
+                    attrs: [("src".to_string(), "data:image/png;base64,iVBORw0KGgoXyzzyQ".to_string())].into_iter().collect(),
+                    children: vec![],
+                    ns: None,
+                },
+            ],
+            ns: None,
+        }],
+        ns: None,
+    };
+    let doc = make_base_doc(tree, vec![]);
+    assert!(search_timeline(&doc, "xyzzy").is_empty(), "{:?}", search_timeline(&doc, "xyzzy"));
+    assert_eq!(search_timeline(&doc, "pricing-card").len(), 1);
+}
