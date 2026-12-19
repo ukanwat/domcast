@@ -2708,10 +2708,11 @@ impl<S: EventSink> RecorderEngine<S> {
     /// Final state read plus the bytes renderers still hold that no network event reported
     /// (e.g. served from cache before attach). Nothing is ever fetched outside the browser.
     pub fn finalize_commands(&mut self, now_ms: u64) -> Vec<CdpCommand> {
+        // A read in flight is superseded by the final read: what it held is emitted first.
         self.read = None;
-        if self.subtree.take().is_some() {
-            self.flush_held();
-        }
+        self.subtree = None;
+        self.building = None;
+        self.flush_held();
         // The final read starts now (not at the last emitted event: on a quiet page that was the
         // first keyframe, which misdated the final state and its read cost).
         let mut cmds = self.begin_read(now_ms.max(self.last_t));
@@ -3891,9 +3892,15 @@ impl<S: EventSink> RecorderEngine<S> {
     /// anything still pending, then `on_end` with the metadata and the final state, which
     /// sinks use to self-check the stream.
     pub fn end(&mut self, now_ms: u64) {
+        // Reads still in flight can no longer complete: whatever waited behind them (logs,
+        // scrolls, inputs, ...) is emitted, never dropped.
+        self.read = None;
+        self.subtree = None;
+        self.building = None;
+        self.flush_held();
         let now = self.stamp(now_ms);
         // A document never shown (e.g. stopped during load) is shown as it is now.
-        if self.mirror.root.is_some() && self.shown.as_ref().map(|s| s.root) != self.mirror.root {
+        if self.mirror.root.is_some() && !self.shown_current() {
             self.emit_kf(KfReason::NewDocument, now);
         }
         let final_frame = self.current_frame();
