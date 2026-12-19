@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>domcast: screen recordings you can edit like code</title>
+<meta name="description" content="domcast records web pages as DOM, not pixels: one self-contained .dcast file you can scrub, search, inspect, patch and export. A project by Utkarsh Kanwat.">
+<link rel="icon" href="data:,">
+<script>
+  // Served at / and at /domcast (rewrite). Relative URLs need the trailing slash.
+  if (!location.pathname.endsWith("/") && !/\.[a-z0-9]+$/i.test(location.pathname)) {
+    location.replace(location.pathname + "/" + location.search + location.hash);
+  }
+</script>
+<link rel="stylesheet" href="style.css">
+<script src="assets/player.min.js" defer></script>
+<script src="main.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <a class="name" href="./">domcast</a>
+  <nav>
+    <a href="#inspect">inspect</a>
+    <a href="#edit">edit</a>
+    <a href="#recordings">recordings</a>
+    <a href="#install">install</a>
+    <a href="https://github.com/ukanwat/domcast/tree/main/docs">docs</a>
+    <a href="https://github.com/ukanwat/domcast">github</a>
+  </nav>
+</header>
+
+<main>
+  <section class="hero">
+    <h1>Screen recordings you can edit like code.</h1>
+    <p class="lede">
+      domcast records a web page as the page itself (DOM, CSS, fonts, images), not as pixels.
+      The result is one self-contained <code>.dcast</code> file you can play, scrub, search,
+      inspect, patch and export. I think of it as the SVG of screen recordings.
+    </p>
+    <div class="pwrap" style="--r: 0.64"><domcast-player id="hero" class="player" src="rec/todo.dcast" controls copy-mode search autoplay loop></domcast-player></div>
+    <p class="caption">
+      That isn't a video. It's a <span data-size-of="rec/todo.dcast">small</span> <code>.dcast</code> recorded with
+      <code>domcast rec</code> from a little local app, playing in a 14 KB (gzipped) player.
+      Pause it, drag the scrubber, turn on copy mode and select text, or search for “review”.
+    </p>
+  </section>
+
+  <section id="inspect">
+    <h2>Inspect it</h2>
+    <p>
+      The same file, read from the command line. This is the real output for the recording above,
+      the way an agent would see it: no screenshots, no vision model.
+    </p>
+    <div class="tabs" role="tablist">
+      <button role="tab" aria-selected="true" data-tab="summary">inspect --json</button>
+      <button role="tab" aria-selected="false" data-tab="at">inspect --at 7.0s</button>
+      <button role="tab" aria-selected="false" data-tab="search">inspect --search review --json</button>
+    </div>
+    <pre class="out" id="inspect-out" tabindex="0">loading…</pre>
+    <p class="jump" id="inspect-jump"></p>
+  </section>
+
+  <section id="edit">
+    <h2>Edit it</h2>
+    <p>
+      Because it's a document, you change it like one. Restyle it live in the page with the player API,
+      or rewrite the file itself with <code>domcast patch</code> (every keyframe and mutation, so the change
+      holds at every point in the timeline).
+    </p>
+    <div class="edit">
+      <div class="pwrap" style="--r: 0.64"><domcast-player id="editor" class="player" src="rec/todo.dcast" controls></domcast-player></div>
+      <div class="edit-side">
+        <div class="choices" role="radiogroup" aria-label="Variant">
+          <label><input type="radio" name="variant" value="original" checked> original file</label>
+          <label><input type="radio" name="variant" value="css"> <code>player.injectCSS(…)</code></label>
+          <label><input type="radio" name="variant" value="patch"> patched file</label>
+        </div>
+        <pre class="out small" id="edit-code"></pre>
+      </div>
+    </div>
+  </section>
+
+  <section id="recordings">
+    <h2>A few real recordings</h2>
+    <p>
+      Recorded with the CLI against the live sites, driven by a small Playwright script
+      (<a href="https://github.com/ukanwat/domcast/tree/main/site/recordings">site/recordings</a>).
+      Nothing hand-edited. Each one loads only when you press play.
+    </p>
+    <div class="cards">
+      <figure class="card" data-src="rec/hn.dcast" data-ratio="0.6545">
+        <div class="card-stage"><button type="button" class="load">▶ play</button></div>
+        <figcaption><b>Hacker News</b>: front page, scroll, into a comment thread. <span class="meta" data-size-of="rec/hn.dcast"></span> · <a href="rec/hn.dcast" download>.dcast</a></figcaption>
+      </figure>
+      <figure class="card" data-src="rec/npr.dcast" data-ratio="0.64">
+        <div class="card-stage"><button type="button" class="load">▶ play</button></div>
+        <figcaption><b>text.npr.org</b>: scrolling the text-only site. <span class="meta" data-size-of="rec/npr.dcast"></span> · <a href="rec/npr.dcast" download>.dcast</a></figcaption>
+      </figure>
+      <figure class="card" data-src="rec/danluu.dcast" data-ratio="0.64">
+        <div class="card-stage"><button type="button" class="load">▶ play</button></div>
+        <figcaption><b>danluu.com</b>: a long list of essays. <span class="meta" data-size-of="rec/danluu.dcast"></span> · <a href="rec/danluu.dcast" download>.dcast</a></figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section id="primitives">
+    <h2>What's in it</h2>
+    <p>One Rust binary and a small player. Each command does one thing and has <code>--json</code>; how you combine them is up to you.</p>
+    <dl class="prims">
+      <dt><a href="https://github.com/ukanwat/domcast/blob/main/docs/rec.md">rec</a> · start / mark / stop</dt><dd>record a page in Chrome you launch, attach to (<code>--cdp</code>), or around a command</dd>
+      <dt><a href="https://github.com/ukanwat/domcast/blob/main/docs/play.md">play</a></dt><dd>local preview server</dd>
+      <dt><a href="https://github.com/ukanwat/domcast/blob/main/docs/inspect.md">inspect</a> · <a href="https://github.com/ukanwat/domcast/blob/main/docs/search.md">search</a></dt><dd>summary, DOM at a time, diff between times, timeline search, assets, Playwright test</dd>
+      <dt><a href="https://github.com/ukanwat/domcast/blob/main/docs/patch.md">patch</a></dt><dd>rewrite or redact nodes, text, attributes, inputs, traces; <code>--verify-no-pii</code></dd>
+      <dt><a href="https://github.com/ukanwat/domcast/blob/main/docs/edit.md">edit</a> · <a href="https://github.com/ukanwat/domcast/blob/main/docs/concat.md">concat</a></dt><dd>trim, cut, speed, compress idle, join files</dd>
+      <dt><a href="https://github.com/ukanwat/domcast/blob/main/docs/export.md">export</a></dt><dd>standalone .html, .mp4, .webm, .gif, Markdown guide</dd>
+      <dt><a href="https://github.com/ukanwat/domcast/blob/main/docs/verify.md">verify</a></dt><dd>check a file, replay it in headless Chrome, or compare a live page with its replay</dd>
+      <dt><a href="https://github.com/ukanwat/domcast/blob/main/docs/mcp.md">mcp</a> · skill</dt><dd>the same tools for agents over MCP, plus an installable skill</dd>
+      <dt><a href="https://github.com/ukanwat/domcast/blob/main/docs/player.md">player</a></dt><dd><code>&lt;domcast-player&gt;</code> and a headless API (<code>seek</code>, <code>search</code>, <code>rect</code>, <code>injectCSS</code>, <code>onFrame</code>)</dd>
+      <!-- TODO(merge): add `live` / `rec --stream` (w25-stream), @domcast/core (w25-core), native viewer `domcast play` (w2-viewer) once merged -->
+    </dl>
+  </section>
+
+  <section id="agents">
+    <h2>For agents</h2>
+    <p>
+      I mostly expect agents to do the recording, inspecting and editing, and people to watch and share the result.
+      Every command prints JSON on stdout and uses fixed exit codes, and <code>domcast mcp</code> serves
+      record / inspect / search / patch / export as MCP tools:
+    </p>
+<pre class="out small">{
+  "mcpServers": {
+    "domcast": { "command": "domcast", "args": ["mcp"] }
+  }
+}</pre>
+    <p><code>domcast skill install</code> drops a SKILL.md into Claude Code, Codex, Cursor or Antigravity's skill folders.</p>
+  </section>
+
+  <section id="install">
+    <h2>Install</h2>
+    <!-- TODO(release): swap for the real release channel (binaries / crates.io / npm) once published -->
+<pre class="out small">cargo install --git https://github.com/ukanwat/domcast domcast-cli
+domcast rec demo.dcast https://news.ycombinator.com --headed   # Ctrl+C to stop
+domcast export demo.dcast -o demo.html                         # one file, opens anywhere</pre>
+    <p>To embed a recording, include the player and point it at a file:</p>
+<pre class="out small">&lt;script src="player.min.js"&gt;&lt;/script&gt;
+&lt;domcast-player src="demo.dcast" controls copy-mode search&gt;&lt;/domcast-player&gt;</pre>
+  </section>
+
+  <section id="limits">
+    <h2>Limits</h2>
+    <ul>
+      <li>Recording needs Chrome or Chromium (it reads the page through the DevTools protocol).</li>
+      <li>DRM video can't be captured, and canvas is stored as image snapshots rather than DOM.</li>
+      <li>Replays are static documents: no page scripts run, so you can't click into a recording and use the app.</li>
+      <li>Anything the page never loaded during the recording isn't in the file.</li>
+    </ul>
+  </section>
+
+  <section id="why" class="placeholder">
+    <h2>Why I built this</h2>
+    <!-- PLACEHOLDER: Utkarsh to write this section. Keep it short, first person. -->
+    <p><b>[Placeholder for Utkarsh: a few sentences on why I built this.]</b></p>
+  </section>
+</main>
+
+<footer>
+  domcast is a personal project by <a href="https://utkarshkanwat.com">Utkarsh Kanwat</a> ·
+  <a href="https://github.com/ukanwat/domcast">source</a> · MIT
+</footer>
+</body>
+</html>

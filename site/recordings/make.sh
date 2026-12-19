@@ -36,21 +36,25 @@ rec() { # rec <name> <url> <viewport>
 
 rec todo "http://127.0.0.1:$port/" 1000x640
 rec hn "https://news.ycombinator.com/" 1100x720
-# TODO(site): third real recording. Wikipedia fails `verify --browser` as recorded
-# (head icon links blocked by the player CSP). Candidates that pass unpatched today:
-# info.cern.ch/hypertext/WWW/TheProject.html, danluu.com, text.npr.org.
+rec npr "https://text.npr.org/" 1000x640
+rec danluu "https://danluu.com/" 1000x640
 
 # The "edit it" section: one file-level patch of the todo recording.
+# TODO(patch): show --redact here once it also covers nodes added by later mutations
+# (today `--redact "#list label"` misses the re-rendered list after ~4s).
 "$domcast" patch "$out/todo.dcast" -o "$out/todo.patched.dcast" --force \
-  --redact "#list label" --set-text "h1=my list" --json >/dev/null
+  --set-text "h1=my list" --remove ".tag" --replace "Record a real site=Record Hacker News" --json >/dev/null
+for gone in "Record a real site" "docs"; do
+  "$domcast" inspect "$out/todo.patched.dcast" --search "$gone" --json | grep -q '^\[\]$' || { echo "patch left '$gone' in the file" >&2; exit 1; }
+done
 
 # The "inspect it" section shows these verbatim.
 "$domcast" inspect "$out/todo.dcast" --json >"$out/todo.inspect.json"
 "$domcast" inspect "$out/todo.dcast" --at 7.0s >"$out/todo.at-7s.txt"
 "$domcast" inspect "$out/todo.dcast" --search "review" --json >"$out/todo.search.json"
 
-for f in todo todo.patched hn; do
-  "$domcast" verify "$out/$f.dcast" --browser --json >/dev/null
+for f in todo todo.patched hn npr danluu; do
+  "$domcast" verify "$out/$f.dcast" --browser --json >/dev/null || { echo "verify failed: $f" >&2; exit 1; }
 done
 
 # README GIF, rendered from the recording by domcast itself.

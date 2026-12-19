@@ -35,7 +35,7 @@ await cast.save("raw.dcast");
 
 ### Option D: Interactive human capture
 ```bash
-domcast rec raw.dcast https://myapp.com --size 1280x800 --redact-preset pii
+domcast rec raw.dcast https://myapp.com --viewport 1280x800 --headed
 ```
 
 ## 2. Optimize, Tighten Pacing & Stitch Takes
@@ -72,7 +72,7 @@ domcast patch full.dcast -o clean.dcast --spec patches.json --dry-run --json
 domcast patch full.dcast -o clean.dcast --spec patches.json --verify-no-pii
 ```
 - Exit code `6` means `--verify-no-pii` detected residual email, JWT, API key, or card patterns. Inspect or broaden your rules and re-run.
-- One-off inline flags also work: `--replace "real@corp.com=alex@acme.dev"`, `--replace "re:/sk-[A-Za-z0-9]{20,}/=sk-demo-redacted"`, `--redact ".api-key,[data-pii]"`, `--remove ".cookie-banner"`, `--set ".pricing-card@data-featured=true"`, scoped with `--from 2.0s --to 6.5s`.
+- One-off inline flags also work: `--replace "real@corp.com=alex@acme.dev"`, `--replace "re:/sk-[A-Za-z0-9]{20,}/=sk-demo-redacted"`, `--redact ".api-key,[data-pii]"`, `--remove ".cookie-banner"`, `--set-attr ".pricing-card@data-featured=true"`, scoped with `--from 2.0s --to 6.5s`.
 
 Inspect recorded timestamps, selectors, and markers before authoring tour steps:
 ```bash
@@ -132,7 +132,7 @@ domcast play clean.dcast --wrapper ./tour.html --port 4173
 ```
 Changes to `clean.dcast` or `tour.html` auto-reload immediately. When satisfied, ship it as a single offline file:
 ```bash
-domcast export clean.dcast -o tour.html --template ./tour.html
+domcast export clean.dcast -o tour.html --wrapper ./tour.html
 ```
 
 See `examples/guided-tour/` for a complete ~120-line forkable implementation with Next/Back, step progress, beacon, tooltip, and smooth zoom.

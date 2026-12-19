@@ -5,10 +5,12 @@
 **/.turbo
 *.dcast
 !bench/fixtures/*.dcast
+!site/rec/*.dcast
 .DS_Store
 .worktrees
 *.log
 *.mp4
 *.webm
 *.gif
+!docs/media/*.gif
 /tmp

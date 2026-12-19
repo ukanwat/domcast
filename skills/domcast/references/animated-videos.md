@@ -7,7 +7,7 @@ Compose studio-grade product videos with lossless DOM zoom, custom cursor follow
 Any HTML/CSS/JS/GSAP/React/Remotion scene can render deterministically to MP4:
 
 ```bash
-domcast export demo.dcast -o launch.mp4 --wrapper ./scene.html --fps 60 --scale 2
+domcast export demo.dcast -o launch.mp4 --wrapper ./scene.html --fps 60 --dpr 2
 ```
 
 Inside `./scene.html`, define the standard frame hook:
@@ -19,7 +19,7 @@ window.__domcastRender = async (ms) => {
 ```
 - Headless Chrome evaluates `window.__domcastRender(ms)` at exact frames `t = 0, 1000/fps, 2000/fps, ...` and pipes lossless frames directly into `ffmpeg` (muxing any optional Opus audio track cleanly).
 - If no `window.__domcastRender` hook is defined, `domcast` drives `<domcast-player>` directly via `seek(ms)`.
-- Zero dropped frames, zero real-time jitter, and crisp vector/font scaling at `--scale 2`.
+- Zero dropped frames, zero real-time jitter, and crisp vector/font scaling at `--dpr 2`.
 
 ## 2. Lossless Zoom, Custom Cursor & In-Page State Animations
 
@@ -138,7 +138,7 @@ window.__domcastRender = async (ms) => {
 2. Preview locally with auto-reload: `domcast play clean.dcast --wrapper ./scene.html --port 4173`.
 3. Render final output:
    ```bash
-   domcast export clean.dcast -o launch.mp4 --wrapper ./scene.html --fps 60 --scale 2
+   domcast export clean.dcast -o launch.mp4 --wrapper ./scene.html --fps 60 --dpr 2
    # Other formats via extension or --to html|mp4|webm|gif|guide
    domcast export clean.dcast -o preview.gif --to gif --wrapper ./scene.html
    ```

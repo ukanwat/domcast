@@ -4,6 +4,7 @@ const path = require("node:path");
 const { chromium } = require(require.resolve("playwright", { paths: [path.join(__dirname, "../../packages/playwright")] }));
 
 const scene = process.argv[2];
+const sceneName = { npr: "read", danluu: "read" }[scene] || scene;
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function moveTo(page, locator) {
@@ -60,22 +61,22 @@ const scenes = {
     await scroll(page, 700);
     await wait(1200);
   },
-  async wiki(page) {
+  // A plain reading session: scroll, rest on a link, scroll back.
+  async read(page) {
     await wait(1000);
-    await scroll(page, 600);
+    await scroll(page, 500);
     await wait(800);
-    await scroll(page, 900);
-    await wait(800);
-    // hover the first article link that is on screen right now
     const link = await page.evaluateHandle(() =>
-      [...document.querySelectorAll("#mw-content-text p a")].find((a) => {
+      [...document.querySelectorAll("a[href]")].find((a) => {
         const r = a.getBoundingClientRect();
         return r.top > 120 && r.bottom < innerHeight - 40 && r.width > 0;
       }),
     );
     if (link.asElement()) await moveTo(page, link.asElement());
     await wait(1200);
-    await scroll(page, -1500);
+    await scroll(page, 600);
+    await wait(800);
+    await scroll(page, -1100);
     await wait(1000);
   },
 };
@@ -86,7 +87,7 @@ const scenes = {
   const pages = browser.contexts().flatMap((c) => c.pages());
   const page = pages.find((p) => !p.url().startsWith("about:")) || pages[0];
   if (!page) throw new Error(`no page on ${process.env.DOMCAST_CDP_URL}`);
-  await scenes[scene](page);
+  await scenes[sceneName](page);
   process.exit(0);
 })().catch((e) => {
   console.error(e);
