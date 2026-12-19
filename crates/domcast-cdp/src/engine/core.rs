@@ -110,6 +110,9 @@ pub enum Purpose {
     Mark { name: String, label: Option<String>, sel: Option<String>, data: Option<Value> },
     /// An input / scroll interaction: the node's live values are read next.
     Values,
+    /// A pointer down / up / click on the reported target; `kb`: no pointer (keyboard or
+    /// `element.click()`), so the coordinates are the target's centre.
+    Ptr { k: PtrKind, x: f64, y: f64, kb: bool },
 }
 
 /// What the engine wants done with the result of a [`CdpCommand`].
@@ -152,7 +155,8 @@ pub enum Followup {
     ResourceTree { session: Option<String> },
     ResourceContent { url: String, mime: String, res_type: String },
     Pointer { t: u64, k: PtrKind, x: f64, y: f64 },
-    PointerBox { t: u64, event: Box<PtrEvent> },
+    /// Target box: element-relative offsets (`center`: also the event's coordinates).
+    PointerBox { t: u64, event: Box<PtrEvent>, center: bool },
     /// Accessibility role/name of a click target (`Accessibility.getPartialAXTree`).
     PointerAx { t: u64, event: Box<PtrEvent> },
     Take { t: u64, purpose: Purpose },
@@ -1401,6 +1405,14 @@ impl<S: EventSink> RecorderEngine<S> {
                     );
                     return Vec::new();
                 }
+                if kind != PtrKind::Move
+                    && let h @ 1.. = handle("s")
+                    && self.iso_ctx.is_some()
+                {
+                    // The event's own target, not whatever is under the coordinates now.
+                    let kb = v.get("kb").and_then(|b| b.as_u64()) == Some(1);
+                    return self.take(h, t, Purpose::Ptr { k: kind, x, y, kb });
+                }
                 self.last_hover_probe = Some(t);
                 vec![CdpCommand::new(
                     "DOM.getNodeForLocation",
@@ -2493,35 +2505,13 @@ impl<S: EventSink> RecorderEngine<S> {
                     .and_then(|b| b.as_u64())
                     .map(|b| b as u32)
                     .filter(|b| self.mirror.nodes.contains_key(b));
-                let detailed = matches!(k, PtrKind::Click | PtrKind::Down);
-                let event = PtrEvent {
-                    epoch: self.epoch,
-                    k,
-                    x,
-                    y,
-                    id,
-                    sel: id.filter(|_| detailed).and_then(|id| self.mirror.selector_for(id)),
-                    label: id.filter(|_| detailed).and_then(|id| self.mirror.label_for(id)),
-                    hover: id.map(|id| self.mirror.element_chain(id)),
-                    focus: self.focus,
-                    tx: None,
-                    ty: None,
-                    loc: None,
-                };
-                match id {
-                    // The target's box gives the element-relative offset (tx/ty).
-                    Some(id) => vec![CdpCommand::new(
-                        "DOM.getBoxModel",
-                        json!({ "backendNodeId": id }),
-                        Followup::PointerBox { t, event: Box::new(event) },
-                    )],
-                    None => {
-                        self.push(t, EventPayload::Ptr(event));
-                        Vec::new()
-                    }
-                }
+                self.pointer_on(t, k, x, y, id, false)
             }
-            Followup::PointerBox { t, mut event } => {
+            Followup::PointerBox { t, mut event, center } => {
+                if center && let Some((cx, cy)) = result.ok().and_then(box_center) {
+                    event.x = cx;
+                    event.y = cy;
+                }
                 if let Some((tx, ty)) = result.ok().and_then(|r| box_fraction(r, event.x, event.y)) {
                     event.tx = Some(tx);
                     event.ty = Some(ty);
@@ -2570,6 +2560,12 @@ impl<S: EventSink> RecorderEngine<S> {
                     Purpose::Mark { name, label, sel, data } => {
                         self.record_mark(t, name, label, sel, id, data);
                         Vec::new()
+                    }
+                    Purpose::Ptr { k, x, y, kb } => {
+                        // Still in the state, or in the state shown at `t` (removed by a
+                        // re-render the click itself caused).
+                        let id = id.filter(|id| self.mirror.node(*id).is_some());
+                        self.pointer_on(t, k, x, y, id, kb)
                     }
                     _ if id.is_none() => Vec::new(),
                     Purpose::Values => {
@@ -2969,6 +2965,38 @@ impl<S: EventSink> RecorderEngine<S> {
         cmds
     }
 
+    /// A pointer event on target `id`, then its box (offsets; the centre when `kb`) and, for
+    /// clicks, its accessibility locator.
+    fn pointer_on(&mut self, t: u64, k: PtrKind, x: f64, y: f64, id: Option<u32>, kb: bool) -> Vec<CdpCommand> {
+        let detailed = matches!(k, PtrKind::Click | PtrKind::Down);
+        let event = PtrEvent {
+            epoch: self.epoch,
+            k,
+            x,
+            y,
+            id,
+            sel: id.filter(|_| detailed).and_then(|id| self.mirror.selector_for(id)),
+            label: id.filter(|_| detailed).and_then(|id| self.mirror.label_for(id)),
+            hover: id.map(|id| self.mirror.element_chain(id)),
+            focus: self.focus,
+            tx: None,
+            ty: None,
+            loc: None,
+        };
+        match id {
+            // The target's box gives the element-relative offset (tx/ty).
+            Some(id) => vec![CdpCommand::new(
+                "DOM.getBoxModel",
+                json!({ "backendNodeId": id }),
+                Followup::PointerBox { t, event: Box::new(event), center: kb },
+            )],
+            None => {
+                self.push(t, EventPayload::Ptr(event));
+                Vec::new()
+            }
+        }
+    }
+
     /// Semantic locator for an action target: role and accessible name from the engine's
     /// accessibility tree (nearest meaningful node walking up from the hit node), plus test id,
     /// label, text and a short CSS path from the state tree.
@@ -3000,17 +3028,18 @@ impl<S: EventSink> RecorderEngine<S> {
             cur = n.get("parentId").and_then(|p| p.as_str()).and_then(|p| by_id.get(p).copied());
             hops += 1;
         }
+        // A target already gone from the page (its click re-rendered it) has no AX node: its
+        // role and name come from the recorded element (implicit ARIA role, name sources).
         let role = cur
             .and_then(|n| n.pointer("/role/value"))
             .and_then(|v| v.as_str())
-            .unwrap_or("generic")
-            .to_string();
-        let name = cur
-            .and_then(|n| n.pointer("/name/value"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
+            .map(|r| r.to_string())
+            .unwrap_or_else(|| self.implicit_role(id).unwrap_or("generic").to_string());
+        let name = match cur {
+            Some(n) => n.pointer("/name/value").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
+            None if self.implicit_role(id).is_some() => self.mirror.label_for(id).unwrap_or_default(),
+            None => String::new(),
+        };
         let target = cur
             .and_then(|n| n.get("backendDOMNodeId"))
             .and_then(|b| b.as_u64())
@@ -3027,6 +3056,39 @@ impl<S: EventSink> RecorderEngine<S> {
             test_id: attr("data-testid").or_else(|| attr("data-test-id")).or_else(|| attr("data-test")),
             css: self.mirror.selector_for(target).unwrap_or_default(),
         }
+    }
+
+    /// HTML-AAM implicit role of an element (explicit `role` first), for common controls.
+    fn implicit_role(&self, id: u32) -> Option<&'static str> {
+        if let Some(r) = self.mirror.attr(id, "role").and_then(|r| r.split_whitespace().next()) {
+            return ROLES.iter().find(|k| k.eq_ignore_ascii_case(r)).copied();
+        }
+        let tag = self.mirror.tag(id)?.to_ascii_lowercase();
+        let ty = self.mirror.attr(id, "type").unwrap_or("text").to_ascii_lowercase();
+        Some(match tag.as_str() {
+            "button" | "summary" => "button",
+            "a" | "area" if self.mirror.attr(id, "href").is_some() => "link",
+            "input" => match ty.as_str() {
+                "button" | "submit" | "reset" | "image" => "button",
+                "checkbox" => "checkbox",
+                "radio" => "radio",
+                "range" => "slider",
+                "number" => "spinbutton",
+                "search" => "searchbox",
+                "hidden" => return None,
+                _ => "textbox",
+            },
+            "textarea" => "textbox",
+            "select" => "combobox",
+            "option" => "option",
+            "img" => "img",
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => "heading",
+            "li" => "listitem",
+            "ul" | "ol" => "list",
+            "nav" => "navigation",
+            "dialog" => "dialog",
+            _ => return None,
+        })
     }
 
     fn abort_read(&mut self, now_ms: u64) {
@@ -3248,6 +3310,19 @@ impl<S: EventSink> RecorderEngine<S> {
 }
 
 /// Fractional (0..1) position of viewport point `x,y` inside a `DOM.getBoxModel` border box.
+/// Roles accepted from an explicit `role` attribute when the AX tree cannot be asked.
+const ROLES: &[&str] = &[
+    "button", "link", "checkbox", "radio", "switch", "tab", "menuitem", "menuitemcheckbox",
+    "menuitemradio", "option", "textbox", "searchbox", "combobox", "slider", "spinbutton",
+    "listitem", "treeitem", "gridcell", "row", "heading", "img", "dialog", "navigation",
+];
+
+/// Centre of a `DOM.getBoxModel` border box.
+fn box_center(r: &Value) -> Option<(f64, f64)> {
+    let quad: Vec<f64> = r.pointer("/model/border")?.as_array()?.iter().filter_map(|v| v.as_f64()).collect();
+    (quad.len() == 8).then(|| ((quad[0] + quad[2] + quad[4] + quad[6]) / 4.0, (quad[1] + quad[3] + quad[5] + quad[7]) / 4.0))
+}
+
 fn box_fraction(r: &Value, x: f64, y: f64) -> Option<(f64, f64)> {
     let quad: Vec<f64> = r.pointer("/model/border")?.as_array()?.iter().filter_map(|v| v.as_f64()).collect();
     if quad.len() != 8 {

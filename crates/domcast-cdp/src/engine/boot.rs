@@ -11,7 +11,9 @@ pub const INTERACTION_BINDING: &str = "__dcIx";
 pub const OBJECT_GROUP: &str = "domcast";
 
 /// Payloads (JSON via the binding):
-/// `{k:"m"|"d"|"u"|"c",x,y}` pointer, `{k:"s",s}` scroll (`s=0` = window),
+/// `{k:"m",x,y}` pointer move, `{k:"d"|"u"|"c",x,y,s,kb}` down / up / click with the event's
+/// own target (`s`; coordinates only locate pointer clicks) and `kb:1` for clicks with no
+/// pointer (keyboard activation, `element.click()`), `{k:"s",s}` scroll (`s=0` = window),
 /// `{k:"i",s}` input/change, `{k:"f",s}` focus (`s=0` = blur), `{k:"sel",a,ao,f,fo}`
 /// selection, `{k:"v"}` resize. `s`/`a`/`f` are handles for `__dcI.take(handle)`.
 pub const INTERACTION_JS: &str = r#"(() => {
@@ -51,9 +53,10 @@ pub const INTERACTION_JS: &str = r#"(() => {
   const later = () => { if (!raf) raf = requestAnimationFrame(flush); };
   const o = { capture: true, passive: true };
   addEventListener('pointermove', (e) => { move = { k: 'm', x: e.clientX, y: e.clientY }; later(); }, o);
-  addEventListener('pointerdown', (e) => send({ k: 'd', x: e.clientX, y: e.clientY }), o);
-  addEventListener('pointerup', (e) => send({ k: 'u', x: e.clientX, y: e.clientY }), o);
-  addEventListener('click', (e) => send({ k: 'c', x: e.clientX, y: e.clientY }), o);
+  const press = (k) => (e) => send({ k, x: e.clientX, y: e.clientY, s: keep(target(e)), kb: e.detail === 0 && !e.pointerType ? 1 : 0 });
+  addEventListener('pointerdown', press('d'), o);
+  addEventListener('pointerup', press('u'), o);
+  addEventListener('click', press('c'), o);
   addEventListener('scroll', (e) => { scrolls.add(e.target); later(); }, o);
   const field = (e) => send({ k: 'i', s: keep(target(e)) });
   addEventListener('input', field, o);

@@ -1,0 +1,121 @@
+//! Regression tests for findings from real-site recordings, against real Chrome (skipped
+//! without it).
+#![cfg(feature = "native")]
+
+use domcast_cdp::{CdpClient, CdpRecorder, EphemeralServer, RecordOpts, fetch_json_list, find_chrome_binary};
+use domcast_format::{EventPayload, PtrEvent, PtrKind, reconstruct_at};
+use serde_json::json;
+use std::collections::HashMap;
+use std::time::Duration;
+
+fn routes(list: &[(&str, &str, &str)]) -> HashMap<String, (String, Vec<u8>)> {
+    list.iter()
+        .map(|(p, ct, body)| (p.to_string(), (ct.to_string(), body.as_bytes().to_vec())))
+        .collect()
+}
+
+/// A second CDP client on the recorded tab: the "user".
+async fn user_of(recorder: &CdpRecorder) -> CdpClient {
+    let port = recorder.debug_port().unwrap();
+    let target = recorder.target_id().unwrap().to_string();
+    let ws = fetch_json_list(&format!("http://127.0.0.1:{port}"))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id == target)
+        .and_then(|t| t.web_socket_debugger_url)
+        .unwrap();
+    CdpClient::connect(&ws).await.unwrap()
+}
+
+async fn eval(c: &CdpClient, expr: &str) -> serde_json::Value {
+    c.call("Runtime.evaluate", json!({ "expression": expr, "returnByValue": true }))
+        .await
+        .unwrap()["result"]["value"]
+        .clone()
+}
+
+/// Clicks are attributed to the event's own target: keyboard activation lands on the
+/// focused button (at its centre, not `<html>` at 0,0), and a click whose handler replaces
+/// its target is still attributed to the clicked element, which exists in the replay then.
+#[tokio::test]
+async fn clicks_are_attributed_to_the_event_target() {
+    if find_chrome_binary().is_err() {
+        return;
+    }
+    let page = r#"<!doctype html><title>clicks</title><body style="margin:0">
+<div style="height:200px"></div>
+<button id=kb style="margin-left:300px;width:120px;height:40px">Keyboard</button>
+<div id=slot><button id=rr style="width:120px;height:40px">Rerender</button></div>
+<script>
+let n = 0;
+slot.addEventListener('click', (e) => {
+  if (e.target.tagName !== 'BUTTON') return;
+  const b = document.createElement('button');
+  b.textContent = 'Rerender ' + (++n); b.style.cssText = 'width:120px;height:40px';
+  e.target.replaceWith(b);
+});
+</script></body>"#;
+    let server = EphemeralServer::start(routes(&[("/", "text/html; charset=utf-8", page)])).await.unwrap();
+    let recorder = CdpRecorder::start(RecordOpts {
+        url: Some(format!("{}/", server.base_url)),
+        viewport_w: 800,
+        viewport_h: 600,
+        canvas_fps: 0,
+        ..Default::default()
+    })
+    .await
+    .expect("start");
+    let user = user_of(&recorder).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    // Keyboard activation (no pointer).
+    eval(&user, "document.getElementById('kb').focus()").await;
+    for ty in ["keyDown", "keyUp"] {
+        user.call(
+            "Input.dispatchKeyEvent",
+            json!({ "type": ty, "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "text": if ty == "keyDown" { "\r" } else { "" } }),
+        )
+        .await
+        .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    // A pointer click on a button its own handler replaces.
+    let rect = eval(&user, "(() => { const r = document.getElementById('rr').getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()").await;
+    let (x, y) = (rect[0].as_f64().unwrap(), rect[1].as_f64().unwrap());
+    for ty in ["mousePressed", "mouseReleased"] {
+        user.call("Input.dispatchMouseEvent", json!({ "type": ty, "x": x, "y": y, "button": "left", "clickCount": 1 }))
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let (archive, _) = recorder.stop_with_report().await.expect("stop");
+
+    let clicks: Vec<(u64, &PtrEvent)> = archive
+        .doc
+        .events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::Ptr(p) if p.k == PtrKind::Click => Some((e.t, p)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(clicks.len(), 2, "{clicks:?}");
+    let label = |p: &PtrEvent| p.label.clone().unwrap_or_default();
+
+    let (_, kb) = clicks[0];
+    assert_eq!(label(kb), "Keyboard", "{kb:?}");
+    assert_eq!(kb.sel.as_deref(), Some("#kb"));
+    assert!(kb.x > 300.0 && kb.y > 200.0, "keyboard click at the target's centre: {kb:?}");
+    assert_eq!(kb.loc.as_ref().map(|l| l.role.as_str()), Some("button"));
+
+    let (t, rr) = clicks[1];
+    assert_eq!(label(rr), "Rerender", "{rr:?}");
+    assert_eq!(rr.loc.as_ref().map(|l| l.name.as_str()), Some("Rerender"), "{rr:?}");
+    let id = rr.id.expect("target id");
+    let at_click = reconstruct_at(&archive.doc, t).unwrap();
+    assert!(at_click.nodes.contains_key(&id), "the clicked node is in the replay at the click");
+    let end = reconstruct_at(&archive.doc, archive.doc.meta.duration_ms).unwrap();
+    assert!(!end.nodes.contains_key(&id), "and was replaced afterwards");
+}
