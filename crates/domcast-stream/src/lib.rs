@@ -126,6 +126,11 @@ impl Tap for StreamTap {
     fn on_end(&mut self, meta: &DcastMeta, _final_state: Option<&(u32, FrameSnapshot)>) {
         self.hub.lock().unwrap().end(meta.duration_ms);
     }
+
+    fn on_dialog(&mut self, dialog: Option<&serde_json::Value>) {
+        let shown = dialog.map(|d| self.publisher.dialog(d));
+        self.hub.lock().unwrap().set_dialog(shown);
+    }
 }
 
 /// A running stream server. Give [`tap`](Self::new)'s tap to the recorder

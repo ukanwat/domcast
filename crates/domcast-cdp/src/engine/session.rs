@@ -145,6 +145,15 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
 
     pub async fn tick(&self) {
         let now = self.now_ms();
+        let (open, closed) = self.transport.dialog();
+        let answer = {
+            let mut e = self.engine();
+            e.set_dialog(open.as_ref(), closed.as_ref(), now);
+            open.as_ref().filter(|_| e.answers_dialogs()).map(|d| matches!(d.get("type").and_then(|t| t.as_str()), Some("alert" | "beforeunload")))
+        };
+        if let Some(accept) = answer {
+            let _ = self.transport.send(None, "Page.handleJavaScriptDialog", serde_json::json!({ "accept": accept })).await;
+        }
         let cmds = self.engine().tick(now);
         let _ = self.run_cmds(cmds, true, true).await;
     }

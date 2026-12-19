@@ -11,6 +11,7 @@ struct Collect {
     assets: Vec<(String, String, usize)>,
     meta: Option<DcastMeta>,
     final_state: Option<(u32, FrameSnapshot)>,
+    dialogs: Vec<Option<Value>>,
 }
 
 impl EventSink for Collect {
@@ -23,6 +24,9 @@ impl EventSink for Collect {
     fn on_end(&mut self, meta: DcastMeta, final_state: Option<(u32, FrameSnapshot)>) {
         self.meta = Some(meta);
         self.final_state = final_state;
+    }
+    fn on_dialog(&mut self, dialog: Option<&Value>) {
+        self.dialogs.push(dialog.cloned());
     }
 }
 
@@ -746,6 +750,60 @@ fn a_new_document_with_the_same_root_id_is_a_new_document() {
     let epochs: Vec<u32> = sink.events.iter().filter_map(|e| match &e.payload { EventPayload::Kf(k) => Some(k.epoch), _ => None }).collect();
     assert_eq!(epochs.len(), 2);
     assert_ne!(epochs[0], epochs[1], "a new epoch");
+}
+
+/// Back and Forward restore a document from the back/forward cache: no load event comes for it,
+/// it is the loaded document it was. It shows at once, not after the readiness timeout.
+#[test]
+fn a_document_restored_from_the_back_forward_cache_shows_at_once() {
+    let mut page = Page { body: vec![(10, "p", "first".into())], input_value: String::new() };
+    let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    let setup = engine.setup_commands();
+    answer(&mut engine, &mut page, setup, 0);
+    tick(&mut engine, &mut page, 10);
+    tick(&mut engine, &mut page, 60);
+    assert_eq!(engine.read_stats().keyframes, 1);
+    engine.handle_event("Page.frameNavigated", &json!({ "frame": { "id": "main", "url": "https://other.test/", "loaderId": "L2" }, "type": "BackForwardCacheRestore" }), 100);
+    page.body = vec![(10, "p", "restored".into())];
+    for t in [130u64, 200, 300] {
+        tick(&mut engine, &mut page, t);
+    }
+    assert_eq!(engine.read_stats().keyframes, 2, "the restored document shows within 200 ms, with no load event");
+}
+
+/// A JS dialog is browser UI, not DOM, and blocks the page: while it is open no state read
+/// starts (state, not a timer), and it is recorded as `dialog` marks (open, then closed with the
+/// answer), so replays and agents see it.
+#[test]
+fn a_js_dialog_holds_reads_and_is_recorded() {
+    let mut page = Page { body: vec![(10, "p", "a".into())], input_value: String::new() };
+    let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    let setup = engine.setup_commands();
+    answer(&mut engine, &mut page, setup, 0);
+    tick(&mut engine, &mut page, 10);
+    tick(&mut engine, &mut page, 60);
+    assert!(engine.has_keyframe());
+    let open = json!({ "url": "https://a.test/", "message": "Sure?", "type": "confirm", "hasBrowserHandler": false, "defaultPrompt": "" });
+    engine.set_dialog(Some(&open), None, 100);
+    assert_eq!(engine.dialog().unwrap()["message"], "Sure?");
+    page.body[0].2 = "b".into();
+    engine.handle_event("DOM.characterDataModified", &json!({ "nodeId": 1010 }), 110);
+    let before = engine.read_stats().started;
+    for t in [120u64, 400, 2000, 20_000] {
+        assert!(engine.tick(t).iter().all(|c| !c.method.starts_with("DOM.") && !c.method.starts_with("Runtime.")), "no page read while the dialog is open");
+    }
+    assert_eq!(engine.read_stats().started, before);
+    engine.set_dialog(None, Some(&json!({ "result": false, "userInput": "" })), 20_100);
+    assert!(engine.dialog().is_none());
+    tick(&mut engine, &mut page, 20_200);
+    assert!(engine.read_stats().started > before, "reads resume when it closes");
+    let marks: Vec<_> = engine.sink().events.iter().filter_map(|e| match &e.payload { EventPayload::Mark(m) if m.name == "dialog" => m.data.clone(), _ => None }).collect();
+    assert_eq!(marks, [json!({ "type": "confirm", "message": "Sure?", "default": "" }), json!({ "closed": true, "accept": false, "text": "" })]);
+    // Live consumers are told at once, beside the timeline (where a read in flight would hold
+    // the marks while the dialog blocks the page).
+    assert_eq!(engine.sink().dialogs, [Some(json!({ "type": "confirm", "message": "Sure?", "default": "" })), None]);
 }
 
 /// A readiness signal (load, fonts, the first sheets read) only asks for the read that shows

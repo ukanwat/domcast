@@ -1,5 +1,6 @@
 import { decodeAssetBytes } from "./decode";
 import { LateAssets } from "./live-assets";
+import { LiveState } from "./live-state";
 import { type LiveHooks, createPlayer, mountPlayer } from "./player";
 import type { DcastDocument, DcastEvent, DecodedDcast, DomcastPlayer, PlayerOptions } from "./types";
 
@@ -21,6 +22,7 @@ const VIEWPORT = 0x25;
 const INPUT_TIMING = 0x26;
 const ACK = 0x27;
 const NAV_RESULT = 0x28;
+const DIALOG = 0x29;
 const WANT = 0x12;
 const GOT = 0x13;
 const MISSING = 0x14;
@@ -36,7 +38,9 @@ export type LiveInput =
   | { k: "mouse"; t: "mousePressed" | "mouseReleased" | "mouseMoved"; x: number; y: number; button?: string; buttons?: number; clicks?: number; mods?: number; id?: number; fx?: number; fy?: number }
   | { k: "wheel"; x: number; y: number; dx: number; dy: number; mods?: number }
   | { k: "key"; t: "keyDown" | "keyUp" | "rawKeyDown" | "char"; key?: string; code?: string; text?: string; vk?: number; mods?: number; location?: number; commands?: string[] }
-  | { k: "text"; text: string };
+  | { k: "text"; text: string }
+  | { k: "choice"; id: number; i: number; v: string; label: string }
+  | { k: "dialog"; accept: boolean; text?: string };
 
 export interface LiveOptions extends Omit<PlayerOptions, "src"> {
   /** `ws://host:port/?t=TOKEN` */
@@ -134,10 +138,10 @@ const enc = (type: number, json: unknown): Uint8Array => {
   return out;
 };
 
+/** A frame's JSON; a gzip frame inflates with the files' bound (min(64× its size, 512 MiB)). */
 async function jsonOf(p: Uint8Array): Promise<string> {
   if (p[0] !== 0x1f || p[1] !== 0x8b) return new TextDecoder().decode(p);
-  const s = new Blob([p as BlobPart]).stream().pipeThrough(new DecompressionStream("gzip"));
-  return new Response(s).text();
+  return new TextDecoder().decode(await decodeAssetBytes(p, "gzip"));
 }
 
 const percentile = (xs: number[], q: number): number => {
@@ -368,18 +372,22 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
    *  the end whatever the page's value is when it is re-applied. */
   type EditOp = { k: "edit"; s: number; id: number; tail: number; del: number; ins: string; base: string; pv: string };
   type ScrollOp = { k: "scroll"; s: number; id: number; dx: number; dy: number; base: [number, number] };
-  type Op = EditOp | ScrollOp;
+  /** An option chosen in the viewer's own picker of a `<select>` (the browser draws pickers). */
+  type ChoiceOp = { k: "choice"; s: number; id: number; i: number };
+  type Op = EditOp | ScrollOp | ChoiceOp;
   const UNSENT = Number.POSITIVE_INFINITY;
   let ops: Op[] = [];
   let epoch = -1;
   const remoteVal = new Map<number, string>();
   const remoteScroll = new Map<number, [number, number]>();
+  const remoteSel = new Map<number, number>();
   const predicted = new Map<string, string>();
   let remoteFocus: number | null = null;
   let composingId: number | null = null;
   let ackNext: { s: number; seq: number } | null = null;
   const pstats: PredictionStats = { recent: [], edits: { made: 0, checked: 0, corrected: 0 }, scrolls: { made: 0, checked: 0, corrected: 0 }, pending: 0 };
 
+  const state = new LiveState();
   const track = (e: DcastEvent): void => {
     if (e[1] === "kf") {
       const f = e[2].frame;
@@ -393,9 +401,15 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       }
       remoteVal.clear();
       remoteScroll.clear();
-      for (const i of f.inputs || []) if (i.val != null) remoteVal.set(i.id, i.val);
+      for (const i of f.inputs || []) {
+        if (i.val != null) remoteVal.set(i.id, i.val);
+        if (i.sel != null) remoteSel.set(i.id, i.sel);
+      }
       remoteScroll.set(0, [f.scroll[0], f.scroll[1]]);
-    } else if (e[1] === "inp" && e[2].val != null) remoteVal.set(e[2].id, e[2].val);
+    } else if (e[1] === "inp" && (e[2].val != null || e[2].sel != null)) {
+      if (e[2].val != null) remoteVal.set(e[2].id, e[2].val);
+      if (e[2].sel != null) remoteSel.set(e[2].id, e[2].sel);
+    }
     else if (e[1] === "scr") remoteScroll.set(e[2].id, [e[2].x, e[2].y]);
     else if (e[1] === "ptr" && e[2].focus !== undefined) remoteFocus = e[2].focus ?? null;
   };
@@ -484,6 +498,10 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
           }
         }
         if (mine.length) predicted.set(key, v);
+      } else if (k === "choice") {
+        const el = rnode(id) as HTMLSelectElement | null;
+        const want = mine.length ? (mine[mine.length - 1] as ChoiceOp).i : remoteSel.get(id);
+        if (el && want !== undefined && el.selectedIndex !== want) el.selectedIndex = want;
       } else {
         const el = scrollerOf(id);
         if (!el) continue;
@@ -519,9 +537,19 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     return /^(text|search|email|url|tel|password|)$/.test(i.type) && !i.readOnly && !i.disabled;
   };
 
-  const append = (evs: DcastEvent[], seq: number, bytes: number, measure: boolean): void => {
+  const append = (got: DcastEvent[], seq: number, bytes: number, measure: boolean): void => {
     const now = wallNow();
+    // A keyframe of the document shown patches the replica in place (see LiveState); the
+    // replica is rebuilt only for a new document or what events cannot say.
+    const patched = new Set<DcastEvent>();
+    const evs = got.flatMap((e) => {
+      const d = e[1] === "kf" && e[2].epoch === epoch && player ? state.asEvents(e) : null;
+      if (!d) return [e];
+      for (const x of d) patched.add(x);
+      return d;
+    });
     for (const e of evs) {
+      if (!patched.has(e)) state.apply(e);
       // A new document commits when its keyframe is applied (with its render-blocking closure):
       // the `nav` that heralds it comes first, in its own frame, and the bar and the page change
       // together. A same-document navigation commits with its `nav`.
@@ -693,12 +721,64 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
           }
         }
         break;
+      case DIALOG:
+        showDialog(v.dialog ?? null);
+        break;
       case CONTROL_GRANT:
         hasControl = !!v.you;
         if (!v.you && v.holder != null) wantControl = false;
         for (const fn of controlFns) fn({ holder: v.holder ?? null, you: hasControl });
         break;
     }
+  };
+
+  // The page's JS dialog (alert/confirm/prompt/beforeunload) is browser UI: drawn here, the
+  // controller's answer goes to the page (Page.handleJavaScriptDialog).
+  let dialogEl: HTMLElement | null = null;
+  const showDialog = (d: { type: string; message: string; default?: string } | null): void => {
+    dialogEl?.remove();
+    dialogEl = null;
+    if (!d) return;
+    const doc = mountEl.ownerDocument;
+    const el = (tag: string, css: Partial<CSSStyleDeclaration>, text?: string): HTMLElement => {
+      const x = doc.createElement(tag);
+      Object.assign(x.style, css);
+      if (text !== undefined) x.textContent = text;
+      return x;
+    };
+    const veil = el("div", { position: "absolute", inset: "0", zIndex: "2147483646", background: "rgba(0,0,0,.3)", display: "flex", alignItems: "flex-start", justifyContent: "center", font: "14px system-ui,sans-serif" });
+    veil.setAttribute("data-dc-dialog", d.type);
+    const box = el("div", { marginTop: "60px", minWidth: "320px", maxWidth: "480px", padding: "16px", background: "#fff", color: "#111", borderRadius: "8px", boxShadow: "0 8px 30px rgba(0,0,0,.35)", whiteSpace: "pre-wrap" });
+    box.setAttribute("role", "dialog");
+    box.append(el("div", { marginBottom: "12px" }, d.message || (d.type === "beforeunload" ? "Leave this page? Changes may not be saved." : "")));
+    const input = d.type === "prompt" ? (el("input", { width: "100%", boxSizing: "border-box", marginBottom: "12px" }) as HTMLInputElement) : null;
+    if (input) {
+      input.value = d.default ?? "";
+      box.append(input);
+    }
+    const answer = (accept: boolean): void => {
+      if (sendInput({ k: "dialog", accept, text: input && accept ? input.value : undefined })) showDialog(null);
+    };
+    const row = el("div", { display: "flex", gap: "8px", justifyContent: "flex-end" });
+    const button = (label: string, accept: boolean): HTMLButtonElement => {
+      const b = el("button", { padding: "4px 14px" }, label) as HTMLButtonElement;
+      b.disabled = !hasControl;
+      b.onclick = () => answer(accept);
+      row.append(b);
+      return b;
+    };
+    if (d.type !== "alert") button(d.type === "beforeunload" ? "Stay" : "Cancel", false);
+    const ok = button(d.type === "beforeunload" ? "Leave" : "OK", true);
+    box.append(row);
+    veil.append(box);
+    veil.addEventListener("keydown", (e) => {
+      e.stopPropagation();
+      if (e.key === "Enter") answer(true);
+      else if (e.key === "Escape") answer(d.type === "alert");
+    });
+    mountEl.append(veil);
+    dialogEl = veil;
+    (input ?? ok).focus({ preventScroll: true });
   };
 
   let pinger = 0;
@@ -837,6 +917,9 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     Object.assign(kb.style, { position: "absolute", left: "0", top: "0", width: "1px", height: "1px", opacity: "0", border: "0", padding: "0", resize: "none", pointerEvents: "none" });
     mountEl.appendChild(kb);
     keyboard = kb;
+    // Focus given to the player (after the address bar or a toolbar button) is the page's: keys
+    // go to the remote page, as a browser's do after Enter in its address bar.
+    mountEl.addEventListener("focus", () => kb.focus({ preventScroll: true }));
 
     // Replica events are in the replica's CSS px, which are the page's (same viewport).
     let move: { x: number; y: number; buttons: number; mods: number } | null = null;
@@ -865,12 +948,26 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       flush();
       sendInput(input);
     };
+    const picker = (t: EventTarget | null): t is HTMLSelectElement => {
+      const el = t as HTMLSelectElement | null;
+      return !!el && el.nodeType === 1 && el.tagName === "SELECT" && !el.multiple && el.size <= 1 && !el.disabled;
+    };
     const editable = (t: EventTarget | null): boolean => {
       const el = t as HTMLElement | null;
       if (!el || el.nodeType !== 1) return false;
       return el.isContentEditable || /^(INPUT|TEXTAREA|SELECT|OPTION)$/.test(el.tagName);
     };
     let down = false;
+    // The local pointer, in replica coordinates (null: outside it).
+    let pt: { x: number; y: number; down: boolean } | null = null;
+    // The page changed under a still pointer: what is under it now is hovered, as in a browser.
+    const hoverAt = (): void => {
+      const rd = mountEl.querySelector("iframe")?.contentDocument;
+      if (!pt || !rd) return;
+      let el = rd.elementFromPoint?.(pt.x, pt.y) ?? null;
+      for (let inner; el?.shadowRoot && (inner = el.shadowRoot.elementFromPoint(pt.x, pt.y)) && inner !== el; ) el = inner;
+      player?.renderer.pointer(el, pt.down);
+    };
     // A press says what it was aimed at: the node under the pointer and where in its box, so
     // the page can be hit there even if its layout differs from the replica's (it is loading).
     const press = (t: "mousePressed" | "mouseReleased", e: MouseEvent): void => {
@@ -938,7 +1035,10 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       const o = { capture: true, signal: ac.signal };
       const w = rd.defaultView ?? rd;
       const r = (type: string, fn: (e: never) => void, passive = true): void => w.addEventListener(type, fn as EventListener, { ...o, passive });
+      // Hover and :active are where the viewer's pointer is: local state, at once.
       r("mousemove", (e: MouseEvent) => {
+        pt = { x: e.clientX, y: e.clientY, down: e.buttons > 0 };
+        player?.renderer.pointer(origin(e), pt.down);
         if (!hasControl) return;
         move = { x: e.clientX, y: e.clientY, buttons: e.buttons, mods: mods(e) };
         later();
@@ -946,7 +1046,11 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       r(
         "mousedown",
         (e: MouseEvent) => {
-          if (!hasControl) return;
+          pt = { x: e.clientX, y: e.clientY, down: true };
+          player?.renderer.pointer(origin(e), true);
+          // A <select>'s picker is browser UI, never in the page's DOM: the replica's own
+          // select opens the viewer's native picker, and the choice goes to the page.
+          if (!hasControl || picker(origin(e))) return;
           down = true;
           // Native selection and :active stay local. Editing focus only where typing is
           // predicted (text inputs, textareas); other widgets are the page's alone.
@@ -958,6 +1062,8 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       r(
         "mouseup",
         (e: MouseEvent) => {
+          pt = { x: e.clientX, y: e.clientY, down: false };
+          player?.renderer.pointer(origin(e), false);
           if (!hasControl || !down) return;
           down = false;
           press("mouseReleased", e);
@@ -965,6 +1071,24 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         },
         false,
       );
+      r("change", (e: Event) => {
+        const el = origin(e);
+        if (!hasControl || !picker(el)) return;
+        const id = rid(el);
+        const o = el.options[el.selectedIndex];
+        if (id === null || !o) return;
+        flush();
+        const op: ChoiceOp = { k: "choice", s: UNSENT, id, i: el.selectedIndex };
+        ops.push(op);
+        if (sendInput({ k: "choice", id, i: op.i, v: o.value, label: o.text })) op.s = inputSeq;
+        else ops.splice(ops.indexOf(op), 1);
+        reconcile();
+      });
+      r("mouseout", (e: MouseEvent) => {
+        if (e.relatedTarget) return;
+        pt = null;
+        player?.renderer.pointer(null, false);
+      });
       // Default actions that would change the replica's state: the page decides those.
       for (const t of ["click", "auxclick", "dblclick", "contextmenu", "dragstart", "drop", "submit"])
         r(t, (e: Event) => hasControl && e.preventDefault(), false);
@@ -1095,7 +1219,10 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       if (you) sizeToViewer();
     });
     bindReplica();
-    afterApply = bindReplica;
+    afterApply = () => {
+      bindReplica();
+      hoverAt();
+    };
   }
 
   // A navigation is a prediction like typing: the address bar shows it at once and adopts

@@ -59,9 +59,11 @@ async function gunzip(gzBytes: Uint8Array, maxBytes: number, what: string): Prom
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
+    // More than declared: stop at once (the check below rejects it).
     if (len + value.byteLength > declared) {
       reader.cancel().catch(() => {});
-      throw new Error(`INVALID_DCAST: ${what} size != declared ${declared} B`);
+      len = -1;
+      break;
     }
     out.set(value, len);
     len += value.byteLength;

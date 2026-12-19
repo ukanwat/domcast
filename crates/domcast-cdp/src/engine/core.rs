@@ -105,6 +105,11 @@ pub struct RecordOpts {
     /// The browser draws no scrollbars at all (`--hide-scrollbars`). Only a host that launched
     /// the browser knows this; the native recorder sets it when it launched one headless.
     pub hidden_scrollbars: bool,
+    /// Answer the page's JS dialogs (alert and beforeunload accepted, confirm and prompt
+    /// dismissed). Off by default: the recorder observes, and whoever drives the page (a user,
+    /// an agent, a script, a live controller) answers its dialogs, exactly as without domcast;
+    /// reads simply wait while one is open. Only for unattended runs with no driver.
+    pub answer_dialogs: bool,
 }
 
 impl Default for RecordOpts {
@@ -127,6 +132,7 @@ impl Default for RecordOpts {
             read_pacing: ReadPacing::RELAXED,
             smooth_scroll: true,
             hidden_scrollbars: false,
+            answer_dialogs: false,
         }
     }
 }
@@ -533,6 +539,8 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     drift_check: bool,
     /// The current document was read but is not ready for its first keyframe yet.
     awaiting_ready: bool,
+    /// The JS dialog the page shows (`Page.javascriptDialogOpening`): browser UI, not DOM.
+    dialog: Option<Value>,
     /// A readiness signal (load, fonts, first sheets, the timeout) asks for the read that can
     /// show the document. Not a change: once the document is shown it is moot, so it never puts
     /// a full read in front of the changes that follow the first keyframe.
@@ -719,6 +727,7 @@ impl<S: EventSink> RecorderEngine<S> {
             known_tags: HashSet::new(),
             drift_check: false,
             awaiting_ready: false,
+            dialog: None,
             ready_kick: false,
             child_sessions: BTreeMap::new(),
             child_frames: HashMap::new(),
@@ -1554,7 +1563,9 @@ impl<S: EventSink> RecorderEngine<S> {
                         let what = if unreachable.is_empty() { self.nav_url.clone() } else { unreachable };
                         self.nav_error.get_or_insert(format!("{what} (the browser shows its error page)"));
                     }
-                    self.loaded = false;
+                    // A document restored from the back/forward cache is the loaded document it
+                    // was: no load event comes for it.
+                    self.loaded = str_at(p, "/type") == "BackForwardCacheRestore";
                     self.fonts_ok = false;
                     self.doc_started = now_ms;
                     self.trigger(now_ms);
@@ -3159,6 +3170,43 @@ impl<S: EventSink> RecorderEngine<S> {
         self.pauses > 0 && now_ms < self.pause_since + PAUSE_LEASE_MS
     }
 
+    pub fn answers_dialogs(&self) -> bool {
+        self.opts.answer_dialogs
+    }
+
+    /// The JS dialog the page shows, if any: `{type, message, default, url}`.
+    pub fn dialog(&self) -> Option<Value> {
+        self.dialog.clone()
+    }
+
+    /// The page's JS dialog opened (`open`: `Page.javascriptDialogOpening` params) or closed
+    /// (`closed`: `Page.javascriptDialogClosed` params). Browser UI, not DOM: recorded as a
+    /// `dialog` mark (`data`: `{type, message, default}` when it opens, `{closed, accept, text}`
+    /// when it closes). While it is open the page's main thread answers nothing, so no state
+    /// read starts (state, not a timer); its close asks for one.
+    pub fn set_dialog(&mut self, open: Option<&Value>, closed: Option<&Value>, now_ms: u64) {
+        match (open, &self.dialog) {
+            (Some(p), None) => {
+                let d = json!({ "type": p.get("type"), "message": p.get("message"), "default": p.get("defaultPrompt"), "url": p.get("url") });
+                let t = self.stamp(now_ms);
+                let label = p.get("message").and_then(|m| m.as_str()).map(String::from);
+                let shown = json!({ "type": d["type"], "message": d["message"], "default": d["default"] });
+                self.sink.on_dialog(Some(&shown));
+                self.record_mark(t, "dialog".into(), label, None, None, Some(shown));
+                self.dialog = Some(d);
+            }
+            (None, Some(_)) => {
+                let t = self.stamp(now_ms);
+                let c = closed.cloned().unwrap_or(Value::Null);
+                self.sink.on_dialog(None);
+                self.record_mark(t, "dialog".into(), None, None, None, Some(json!({ "closed": true, "accept": c.get("result"), "text": c.get("userInput") })));
+                self.dialog = None;
+                self.trigger(now_ms);
+            }
+            _ => {}
+        }
+    }
+
     /// Where the read in flight stands, for diagnostics.
     pub fn read_debug(&self, now_ms: u64) -> Value {
         json!({
@@ -3196,7 +3244,7 @@ impl<S: EventSink> RecorderEngine<S> {
             }
             cmds.push(CdpCommand::new("Runtime.evaluate", p, Followup::Fonts));
         }
-        if self.read.is_none() && self.subtree.is_none() && !self.reads_paused(now_ms) {
+        if self.read.is_none() && self.subtree.is_none() && !self.reads_paused(now_ms) && self.dialog.is_none() {
             if self.awaiting_ready && now_ms >= self.doc_started + READY_TIMEOUT_MS {
                 self.ready_kick = true;
             }
@@ -3283,6 +3331,11 @@ impl<S: EventSink> RecorderEngine<S> {
         self.flush_held();
         // The final read starts now (not at the last emitted event: on a quiet page that was the
         // first keyframe, which misdated the final state and its read cost).
+        // A page blocked by a JS dialog answers nothing (not even its resource tree): its last
+        // state read stands, and the bytes already collected are the recording's.
+        if self.dialog.is_some() {
+            return Vec::new();
+        }
         let mut cmds = self.begin_read(now_ms.max(self.last_t));
         // Events are no longer processed at stop: changes it finds are not drift.
         if let Some(read) = self.read.as_mut() {

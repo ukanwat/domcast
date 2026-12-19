@@ -247,10 +247,12 @@ async fn handle(tcp: TcpStream, opts: Arc<ServerOpts>, hub: Arc<Mutex<Hub>>, con
         }
     });
 
-    // Input dispatch. Everything queued is dispatched together (never a backlog), with state
-    // reads paused, so each read is wholly before or after it. After input whose effect is
-    // predicted the page gets to react (frame, tasks, frame) before reads resume; the first
-    // read after that acks the batch's last seq, and its frame shows that input's effect.
+    // Input dispatch. Everything queued is dispatched together (never a backlog). Input whose
+    // effect a viewer predicts (keys that type or delete, text, wheel) goes with state reads
+    // paused, so each read is wholly before or after it (a read in between would show the
+    // effect while it is still predicted: typed twice); the page then gets to react (frame,
+    // tasks, frame) before reads resume, and the first read after that acks the batch's last
+    // seq. Input with no prediction (pointer, key-up) never waits behind a read.
     let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel::<(Option<u64>, Vec<Input>, f64)>();
     let disp_hub = hub.clone();
     let disp_control = control.clone();
@@ -264,19 +266,25 @@ async fn handle(tcp: TcpStream, opts: Arc<ServerOpts>, hub: Arc<Mutex<Hub>>, con
             let Some(ctl) = disp_control.get() else { continue };
             let t_start = wall_ms();
             crate::trace(json!({ "ev": "batch", "t": t_start, "client": disp_client.id, "n": batch.len() }));
-            ctl.pause_reads().await;
+            // Inputs whose effect a viewer predicts wait for the page's reaction; moves, clicks
+            // and key-ups do not.
+            let predicted = |input: &Input| match input {
+                Input::Key { t, .. } => t != "keyUp",
+                Input::Text { .. } | Input::Wheel { .. } => true,
+                Input::Mouse { .. } | Input::Choice { .. } | Input::Dialog { .. } => false,
+            };
+            let react = batch.iter().any(|(_, inputs, _)| inputs.iter().any(predicted));
+            if react {
+                ctl.pause_reads().await;
+            }
             let t_paused = wall_ms();
-            let mut react = false;
             let mut last = None;
             for (seq, inputs, recv) in batch {
                 for input in inputs {
-                    // Inputs whose effect a viewer predicts (keys that type or delete, text,
-                    // wheel) wait for the page's reaction; moves, clicks and key-ups do not.
-                    react |= match &input {
-                        Input::Key { t, .. } => t != "keyUp",
-                        Input::Text { .. } | Input::Wheel { .. } => true,
-                        Input::Mouse { .. } => false,
-                    };
+                    if let Input::Choice { id, i, v, label } = &input {
+                        crate::control::choose(ctl.as_ref(), *id, *i, v, label).await;
+                        continue;
+                    }
                     if let Ok((method, mut params)) = input.to_cdp() {
                         // Aimed at the node the viewer saw (layout may differ while loading).
                         if let Some(((nx, ny), (dx, dy))) = crate::control::aim(ctl.as_ref(), &input).await {
@@ -307,7 +315,9 @@ async fn handle(tcp: TcpStream, opts: Arc<ServerOpts>, hub: Arc<Mutex<Hub>>, con
                 crate::trace(json!({ "ev": "disp", "t": wall_ms(), "client": disp_client.id, "s": s, "start": t_start,
                     "pauseWait": t_paused - t_start, "dispatch": t_disp - t_paused, "settle": t_settled - t_disp, "begun": begun }));
             }
-            ctl.resume_reads().await;
+            if react {
+                ctl.resume_reads().await;
+            }
         }
     });
 
@@ -441,8 +451,19 @@ async fn handle(tcp: TcpStream, opts: Arc<ServerOpts>, hub: Arc<Mutex<Hub>>, con
                     v => serde_json::from_value(v).ok().into_iter().collect(),
                 };
                 crate::trace(json!({ "ev": "in", "t": recv, "client": client.id, "s": seq,
-                    "k": inputs.iter().map(|i| match i { Input::Mouse { t, .. } | Input::Key { t, .. } => t.as_str(), Input::Wheel { .. } => "wheel", Input::Text { .. } => "text" }).collect::<Vec<_>>(),
+                    "k": inputs.iter().map(|i| match i { Input::Mouse { t, .. } | Input::Key { t, .. } => t.as_str(), Input::Wheel { .. } => "wheel", Input::Text { .. } => "text", Input::Choice { .. } => "choice", Input::Dialog { .. } => "dialog" }).collect::<Vec<_>>(),
                     "q": client.queue_state() }));
+                // A dialog answer goes at once, never behind the dispatch queue: the input that
+                // opened the dialog does not return until the dialog is answered.
+                let (answers, inputs): (Vec<Input>, Vec<Input>) = inputs.into_iter().partition(|i| matches!(i, Input::Dialog { .. }));
+                if let Some(ctl) = control.get() {
+                    for a in answers {
+                        if let Ok((method, params)) = a.to_cdp() {
+                            let ctl = ctl.clone();
+                            tokio::spawn(async move { ctl.cdp(method, params).await });
+                        }
+                    }
+                }
                 let _ = input_tx.send((seq, inputs, recv));
             }
             _ => {}

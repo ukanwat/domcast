@@ -15,7 +15,7 @@ use domcast_cdp::assets::{
 use domcast_cdp::{infer_mime, resolve_url};
 use domcast_format::{
     ColorScheme, CssEvent, CssOp, DcastArchive, DcastDocument, DcastEvent, DcastMeta, DomNode, EventPayload,
-    FrameSnapshot, MutEvent, UrlAttr, Viewport, sanitize_document, subresource_attr,
+    FrameSnapshot, MarkEvent, MutEvent, UrlAttr, Viewport, sanitize_document, subresource_attr,
 };
 use domcast_opt::{LivePatch, PatchSpec};
 use regex::Regex;
@@ -138,6 +138,22 @@ impl Publisher {
         self.record_slots(&ev);
         self.rewrite(&mut ev);
         self.sanitize(ev)
+    }
+
+    /// A JS dialog as viewers are shown it (`{type, message, default}`), redacted with the same
+    /// rules as its `dialog` mark in the stream and the file. Dropped by a rule: its type only.
+    pub fn dialog(&mut self, d: &serde_json::Value) -> serde_json::Value {
+        let label = d["message"].as_str().map(String::from);
+        let mut ev = DcastEvent::new(self.last_t, EventPayload::Mark(MarkEvent { name: "dialog".into(), label, id: None, sel: None, data: Some(d.clone()), extra: Default::default() }));
+        if let Some(p) = &mut self.patch
+            && !p.apply(&mut ev)
+        {
+            return serde_json::json!({ "type": d["type"] });
+        }
+        match ev.payload {
+            EventPayload::Mark(m) => m.data.unwrap_or_default(),
+            _ => serde_json::json!({ "type": d["type"] }),
+        }
     }
 
     /// Registers captured bytes (redacted first if they are text). Returns the packed asset and
@@ -575,6 +591,17 @@ pub(crate) mod tests {
         let f = kf_of(&out);
         assert_eq!(f.inputs[0].val.as_deref(), Some("as-given"));
         assert_eq!(attr(&f.tree, 3, "value").as_deref(), Some("hunter2"), "the page() fixture's attribute, untouched");
+    }
+
+    #[test]
+    fn a_dialog_is_shown_as_redacted_as_its_mark() {
+        let spec = serde_json::from_value(serde_json::json!({ "ops": [{ "op": "redact", "match": "TOPSECRET" }] })).unwrap();
+        let mut p = Publisher::new(PublishOpts { redact: Some(spec) }).unwrap();
+        let d = p.dialog(&serde_json::json!({ "type": "prompt", "message": "Key TOPSECRET?", "default": "TOPSECRET" }));
+        assert_eq!(d["type"], "prompt");
+        assert!(!d.to_string().contains("TOPSECRET") && d["message"].as_str().unwrap().contains("[REDACTED]"), "{d}");
+        let mut plain = Publisher::new(PublishOpts::default()).unwrap();
+        assert_eq!(plain.dialog(&serde_json::json!({ "type": "alert", "message": "hi" }))["message"], "hi");
     }
 
     #[test]

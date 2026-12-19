@@ -409,6 +409,7 @@ pub struct Hub {
     t0: Option<f64>,
     ended: bool,
     controller: Option<u64>,
+    dialog: Option<serde_json::Value>,
     stats: HubStats,
     /// `<style>` text nodes of the published stream, to find their text updates.
     sheet_texts: SheetTexts,
@@ -490,6 +491,7 @@ impl Hub {
             t0: None,
             ended: false,
             controller: None,
+            dialog: None,
             stats: HubStats::default(),
             sheet_texts: SheetTexts::default(),
         }
@@ -523,11 +525,15 @@ impl Hub {
                     run.extend(evs);
                     continue;
                 }
-                if self.state.as_ref().is_some_and(|vd| vd.epoch == kf.epoch) {
+                let same_doc = self.state.as_ref().is_some_and(|vd| vd.epoch == kf.epoch);
+                if same_doc {
                     self.stats.kf_kept += 1;
                 }
                 self.flush_run(&mut run);
-                for (i, part) in crate::split::split_keyframe(ev).iter().enumerate() {
+                // Split (visible first) only for a new document: viewers already show this one,
+                // and a part of it would be a state the page never had.
+                let parts = if same_doc { vec![vec![ev.clone()]] } else { crate::split::split_keyframe(ev) };
+                for (i, part) in parts.iter().enumerate() {
                     self.emit(if i == 0 { frame::KF } else { frame::EVENTS }, part);
                 }
             } else {
@@ -560,10 +566,11 @@ impl Hub {
                     frames.last_mut().expect("one").extend(evs);
                     continue;
                 }
-                if self.state.as_ref().is_some_and(|vd| vd.epoch == kf.epoch) {
+                let same_doc = self.state.as_ref().is_some_and(|vd| vd.epoch == kf.epoch);
+                if same_doc {
                     self.stats.kf_kept += 1;
                 }
-                let parts = crate::split::split_keyframe(ev);
+                let parts = if same_doc { vec![vec![ev.clone()]] } else { crate::split::split_keyframe(ev) };
                 if parts.len() > 1 {
                     if frames.last().is_some_and(|f| f.is_empty()) {
                         frames.pop();
@@ -938,7 +945,26 @@ impl Hub {
         if self.ended {
             self.queue_end(c, self.last_t);
         }
+        if self.dialog.is_some() {
+            c.push_urgent(self.dialog_frame());
+        }
         c.notify.notify_one();
+    }
+
+    /// The page's JS dialog opened, changed or closed (`None`): every viewer is told.
+    pub fn set_dialog(&mut self, dialog: Option<serde_json::Value>) {
+        if self.dialog == dialog {
+            return;
+        }
+        self.dialog = dialog;
+        let f = self.dialog_frame();
+        for c in self.clients.values().filter(|c| c.is_joined()) {
+            c.push_urgent(f.clone());
+        }
+    }
+
+    fn dialog_frame(&self) -> Vec<u8> {
+        frame::encode_json(frame::DIALOG, self.seq, &json!({ "dialog": self.dialog }))
     }
 
     /// Removes a viewer; returns true if it held control (now released).
@@ -1066,16 +1092,23 @@ fn kf_as_diff(vd: &VirtualDom, t: u64, kf: &KfEvent) -> Option<Vec<DcastEvent>> 
         return None;
     }
     let epoch = kf.epoch;
+    // A transition that has ended is not state (the engine's keyframes leave those out), and no
+    // event removes one: compare without them.
+    let mut vd = vd.clone();
+    vd.trans.retain(|_, tr| tr.t + tr.delay + tr.d > t as f64);
     let old = vd.to_frame_snapshot();
     // Both sides in the state's normal form (defaults filled in the same way).
     let new = VirtualDom::from_frame(epoch, &kf.frame).to_frame_snapshot();
-    if old.url != new.url
+    // Another document root is another document, whatever the epoch says: never a diff.
+    if old.tree.id() != new.tree.id()
+        || old.url != new.url
         || old.title != new.title
         || old.vp != new.vp
         || old.color_scheme != new.color_scheme
         || old.sheets != new.sheets
         || old.adopted_sheets != new.adopted_sheets
         || old.scrollbar != new.scrollbar
+        || old.scrollbars != new.scrollbars
         || old.opaque != new.opaque
     {
         return None;
@@ -1085,6 +1118,29 @@ fn kf_as_diff(vd: &VirtualDom, t: u64, kf: &KfEvent) -> Option<Vec<DcastEvent>> 
     if old.top_layer != new.top_layer {
         m.top = Some(new.top_layer.clone());
     }
+    // Engine state that rides on mutations: changed and dropped entries.
+    for &(id, w, h) in &new.sizes {
+        if !old.sizes.contains(&(id, w, h)) {
+            m.size.push((id, Some((w, h))));
+        }
+    }
+    for &(id, _, _) in &old.sizes {
+        if !new.sizes.iter().any(|s| s.0 == id) {
+            m.size.push((id, None));
+        }
+    }
+    for (id, name, start, rate) in &new.anims {
+        if !old.anims.iter().any(|a| a.0 == *id && a.1 == *name && a.2 == *start && a.3 == *rate) {
+            m.anim.push((*id, name.clone(), Some((*start, *rate))));
+        }
+    }
+    for (id, name, _, _) in &old.anims {
+        if !new.anims.iter().any(|a| a.0 == *id && a.1 == *name) {
+            m.anim.push((*id, name.clone(), None));
+        }
+    }
+    m.tr.extend(new.trans.iter().filter(|tr| !old.trans.contains(tr)).cloned());
+    m.vstyle.extend(new.vstyle.iter().filter(|v| !old.vstyle.contains(v)).cloned());
     if !m.is_empty() {
         evs.push(DcastEvent::new(t, EventPayload::Mut(m)));
     }
@@ -1096,7 +1152,7 @@ fn kf_as_diff(vd: &VirtualDom, t: u64, kf: &KfEvent) -> Option<Vec<DcastEvent>> 
     if old.scroll != new.scroll {
         evs.push(DcastEvent::new(t, EventPayload::Scr(ScrEvent { epoch, id: 0, x: new.scroll[0], y: new.scroll[1], extra: Default::default() })));
     }
-    let mut probe = vd.clone();
+    let mut probe = vd;
     for e in &evs {
         probe.apply_event(e);
     }
@@ -1167,6 +1223,83 @@ mod tests {
         assert_eq!(types(&drain(&c)), vec![frame::EVENTS, frame::EVENTS]);
         assert_eq!((hub.stats().kf_as_diff, hub.stats().kf_kept), (1, 0));
         assert_eq!(hub.head().1.unwrap().tree, mk_frame(page("dcast://a/00000000000000aa"), vec![], vec![]).tree, "state equals the keyframe");
+    }
+
+    #[test]
+    fn a_refresh_keyframe_is_a_diff_whatever_engine_state_changed() {
+        // The state holds what mutations carried: a transition (a focus ring, 150 ms), an
+        // animation and a box size. The engine's next keyframe of the same document no longer has
+        // the ended transition or the stopped animation, and has a new size: still a diff, so
+        // the viewer's replica (focus, caret, typed text) is updated in place.
+        let (mut hub, c) = joined_hub();
+        hub.publish(&[kf(0, mk_frame(page(""), vec![], vec![]))]);
+        let tr = domcast_format::Transition { id: 3, p: "boxShadow".into(), t: 10.0, d: 150.0, delay: 0.0, e: String::new(), from: "a".into(), to: "b".into(), extra: Default::default() };
+        let m = MutEvent { epoch: 1, tr: vec![tr], anim: vec![(2, "spin".into(), Some((0.0, 1.0)))], size: vec![(2, Some((10.0, 20.0)))], ..Default::default() };
+        hub.publish(&[DcastEvent::new(10, EventPayload::Mut(m))]);
+        drain(&c);
+        let mut f = mk_frame(page(""), vec![], vec![]);
+        f.sizes = vec![(2, 30.0, 40.0)];
+        hub.publish(&[kf(5000, f)]);
+        assert_eq!(types(&drain(&c)), vec![frame::EVENTS]);
+        assert_eq!((hub.stats().kf_as_diff, hub.stats().kf_kept), (1, 0));
+        // A transition still running at the keyframe is state: dropping it needs the keyframe.
+        let tr = domcast_format::Transition { id: 3, p: "color".into(), t: 5000.0, d: 10_000.0, delay: 0.0, e: String::new(), from: "a".into(), to: "b".into(), extra: Default::default() };
+        hub.publish(&[DcastEvent::new(5001, EventPayload::Mut(MutEvent { epoch: 1, tr: vec![tr], ..Default::default() }))]);
+        drain(&c);
+        let mut f = mk_frame(page(""), vec![], vec![]);
+        f.sizes = vec![(2, 30.0, 40.0)];
+        hub.publish(&[kf(6000, f)]);
+        assert_eq!(types(&drain(&c)), vec![frame::KF]);
+        assert_eq!(hub.stats().kf_kept, 1);
+    }
+
+    #[test]
+    fn a_large_keyframe_is_split_for_a_new_document_but_not_for_the_one_shown() {
+        // 400 paragraphs of 300 bytes: well over the first frame's budget.
+        let big = |epoch_text: &str| {
+            let kids = (0..400u32).map(|i| el(10 + 2 * i, "p", &[], vec![DomNode::text(11 + 2 * i, epoch_text.repeat(300))])).collect();
+            el(1, "html", &[], vec![el(2, "body", &[], kids)])
+        };
+        let (mut hub, c) = joined_hub();
+        hub.publish(&[kf(0, mk_frame(big("a"), vec![], vec![]))]);
+        let first = types(&drain(&c));
+        assert!(first.len() > 2 && first[1] == frame::KF && first[2] == frame::EVENTS, "a new document: visible first, {first:?}");
+        // Same document, a change no diff can say (the title): one whole keyframe.
+        let mut f = mk_frame(big("a"), vec![], vec![]);
+        f.title = "other".into();
+        hub.publish(&[kf(5000, f)]);
+        assert_eq!(types(&drain(&c)), vec![frame::KF]);
+    }
+
+    #[test]
+    fn a_js_dialog_reaches_every_viewer_on_change_and_on_join() {
+        let (mut hub, a) = joined_hub();
+        drain(&a);
+        let d = json!({ "type": "confirm", "message": "Delete?", "default": "" });
+        hub.set_dialog(Some(d.clone()));
+        hub.set_dialog(Some(d.clone())); // unchanged: not sent again
+        let got = drain(&a);
+        assert_eq!(types(&got), vec![frame::DIALOG]);
+        assert_eq!(decode_json::<serde_json::Value>(&got[0].2).unwrap()["dialog"], d);
+        let b = hub.connect(false);
+        hub.join(&b, Resume::default());
+        assert!(types(&drain(&b)).contains(&frame::DIALOG), "a viewer that joins sees the open dialog");
+        hub.set_dialog(None);
+        let got = drain(&a);
+        assert_eq!(decode_json::<serde_json::Value>(&got[0].2).unwrap()["dialog"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn a_keyframe_with_another_document_root_is_never_a_diff() {
+        // A keyframe of the same epoch whose tree is another document (another root id): sent
+        // as a keyframe, never as adds under the old document (which no replica can apply).
+        let (mut hub, c) = joined_hub();
+        hub.publish(&[kf(0, mk_frame(page(""), vec![], vec![]))]);
+        drain(&c);
+        let other = el(20, "html", &[], vec![el(21, "body", &[], vec![])]);
+        hub.publish(&[kf(100, mk_frame(other, vec![], vec![]))]);
+        assert_eq!(types(&drain(&c)), vec![frame::KF]);
+        assert_eq!(hub.stats().kf_as_diff, 0);
     }
 
     #[test]

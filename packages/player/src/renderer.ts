@@ -1074,7 +1074,8 @@ export class DcastRenderer {
       const emptyAdopted = new Map<number, StyleSheetRecord>();
       for (const entry of m.add) {
         const parent = this.#nodeMap.get(entry.p);
-        if (!parent) continue;
+        // A document holds its doctype and one root element, which only keyframes set.
+        if (!parent || parent.nodeType === 9) continue;
         const n = entry.n;
 
         if (n[1] === "#s" && parent.nodeType === 1) {
@@ -1379,10 +1380,9 @@ export class DcastRenderer {
     }
   }
 
-  /** The element and its flat-tree ancestors (`:active` and `:focus-within` match the whole chain). */
-  #chain(id: number | null | undefined): Element[] {
+  /** The element and its flat-tree ancestors (`:hover`, `:active` and `:focus-within` match the whole chain). */
+  #chain(id: number | null | undefined, n: Node | undefined | null = id == null ? null : this.#nodeMap.get(id)): Element[] {
     const out: Element[] = [];
-    let n: Node | undefined | null = id == null ? null : this.#nodeMap.get(id);
     while (n) {
       if (n.nodeType === 1) out.push(n as Element);
       n = n.parentNode || (n as ShadowRoot).host;
@@ -1395,6 +1395,14 @@ export class DcastRenderer {
     for (const el of this.#stateEls.get(cls) || []) el.classList.remove(cls);
     for (const el of els) el.classList.add(cls);
     this.#stateEls.set(cls, els);
+  }
+
+  /** The viewer's own pointer (live control) is over `n`, a button down or not: the same state a
+   *  recorded pointer sets, so `:hover` and `:active` follow it at once. */
+  pointer(n: Node | null, down: boolean): void {
+    const c = this.#chain(0, n);
+    this.#setState("dc-hover", c);
+    this.#setState("dc-active", down ? c : []);
   }
 
   #applySelection(sel: SelPayload): void {
@@ -1574,14 +1582,14 @@ export class DcastRenderer {
     return out;
   }
 
-  /** The text of a recorded stylesheet value, sanitized: inline text, or a `text/css` asset's. */
-  #cssOf(v: string): string {
+  /** The text of a recorded stylesheet value, sanitized: inline text, or a `text/css` asset's
+   *  (undefined until it lands: the text shown stays, a style never goes blank in between). */
+  #cssOf(v: string): string | undefined {
     const h = sheetTextRef(v);
     if (h === null) return sanitizeCss(v, this.#resolveUrl);
     const text = this.#cssTexts.get(h);
     if (text !== undefined) return sanitizeCss(text, this.#resolveUrl);
     this.#tracker?.miss(h, true);
-    return "";
   }
 
   /** A top-document sheet by its id, with its text set from its recorded value. */
@@ -1594,7 +1602,9 @@ export class DcastRenderer {
   #setSheetText(target: HTMLStyleElement | CSSStyleSheet, v: string): string {
     let out = "";
     this.#track(target, () => {
-      out = this.#cssOf(v);
+      const c = this.#cssOf(v);
+      if (c === undefined && (isConstructedSheet(target) ? target.cssRules.length : target.textContent)) return;
+      out = c ?? "";
       if (isConstructedSheet(target)) target.replaceSync(out);
       else target.textContent = out;
     }, () => this.#setSheetText(target, v), target);
@@ -1605,7 +1615,8 @@ export class DcastRenderer {
   #setStyleText(el: Element, texts: Array<[number, string]>): void {
     const vals = texts.map((t) => t[1]);
     this.#track(el, () => {
-      el.textContent = vals.map((v) => this.#cssOf(v)).join("");
+      const css = vals.map((v) => this.#cssOf(v));
+      if (!css.includes(undefined) || !el.textContent) el.textContent = css.join("");
     });
   }
 

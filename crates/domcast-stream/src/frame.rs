@@ -62,6 +62,10 @@ pub const INPUT_TIMING: u8 = 0x26;
 /// `seq` (the next one; `null` = the current state) reflects every input up to `s`, including
 /// the page's reaction within one rendering opportunity.
 pub const ACK: u8 = 0x27;
+/// Server -> viewer, `{dialog: {type, message, default, url} | null}`: the JS dialog the page
+/// shows (browser UI, never in the DOM), so viewers draw it; the controller answers with an
+/// `INPUT` `{k: "dialog", accept, text?}`. Sent on change and on join.
+pub const DIALOG: u8 = 0x29;
 
 /// JSON payloads at least this big are gzipped.
 pub const GZIP_MIN: usize = 512;

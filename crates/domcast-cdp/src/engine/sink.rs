@@ -38,6 +38,10 @@ pub trait EventSink: MaybeSend {
     /// them, `true` after; there may be none). Lets a consumer handle one read's changes as a
     /// unit and know which inputs a state reflects (`ReadStats::started` names the reads).
     fn on_read_result(&mut self, _index: u64, _done: bool) {}
+    /// The page's JS dialog opened (`{type, message, default}`) or closed (`None`). Browser UI
+    /// shown now, not a timeline event (the `dialog` marks record it in order, and a read in
+    /// flight holds them while the dialog blocks the page): live consumers show it at once.
+    fn on_dialog(&mut self, _dialog: Option<&serde_json::Value>) {}
 }
 
 /// A live consumer beside [`ArchiveSink`] (e.g. a WebSocket stream, `rec --stream`). It sees
@@ -51,6 +55,8 @@ pub trait Tap: MaybeSend {
     fn on_end(&mut self, meta: &DcastMeta, final_state: Option<&(u32, FrameSnapshot)>);
     /// See [`EventSink::on_read_result`].
     fn on_read_result(&mut self, _index: u64, _done: bool) {}
+    /// See [`EventSink::on_dialog`].
+    fn on_dialog(&mut self, _dialog: Option<&serde_json::Value>) {}
 }
 
 /// Several consumers, each seeing everything, in order (e.g. the journal and a stream).
@@ -66,6 +72,9 @@ impl Tap for Vec<Box<dyn Tap>> {
     }
     fn on_read_result(&mut self, index: u64, done: bool) {
         self.iter_mut().for_each(|t| t.on_read_result(index, done));
+    }
+    fn on_dialog(&mut self, dialog: Option<&serde_json::Value>) {
+        self.iter_mut().for_each(|t| t.on_dialog(dialog));
     }
 }
 
@@ -206,6 +215,12 @@ impl EventSink for ArchiveSink {
     fn on_read_result(&mut self, index: u64, done: bool) {
         if let Some(tap) = &mut self.tap {
             tap.on_read_result(index, done);
+        }
+    }
+
+    fn on_dialog(&mut self, dialog: Option<&serde_json::Value>) {
+        if let Some(tap) = &mut self.tap {
+            tap.on_dialog(dialog);
         }
     }
 
