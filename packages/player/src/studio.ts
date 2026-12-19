@@ -21,15 +21,15 @@ export interface StudioOptions {
   zoom?: number;
 }
 
-const CSS = `.dcs-cursor{position:absolute;left:0;top:0;width:44px;height:44px;margin:-4px 0 0 -6px;pointer-events:none;z-index:6;will-change:transform;filter:drop-shadow(0 3px 6px rgba(0,0,0,.35))}
-.dcs-cursor svg{display:block;width:100%;height:100%;transform-origin:6px 4px;transition:transform .14s cubic-bezier(.2,.7,.3,1)}
-.dcs-cursor.down svg{transform:scale(.8)}
-.dcs-ripple{position:absolute;left:0;top:0;width:96px;height:96px;margin:-48px 0 0 -48px;border-radius:50%;pointer-events:none;z-index:5;border:4px solid var(--dcs-accent,#ff5b1f);background:color-mix(in srgb,var(--dcs-accent,#ff5b1f) 28%,transparent);transform:scale(.15);opacity:1;animation:dcs-ripple .75s cubic-bezier(.2,.7,.3,1) forwards}
-@keyframes dcs-ripple{60%{opacity:.9}to{transform:scale(1);opacity:0}}
+const CSS = `.dcs-cursor{position:absolute;left:0;top:0;width:24px;height:24px;margin:-2px 0 0 -5px;pointer-events:none;z-index:6;will-change:transform;filter:drop-shadow(0 1px 1.5px rgba(0,0,0,.32))}
+.dcs-cursor svg{display:block;width:100%;height:100%;transform-origin:5px 2px;transition:transform .12s cubic-bezier(.2,.7,.3,1)}
+.dcs-cursor.down svg{transform:scale(.86)}
+.dcs-ripple{position:absolute;left:0;top:0;width:34px;height:34px;margin:-17px 0 0 -17px;border-radius:50%;pointer-events:none;z-index:5;background:rgba(0,0,0,.14);transform:scale(.3);opacity:.9;animation:dcs-ripple .45s ease-out forwards}
+@keyframes dcs-ripple{to{transform:scale(1);opacity:0}}
 @media (prefers-reduced-motion:reduce){.dcs-ripple{animation-duration:.01s}}`;
 
 const ARROW =
-  '<svg viewBox="0 0 44 44" aria-hidden="true"><path d="M6 4v31.5l8.4-8 5.4 12.6 5.6-2.4-5.3-12.4H32z" fill="#0b0b0c" stroke="#fff" stroke-width="2.6" stroke-linejoin="round"/></svg>';
+  '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5.5 2.5v16.2l3.9-3.7 2.6 6.1 2.9-1.2-2.6-6h5.6z" fill="#000" stroke="#fff" stroke-width="1.5" stroke-linejoin="round"/></svg>';
 
 const ease = (x: number) => (x <= 0 ? 0 : x >= 1 ? 1 : x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2);
 
