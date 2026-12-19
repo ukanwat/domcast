@@ -102,7 +102,8 @@ pub enum TileFollowup {
     /// Device-pixel screenshot of the viewport (`vw` CSS px wide) for changed targets (id,
     /// content quad in viewport CSS px). Always used, even if newer frames were read since: a
     /// screenshot shows the current pixels.
-    Shot { targets: Vec<(u32, [f64; 4])>, vw: f64, retry: u8 },
+    /// `at`: when the change was seen (the frame's time), the time of the pixels it reads.
+    Shot { targets: ShotTargets, vw: f64, at: u64 },
 }
 
 /// A finished tile frame for the engine to emit (`asset` key + bytes, then a `tile` event).
@@ -169,6 +170,9 @@ impl Track {
     }
 }
 
+/// Targets of one screenshot: element id and content quad (CSS px).
+type ShotTargets = Vec<(u32, [f64; 4])>;
+
 struct Pending {
     now_ms: u64,
     data: String,
@@ -199,6 +203,12 @@ pub struct TileCapture {
     inflight: Option<InFlight>,
     queued: Option<Pending>,
     last_processed_ms: Option<u64>,
+    /// Changed targets whose device-pixel screenshot was not usable: shot again at the next
+    /// frame slot (a change is never lost, even if no later frame shows it).
+    reshoot: Option<(ShotTargets, f64)>,
+    shot_inflight: bool,
+    /// Screenshots that came back at another scale (another client's capture), for diagnostics.
+    pub shots_rejected: u64,
     out: Vec<TileFrame>,
     /// Encode/crop/decode time spent, in microseconds (host-measured CPU cost).
     pub cpu_us: u64,
@@ -218,6 +228,9 @@ impl TileCapture {
             inflight: None,
             queued: None,
             last_processed_ms: None,
+            reshoot: None,
+            shot_inflight: false,
+            shots_rejected: 0,
             out: Vec::new(),
             cpu_us: 0,
         }
@@ -311,10 +324,19 @@ impl TileCapture {
     /// videos for protection. Call from the engine's tick too.
     pub fn tick(&mut self, now_ms: u64) -> Vec<TileCmd> {
         let mut cmds = self.drm_checks(now_ms);
+        let gap = 1000 / u64::from(self.opts.fps.max(1));
+        if !self.shot_inflight
+            && self.inflight.is_none()
+            && self.last_processed_ms.is_none_or(|l| now_ms >= l + gap)
+            && let Some((targets, vw)) = self.reshoot.take()
+        {
+            self.last_processed_ms = Some(now_ms);
+            cmds.push(self.shot_cmd(targets, vw, now_ms));
+            return cmds;
+        }
         if self.inflight.is_some() || self.queued.is_none() {
             return cmds;
         }
-        let gap = 1000 / u64::from(self.opts.fps.max(1));
         if self.last_processed_ms.is_some_and(|l| now_ms < l + gap) {
             return cmds;
         }
@@ -362,26 +384,24 @@ impl TileCapture {
                 cmds.extend(self.tick(now_ms));
                 cmds
             }
-            TileFollowup::Shot { targets, vw, retry } => {
+            TileFollowup::Shot { targets, vw, at } => {
+                self.shot_inflight = false;
                 let start = Clock::start();
                 let img = result
                     .and_then(|r| r.get("data")?.as_str())
                     .and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok())
                     .and_then(|b| image::load_from_memory(&b).ok());
                 // Another client's capture can momentarily change the output scale: only a
-                // device-pixel image is used (the next change reads again).
+                // device-pixel image is used. Otherwise the same targets are shot again at the
+                // next frame slot (`tick`), unless a newer frame's shot covers them first.
                 let img = img.filter(|i| (i.width() as f64 - vw * self.dpr).abs() <= 2.0);
                 if img.is_none() {
                     self.cpu_us += start.elapsed_us();
-                    if retry < 3 {
-                        return vec![self.shot_cmd(targets, vw, retry + 1)];
-                    }
-                    // Gave up: the next screencast frame of these targets reads again.
-                    for (id, _) in targets {
-                        if let Some(tr) = self.tracks.get_mut(&id) {
-                            tr.last_hash = None;
-                        }
-                    }
+                    self.shots_rejected += 1;
+                    let (mut all, _) = self.reshoot.take().unwrap_or_default();
+                    all.retain(|(id, _)| !targets.iter().any(|(t, _)| t == id));
+                    all.extend(targets);
+                    self.reshoot = Some((all, vw));
                     return Vec::new();
                 }
                 if let Some(img) = img {
@@ -391,7 +411,7 @@ impl TileCapture {
                         let Some(tr) = self.tracks.get_mut(&id) else { continue };
                         let (ox, oy) = ((q[0] * self.dpr).round() as i64, (q[1] * self.dpr).round() as i64);
                         paste(&mut tr.buf, tr.w as i64, tr.h as i64, img.as_raw(), iw, ih, -ox, -oy);
-                        if let Some(f) = encode(id, tr, now_ms) {
+                        if let Some(f) = encode(id, tr, at) {
                             self.out.push(f);
                         }
                     }
@@ -537,18 +557,24 @@ impl TileCapture {
             shot.push((id, q));
         }
         if !shot.is_empty() {
-            cmds.push(self.shot_cmd(shot, css_w, 0));
+            // This shot also covers targets still waiting for one.
+            if let Some((mut waiting, _)) = self.reshoot.take() {
+                waiting.retain(|(id, _)| !shot.iter().any(|(s, _)| s == id));
+                shot.extend(waiting);
+            }
+            cmds.push(self.shot_cmd(shot, css_w, frame.now_ms));
         }
         self.cpu_us += start.elapsed_us();
         cmds
     }
 
-    fn shot_cmd(&self, targets: Vec<(u32, [f64; 4])>, vw: f64, retry: u8) -> TileCmd {
+    fn shot_cmd(&mut self, targets: ShotTargets, vw: f64, at: u64) -> TileCmd {
+        self.shot_inflight = true;
         let mut p = json!({ "format": self.opts.format, "optimizeForSpeed": true });
         if self.opts.format == "jpeg" {
             p["quality"] = json!(self.opts.quality);
         }
-        TileCmd { method: "Page.captureScreenshot", params: p, followup: TileFollowup::Shot { targets, vw, retry } }
+        TileCmd { method: "Page.captureScreenshot", params: p, followup: TileFollowup::Shot { targets, vw, at } }
     }
 }
 
@@ -794,6 +820,67 @@ mod tests {
         assert_eq!(f.len(), 1);
         assert_eq!((f[0].w, f[0].h, f[0].css), (60, 20, (30.0, 10.0)));
         assert!(f[0].bytes.chunks(3).all(|p| p == [200, 10, 10]), "pixels from the screenshot");
+    }
+
+    /// Another client's capture can return the surface at another scale. The change is then
+    /// shot again at the next frame slot, even if no later screencast frame shows it (e.g. the
+    /// page stopped drawing right after): the last state is never lost.
+    #[test]
+    fn a_screenshot_at_another_scale_is_taken_again_without_a_new_frame() {
+        let mut tc = TileCapture::new(TileOpts { fps: 1000, ..Default::default() }, Box::new(RawFactory));
+        tc.set_targets(&[Target { id: 3, video: false }], None, 2.0, 0.0, 0);
+        let p = json!({ "data": png_frame(100, 100, |_, _| [0, 0, 0]), "sessionId": 1,
+            "metadata": { "deviceWidth": 100.0, "deviceHeight": 100.0, "scrollOffsetX": 0.0, "scrollOffsetY": 0.0, "offsetTop": 0.0 } });
+        let answer = |tc: &mut TileCapture, cmds: Vec<TileCmd>, dpr_shot: u32, now: u64| {
+            let mut q: std::collections::VecDeque<TileCmd> = cmds.into();
+            let mut shots = 0;
+            while let Some(c) = q.pop_front() {
+                let res = match c.method {
+                    "DOM.getBoxModel" => Some(quad(10.0, 20.0, 30.0, 10.0)),
+                    "Page.getLayoutMetrics" => Some(json!({ "cssVisualViewport": { "pageX": 0.0, "pageY": 0.0, "clientWidth": 100.0 } })),
+                    "Page.captureScreenshot" => {
+                        shots += 1;
+                        let n = 100 * dpr_shot;
+                        Some(json!({ "data": png_frame(n, n, |x, y| {
+                            if (10 * dpr_shot..40 * dpr_shot).contains(&x) && (20 * dpr_shot..30 * dpr_shot).contains(&y) { [200, 10, 10] } else { [0, 0, 0] }
+                        }) }))
+                    }
+                    _ => None,
+                };
+                q.extend(tc.on_response(c.followup, res.as_ref(), now));
+            }
+            shots
+        };
+        // The frame's shot comes back at DPR 1: nothing is encoded yet.
+        let cmds = tc.on_frame(&p, 10);
+        assert_eq!(answer(&mut tc, cmds, 1, 10), 1);
+        assert!(tc.take_frames().is_empty());
+        assert_eq!(tc.shots_rejected, 1);
+        // No new frame: the next tick shoots again, now at device scale.
+        let cmds = tc.tick(20);
+        assert_eq!(answer(&mut tc, cmds, 2, 20), 1, "shot again");
+        let f = tc.take_frames();
+        assert_eq!(f.len(), 1);
+        assert!(f[0].bytes.chunks(3).all(|p| p == [200, 10, 10]), "pixels from the device-scale shot");
+        assert!(tc.tick(30).is_empty(), "nothing left to shoot");
+        // A change seen in the frame at 40 whose shot returns at 900 (a busy browser): the
+        // pixels are stamped at 40, so a later mark is after them.
+        let p2 = json!({ "data": png_frame(100, 100, |x, y| if (10..40).contains(&x) && (20..30).contains(&y) { [9, 9, 9] } else { [0, 0, 0] }), "sessionId": 1,
+            "metadata": { "deviceWidth": 100.0, "deviceHeight": 100.0, "scrollOffsetX": 0.0, "scrollOffsetY": 0.0, "offsetTop": 0.0 } });
+        let cmds = tc.on_frame(&p2, 40);
+        let mut q: std::collections::VecDeque<TileCmd> = cmds.into();
+        while let Some(c) = q.pop_front() {
+            let now = if c.method == "Page.captureScreenshot" { 900 } else { 40 };
+            let res = match c.method {
+                "DOM.getBoxModel" => Some(quad(10.0, 20.0, 30.0, 10.0)),
+                "Page.getLayoutMetrics" => Some(json!({ "cssVisualViewport": { "pageX": 0.0, "pageY": 0.0, "clientWidth": 100.0 } })),
+                "Page.captureScreenshot" => Some(json!({ "data": png_frame(200, 200, |_, _| [7, 7, 7]) })),
+                _ => None,
+            };
+            q.extend(tc.on_response(c.followup, res.as_ref(), now));
+        }
+        let f = tc.take_frames();
+        assert_eq!((f.len(), f[0].now_ms), (1, 40), "stamped when the frame showed the change");
     }
 
     #[test]

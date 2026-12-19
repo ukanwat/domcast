@@ -205,7 +205,7 @@ impl CdpRecorder {
                     viewport_w: opts.viewport_w,
                     viewport_h: opts.viewport_h,
                     initial_url: Some("about:blank".into()),
-                    extra_args: if opts.smooth_scroll { Vec::new() } else { vec!["--disable-smooth-scrolling".into()] },
+                    extra_args: launch_args(&opts),
                     ..Default::default()
                 })
                 .await?;
@@ -443,4 +443,19 @@ async fn attach_page(c: &CdpClient, want: Option<&str>) -> Result<(String, Strin
         .ok_or_else(|| RecorderError::Other("Target.attachToTarget returned no sessionId".into()))?
         .to_string();
     Ok((sid, target_id))
+}
+
+/// Flags for a browser the recorder launches. A device pixel ratio other than 1 is the
+/// browser's own (`--force-device-scale-factor`), not only emulated: under emulation alone
+/// Chrome now and then composites a frame at DPR 1 into the DPR-2 surface, and every capture
+/// of it (the tiles' screenshots, anyone's) shows the page at half size.
+fn launch_args(opts: &RecordOpts) -> Vec<String> {
+    let mut args = Vec::new();
+    if !opts.smooth_scroll {
+        args.push("--disable-smooth-scrolling".into());
+    }
+    if opts.dpr != 1.0 {
+        args.push(format!("--force-device-scale-factor={}", opts.dpr));
+    }
+    args
 }

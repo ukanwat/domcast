@@ -267,7 +267,15 @@ html, body {{ margin: 0; padding: 0; width: {W}px; height: {H}px; overflow: hidd
     r.insert("/media.min.js".to_string(), ("application/javascript".to_string(), MEDIA_MIN_JS.as_bytes().to_vec()));
     r.insert("/r.dcast".to_string(), ("application/octet-stream".to_string(), bytes.clone()));
     let replay_server = EphemeralServer::start(r).await.unwrap();
-    let chrome = launch_chrome(&ChromeLaunchOpts { viewport_w: W, viewport_h: H, ..Default::default() }).await.unwrap();
+    // The replay browser renders at the page's DPR natively, as the recorder's does.
+    let chrome = launch_chrome(&ChromeLaunchOpts {
+        viewport_w: W,
+        viewport_h: H,
+        extra_args: vec![format!("--force-device-scale-factor={}", page.dpr)],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
     let tab = chrome.page_targets().await.unwrap().into_iter().find(|t| t.target_type == "page").unwrap();
     let rc = CdpClient::connect(tab.web_socket_debugger_url.as_deref().unwrap()).await.unwrap();
     rc.call(

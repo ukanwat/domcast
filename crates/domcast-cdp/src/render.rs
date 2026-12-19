@@ -123,6 +123,8 @@ pub async fn render_video(
         viewport_w: even_w,
         viewport_h: even_h,
         initial_url: Some("about:blank".into()),
+        // The browser's own DPR, not only emulated (see the recorder's launch flags).
+        extra_args: if dpr != 1.0 { vec![format!("--force-device-scale-factor={dpr}")] } else { Vec::new() },
         ..Default::default()
     })
     .await?;
