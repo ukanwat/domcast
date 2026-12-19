@@ -3,14 +3,11 @@ use super::boot::{
     READ_CANVAS_FN, READ_FIELD_FN, READ_OWNED_SHEET_FN, READ_SCROLL_FN,
 };
 use super::mirror::{Mirror, SerializeCtx};
-use crate::assets::{
-    absolutize_css_urls, collect_external_subresource_urls, decode_data_url, infer_mime,
-    rewrite_archive_assets,
-};
+use super::sink::{ArchiveSink, EventSink};
+use crate::assets::{absolutize_css_urls, decode_data_url, infer_mime};
 use base64::Engine;
 use domcast_format::{
-    ColorScheme, CssEvent, CssOp, DcastArchive, DcastDocument, DcastEvent, DcastMeta, DomNode,
-    EventPayload, FLAG_HAS_TRACE, FLAG_SANITIZED, FrameSnapshot, InpEvent, InputState, KfEvent,
+    ColorScheme, CssEvent, CssOp, DcastEvent, DcastMeta, DomNode, EventPayload, FrameSnapshot, InpEvent, InputState, KfEvent,
     LogEvent, LogLevel, MarkEvent, MarkerEntry, MutAdd, MutEvent, NavEvent, NavKind, NetEvent,
     PageEntry, PtrEvent, PtrKind, ScrEvent, SelEvent, TopLayerKind, TopLayerState, Viewport,
     VpEvent,
@@ -133,11 +130,6 @@ impl CdpCommand {
     }
 }
 
-#[derive(Debug, Clone)]
-struct CapturedAsset {
-    mime: String,
-    bytes: Vec<u8>,
-}
 
 #[derive(Debug, Clone)]
 struct Sheet {
@@ -166,12 +158,15 @@ struct NetPending {
 /// and `.dcast` events. Holds a DOM mirror built only from `DOM.*` data; stylesheet text comes
 /// from the CSS domain plus engine reads of `cssRules`; bytes from `Network`/`Page`.
 /// No clock, runtime, network or filesystem: the host passes `now_ms` everywhere.
-pub struct RecorderEngine {
+pub struct RecorderEngine<S: EventSink = ArchiveSink> {
+    sink: S,
     opts: RecordOpts,
     created_at: String,
     epoch: u32,
     last_t: u64,
-    events: Vec<DcastEvent>,
+    /// Events produced before the first keyframe (only marks and traces are kept).
+    pre_kf: Vec<DcastEvent>,
+    last_emit_t: u64,
     pages: Vec<PageEntry>,
     markers: Vec<MarkerEntry>,
 
@@ -181,6 +176,8 @@ pub struct RecorderEngine {
     /// `backendNodeId` of the document the current epoch's keyframes show. Chrome may send
     /// several `documentUpdated` per navigation; the same document is not a new page.
     kf_doc_backend: Option<u32>,
+    /// Engine time of the first keyframe = timeline origin (t=0) of the built document.
+    origin_t: Option<u64>,
     top_frame_id: Option<String>,
     iso_ctx: Option<i64>,
     nav_url: String,
@@ -216,8 +213,8 @@ pub struct RecorderEngine {
     last_canvas_t: u64,
     last_release_t: u64,
 
-    assets_by_url: HashMap<String, CapturedAsset>,
-    css_by_url: HashMap<String, String>,
+    /// Asset keys already handed to the sink.
+    captured: HashSet<String>,
     pending_requests: HashMap<String, (String, Option<String>, String)>,
     net: HashMap<String, NetPending>,
     user_agent: Option<String>,
@@ -257,21 +254,31 @@ impl SerializeCtx for Ctx<'_> {
     }
 }
 
-impl RecorderEngine {
-    /// `created_at` is the RFC 3339 recording start time (the host owns the wall clock).
+impl RecorderEngine<ArchiveSink> {
+    /// Engine writing into an [`ArchiveSink`] (the `.dcast` file writer).
     pub fn new(opts: RecordOpts, created_at: impl Into<String>) -> Self {
+        Self::with_sink(opts, created_at, ArchiveSink::new())
+    }
+}
+
+impl<S: EventSink> RecorderEngine<S> {
+    /// `created_at` is the RFC 3339 recording start time (the host owns the wall clock).
+    pub fn with_sink(opts: RecordOpts, created_at: impl Into<String>, sink: S) -> Self {
         Self {
+            sink,
             nav_url: opts.url.clone().unwrap_or_default(),
             opts,
             created_at: created_at.into(),
             epoch: 0,
             last_t: 0,
-            events: Vec::new(),
+            pre_kf: Vec::new(),
+            last_emit_t: 0,
             pages: Vec::new(),
             markers: Vec::new(),
             mirror: Mirror::new(),
             resync: false,
             kf_doc_backend: None,
+            origin_t: None,
             top_frame_id: None,
             iso_ctx: None,
             kf_ready: false,
@@ -301,8 +308,7 @@ impl RecorderEngine {
             canvas_inflight: 0,
             last_canvas_t: 0,
             last_release_t: 0,
-            assets_by_url: HashMap::new(),
-            css_by_url: HashMap::new(),
+            captured: HashSet::new(),
             pending_requests: HashMap::new(),
             net: HashMap::new(),
             user_agent: None,
@@ -312,6 +318,20 @@ impl RecorderEngine {
 
     pub fn opts(&self) -> &RecordOpts {
         &self.opts
+    }
+
+    pub fn sink(&self) -> &S {
+        &self.sink
+    }
+
+    pub fn sink_mut(&mut self) -> &mut S {
+        &mut self.sink
+    }
+
+    /// Cookie header and user agent of the recorded page (after [`Self::finalize_commands`]),
+    /// for a host-side fetch of assets the browser never reported.
+    pub fn fetch_hints(&self) -> (Option<String>, Option<String>) {
+        (self.cookies.clone(), self.user_agent.clone())
     }
 
     /// Enables the engine domains, applies emulation, installs the isolated-world interaction
@@ -407,7 +427,7 @@ impl RecorderEngine {
 
     fn push(&mut self, t: u64, payload: EventPayload) {
         self.flush_mut();
-        self.events.push(DcastEvent::new(t, payload));
+        self.emit(DcastEvent::new(t, payload));
     }
 
     fn flush_mut(&mut self) {
@@ -415,8 +435,43 @@ impl RecorderEngine {
             && !m.is_empty()
         {
             self.muts_since_kf += 1;
-            self.events.push(DcastEvent::new(t, EventPayload::Mut(m)));
+            self.emit(DcastEvent::new(t, EventPayload::Mut(m)));
         }
+    }
+
+    /// Hands an event to the sink on the timeline clock (t=0 at the first keyframe,
+    /// non-decreasing). Before the first keyframe only marks and traces are kept.
+    fn emit(&mut self, mut ev: DcastEvent) {
+        let origin = match self.origin_t {
+            Some(o) => o,
+            None if matches!(ev.payload, EventPayload::Kf(_)) => {
+                self.origin_t = Some(ev.t);
+                ev.t = 0;
+                self.sink.on_event(ev);
+                for mut early in std::mem::take(&mut self.pre_kf) {
+                    early.t = 0;
+                    self.sink.on_event(early);
+                }
+                return;
+            }
+            None => {
+                if matches!(ev.payload, EventPayload::Mark(_) | EventPayload::Log(_) | EventPayload::Net(_)) {
+                    self.pre_kf.push(ev);
+                }
+                return;
+            }
+        };
+        ev.t = ev.t.saturating_sub(origin).max(self.last_emit_t);
+        self.last_emit_t = ev.t;
+        self.sink.on_event(ev);
+    }
+
+    fn emit_asset(&mut self, key: String, mime: &str, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.sink.on_asset(&key, mime, bytes);
+        self.captured.insert(key);
     }
 
     /// Mutation batch for `now` (coalesces bursts within one 16 ms frame).
@@ -941,6 +996,24 @@ impl RecorderEngine {
         )
     }
 
+    /// Stylesheets of the current document still being read or not yet announced/loaded
+    /// (`<link rel=stylesheet>` without CSS text). A document's first keyframe waits for them.
+    fn sheets_pending(&self) -> bool {
+        if !self.sheets_reading.is_empty() {
+            return true;
+        }
+        self.mirror.elements_by_tag("link").into_iter().any(|id| {
+            self.mirror.is_css_owner(id)
+                && self
+                    .mirror
+                    .nodes
+                    .get(&id)
+                    .and_then(|n| self.sheet_by_owner.get(&n.backend))
+                    .and_then(|sid| self.sheets.get(sid))
+                    .is_none_or(|s| s.text.is_none())
+        })
+    }
+
     fn sheet_text_done(&mut self, sid: &str, text: Option<String>, now_ms: u64) -> Vec<CdpCommand> {
         self.sheets_reading.remove(sid);
         let mut changed = false;
@@ -980,7 +1053,8 @@ impl RecorderEngine {
         if self.sheets_dirty.remove(sid) {
             cmds.extend(self.read_sheet(sid));
         }
-        if self.sheets_reading.is_empty()
+        if self.kf_waiting.is_some()
+            && !self.sheets_pending()
             && let Some((reason, _)) = self.kf_waiting.take()
         {
             cmds.extend(self.emit_kf(reason, now_ms));
@@ -1089,6 +1163,11 @@ impl RecorderEngine {
             }),
             followup,
         )
+    }
+
+    /// Maps engine time to timeline time (ms since the first keyframe).
+    pub fn timeline_ms(&self, t: u64) -> u64 {
+        t.saturating_sub(self.origin_t.unwrap_or(0))
     }
 
     /// Records a marker. With a selector, returns a command resolving it to a node id first.
@@ -1358,7 +1437,7 @@ impl RecorderEngine {
                     self.apply_snapshot(r);
                 }
                 let reason = self.kf_inflight.take().unwrap_or(KfReason::Refresh);
-                if reason == KfReason::NewDocument && !self.sheets_reading.is_empty() {
+                if reason == KfReason::NewDocument && self.sheets_pending() {
                     // Hold the first frame of a document until its stylesheets are read.
                     self.kf_waiting = Some((reason, now_ms));
                     return Vec::new();
@@ -1443,8 +1522,9 @@ impl RecorderEngine {
                     && !s.constructed
                     && is_http(&s.source_url)
                 {
-                    // `@import`ed sheet: inlined into its importer at rewrite time.
-                    self.css_by_url.insert(s.source_url.clone(), css.clone());
+                    // `@import`ed sheet: inlined into its importer at pack time.
+                    let url = s.source_url.clone();
+                    self.emit_asset(url, "text/css", css.clone().into_bytes());
                 }
                 self.sheet_text_done(&sheet, css, now_ms)
             }
@@ -1461,7 +1541,7 @@ impl RecorderEngine {
                 resources
                     .into_iter()
                     .filter(|(_, url, res_type, _)| {
-                        is_http(url) && !is_non_asset_type(res_type) && !self.assets_by_url.contains_key(url)
+                        is_http(url) && !is_non_asset_type(res_type) && !self.captured.contains(url)
                     })
                     .map(|(frame_id, url, res_type, mime)| {
                         CdpCommand::new(
@@ -1474,7 +1554,7 @@ impl RecorderEngine {
             }
             Followup::ResourceContent { url, mime, res_type } => {
                 if let Ok(r) = result
-                    && !self.assets_by_url.contains_key(&url)
+                    && !self.captured.contains(&url)
                 {
                     let mime = (!mime.is_empty()).then_some(mime);
                     self.store_body(r, "content", url, mime.as_deref(), &res_type);
@@ -1661,7 +1741,7 @@ impl RecorderEngine {
                 }
                 self.canvas_hash.insert(id, hash.clone());
                 let key = format!("canvas:{hash}");
-                self.assets_by_url.insert(key.clone(), CapturedAsset { mime, bytes });
+                self.emit_asset(key.clone(), &mime, bytes);
                 let w = v.get("w").and_then(|w| w.as_u64()).unwrap_or(0) as u32;
                 let h = v.get("h").and_then(|h| h.as_u64()).unwrap_or(0) as u32;
                 let t = self.stamp(now_ms);
@@ -1800,35 +1880,26 @@ impl RecorderEngine {
         if bytes.is_empty() {
             return;
         }
-        if res_type == "Stylesheet" && !is_b64 {
-            self.css_by_url
-                .entry(url.clone())
-                .or_insert_with(|| absolutize_css_urls(body, &url));
-        }
+        let _ = res_type;
         let mime = infer_mime(&url, mime, &bytes);
-        self.assets_by_url.insert(url, CapturedAsset { mime, bytes });
+        self.emit_asset(url, &mime, bytes);
     }
 
-    /// Builds the document from everything recorded so far. The engine is drained; call once.
-    pub fn build(&mut self, now_ms: u64) -> PendingArchive {
+    /// Ends the recording: flushes everything to the sink and calls `on_end` with the final
+    /// metadata. Call once, after the last event.
+    pub fn end(&mut self, now_ms: u64) {
         if self.kf_waiting.take().is_some() || (!self.has_keyframe() && self.mirror.root.is_some()) {
             self.emit_kf(KfReason::NewDocument, now_ms);
         }
         self.flush_mut();
-        let duration_ms = self.stamp(now_ms);
-        let mut events = std::mem::take(&mut self.events);
-        events.sort_by_key(|e| e.t);
-        let mut pages = std::mem::take(&mut self.pages);
+        let now = self.stamp(now_ms);
         let url = Some(self.mirror.document_url())
             .filter(|u| !u.is_empty() && u != "about:blank")
             .or_else(|| (!self.nav_url.is_empty()).then(|| self.nav_url.clone()))
             .unwrap_or_else(|| self.opts.url.clone().unwrap_or_default());
         let title = self.mirror.title();
         let viewport = self.vp();
-        if pages.is_empty() {
-            pages.push(PageEntry { t: 0, url: url.clone(), title: title.clone(), epoch: 0 });
-        }
-        if !events.iter().any(|e| matches!(e.payload, EventPayload::Kf(_))) {
+        if self.origin_t.is_none() {
             // Nothing was ever rendered (e.g. the page never committed): an empty document.
             let el = |id, tag: &str, children| DomNode::Element {
                 id,
@@ -1849,95 +1920,32 @@ impl RecorderEngine {
                 inputs: Vec::new(),
                 top_layer: Vec::new(),
             };
-            events.insert(0, DcastEvent::new(0, EventPayload::Kf(KfEvent { epoch: 0, frame })));
+            self.emit(DcastEvent::new(now, EventPayload::Kf(KfEvent { epoch: 0, frame })));
         }
-        let duration_ms = events.last().map(|e| e.t).unwrap_or(duration_ms).max(duration_ms);
-        let archive = DcastArchive::new(DcastDocument {
-            v: 1,
-            meta: DcastMeta {
-                created_at: self.created_at.clone(),
-                generator: format!("domcast/{}", env!("CARGO_PKG_VERSION")),
-                title,
-                url,
-                viewport,
-                color_scheme: self.opts.color_scheme,
-                duration_ms,
-                pages,
-                markers: std::mem::take(&mut self.markers),
-            },
-            assets: BTreeMap::new(),
-            audio: Vec::new(),
-            events,
-        });
-        PendingArchive {
-            archive,
-            assets_by_url: std::mem::take(&mut self.assets_by_url),
-            css_by_url: std::mem::take(&mut self.css_by_url),
-            trace: self.opts.trace,
-            cookies: self.cookies.take(),
-            user_agent: self.user_agent.take(),
+        let origin = self.origin_t.unwrap_or(now);
+        let mut pages = std::mem::take(&mut self.pages);
+        for p in &mut pages {
+            p.t = p.t.saturating_sub(origin);
         }
-    }
-}
-
-/// A built document whose external URLs are not yet packed. The host may fetch
-/// [`missing_urls`](Self::missing_urls) (natively via HTTP, in the extension via `fetch`) and
-/// [`add_asset`](Self::add_asset) them before [`finalize`](Self::finalize).
-pub struct PendingArchive {
-    archive: DcastArchive,
-    assets_by_url: HashMap<String, CapturedAsset>,
-    css_by_url: HashMap<String, String>,
-    trace: bool,
-    /// `Cookie` header value of the recorded page, for authenticated fetch fallback.
-    pub cookies: Option<String>,
-    pub user_agent: Option<String>,
-}
-
-impl PendingArchive {
-    pub fn document(&self) -> &DcastDocument {
-        &self.archive.doc
-    }
-
-    /// External `http(s)` subresources referenced by the document but not captured from CDP.
-    pub fn missing_urls(&self) -> Vec<String> {
-        let mut urls: Vec<String> = collect_external_subresource_urls(&self.archive)
-            .into_iter()
-            .filter(|u| !self.assets_by_url.contains_key(u))
-            .collect();
-        urls.sort();
-        urls
-    }
-
-    pub fn add_asset(&mut self, url: String, mime: Option<&str>, bytes: Vec<u8>) {
-        if bytes.is_empty() {
-            return;
+        if pages.is_empty() {
+            pages.push(PageEntry { t: 0, url: url.clone(), title: title.clone(), epoch: 0 });
         }
-        let mime = infer_mime(&url, mime, &bytes);
-        self.assets_by_url.insert(url, CapturedAsset { mime, bytes });
-    }
-
-    /// Packs assets, rewrites every external URL to `dcast://a/<hash>`, sanitizes, sets flags.
-    pub fn finalize(self) -> Result<DcastArchive, domcast_format::DcastError> {
-        let mut archive = self.archive;
-        let mut assets: Vec<(String, CapturedAsset)> = self.assets_by_url.into_iter().collect();
-        assets.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut url_to_hash = HashMap::new();
-        for (url, asset) in assets {
-            if asset.bytes.is_empty() {
-                continue;
-            }
-            let orig = is_http(&url).then(|| url.clone());
-            let hash = archive.add_asset(asset.bytes, asset.mime, orig);
-            url_to_hash.insert(url, hash);
+        let mut markers = std::mem::take(&mut self.markers);
+        for m in &mut markers {
+            m.t = m.t.saturating_sub(origin);
         }
-        rewrite_archive_assets(&mut archive, &url_to_hash, &self.css_by_url);
-        archive.sanitize();
-        if self.trace || archive.doc.has_trace() {
-            archive.flags |= FLAG_HAS_TRACE;
-        }
-        archive.flags |= FLAG_SANITIZED;
-        archive.rebuild_asset_offsets()?;
-        Ok(archive)
+        let meta = DcastMeta {
+            created_at: self.created_at.clone(),
+            generator: format!("domcast/{}", env!("CARGO_PKG_VERSION")),
+            title,
+            url,
+            viewport,
+            color_scheme: self.opts.color_scheme,
+            duration_ms: now.saturating_sub(origin).max(self.last_emit_t),
+            pages,
+            markers,
+        };
+        self.sink.on_end(meta);
     }
 }
 

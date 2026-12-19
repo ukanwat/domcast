@@ -1,4 +1,5 @@
-use super::core::{CdpCommand, PendingArchive, RecordOpts, RecorderEngine};
+use super::core::{CdpCommand, RecordOpts, RecorderEngine};
+use super::sink::{ArchiveSink, EventSink, PendingArchive};
 use super::transport::{CdpTransport, Clock, TransportError, TransportEvent};
 use futures_util::lock::Mutex;
 use serde_json::Value;
@@ -18,19 +19,45 @@ pub enum SessionError {
 /// engine's commands and feeds results and events back. No timers or spawning: the host calls
 /// [`run`](Self::run) (or [`handle_event`](Self::handle_event) per event) and
 /// [`tick`](Self::tick) every ~100-250 ms.
-pub struct RecordingSession<T: CdpTransport> {
+pub struct RecordingSession<T: CdpTransport, S: EventSink = ArchiveSink> {
     transport: T,
-    engine: Mutex<RecorderEngine>,
+    engine: Mutex<RecorderEngine<S>>,
     clock: Box<dyn Clock>,
 }
 
-impl<T: CdpTransport> RecordingSession<T> {
+impl<T: CdpTransport> RecordingSession<T, ArchiveSink> {
+    /// Session recording into an [`ArchiveSink`] (the `.dcast` file writer).
     pub fn new(transport: T, opts: RecordOpts, created_at: impl Into<String>, clock: impl Clock + 'static) -> Self {
+        Self::with_sink(transport, opts, created_at, clock, ArchiveSink::new())
+    }
+
+    /// Ends the recording and returns the archive to pack (with the page's fetch hints).
+    pub async fn finish(&self) -> PendingArchive {
+        self.end().await;
+        let mut engine = self.engine.lock().await;
+        let (cookies, user_agent) = engine.fetch_hints();
+        let mut pending = engine
+            .sink_mut()
+            .take()
+            .expect("ArchiveSink receives on_end from RecorderEngine::end");
+        pending.cookies = cookies;
+        pending.user_agent = user_agent;
+        pending
+    }
+}
+
+impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
+    pub fn with_sink(transport: T, opts: RecordOpts, created_at: impl Into<String>, clock: impl Clock + 'static, sink: S) -> Self {
         Self {
             transport,
-            engine: Mutex::new(RecorderEngine::new(opts, created_at)),
+            engine: Mutex::new(RecorderEngine::with_sink(opts, created_at, sink)),
             clock: Box::new(clock),
         }
+    }
+
+    /// Runs `f` on the sink (e.g. to read a live sink's state).
+    pub async fn with_sink_mut<R>(&self, f: impl FnOnce(&mut S) -> R) -> R {
+        f(self.engine.lock().await.sink_mut())
     }
 
     pub fn transport(&self) -> &T {
@@ -77,20 +104,21 @@ impl<T: CdpTransport> RecordingSession<T> {
         self.engine.lock().await.has_keyframe()
     }
 
-    /// Adds a marker; returns its timestamp (ms since recording start).
+    /// Adds a marker; returns its timeline timestamp (ms since the first keyframe).
     pub async fn mark(&self, name: &str, label: Option<&str>, selector: Option<&str>, data: Option<Value>) -> u64 {
         let now = self.now_ms();
         let (t, cmd) = self.engine.lock().await.mark(name, label, selector, data, now);
         let _ = self.execute(cmd.into_iter().collect()).await;
-        t
+        self.engine.lock().await.timeline_ms(t)
     }
 
-    /// Collects resources/cookies and builds the document. Stop calling `run`/`tick` first.
-    pub async fn finish(&self) -> PendingArchive {
+    /// Collects cached resources and fetch hints, then ends the stream (`EventSink::on_end`).
+    /// Stop calling `run`/`tick` first.
+    pub async fn end(&self) {
         let cmds = self.engine.lock().await.finalize_commands();
         let _ = self.execute(cmds).await;
         let now = self.now_ms();
-        self.engine.lock().await.build(now)
+        self.engine.lock().await.end(now);
     }
 
     /// Sends commands depth-first, feeding each result back and queueing follow-ups.
