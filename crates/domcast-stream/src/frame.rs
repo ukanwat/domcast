@@ -27,6 +27,8 @@ pub const END: u8 = 0x07;
 // Client -> server.
 pub const RESUME: u8 = 0x10;
 pub const HAVE: u8 = 0x11;
+/// C->S `{want: [hash…]}`: assets the viewer needs now, most urgent first (visible ones).
+pub const WANT: u8 = 0x12;
 pub const INPUT: u8 = 0x20;
 pub const CONTROL_REQUEST: u8 = 0x21;
 /// Server -> client: who holds control now (`{holder, you}`), sent to every viewer on change.
@@ -36,11 +38,18 @@ pub const CONTROL_RELEASE: u8 = 0x23;
 pub const NAV: u8 = 0x24;
 /// Controller -> server: `{w, h}`, the viewer's size; the page's viewport follows it.
 pub const VIEWPORT: u8 = 0x25;
+/// S->C, to the controller: `{s, recv, disp}`: input `s` arrived and was dispatched (wall ms;
+/// measurement only).
+pub const INPUT_TIMING: u8 = 0x26;
+/// S->C, to the controller, in seq order with state frames: `{s, seq}`: the state as of frame
+/// `seq` (the next one; `null` = the current state) reflects every input up to `s`, including
+/// the page's reaction within one rendering opportunity.
+pub const ACK: u8 = 0x27;
 
 /// JSON payloads at least this big are gzipped.
 pub const GZIP_MIN: usize = 512;
 /// Largest asset chunk per frame.
-pub const CHUNK: usize = 256 * 1024;
+pub const CHUNK: usize = 64 * 1024;
 pub const HEADER_LEN: usize = 5;
 
 #[derive(Debug, Error)]

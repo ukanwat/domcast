@@ -3,8 +3,9 @@
 //! holds control. Sans-IO: the server moves bytes, the hub decides what they are.
 
 use crate::frame::{self, Resume};
+use domcast_cdp::engine::diff_trees;
 use domcast_format::{
-    CanEvent, DcastEvent, EventPayload, FrameSnapshot, KfEvent, PtrEvent, PtrKind, ScrEvent, VirtualDom,
+    CanEvent, DcastEvent, EventPayload, FrameSnapshot, InpEvent, KfEvent, PtrEvent, PtrKind, ScrEvent, VirtualDom,
 };
 use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -56,11 +57,15 @@ struct Out {
 struct Lanes {
     /// PING/PONG/control: sent before anything else, never dropped.
     urgent: VecDeque<Bytes>,
-    /// KF/EVENTS/END in seq order. The front waits until the assets it needs are sent.
+    /// KF/EVENTS/END in seq order. Never waits for assets: the page shows at once and its
+    /// assets fill in as they land (the viewer resolves `dcast://a/<hash>` on arrival).
     frames: VecDeque<Out>,
     frame_bytes: usize,
-    /// Assets to send, chunked, interleaved with frames that do not wait for them.
+    /// Assets to send, chunked, interleaved with frames; `WANT` moves the viewer's visible ones
+    /// to the front.
     assets: VecDeque<Asset>,
+    /// The last write was a frame: a waiting asset chunk goes next.
+    last_frame: bool,
     asset_off: usize,
     /// Hashes the viewer has (sent on this connection, or announced with HAVE).
     sent: HashSet<String>,
@@ -79,6 +84,8 @@ pub struct Client {
     joined: AtomicBool,
     closed: AtomicBool,
     lanes: Mutex<Lanes>,
+    /// Inputs `(seq, reads begun when they settled)` not acked yet.
+    settled: Mutex<Vec<(u64, u64)>>,
     notify: Notify,
 }
 
@@ -90,6 +97,7 @@ impl Client {
             joined: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             lanes: Mutex::new(Lanes::default()),
+            settled: Mutex::new(Vec::new()),
             notify: Notify::new(),
         }
     }
@@ -114,14 +122,16 @@ impl Client {
         if let Some(b) = l.urgent.pop_front() {
             return Poll::Send(b);
         }
-        let ready = l.frames.front().map(|f| f.needs.iter().all(|h| l.sent.contains(h)));
-        if ready == Some(true)
+        // Frames and asset chunks alternate, so neither starves the other.
+        if (!l.last_frame || l.assets.is_empty())
             && let Some(f) = l.frames.pop_front()
         {
             l.frame_bytes -= f.bytes.len();
+            l.last_frame = true;
             return Poll::Send(f.bytes);
         }
         if let Some(a) = l.assets.front().cloned() {
+            l.last_frame = false;
             let off = l.asset_off;
             let chunk = frame::asset_chunk(0, &a.hash, &a.mime, &a.bytes, off);
             l.asset_off = (off + frame::CHUNK).min(a.bytes.len());
@@ -132,11 +142,6 @@ impl Client {
                 l.sent.insert(a.hash);
             }
             return Poll::Send(Bytes::from(chunk));
-        }
-        if let Some(f) = l.frames.pop_front() {
-            // Needs an asset the server never had: send it anyway rather than stall.
-            l.frame_bytes -= f.bytes.len();
-            return Poll::Send(f.bytes);
         }
         if l.behind {
             return Poll::NeedState;
@@ -175,6 +180,40 @@ impl Client {
         self.joined.load(Ordering::Acquire)
     }
 
+    /// Forgets queued assets, except the one being chunked.
+    fn drop_queued_assets(&self) {
+        let mut l = self.lanes.lock().unwrap();
+        let keep = usize::from(l.asset_off > 0);
+        l.assets.truncate(keep);
+        let Lanes { assets, queued, .. } = &mut *l;
+        queued.retain(|h| assets.iter().any(|a| &a.hash == h));
+    }
+
+    /// The viewer needs these assets now, most urgent first: they go to the front of its asset
+    /// lane (after the one being chunked).
+    pub fn want(&self, hub: &Mutex<Hub>, hashes: &[String]) {
+        let hub = hub.lock().unwrap();
+        let mut l = self.lanes.lock().unwrap();
+        let keep = usize::from(l.asset_off > 0);
+        let mut front = Vec::new();
+        for h in hashes {
+            if l.sent.contains(h) || l.assets.iter().take(keep).any(|a| &a.hash == h) || front.iter().any(|a: &Asset| &a.hash == h) {
+                continue;
+            }
+            if let Some(i) = l.assets.iter().position(|a| &a.hash == h) {
+                front.extend(l.assets.remove(i));
+            } else if let Some(a) = hub.assets.get(h) {
+                l.queued.insert(h.clone());
+                front.push(a.clone());
+            }
+        }
+        for (i, a) in front.into_iter().enumerate() {
+            l.assets.insert(keep + i, a);
+        }
+        drop(l);
+        self.notify.notify_one();
+    }
+
     /// Bytes waiting in the frame lane (for tests and stats).
     pub fn queued_bytes(&self) -> usize {
         self.lanes.lock().unwrap().frame_bytes
@@ -205,6 +244,10 @@ pub struct HubStats {
     pub ring_frames: usize,
     pub assets: usize,
     pub bytes_published: u64,
+    /// Same-document keyframes sent to connected viewers as the equivalent diff.
+    pub kf_as_diff: u64,
+    /// Same-document keyframes whose diff did not reproduce them (sent as keyframes).
+    pub kf_kept: u64,
 }
 
 /// Outcome of a control request.
@@ -261,10 +304,24 @@ impl Hub {
 
     /// Sends published events: each keyframe as a `KF` frame, runs of other events as one
     /// `EVENTS` frame. Every frame gets the next seq.
+    ///
+    /// A keyframe of the document viewers already show (the engine's periodic refresh) is sent
+    /// as the events that turn the current state into it, when they reproduce it exactly.
+    /// Viewers then update their replica in place instead of rebuilding it, so what they do
+    /// locally (hover, selection, scroll position, caret) survives. Joining viewers still get a
+    /// keyframe (of the current state), and the file keeps the engine's keyframes.
     pub fn publish(&mut self, events: &[DcastEvent]) {
         let mut run: Vec<DcastEvent> = Vec::new();
         for ev in events {
-            if matches!(ev.payload, EventPayload::Kf(_)) {
+            if let EventPayload::Kf(kf) = &ev.payload {
+                if let Some(evs) = self.state.as_ref().and_then(|vd| kf_as_diff(vd, ev.t, kf)) {
+                    self.stats.kf_as_diff += 1;
+                    run.extend(evs);
+                    continue;
+                }
+                if self.state.as_ref().is_some_and(|vd| vd.epoch == kf.epoch) {
+                    self.stats.kf_kept += 1;
+                }
                 self.flush_run(&mut run);
                 self.emit(frame::KF, std::slice::from_ref(ev));
             } else {
@@ -272,6 +329,57 @@ impl Hub {
             }
         }
         self.flush_run(&mut run);
+    }
+
+    /// Sends the result of state read `index` as one `EVENTS` frame (even a keyframe in it), so
+    /// a viewer applies a read's changes at once. Each viewer with inputs that settled before
+    /// the read began first gets `ACK {s, seq}` naming that frame (or `seq: null` when the read
+    /// changed nothing), so acks and the state they describe are applied together.
+    pub fn publish_read(&mut self, index: u64, events: &[DcastEvent]) {
+        let mut acks: HashMap<u64, u64> = HashMap::new();
+        for c in self.clients.values() {
+            let mut st = c.settled.lock().unwrap();
+            if let Some(s) = st.iter().filter(|(_, b)| *b < index).map(|(s, _)| *s).max() {
+                st.retain(|(_, b)| *b >= index);
+                acks.insert(c.id, s);
+            }
+        }
+        let mut run: Vec<DcastEvent> = Vec::new();
+        for ev in events {
+            if let EventPayload::Kf(kf) = &ev.payload {
+                if let Some(evs) = self.state.as_ref().and_then(|vd| kf_as_diff(vd, ev.t, kf)) {
+                    self.stats.kf_as_diff += 1;
+                    run.extend(evs);
+                    continue;
+                }
+                if self.state.as_ref().is_some_and(|vd| vd.epoch == kf.epoch) {
+                    self.stats.kf_kept += 1;
+                }
+            }
+            run.push(ev.clone());
+        }
+        let next = if run.is_empty() { None } else { Some(self.seq + 1) };
+        for (id, s) in &acks {
+            if let Some(c) = self.clients.get(id).filter(|c| c.is_joined()) {
+                let bytes = Bytes::from(frame::encode_json(frame::ACK, self.seq, &json!({ "s": s, "seq": next })));
+                let mut l = c.lanes.lock().unwrap();
+                if !l.behind {
+                    l.frame_bytes += bytes.len();
+                    l.frames.push_back(Out { bytes, needs: Vec::new(), at: Instant::now() });
+                }
+            }
+        }
+        if !run.is_empty() {
+            self.emit(frame::EVENTS, &run);
+        }
+    }
+
+    /// Input `s` from viewer `client` was dispatched and the page had a rendering opportunity
+    /// when `begun` state reads had begun: the first read after that acks it.
+    pub fn settled(&self, client: u64, s: u64, begun: u64) {
+        if let Some(c) = self.clients.get(&client) {
+            c.settled.lock().unwrap().push((s, begun));
+        }
     }
 
     fn flush_run(&mut self, run: &mut Vec<DcastEvent>) {
@@ -292,6 +400,14 @@ impl Hub {
         let needs = self.needs(&json, events);
         let bytes = Bytes::from(frame::encode_json_bytes(ty, self.seq, json.as_bytes()));
         self.stats.bytes_published += bytes.len() as u64;
+        // A new document: assets still queued for the old one are stale work. Drop them (the
+        // viewer asks again with `WANT` for anything the new page references).
+        let new_doc = events.iter().any(|e| matches!(&e.payload, EventPayload::Kf(k) if self.state.as_ref().is_none_or(|vd| vd.epoch != k.epoch)));
+        if new_doc {
+            for c in self.clients.values() {
+                c.drop_queued_assets();
+            }
+        }
         for ev in events {
             self.apply(ev);
         }
@@ -353,10 +469,7 @@ impl Hub {
         self.queue_assets(&mut l, &out.needs);
         l.frame_bytes += out.bytes.len();
         l.frames.push_back(out);
-        let stale = l
-            .frames
-            .front()
-            .is_some_and(|f| f.at.elapsed() > self.cfg.max_queue_age && f.needs.iter().all(|h| l.sent.contains(h)));
+        let stale = l.frames.front().is_some_and(|f| f.at.elapsed() > self.cfg.max_queue_age);
         if stale || l.frame_bytes > self.cfg.max_queue_bytes {
             l.frames.clear();
             l.frame_bytes = 0;
@@ -370,6 +483,14 @@ impl Hub {
     /// A viewer that fell behind has drained its queue: send it the current state.
     fn catch_up(&self, c: &Client) {
         c.lanes.lock().unwrap().behind = false;
+        // Acks dropped with the backlog: everything settled so far, applied with the state.
+        let s = c.settled.lock().unwrap().drain(..).map(|(s, _)| s).max();
+        if let Some(s) = s {
+            let bytes = Bytes::from(frame::encode_json(frame::ACK, self.seq, &json!({ "s": s, "seq": self.seq })));
+            let mut l = c.lanes.lock().unwrap();
+            l.frame_bytes += bytes.len();
+            l.frames.push_back(Out { bytes, needs: Vec::new(), at: Instant::now() });
+        }
         self.send_state(c);
         if self.ended {
             self.queue_end(c, self.last_t);
@@ -627,6 +748,50 @@ impl Hub {
     }
 }
 
+/// The events that turn `vd` into the keyframe `kf` of the same document, if applying them
+/// reproduces the keyframe's state exactly (checked); `None` means "send the keyframe".
+fn kf_as_diff(vd: &VirtualDom, t: u64, kf: &KfEvent) -> Option<Vec<DcastEvent>> {
+    if kf.epoch != vd.epoch {
+        return None;
+    }
+    let epoch = kf.epoch;
+    let old = vd.to_frame_snapshot();
+    // Both sides in the state's normal form (defaults filled in the same way).
+    let new = VirtualDom::from_frame(epoch, &kf.frame).to_frame_snapshot();
+    if old.url != new.url
+        || old.title != new.title
+        || old.vp != new.vp
+        || old.color_scheme != new.color_scheme
+        || old.sheets != new.sheets
+        || old.adopted_sheets != new.adopted_sheets
+        || old.scrollbar != new.scrollbar
+        || old.opaque != new.opaque
+    {
+        return None;
+    }
+    let mut evs = Vec::new();
+    let mut m = diff_trees(&old.tree, &new.tree, epoch);
+    if old.top_layer != new.top_layer {
+        m.top = Some(new.top_layer.clone());
+    }
+    if !m.is_empty() {
+        evs.push(DcastEvent::new(t, EventPayload::Mut(m)));
+    }
+    for i in &new.inputs {
+        if old.inputs.iter().find(|o| o.id == i.id) != Some(i) {
+            evs.push(DcastEvent::new(t, EventPayload::Inp(InpEvent { epoch, id: i.id, val: i.val.clone(), chk: i.chk, sel: i.sel })));
+        }
+    }
+    if old.scroll != new.scroll {
+        evs.push(DcastEvent::new(t, EventPayload::Scr(ScrEvent { epoch, id: 0, x: new.scroll[0], y: new.scroll[1] })));
+    }
+    let mut probe = vd.clone();
+    for e in &evs {
+        probe.apply_event(e);
+    }
+    (probe.to_frame_snapshot() == new).then_some(evs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -673,21 +838,24 @@ mod tests {
     }
 
     #[test]
-    fn live_tail_gets_assets_before_the_frame_that_needs_them() {
+    fn live_tail_frames_go_first_and_their_assets_follow() {
         let (mut hub, c) = joined_hub();
         assert_eq!(types(&drain(&c)), vec![frame::HELLO]);
         hub.add_asset("00000000000000aa".into(), "image/png".into(), vec![7; 10]);
         hub.publish(&[kf(0, mk_frame(page("dcast://a/00000000000000aa"), vec![], vec![]))]);
         hub.publish(&[mutation(5, 10, "a"), mutation(6, 12, "b")]);
         let got = drain(&c);
-        assert_eq!(types(&got), vec![frame::ASSET, frame::KF, frame::EVENTS]);
-        assert_eq!((got[1].1, got[2].1), (1, 2));
+        assert_eq!(types(&got), vec![frame::KF, frame::ASSET, frame::EVENTS]);
+        assert_eq!((got[0].1, got[2].1), (1, 2));
         let evs: Vec<DcastEvent> = decode_json(&got[2].2).unwrap();
         assert_eq!(evs.len(), 2, "a run of events is one EVENTS frame");
-        // A second reference to the same asset does not resend it.
+        // A second reference to the same asset does not resend it. A refresh keyframe of the
+        // same document reaches connected viewers as the diff that reproduces it.
         hub.publish(&[mutation(7, 14, "c")]);
         hub.publish(&[kf(8, mk_frame(page("dcast://a/00000000000000aa"), vec![], vec![]))]);
-        assert_eq!(types(&drain(&c)), vec![frame::EVENTS, frame::KF]);
+        assert_eq!(types(&drain(&c)), vec![frame::EVENTS, frame::EVENTS]);
+        assert_eq!((hub.stats().kf_as_diff, hub.stats().kf_kept), (1, 0));
+        assert_eq!(hub.head().1.unwrap().tree, mk_frame(page("dcast://a/00000000000000aa"), vec![], vec![]).tree, "state equals the keyframe");
     }
 
     #[test]
@@ -712,10 +880,10 @@ mod tests {
         assert_eq!(k.frame.tree, state.unwrap().tree);
         assert_eq!(kf_ev.t, 29);
 
-        // Without HAVE the asset comes first.
+        // Without HAVE the asset follows the keyframe.
         let c2 = hub.connect(false);
         hub.join(&c2, Resume::default());
-        assert_eq!(types(&drain(&c2)), vec![frame::HELLO, frame::ASSET, frame::KF]);
+        assert_eq!(types(&drain(&c2)), vec![frame::HELLO, frame::KF, frame::ASSET]);
     }
 
     #[test]
@@ -786,7 +954,7 @@ mod tests {
     }
 
     #[test]
-    fn large_assets_are_chunked_and_interleave_with_ready_frames() {
+    fn large_assets_are_chunked_and_frames_never_wait_for_them() {
         let (mut hub, c) = joined_hub();
         drain(&c);
         hub.publish(&[kf(0, mk_frame(page(""), vec![], vec![]))]);
@@ -796,13 +964,13 @@ mod tests {
             1,
             EventPayload::Mut(MutEvent { epoch: 1, attr: vec![(3, "src".into(), Some("dcast://a/00000000000000bb".into()))], ..Default::default() }),
         )]);
-        // The KF was queued before and does not need the asset; it goes first.
+        // Frames go in order and never wait for an asset: chunks and frames alternate.
         let Poll::Send(first) = c.poll_next() else { panic!() };
         assert_eq!(first[0], frame::KF);
         let got = drain(&c);
-        assert_eq!(types(&got), vec![frame::ASSET, frame::ASSET, frame::ASSET, frame::EVENTS]);
+        assert_eq!(types(&got), vec![frame::ASSET, frame::EVENTS, frame::ASSET, frame::ASSET]);
         let mut total = 0;
-        for f in &got[..3] {
+        for f in got.iter().filter(|f| f.0 == frame::ASSET) {
             let (h, data) = decode_asset(&f.2).unwrap();
             assert_eq!(h.total, big.len());
             total += data.len();

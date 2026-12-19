@@ -50,6 +50,9 @@ export interface RendererOptions {
   muted?: boolean;
   onViewportChange?: (vp: DcastViewport) => void;
   onEmitEvent?: (ev: DcastEvent) => void;
+  /** The viewer's own pointer drives `:hover`/`:active`, the cursor shape and selection in the
+   *  replica (live control). Recorded hover/active sets and selections are then not applied. */
+  localPointer?: boolean;
 }
 
 interface PendingFrame {
@@ -165,6 +168,7 @@ export class DcastRenderer {
   private readonly onEmitEvent?: (ev: DcastEvent) => void;
 
   private copyMode: boolean;
+  private localPointer: boolean;
   private syncAnimations: boolean;
   private muted: boolean;
   private playing = false;
@@ -208,6 +212,7 @@ export class DcastRenderer {
     this.dcast = opts.doc;
     this.assetUrls = opts.assetUrls;
     this.copyMode = opts.copyMode;
+    this.localPointer = opts.localPointer ?? false;
     this.syncAnimations = opts.syncAnimations;
     this.muted = opts.muted ?? false;
     this.onViewportChange = opts.onViewportChange;
@@ -236,7 +241,7 @@ export class DcastRenderer {
     s.width = `${this.viewport.w}px`;
     s.height = `${this.viewport.h}px`;
     s.background = this.colorScheme === "dark" ? "#0d1117" : "#fff";
-    s.pointerEvents = this.copyMode ? "auto" : "none";
+    s.pointerEvents = this.copyMode || this.localPointer ? "auto" : "none";
 
     stageEl.appendChild(iframe);
     this.iframe = iframe;
@@ -268,6 +273,10 @@ export class DcastRenderer {
 
   byId(id: number): Node | null {
     return this.nodeMap.get(id) ?? null;
+  }
+
+  idOf(node: Node): number | null {
+    return this.nodeToId.get(node) ?? null;
   }
 
   query(selector: string): Element | null {
@@ -305,7 +314,7 @@ export class DcastRenderer {
 
   setCopyMode(enabled: boolean): void {
     this.copyMode = enabled;
-    this.iframe.style.pointerEvents = enabled ? "auto" : "none";
+    this.iframe.style.pointerEvents = enabled || this.localPointer ? "auto" : "none";
     this.iframe.setAttribute("tabindex", enabled ? "0" : "-1");
     this.updateBaseStyle();
   }
@@ -436,7 +445,7 @@ export class DcastRenderer {
 
   private updateBaseStyle(): void {
     if (!this.baseStyleEl) return;
-    const select = this.copyMode ? "text" : "none";
+    const select = this.copyMode ? "text" : this.localPointer ? "auto" : "none";
     this.baseStyleEl.textContent = baseCss(this.colorScheme, select, this.hideScrollbars);
   }
 
@@ -530,7 +539,7 @@ export class DcastRenderer {
     const baseStyle = doc.createElement("style");
     baseStyle.setAttribute("data-dc-base", "");
     const scheme = frame.colorScheme || this.colorScheme;
-    const select = isRoot && this.copyMode ? "text" : "none";
+    const select = isRoot && this.copyMode ? "text" : isRoot && this.localPointer ? "auto" : "none";
     if (isRoot) this.hideScrollbars = frame.scrollbar === 0;
     baseStyle.textContent = baseCss(scheme, select, frame.scrollbar === 0);
     head.appendChild(baseStyle);
@@ -1287,11 +1296,11 @@ export class DcastRenderer {
     if (p.k === "d") {
       this.cursorState.down = true;
       this.cursorState.clicking = false;
-      this.setActive(p.id ?? null);
+      if (!this.localPointer) this.setActive(p.id ?? null);
     } else if (p.k === "u") {
       this.cursorState.down = false;
       this.cursorState.clicking = false;
-      this.setActive(null);
+      if (!this.localPointer) this.setActive(null);
     } else if (p.k === "c") {
       this.cursorState.clicking = true;
       if (emit && this.onEmitEvent) {
@@ -1301,7 +1310,7 @@ export class DcastRenderer {
       this.cursorState.clicking = false;
     }
 
-    if (p.hover !== undefined) {
+    if (p.hover !== undefined && !this.localPointer) {
       this.setHoverSet(p.hover);
     }
     if (p.focus !== undefined) {
@@ -1353,6 +1362,8 @@ export class DcastRenderer {
   }
 
   private applySelection(sel: SelPayload): void {
+    // The viewer's own selection is shown in live control; the recorded one would steal it.
+    if (this.localPointer) return;
     const doc = this.getDoc();
     if (!doc) return;
     const anchor = this.nodeMap.get(sel.aId);

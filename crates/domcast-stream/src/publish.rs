@@ -15,7 +15,7 @@ use domcast_cdp::assets::{
 use domcast_cdp::{infer_mime, resolve_url};
 use domcast_format::{
     ColorScheme, CssEvent, CssOp, DcastArchive, DcastDocument, DcastEvent, DcastMeta, DomNode, EventPayload,
-    FrameSnapshot, MutEvent, Viewport, sanitize_document,
+    FrameSnapshot, MutEvent, Viewport, VirtualDom, sanitize_document,
 };
 use domcast_opt::{LivePatch, PatchSpec};
 use regex::Regex;
@@ -78,6 +78,8 @@ pub struct PackedAsset {
 
 pub struct Publisher {
     patch: Option<LivePatch>,
+    /// The unredacted state, so redaction selectors see every node with its ancestors.
+    raw: Option<VirtualDom>,
     mask_passwords: bool,
     epoch: u32,
     base: String,
@@ -97,6 +99,7 @@ impl Publisher {
         let patch = opts.redact.as_ref().map(LivePatch::new).transpose()?;
         Ok(Self {
             patch,
+            raw: None,
             mask_passwords: opts.mask_passwords,
             epoch: 0,
             base: String::new(),
@@ -134,10 +137,26 @@ impl Publisher {
 
     /// Publishes one engine event (empty if a `remove` rule dropped it).
     pub fn event(&mut self, mut ev: DcastEvent) -> Vec<DcastEvent> {
-        if let Some(p) = &mut self.patch
-            && !p.apply(&mut ev)
-        {
-            return Vec::new();
+        if let Some(p) = &mut self.patch {
+            // Selectors are judged on the whole document after this event, never on the
+            // event's own subtrees alone (which lack their ancestors).
+            if p.uses_selectors() {
+                match (&mut self.raw, &ev.payload) {
+                    (_, EventPayload::Kf(kf)) => self.raw = Some(VirtualDom::from_frame(kf.epoch, &kf.frame)),
+                    (Some(vd), _) => {
+                        vd.apply_event(&ev);
+                        vd.logs.clear();
+                        vd.net.clear();
+                    }
+                    (None, _) => {}
+                }
+                if let Some(vd) = &self.raw {
+                    p.observe_state(&vd.to_frame_snapshot().tree);
+                }
+            }
+            if !p.apply(&mut ev) {
+                return Vec::new();
+            }
         }
         self.last_t = self.last_t.max(ev.t);
         self.track(&ev);
@@ -727,6 +746,29 @@ pub(crate) mod tests {
         // `remove` drops a mutation that only adds the removed element.
         let add = MutAdd { p: 2, prev: None, n: el(30, "div", &[("id", "gone")], vec![]) };
         assert!(p.event(DcastEvent::new(11, EventPayload::Mut(MutEvent { epoch: 1, add: vec![add], ..Default::default() }))).is_empty());
+    }
+
+    #[test]
+    fn redaction_selectors_see_ancestors_of_nodes_added_later() {
+        let spec: PatchSpec =
+            serde_json::from_str(r##"{"ops":[{"op":"redact","selector":"#list label"},{"op":"redact","selector":".private"}]}"##).unwrap();
+        let mut p = Publisher::new(PublishOpts { redact: Some(spec), mask_passwords: true }).unwrap();
+        let tree = el(1, "html", &[], vec![el(2, "body", &[], vec![el(50, "ul", &[("id", "list")], vec![])])]);
+        let mut wire = serde_json::to_string(&p.event(kf(0, frame(tree, vec![], vec![])))).unwrap();
+        let mut send = |p: &mut Publisher, t: u64, m: MutEvent| wire.push_str(&serde_json::to_string(&p.event(DcastEvent::new(t, EventPayload::Mut(m)))).unwrap());
+        // Matches only through an ancestor that the added subtree does not contain.
+        let li = el(70, "li", &[], vec![el(71, "label", &[], vec![el(72, "span", &[], vec![DomNode::text(73, "Alice Secret")])])]);
+        send(&mut p, 1, MutEvent { epoch: 1, add: vec![MutAdd { p: 50, prev: None, n: li }], ..Default::default() });
+        // Later text changes inside the matched node.
+        send(&mut p, 2, MutEvent { epoch: 1, txt: vec![(73, "Bob Hidden".into())], ..Default::default() });
+        // An existing element that starts matching (class added), then its text changes.
+        send(&mut p, 3, MutEvent { epoch: 1, add: vec![MutAdd { p: 2, prev: None, n: el(60, "div", &[], vec![DomNode::text(61, "public")]) }], ..Default::default() });
+        send(&mut p, 4, MutEvent { epoch: 1, attr: vec![(60, "class".into(), Some("private".into()))], txt: vec![(61, "Carol Private".into())], ..Default::default() });
+        send(&mut p, 5, MutEvent { epoch: 1, txt: vec![(61, "Dave Private".into())], ..Default::default() });
+        for secret in ["Alice", "Bob", "Carol", "Dave"] {
+            assert!(!wire.contains(secret), "{secret} leaked: {wire}");
+        }
+        assert!(wire.contains("public"), "unmatched text is kept");
     }
 
     #[test]

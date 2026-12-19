@@ -97,6 +97,13 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
         let _ = self.execute(cmds).await;
     }
 
+    /// Asks for a state read soon (see [`RecorderEngine::request_read`]).
+    pub async fn request_read(&self) {
+        let now = self.now_ms();
+        let cmds = self.engine.lock().await.request_read(now);
+        let _ = self.execute(cmds).await;
+    }
+
     pub async fn read_stats(&self) -> super::core::ReadStats {
         self.engine.lock().await.read_stats().clone()
     }

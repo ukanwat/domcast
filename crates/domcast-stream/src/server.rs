@@ -190,6 +190,28 @@ async fn handle(tcp: TcpStream, opts: Arc<ServerOpts>, hub: Arc<Mutex<Hub>>, con
         }
     });
 
+    // Acks: after the latest dispatched input the page gets one rendering opportunity, then
+    // the next state read acks it. Only the newest pending seq is settled (older ones are
+    // covered by it), so a burst of input never builds a backlog here.
+    let (settle_tx, mut settle_rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
+    let settle_hub = hub.clone();
+    let settle_control = control.clone();
+    let settle_id = client.id;
+    let settler = tokio::spawn(async move {
+        while let Some(mut s) = settle_rx.recv().await {
+            while let Ok(next) = settle_rx.try_recv() {
+                s = next;
+            }
+            let Some(ctl) = settle_control.get() else { continue };
+            let begun = match tokio::time::timeout(Duration::from_millis(500), ctl.settle()).await {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            settle_hub.lock().unwrap().settled(settle_id, s, begun);
+            ctl.request_read().await;
+        }
+    });
+
     // The viewer's opening frame says what it has; join without it after `join_wait`.
     let mut pending: Option<Bytes> = None;
     match tokio::time::timeout(opts.join_wait, next_binary(&mut rx)).await {
@@ -233,6 +255,11 @@ async fn handle(tcp: TcpStream, opts: Arc<ServerOpts>, hub: Arc<Mutex<Hub>>, con
                 let h: Have = frame::decode_json(p).unwrap_or_default();
                 client.have(h.have);
             }
+            frame::WANT => {
+                let v: Value = frame::decode_json(p).unwrap_or(json!({}));
+                let want: Vec<String> = v["want"].as_array().map(|a| a.iter().filter_map(|h| h.as_str().map(String::from)).collect()).unwrap_or_default();
+                client.want(&hub, &want);
+            }
             frame::CONTROL_REQUEST => {
                 let change = hub.lock().unwrap().request_control(client.id);
                 if change == ControlChange::Granted {
@@ -266,24 +293,41 @@ async fn handle(tcp: TcpStream, opts: Arc<ServerOpts>, hub: Arc<Mutex<Hub>>, con
                 }
             }
             frame::INPUT => {
+                let recv = wall_ms();
+                let numbered = |p: &[u8]| frame::decode_json::<Value>(p).ok().and_then(|v| v.get("s").and_then(Value::as_u64));
                 if hub.lock().unwrap().controller() != Some(client.id) {
+                    // Not applied, but acked: a viewer that lost control drops its predictions.
+                    if let Some(s) = numbered(p) {
+                        hub.lock().unwrap().settled(client.id, s, 0);
+                    }
                     continue;
                 }
                 let Some(ctl) = control.get() else { continue };
-                let inputs: Vec<Input> = match frame::decode_json::<Value>(p) {
-                    Ok(Value::Array(a)) => a.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect(),
-                    Ok(v) => serde_json::from_value(v).ok().into_iter().collect(),
-                    Err(_) => Vec::new(),
+                // `{s, in: [...]}` (numbered) or a bare input / array of inputs.
+                let (seq, raw) = match frame::decode_json::<Value>(p) {
+                    Ok(Value::Object(mut o)) if o.contains_key("in") => (o.get("s").and_then(Value::as_u64), o.remove("in").unwrap_or(Value::Null)),
+                    Ok(v) => (None, v),
+                    Err(_) => (None, Value::Null),
+                };
+                let inputs: Vec<Input> = match raw {
+                    Value::Array(a) => a.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect(),
+                    Value::Null => Vec::new(),
+                    v => serde_json::from_value(v).ok().into_iter().collect(),
                 };
                 for input in inputs {
                     if let Ok((method, params)) = input.to_cdp() {
                         let _ = ctl.cdp(method, params).await;
                     }
                 }
+                if let Some(s) = seq {
+                    client.push_urgent(frame::encode_json(frame::INPUT_TIMING, 0, &json!({ "s": s, "recv": recv, "disp": wall_ms() })));
+                    let _ = settle_tx.send(s);
+                }
             }
             _ => {}
         }
     }
+    settler.abort();
     close(&hub, &client.id, &control, writer, pinger).await;
 }
 

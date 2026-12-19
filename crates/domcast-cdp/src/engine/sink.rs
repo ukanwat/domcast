@@ -27,6 +27,10 @@ pub trait EventSink: MaybeSend {
     fn on_event(&mut self, event: DcastEvent);
     fn on_asset(&mut self, key: &str, mime: &str, bytes: Vec<u8>);
     fn on_end(&mut self, meta: DcastMeta, final_state: Option<(u32, FrameSnapshot)>);
+    /// Brackets the events that are the result of state read `index` (`done = false` before
+    /// them, `true` after; there may be none). Lets a consumer handle one read's changes as a
+    /// unit and know which inputs a state reflects (`ReadStats::started` names the reads).
+    fn on_read_result(&mut self, _index: u64, _done: bool) {}
 }
 
 /// A live consumer in front of [`ArchiveSink`] (e.g. a WebSocket stream, `rec --stream`).
@@ -40,6 +44,8 @@ pub trait Tap: MaybeSend {
     /// Recording ended: the tap may rewrite the metadata and the final state (used for the
     /// self-check) the same way it rewrote the events.
     fn on_end(&mut self, meta: &mut DcastMeta, final_state: &mut Option<(u32, FrameSnapshot)>);
+    /// See [`EventSink::on_read_result`].
+    fn on_read_result(&mut self, _index: u64, _done: bool) {}
 }
 
 /// Result of replaying a recording against the page's final state.
@@ -174,6 +180,12 @@ impl ArchiveSink {
 }
 
 impl EventSink for ArchiveSink {
+    fn on_read_result(&mut self, index: u64, done: bool) {
+        if let Some(tap) = &mut self.tap {
+            tap.on_read_result(index, done);
+        }
+    }
+
     fn on_event(&mut self, event: DcastEvent) {
         match &mut self.tap {
             Some(tap) => self.events.extend(tap.on_event(event)),

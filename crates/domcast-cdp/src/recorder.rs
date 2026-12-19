@@ -135,6 +135,7 @@ impl CdpRecorder {
                     viewport_w: opts.viewport_w,
                     viewport_h: opts.viewport_h,
                     initial_url: Some("about:blank".into()),
+                    extra_args: if opts.smooth_scroll { Vec::new() } else { vec!["--disable-smooth-scrolling".into()] },
                     ..Default::default()
                 })
                 .await?;
@@ -180,8 +181,9 @@ impl CdpRecorder {
         let runner = session.clone();
         let run_task = tokio::spawn(async move { runner.run().await });
         let ticker = session.clone();
+        let tick_ms = opts.read_pacing.tick_ms.max(1);
         let tick_task = tokio::spawn(async move {
-            let mut every = tokio::time::interval(Duration::from_millis(50));
+            let mut every = tokio::time::interval(Duration::from_millis(tick_ms));
             loop {
                 every.tick().await;
                 ticker.tick().await;

@@ -563,10 +563,40 @@ async fn live_stream_end_to_end() {
     assert_eq!(frames.lock().unwrap().last().map(|f| f.0), Some(frame::END), "END received");
     let seqs: Vec<u32> = frames.lock().unwrap().iter().filter(|f| f.0 != frame::END).map(|f| f.1).collect();
     assert_eq!(seqs, (1..=seqs.len() as u32).collect::<Vec<_>>(), "every seq, in order, from the start");
-    assert_eq!(file.doc.events.len(), streamed.len(), "file and stream event counts (self-check {:?})", rep.self_check);
-    for (i, (a, b)) in file.doc.events.iter().zip(&streamed).enumerate() {
-        assert_eq!(serde_json::to_value(a).unwrap(), serde_json::to_value(b).unwrap(), "event {i} differs");
+    // The stream is the file's state sequence. Every file event is streamed, in order, except
+    // a refresh keyframe of the document connected viewers already show: that one is sent as
+    // the events that reproduce it exactly. Both end in the same state.
+    let replay = |evs: &[DcastEvent]| {
+        let mut vd: Option<VirtualDom> = None;
+        for e in evs {
+            let new_doc = matches!(&e.payload, EventPayload::Kf(k) if vd.as_ref().is_none_or(|v| v.epoch != k.epoch));
+            match (&mut vd, &e.payload) {
+                (_, EventPayload::Kf(k)) if new_doc => vd = Some(VirtualDom::from_frame(k.epoch, &k.frame)),
+                (Some(v), _) => v.apply_event(e),
+                (None, _) => {}
+            }
+        }
+        vd.map(|v| v.to_frame_snapshot())
+    };
+    assert_eq!(replay(&file.doc.events), replay(&streamed), "file and stream end in the same state");
+    let mut epoch = None;
+    let mut at = 0usize;
+    let mut refreshes = 0;
+    for (i, e) in file.doc.events.iter().enumerate() {
+        if let EventPayload::Kf(k) = &e.payload {
+            let same_doc = epoch == Some(k.epoch);
+            epoch = Some(k.epoch);
+            if same_doc {
+                refreshes += 1;
+                continue;
+            }
+        }
+        let want = serde_json::to_value(e).unwrap();
+        let found = streamed[at..].iter().position(|b| serde_json::to_value(b).unwrap() == want);
+        assert!(found.is_some(), "file event {i} not streamed in order: {want}");
+        at += found.unwrap() + 1;
     }
+    report["refresh_keyframes_as_diffs"] = json!(refreshes);
     assert!(rep.self_check.as_ref().is_some_and(|c| c.ok), "self-check: {:?}", rep.self_check);
     // Every asset a streamed event references is in the file.
     let text = serde_json::to_string(&streamed).unwrap();

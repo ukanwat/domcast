@@ -844,6 +844,8 @@ async fn cmd_rec(
         trace,
         rolling_ms,
         headless: !args.headed,
+        // A viewer can drive the page (takeover): read changes as soon as possible.
+        read_pacing: if args.control_token.is_some() { domcast_cdp::ReadPacing::INTERACTIVE } else { domcast_cdp::ReadPacing::RELAXED },
         ..Default::default()
     }, tap)
     .await

@@ -255,6 +255,10 @@ export interface PlayerOptions {
   loop?: boolean;
   rate?: number;
   muted?: boolean;
+  /** Live control: the viewer's own pointer drives hover/active, cursor shape and selection in
+   *  the replica, and recorded hover/active/selection are not applied (set by
+   *  `@domcast/player/live`; files replay the recorded states). */
+  localPointer?: boolean;
 }
 
 export interface ScreenBox {
@@ -393,6 +397,9 @@ export interface DomcastPlayer {
   setRate(rate: number): void;
   rect(selOrNodeId: string | number): RectResult | null;
   cursor(): CursorState;
+  /** The replica node for a recorded node id, and back (current frame). */
+  node(id: number): Node | null;
+  nodeId(node: Node): number | null;
   injectCSS(css: string): () => void;
   onFrame(fn: (ms: number, ctx: FrameContext) => void): () => void;
   setCopyMode(enabled: boolean): void;

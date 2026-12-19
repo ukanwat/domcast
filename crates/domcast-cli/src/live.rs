@@ -9,7 +9,7 @@ use axum::Router;
 use axum::http::header;
 use axum::response::Html;
 use axum::routing::get;
-use domcast_cdp::{CdpRecorder, RecordOpts};
+use domcast_cdp::{CdpRecorder, ReadPacing, RecordOpts};
 use std::io::Read;
 use std::time::{Duration, Instant};
 
@@ -45,6 +45,10 @@ pub async fn run(args: LiveArgs) -> Result<(), CliError> {
         RecordOpts {
             url: Some(args.url.clone().unwrap_or_else(|| "https://example.com".into())),
             headless: !args.headed,
+            // Someone drives the page and watches the result: read changes as soon as possible.
+            read_pacing: ReadPacing::INTERACTIVE,
+            // The viewer predicts each wheel input's final offset; the page lands there at once.
+            smooth_scroll: false,
             ..Default::default()
         },
         Some(Box::new(tap)),

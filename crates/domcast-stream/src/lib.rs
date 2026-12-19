@@ -57,15 +57,27 @@ impl StreamOpts {
 pub struct StreamTap {
     publisher: Publisher,
     hub: Arc<Mutex<Hub>>,
+    /// Events of the state read being emitted, sent as one frame when it ends.
+    read: Option<Vec<DcastEvent>>,
 }
 
 impl Tap for StreamTap {
     fn on_event(&mut self, event: DcastEvent) -> Vec<DcastEvent> {
         let out = self.publisher.event(event);
-        if !out.is_empty() {
-            self.hub.lock().unwrap().publish(&out);
+        match &mut self.read {
+            Some(batch) => batch.extend(out.iter().cloned()),
+            None if !out.is_empty() => self.hub.lock().unwrap().publish(&out),
+            None => {}
         }
         out
+    }
+
+    fn on_read_result(&mut self, index: u64, done: bool) {
+        if !done {
+            self.read = Some(Vec::new());
+        } else if let Some(batch) = self.read.take() {
+            self.hub.lock().unwrap().publish_read(index, &batch);
+        }
     }
 
     fn on_asset(&mut self, key: &str, mime: &str, bytes: &[u8]) -> Vec<DcastEvent> {
@@ -105,6 +117,7 @@ impl LiveStream {
         let tap = StreamTap {
             publisher,
             hub: hub.clone(),
+            read: None,
         };
         Ok((
             Self {

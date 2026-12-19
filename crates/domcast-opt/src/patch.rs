@@ -606,7 +606,7 @@ fn redact_node_subtree(
     let mut count = 0usize;
     match node {
         DomNode::Text { id, text } => {
-            if inside_match && !text.trim().is_empty() {
+            if (inside_match || redacted_ids.contains(id)) && !text.trim().is_empty() {
                 *text = placeholder.to_string();
                 redacted_ids.insert(*id);
             }
@@ -624,7 +624,9 @@ fn redact_node_subtree(
                 .map(|(t, a)| ElementView { tag: t, attrs: a })
                 .collect();
             let self_matched = sel.matches(ElementView { tag, attrs }, &anc_views);
-            let now_inside = inside_match || self_matched;
+            // Already known to be matched or inside a match (e.g. from the full document,
+            // where this subtree's ancestors are visible).
+            let now_inside = inside_match || self_matched || redacted_ids.contains(id);
 
             if self_matched {
                 count += 1;
@@ -1057,6 +1059,26 @@ impl LivePatch {
             }
         }
         Ok(Self { ops })
+    }
+
+    /// Evaluates the selector ops against a full document tree (e.g. the state after the
+    /// event about to be applied), so nodes match with all their ancestors visible: a subtree
+    /// added under a matching element, or an element that starts matching later, is covered
+    /// even though the event alone does not show its ancestors. Matches are only added.
+    pub fn observe_state(&mut self, tree: &DomNode) {
+        for op in &mut self.ops {
+            match op {
+                LiveOp::Replace { sel: Some(sel), ids, .. } | LiveOp::RedactSel { sel, ids, .. } => {
+                    collect_matching_subtree_ids(tree, sel, &mut Vec::new(), false, ids);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// True if any op needs [`observe_state`](Self::observe_state) to see ancestors.
+    pub fn uses_selectors(&self) -> bool {
+        self.ops.iter().any(|op| matches!(op, LiveOp::Replace { sel: Some(_), .. } | LiveOp::RedactSel { .. }))
     }
 
     /// Applies every op to `ev`. Returns false if the event should be dropped (a mutation or

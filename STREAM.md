@@ -63,3 +63,68 @@ Every frame is `[u8 type][u32 seq LE][payload]`. Payload is gzip JSON (events/me
   - **Steady state.** On a clock page, `liveStats` latency was p50 74 ms and p95 86 ms, about one-way network time.
   - **Navigating to image-heavy pages.** Wikipedia articles showed about 3.1 s while the new keyframe waited for its assets at about 125 KB/s. That comes from the "ASSET before the first event that references it" rule.
   - **Next fix.** Send frames without waiting for assets, re-resolve `dcast://a/` references when the bytes land, and order assets by what's in the viewport.
+
+## Local-first replica: rules and invariants (22 Dec)
+
+The viewer holds a real DOM replica of the page. The remote page is the only source of truth for page state. The replica may show two things the remote has not confirmed yet: effects that change no page state (Tier A, built), and predictions of state under one reconciliation rule (Tier B, designed here and not built until approved).
+
+### Tier A: local effects that change no page state (built)
+These need no reconciliation, because the remote page never has to agree with them:
+- **The OS cursor.** In live mode the replica takes the viewer's real pointer (renderer option `localPointer`, which only the live module sets; files replay the recorded hover/active states as before). The cursor is the viewer's own, always visible. Its shape comes from the replica's computed `cursor` style, because the browser engine applies the page's CSS natively.
+- **`:hover` and `:active`.** These come natively from the local pointer. In `localPointer` mode the renderer doesn't apply the recorded hover/active sets. Live streams never rewrite pseudo-classes. `:focus` stays the remote's: page JS moves focus, so focus is page state.
+- **The selection highlight.** Drag-selecting in the replica is native. The same press, moves and release also go to the page, which keeps its own selection.
+- **Everything else is the page's.** Each default action that would change the replica's state is cancelled there and sent to the page instead: click/auxclick/dblclick/contextmenu activation, focus on editable elements, drag and drop, form submit, beforeinput, keys and wheel. Only the page's state stream changes the replica.
+
+**Never queue stale work.**
+- *Client.* Pointer moves and wheel deltas are coalesced to one input per animation frame: the latest position, and the summed delta (scroll distance is never lost). Presses, keys and text are never dropped or reordered, and pending moves and wheel are flushed before them.
+- *Engine (general option `RecordOpts.read_pacing`).* With `ReadPacing::INTERACTIVE`, which `domcast live` and `rec --stream --control-token` use, a DOM change is read as soon as the previous read allows. An input that arrives during a read is read again right after it, and intermediate states are skipped, which state capture makes exact. Reads are capped at half the page's time (gap ≥ the last read's cost). Files keep `ReadPacing::RELAXED`, today's values.
+- *Stream.* A slow viewer gets one fresh keyframe instead of its backlog. That's unchanged.
+
+**Pages appear at once.**
+- Frames never wait for assets. A reference whose bytes are still on the way stays `dcast://a/<hash>` in the replica (its CSP blocks it), and the live module points it at the bytes when they land, once per animation frame. It's the same content-addressed ref, so there are no wire events and no fix-ups.
+- After each frame that references missing assets, the viewer sends `0x12 WANT {want}` in this order: fonts first (they reflow text), then assets of elements in its viewport from top to bottom, then other stylesheet assets. The server moves those to the front of that viewer's asset lane. Frames and asset chunks alternate on the socket, so neither starves the other.
+
+**Refresh keyframes arrive as diffs.** The engine's periodic keyframe of the document viewers already show reaches them as the events that turn the current state into it. The hub checks that those events reproduce the keyframe exactly; if they don't, it sends the keyframe. So the replica is updated in place, and local hover, selection and scroll survive. Joining viewers still get a keyframe, and the file keeps the engine's keyframes.
+
+### Tier B: local prediction of state (design; awaiting OK)
+
+**1. What is predicted, and why each is safe.** Only what the browser engine decides on its own, without page JS, plus typing, which is predicted but always reconciled:
+| Interaction | Predicted effect | Why it is safe |
+|---|---|---|
+| Wheel/scroll keys | the scroll offset of the scroller the engine would pick (nearest ancestor that can scroll in that direction), clamped to its range | scrolling is the compositor's job; page JS can only react to it after the fact or set it (the remote then wins) |
+| Typing a printable char / committed IME text / paste | `value' = value[..selStart] + text + value[selEnd..]`, caret after it, in the focused `<input>`/`<textarea>` | the engine's default action; page JS can veto it (`preventDefault`, masks), and the next acked frame then shows the remote value |
+| Backspace / Delete (no modifiers) | delete the selection or one grapheme before/after the caret | same as typing |
+| Not predicted | clicks, Enter, Tab, shortcuts, `<select>`, checkboxes, `contenteditable`, drag | their effect depends on page JS or on layout the engine computes differently per page; they stay remote (≈ RTT + read) |
+Tier A's local effects stay as they are.
+
+**2. The reconciliation rule (mosh/SSP).**
+- *Seq.* Every input frame carries a monotonic seq per connection (already on the wire in Tier A: `INPUT {s, in}`).
+- *Ack.* The server stamps every state frame with `ack`: the highest seq whose processing finished before the state read that produced the frame **started**. "Processed" means dispatched to the page, or rejected (for example, sent by someone who isn't the controller). The server learns read starts through a general engine seam: a read counter in `ReadStats` that it samples when it dispatches.
+- *Ops.* A prediction is `(seq, op)`, where `op` is a pure, total function on page state. It names its target by `(epoch, node id)` and is a no-op when the target is missing or isn't editable or scrollable.
+- *Rule.* On every state frame F with ack A, the pending list drops every prediction with seq ≤ A, and the replica is set to `F.state ⊕ op_{s1} ⊕ op_{s2} ⊕ …` for the remaining seqs in order. Predicted properties are always recomputed from the remote value, never from the previous replica. The live module keeps the last remote value of every predicted property (input value and selection, scroll offsets) from the events it applies, so "set to remote, then re-apply" touches only those properties.
+- *Convergence.* When input stops at seq N, the server processes N within one dispatch. The next read starts after that and carries ack ≥ N, and a read happens at least once per heartbeat (1 s), even on a static page. Then the pending list is empty and replica = F.state exactly. Between inputs the replica is always "remote state plus my unconfirmed inputs". There's no accumulated drift, because predictions never compound on earlier predictions, only on remote state. Each property is either the remote value or a pure function of it.
+
+**3. Edge cases, all covered by the same rule:**
+- **Page JS cancels a key or rewrites typed text** (masks, maxlength in JS, uppercase). The prediction shows the default effect until its ack. The acked frame carries the page's value, and since the op is dropped, the replica shows the remote value. The cost is at most one RTT of a wrong character, never a permanent one.
+- **Scroll anchoring and smooth scroll.** The remote applies anchoring and layout shifts, and the acked frame's offset wins. Wheel on the remote must be instant, so the live browser runs with smooth scrolling off; otherwise an ack could arrive mid-animation, and the replica would show the partial offset until the next frame. Programmatic `scroll-behavior: smooth` is page state and streams as it happens.
+- **Remote navigation mid-prediction.** The new document arrives as a keyframe with a new epoch. Every pending op targets the old epoch, so it's a no-op and is dropped at the next ack.
+- **Two viewers.** Only the controller sends input, so only the controller predicts. The others render remote state, plus their own Tier A local effects.
+- **Takeover handoff.** The server acks every received seq, applied or rejected. When control moves, the old controller's late inputs are rejected and acked, so its predictions drop. The new controller starts with an empty pending list.
+- **Packet loss and reconnect.** TCP turns loss into delay, and pending ops just wait for their ack. Seqs belong to a connection. On reconnect the pending list is cleared, because inputs on the dead connection may or may not have run, and the resumed state is the truth.
+- **IME composition.** The composition string is shown in the viewer's own input overlay at the caret; it isn't page state. Only the committed text (`compositionend`) becomes an input and a typing prediction.
+- **Selection across nodes.** This is local and native (Tier A), and not predicted page state. When remote diffs remove selected nodes, the browser adjusts the replica's selection natively. Copy uses the replica's selection (the same text), which is a clipboard parity item.
+- **Hover on elements that JS hides or moves.** This is native in the replica. When the remote moves or hides the element, the replica's DOM changes with it, and the engine recomputes `:hover` for the stationary pointer, exactly as in a local page.
+
+**4. Tests (one per invariant and edge case; jsdom plus real Chrome):**
+- *Convergence (property test).* Random op sequences, with random remote veto, random ack timing and random frame interleaving: once input stops, the replica's predicted properties equal remote state.
+- *No compounding.* Two pending inserts, then a frame that acks the first: the replica equals remote plus the second only.
+- *Veto.* The page `preventDefault`s every keydown: the predicted char shows, then disappears at ack.
+- *Mask.* The page uppercases input: the replica ends uppercase.
+- *Anchoring.* Content is inserted above the viewport during a wheel: the final offset equals the remote's.
+- *Nav mid-prediction.* Type, navigate, then ack: no op touches the new document.
+- *Two viewers.* The viewer without control never predicts.
+- *Handoff.* Inputs that land after the release are acked as rejected, and the predictions drop.
+- *Reconnect.* The pending list is empty after resume, and the replica equals the resumed state.
+- *IME.* Composition doesn't change the replica's value; the committed text is predicted once.
+- *Selection.* Selected nodes are removed by a remote diff, with no exception and a native selection fallback.
+- *Hover.* An element under the stationary pointer is moved away remotely, and `:hover` is cleared in the replica.

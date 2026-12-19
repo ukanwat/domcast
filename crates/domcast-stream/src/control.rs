@@ -14,7 +14,16 @@ pub trait PageControl: Send + Sync + 'static {
     fn set_viewport(&self, w: u32, h: u32) -> BoxFuture<'_, ()>;
     /// Adds a marker to the recording (controller changes are part of the timeline).
     fn mark(&self, name: String, label: Option<String>, data: Option<Value>) -> BoxFuture<'_, ()>;
+    /// Waits for the page's next rendering opportunity (so synchronous reactions to input,
+    /// e.g. a framework re-render, have run), then returns the number of state reads begun.
+    /// A read with a higher index reflects everything dispatched before this call.
+    fn settle(&self) -> BoxFuture<'_, u64>;
+    /// Asks the recorder to read the page's state soon.
+    fn request_read(&self) -> BoxFuture<'_, ()>;
 }
+
+/// One animation frame of the page.
+const NEXT_FRAME: &str = "new Promise((r) => requestAnimationFrame(() => r(0)))";
 
 impl<T, S> PageControl for RecordingSession<T, S>
 where
@@ -33,6 +42,18 @@ where
         Box::pin(async move {
             RecordingSession::mark(self, &name, label.as_deref(), None, data).await;
         })
+    }
+
+    fn settle(&self) -> BoxFuture<'_, u64> {
+        Box::pin(async move {
+            let p = json!({ "expression": NEXT_FRAME, "awaitPromise": true, "returnByValue": true });
+            let _ = self.transport().send(None, "Runtime.evaluate", p).await;
+            self.read_stats().await.started
+        })
+    }
+
+    fn request_read(&self) -> BoxFuture<'_, ()> {
+        Box::pin(RecordingSession::request_read(self))
     }
 }
 

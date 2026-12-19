@@ -21,11 +21,44 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 /// With state-based capture it is just another "something changed" trigger.
 pub const RESYNC_EVENT: &str = "Domcast.resync";
 
-/// A trigger is coalesced this long before the state is read.
-const COALESCE_MS: u64 = 30;
-/// Minimum gap between state reads, also at least `READ_COST_FACTOR` x the last read's cost.
-const MIN_READ_GAP_MS: u64 = 50;
-const READ_COST_FACTOR: u64 = 3;
+/// How soon a change is read after Chrome reports it. A state read runs on the page's main
+/// thread, so the pace trades capture latency against the page's own time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadPacing {
+    /// A trigger waits this long before the read starts (batches bursts of DOM events).
+    pub coalesce_ms: u64,
+    /// Minimum gap between the end of one read and the start of the next ...
+    pub min_gap_ms: u64,
+    /// ... and at least this many times the last read's cost, so reads take at most
+    /// `1 / (1 + cost_factor)` of the page's time however busy it is.
+    pub cost_factor: u64,
+    /// How often the native host calls [`RecorderEngine::tick`].
+    pub tick_ms: u64,
+}
+
+impl ReadPacing {
+    /// Recordings: bursts are batched and reads take at most a quarter of the page's time.
+    pub const RELAXED: Self = Self {
+        coalesce_ms: 30,
+        min_gap_ms: 50,
+        cost_factor: 3,
+        tick_ms: 50,
+    };
+    /// Someone is watching the result of their own input: a change is read as soon as the
+    /// previous read allows, with reads capped at half the page's time.
+    pub const INTERACTIVE: Self = Self {
+        coalesce_ms: 0,
+        min_gap_ms: 0,
+        cost_factor: 1,
+        tick_ms: 4,
+    };
+}
+
+impl Default for ReadPacing {
+    fn default() -> Self {
+        Self::RELAXED
+    }
+}
 /// A state read happens at least this often, even without triggers (catches anything the
 /// DOM agent does not report).
 const HEARTBEAT_MS: u64 = 1000;
@@ -57,6 +90,10 @@ pub struct RecordOpts {
     pub keyframe_interval_ms: u64,
     pub canvas_fps: u32,
     pub headless: bool,
+    pub read_pacing: ReadPacing,
+    /// Animate wheel scrolling in a launched browser (Chrome's default). Off makes each wheel
+    /// input land at its final offset at once, so a state read never sees a scroll mid-way.
+    pub smooth_scroll: bool,
 }
 
 impl Default for RecordOpts {
@@ -75,6 +112,8 @@ impl Default for RecordOpts {
             keyframe_interval_ms: 5000,
             canvas_fps: 5,
             headless: true,
+            read_pacing: ReadPacing::RELAXED,
+            smooth_scroll: true,
         }
     }
 }
@@ -194,6 +233,8 @@ impl CdpCommand {
 /// Cost and consistency of state reads (`getDocument` + `DOMSnapshot` + `getDocument`).
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct ReadStats {
+    /// State reads begun (each read's index is this count when it began).
+    pub started: u64,
     pub reads: u64,
     /// Reads where the structure changed between the two `getDocument` calls (retried once).
     pub retries: u64,
@@ -289,6 +330,8 @@ struct Shown {
 }
 
 struct ReadInFlight {
+    /// The read's index (`ReadStats::started` when it began).
+    index: u64,
     started: u64,
     attempt: u8,
     first_hash: Option<u64>,
@@ -749,7 +792,8 @@ impl<S: EventSink> RecorderEngine<S> {
                     self.top_dirty = true;
                 }
                 self.trigger(now_ms);
-                Vec::new()
+                // Without coalescing the read can start now rather than at the next tick.
+                self.due_read(now_ms)
             }
             "CSS.styleSheetAdded" => {
                 let h = p.get("header").cloned().unwrap_or(Value::Null);
@@ -1307,9 +1351,28 @@ impl<S: EventSink> RecorderEngine<S> {
         ]
     }
 
+    /// Starts a state read if one is due: a trigger has waited out the pacing, or the
+    /// heartbeat is due.
+    fn due_read(&mut self, now_ms: u64) -> Vec<CdpCommand> {
+        if self.read.is_some() {
+            return Vec::new();
+        }
+        let pace = self.opts.read_pacing;
+        let gap = pace.min_gap_ms.max(self.stats.last_ms * pace.cost_factor);
+        let triggered = self
+            .dirty_since
+            .is_some_and(|since| now_ms >= since + pace.coalesce_ms && now_ms >= self.last_read_end + gap);
+        if triggered || now_ms >= self.last_read_end + HEARTBEAT_MS.max(gap) {
+            return self.begin_read(now_ms);
+        }
+        Vec::new()
+    }
+
     fn begin_read(&mut self, now_ms: u64) -> Vec<CdpCommand> {
         self.dirty_since = None;
+        self.stats.started += 1;
         self.read = Some(ReadInFlight {
+            index: self.stats.started,
             started: now_ms,
             attempt: 0,
             first_hash: None,
@@ -1492,6 +1555,13 @@ impl<S: EventSink> RecorderEngine<S> {
         }
     }
 
+    /// The host knows the page may have changed (e.g. it dispatched input): read soon, under
+    /// the same pacing as a DOM-reported change.
+    pub fn request_read(&mut self, now_ms: u64) -> Vec<CdpCommand> {
+        self.trigger(now_ms);
+        self.due_read(now_ms)
+    }
+
     /// Periodic work: state reads (triggered, coalesced, adaptive; plus a heartbeat), font
     /// readiness, canvas frames. Call every ~50-100 ms from the host.
     pub fn tick(&mut self, now_ms: u64) -> Vec<CdpCommand> {
@@ -1504,15 +1574,7 @@ impl<S: EventSink> RecorderEngine<S> {
             }
             cmds.push(CdpCommand::new("Runtime.evaluate", p, Followup::Fonts));
         }
-        if self.read.is_none() {
-            let gap = MIN_READ_GAP_MS.max(self.stats.last_ms * READ_COST_FACTOR);
-            let triggered = self
-                .dirty_since
-                .is_some_and(|since| now_ms >= since + COALESCE_MS && now_ms >= self.last_read_end + gap);
-            if triggered || now_ms >= self.last_read_end + HEARTBEAT_MS.max(gap) {
-                cmds.extend(self.begin_read(now_ms));
-            }
-        }
+        cmds.extend(self.due_read(now_ms));
         if self.opts.canvas_fps > 0
             && self.shown.is_some()
             && self.canvas_inflight == 0
@@ -2246,7 +2308,10 @@ impl<S: EventSink> RecorderEngine<S> {
             }
             self.child_frames.insert(frame, m);
         }
-        self.accept_state(mirror, read.values, child_values, now_ms)
+        self.sink.on_read_result(read.index, false);
+        let cmds = self.accept_state(mirror, read.values, child_values, now_ms);
+        self.sink.on_read_result(read.index, true);
+        cmds
     }
 
     /// Semantic locator for an action target: role and accessible name from the engine's

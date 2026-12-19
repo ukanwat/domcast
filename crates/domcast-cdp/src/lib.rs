@@ -28,7 +28,7 @@ pub use assets::{
     resolve_url, rewrite_archive_assets, rewrite_css,
 };
 pub use engine::{
-    CdpCommand, CdpTransport, Clock, PendingArchive, RecordOpts, RecorderEngine, RecordingSession,
+    CdpCommand, CdpTransport, Clock, PendingArchive, ReadPacing, RecordOpts, RecorderEngine, RecordingSession,
     SessionError, TransportError, TransportEvent,
 };
 

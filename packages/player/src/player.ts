@@ -324,6 +324,7 @@ export async function mountPlayer(
     copyMode,
     syncAnimations,
     muted: opts.muted,
+    localPointer: opts.localPointer,
     onViewportChange: () => updateLayout(),
     onEmitEvent: handleTimelineEvent,
   });
@@ -557,6 +558,8 @@ export async function mountPlayer(
     setRate,
     rect: getRect,
     cursor: getCursor,
+    node: (id: number) => renderer.byId(id),
+    nodeId: (n: Node) => renderer.idOf(n),
     injectCSS: (css: string) => renderer.injectCSS(css),
     onFrame: (fn) => {
       frameHooks.add(fn);

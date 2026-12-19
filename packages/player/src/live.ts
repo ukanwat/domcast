@@ -16,6 +16,9 @@ const CONTROL_GRANT = 0x22;
 const CONTROL_RELEASE = 0x23;
 const NAV = 0x24;
 const VIEWPORT = 0x25;
+const INPUT_TIMING = 0x26;
+const ACK = 0x27;
+const WANT = 0x12;
 
 /** One input for the recorded page, in its CSS pixels (see `domcast_stream::Input`). */
 export type LiveInput =
@@ -50,7 +53,25 @@ export interface LiveStats {
   ended: boolean;
 }
 
+/** Per-stage timing, all in this viewer's wall clock (server times corrected by the offset). */
+export interface LiveTrace {
+  /** Inputs: sent here, received and dispatched (CDP acked) by the server. */
+  inputs: Array<{ s: number; sent: number; recv: number; disp: number }>;
+  /** State frames: engine emit (read done), arrived here, applied to the replica, painted. */
+  frames: Array<{ seq: number; emit: number; arrived: number; applied: number; painted: number; bytes: number }>;
+}
+
+export interface PredictionStats {
+  edits: { made: number; checked: number; corrected: number };
+  scrolls: { made: number; checked: number; corrected: number };
+  pending: number;
+}
+
 export interface LivePlayer extends DomcastPlayer {
+  /** Recent per-stage timings (measurement). */
+  trace(): LiveTrace;
+  /** Local predictions made and how many the page's acked state corrected. */
+  predictionStats(): PredictionStats;
   liveStats(): LiveStats;
   isLive(): boolean;
   /** Jump to the newest state and follow it. */
@@ -159,11 +180,14 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   let hasControl = false;
   let retry = 0;
   const latencies: number[] = [];
+  const trace: LiveTrace = { inputs: [], frames: [] };
+  const sentAtRef: { m: Map<number, number> | null } = { m: null };
   const traffic: Array<[number, number, number]> = []; // [wall ms, bytes, events]
   const partial = new Map<string, { mime: string; buf: Uint8Array; got: number }>();
   const controlFns = new Set<(s: { holder: number | null; you: boolean }) => void>();
   let chain: Promise<void> = Promise.resolve();
   let player: (DomcastPlayer & { refresh(): void }) | null = null;
+  let afterApply: () => void = () => {};
   let firstState: () => void = () => {};
   const gotState = new Promise<void>((ok) => (firstState = ok));
 
@@ -173,7 +197,104 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   const head = (): number => (doc.events.length ? doc.events[doc.events.length - 1][0] : 0);
 
   const addAsset = (hash: string, blob: Blob): void => {
-    if (!assetUrls.has(hash)) assetUrls.set(hash, URL.createObjectURL(blob));
+    if (assetUrls.has(hash)) return;
+    assetUrls.set(hash, URL.createObjectURL(blob));
+    lateRefs.add(hash);
+    if (!lateRaf) lateRaf = requestAnimationFrame(resolveLate);
+  };
+
+  // Frames never wait for their assets: a reference whose bytes are still on the way stays
+  // `dcast://a/<hash>` in the replica (blocked by its CSP) and is pointed at the bytes when they
+  // land, once per animation frame. The same content-addressed ref, so no events are needed.
+  const lateRefs = new Set<string>();
+  let lateRaf = 0;
+  const replicaDocs = (): Document[] => {
+    const out: Document[] = [];
+    const visit = (d: Document | null | undefined): void => {
+      if (!d || out.includes(d)) return;
+      out.push(d);
+      for (const f of d.querySelectorAll("iframe")) visit((f as HTMLIFrameElement).contentDocument);
+    };
+    visit(mountEl.querySelector("iframe")?.contentDocument);
+    return out;
+  };
+  const roots = (d: Document): Array<Document | ShadowRoot> => {
+    const out: Array<Document | ShadowRoot> = [d];
+    for (const el of d.querySelectorAll("*")) if (el.shadowRoot) out.push(el.shadowRoot);
+    return out;
+  };
+  const swapRefs = (v: string): string => v.replace(REF, (m, h: string) => assetUrls.get(h) ?? m);
+  function resolveLate(): void {
+    lateRaf = 0;
+    if (!lateRefs.size) return;
+    lateRefs.clear();
+    for (const d of replicaDocs()) {
+      for (const root of roots(d)) {
+        for (const el of root.querySelectorAll("*")) {
+          for (const a of el.attributes) if (a.value.includes("dcast://a/")) el.setAttribute(a.name, swapRefs(a.value));
+        }
+        const sheets = [...((root as Document).styleSheets ?? []), ...(root.adoptedStyleSheets ?? [])];
+        for (const sh of sheets) {
+          let rules: CSSRuleList;
+          try {
+            rules = sh.cssRules;
+          } catch {
+            continue;
+          }
+          for (let i = 0; i < rules.length; i++) {
+            const text = rules[i].cssText;
+            if (!text.includes("dcast://a/")) continue;
+            const next = swapRefs(text);
+            if (next === text) continue;
+            try {
+              sh.deleteRule(i);
+              sh.insertRule(next, i);
+            } catch {
+              /* a rule the engine cannot re-insert keeps its old text */
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Tells the server which missing assets to send first: fonts (they reflow text), then the
+  // ones for elements in the viewport (top to bottom), then other stylesheet ones.
+  let wantRaf = 0;
+  const askVisibleFirst = (): void => {
+    wantRaf = 0;
+    const missing = (v: string): string[] => [...v.matchAll(REF)].map((m) => m[1]).filter((h) => !assetUrls.has(h));
+    const fonts: string[] = [];
+    const sheetRefs: string[] = [];
+    const visible: Array<[number, string]> = [];
+    for (const d of replicaDocs()) {
+      const vh = d.documentElement?.clientHeight ?? 0;
+      for (const root of roots(d)) {
+        const sheets = [...((root as Document).styleSheets ?? []), ...(root.adoptedStyleSheets ?? [])];
+        for (const sh of sheets) {
+          let rules: CSSRuleList;
+          try {
+            rules = sh.cssRules;
+          } catch {
+            continue;
+          }
+          for (const r of rules) {
+            const hs = missing(r.cssText);
+            if (hs.length) (r.cssText.startsWith("@font-face") ? fonts : sheetRefs).push(...hs);
+          }
+        }
+        for (const el of root.querySelectorAll("*")) {
+          for (const a of el.attributes) {
+            if (!a.value.includes("dcast://a/")) continue;
+            const r = el.getBoundingClientRect();
+            if (r.bottom >= 0 && r.top <= vh) for (const h of missing(a.value)) visible.push([r.top, h]);
+          }
+        }
+      }
+    }
+    visible.sort((a, b) => a[0] - b[0]);
+    const want = [...new Set([...fonts, ...visible.map((v) => v[1]), ...sheetRefs])];
+    if (want.length) send(enc(WANT, { want: want.slice(0, 512) }));
   };
 
   // Assets the server skipped because we announced them: load from the cache before applying.
@@ -192,6 +313,130 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     );
   };
 
+  // ---- Local prediction (STREAM.md "Local-first replica") ---------------------------------
+  // The replica shows typing and wheel scrolling at once. Each prediction is an op tagged
+  // with the seq of the input that causes it on the page. On every state frame the predicted
+  // properties are set from the page's own values, then the ops the page has not acked yet
+  // are re-applied in seq order. Ops never build on earlier predictions, only on remote state,
+  // so once input stops the replica equals the page.
+  type EditOp = { k: "edit"; s: number; id: number; at: number; del: number; ins: string; caret: number; base: string };
+  type ScrollOp = { k: "scroll"; s: number; id: number; dx: number; dy: number; base: [number, number] };
+  type Op = EditOp | ScrollOp;
+  const UNSENT = Number.POSITIVE_INFINITY;
+  let ops: Op[] = [];
+  let epoch = -1;
+  const remoteVal = new Map<number, string>();
+  const remoteScroll = new Map<number, [number, number]>();
+  const predicted = new Map<string, string>();
+  let remoteFocus: number | null = null;
+  let composingId: number | null = null;
+  let ackNext: { s: number; seq: number } | null = null;
+  const pstats: PredictionStats = { edits: { made: 0, checked: 0, corrected: 0 }, scrolls: { made: 0, checked: 0, corrected: 0 }, pending: 0 };
+
+  const track = (e: DcastEvent): void => {
+    if (e[1] === "kf") {
+      const f = e[2].frame;
+      if (e[2].epoch !== epoch) {
+        // A new document: ops target the old one's nodes and are dropped.
+        epoch = e[2].epoch;
+        ops = [];
+        predicted.clear();
+      }
+      remoteVal.clear();
+      remoteScroll.clear();
+      for (const i of f.inputs || []) if (i.val != null) remoteVal.set(i.id, i.val);
+      remoteScroll.set(0, [f.scroll[0], f.scroll[1]]);
+    } else if (e[1] === "inp" && e[2].val != null) remoteVal.set(e[2].id, e[2].val);
+    else if (e[1] === "scr") remoteScroll.set(e[2].id, [e[2].x, e[2].y]);
+    else if (e[1] === "ptr" && e[2].focus !== undefined) remoteFocus = e[2].focus ?? null;
+  };
+
+  const rnode = (id: number): Node | null => (player ? (player as unknown as { node(i: number): Node | null }).node(id) : null);
+  const rid = (n: Node): number | null => (player ? (player as unknown as { nodeId(x: Node): number | null }).nodeId(n) : null);
+  const scrollerOf = (id: number): Element | null => {
+    if (id === 0) return (mountEl.querySelector("iframe")?.contentDocument?.scrollingElement as Element | null) ?? null;
+    return rnode(id) as Element | null;
+  };
+
+  const ackUpTo = (s: number): void => {
+    const acked = ops.filter((o) => o.s <= s);
+    ops = ops.filter((o) => o.s > s);
+    // Corrections: the page's acked value differs from what this viewer predicted.
+    const seen = new Set<string>();
+    for (const o of acked) {
+      const key = `${o.k}:${o.id}`;
+      if (seen.has(key) || ops.some((x) => x.k === o.k && x.id === o.id)) continue;
+      seen.add(key);
+      const st = o.k === "edit" ? pstats.edits : pstats.scrolls;
+      const want = predicted.get(key);
+      if (want === undefined) continue;
+      st.checked++;
+      const got = o.k === "edit" ? remoteVal.get(o.id) : JSON.stringify((remoteScroll.get(o.id) ?? [0, 0]).map(Math.round));
+      if (got !== want) st.corrected++;
+      predicted.delete(key);
+    }
+    // Focus follows the page once nothing is pending.
+    if (!ops.length && remoteFocus !== null && composingId === null) {
+      const rd = mountEl.querySelector("iframe")?.contentDocument;
+      const active = rd?.activeElement;
+      const want = rnode(remoteFocus) as HTMLElement | null;
+      if (rd && active && active !== rd.body && want && active !== want && predictable(want)) want.focus({ preventScroll: true });
+    }
+  };
+
+  /** Sets every predicted property to the page's value plus the ops not acked yet. */
+  const reconcile = (touched: Iterable<string> = []): void => {
+    const keys = new Set<string>(touched);
+    for (const o of ops) keys.add(`${o.k}:${o.id}`);
+    for (const key of keys) {
+      const [k, idStr] = key.split(":");
+      const id = +idStr;
+      const mine = ops.filter((o) => o.k === k && o.id === id);
+      if (k === "edit") {
+        const el = rnode(id) as HTMLInputElement | HTMLTextAreaElement | null;
+        if (!el || id === composingId || typeof el.value !== "string") continue;
+        let v = remoteVal.get(id) ?? (mine[0] as EditOp | undefined)?.base ?? el.value;
+        let caret = -1;
+        for (const o of mine as EditOp[]) {
+          const at = Math.min(o.at, v.length);
+          v = v.slice(0, at) + o.ins + v.slice(at + o.del);
+          caret = o.caret;
+        }
+        if (el.value !== v) {
+          const focused = el.ownerDocument.activeElement === el;
+          const [a, b] = [el.selectionStart ?? v.length, el.selectionEnd ?? v.length];
+          el.value = v;
+          if (focused) {
+            const c = caret >= 0 ? caret : Math.min(a, v.length);
+            el.setSelectionRange(c, caret >= 0 ? c : Math.min(b, v.length));
+          }
+        }
+        if (mine.length) predicted.set(key, v);
+      } else {
+        const el = scrollerOf(id);
+        if (!el) continue;
+        const base = remoteScroll.get(id) ?? (mine[0] as ScrollOp | undefined)?.base ?? [el.scrollLeft, el.scrollTop];
+        let [x, y] = base;
+        for (const o of mine as ScrollOp[]) {
+          x += o.dx;
+          y += o.dy;
+        }
+        if (Math.round(el.scrollLeft) !== Math.round(x) || Math.round(el.scrollTop) !== Math.round(y)) el.scrollTo({ left: x, top: y, behavior: "instant" as ScrollBehavior });
+        if (mine.length) predicted.set(key, JSON.stringify([Math.round(el.scrollLeft), Math.round(el.scrollTop)]));
+      }
+    }
+    pstats.pending = ops.length;
+  };
+
+  const predictable = (el: Element | null): el is HTMLInputElement | HTMLTextAreaElement => {
+    if (!el) return false;
+    const t = el.tagName;
+    if (t === "TEXTAREA") return !(el as HTMLTextAreaElement).readOnly && !(el as HTMLTextAreaElement).disabled;
+    if (t !== "INPUT") return false;
+    const i = el as HTMLInputElement;
+    return /^(text|search|email|url|tel|password|)$/.test(i.type) && !i.readOnly && !i.disabled;
+  };
+
   const append = (evs: DcastEvent[], seq: number, bytes: number, measure: boolean): void => {
     const now = wallNow();
     for (const e of evs) {
@@ -200,6 +445,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         pageUrl = e[2].frame.url;
       } else if (e[1] === "nav") pageUrl = e[2].url;
       else if (e[1] === "vp") doc.meta.viewport = { w: e[2].w, h: e[2].h, dpr: e[2].dpr };
+      track(e);
       doc.events.push(e);
       if (measure && t0 !== null) latencies.push(now + offset - (t0 + e[0]));
     }
@@ -210,9 +456,18 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     if (!player) return;
     player.refresh();
     if (live) void player.seek(head());
+    afterApply();
+    // The page's values just landed: apply an ack that names this frame, then re-apply the
+    // ops still pending on top of them (atomically, before the next paint).
+    const touched = new Set(ops.map((o) => `${o.k}:${o.id}`));
+    if (ackNext && seq >= ackNext.seq) {
+      ackUpTo(ackNext.s);
+      ackNext = null;
+    }
+    if (touched.size || ops.length) reconcile(touched);
   };
 
-  const onFrame = async (data: ArrayBuffer): Promise<void> => {
+  const onFrame = async (data: ArrayBuffer, arrived: number): Promise<void> => {
     const b = new Uint8Array(data);
     if (b.length < 5) return;
     const type = b[0];
@@ -262,8 +517,15 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       case EVENTS: {
         const evs: DcastEvent[] = type === KF ? [v] : v;
         await ensureAssets(text, evs);
+        if (!wantRaf && [...text.matchAll(REF)].some((m) => !assetUrls.has(m[1]))) wantRaf = requestAnimationFrame(askVisibleFirst);
         if (t0 === null && type === KF) t0 = wallNow() + offset - evs[0][0];
         append(evs, seq, b.length, type === EVENTS && seq > joinSeq);
+        if (t0 !== null) {
+          const f = { seq, emit: t0 + Math.max(...evs.map((e) => e[0])) - offset, arrived, applied: wallNow(), painted: 0, bytes: b.length };
+          trace.frames.push(f);
+          if (trace.frames.length > 200) trace.frames.shift();
+          requestAnimationFrame(() => (f.painted = wallNow()));
+        }
         if (type === KF) firstState();
         break;
       }
@@ -287,6 +549,22 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         player?.refresh();
         firstState();
         break;
+      case INPUT_TIMING: {
+        const sent = sentAtRef.m?.get(v.s);
+        if (sent !== undefined) {
+          trace.inputs.push({ s: v.s, sent, recv: v.recv - offset, disp: v.disp - offset });
+          if (trace.inputs.length > 200) trace.inputs.shift();
+        }
+        break;
+      }
+      case ACK: {
+        if (v.seq == null || v.seq <= lastSeq) {
+          const touched = new Set(ops.map((o) => `${o.k}:${o.id}`));
+          ackUpTo(v.s);
+          reconcile(touched);
+        } else ackNext = { s: v.s, seq: v.seq };
+        break;
+      }
       case CONTROL_GRANT:
         hasControl = !!v.you;
         for (const fn of controlFns) fn({ holder: v.holder ?? null, you: hasControl });
@@ -309,11 +587,18 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       send(enc(PING, { clientTime: wallNow() }));
     };
     s.onmessage = (m) => {
-      chain = chain.then(() => onFrame(m.data as ArrayBuffer)).catch(() => {});
+      const arrived = wallNow();
+      chain = chain.then(() => onFrame(m.data as ArrayBuffer, arrived)).catch(() => {});
     };
     s.onclose = () => {
       connected = false;
       hasControl = false;
+      // Seqs belong to a connection: what happened to unacked input is unknown, the resumed
+      // state is the truth.
+      const touched = ops.map((o) => `${o.k}:${o.id}`);
+      ops = [];
+      ackNext = null;
+      reconcile(touched);
       if (!destroyed && !ended) setTimeout(connect, Math.min(5000, 250 * 2 ** retry++));
     };
   };
@@ -322,23 +607,29 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
 
   // Mount once the first state (or the end) arrived, so the iframe gets the right viewport.
   await Promise.race([gotState, new Promise((ok) => setTimeout(ok, 5000))]);
-  const base = await mountPlayer(mountEl, { ...opts, src: doc }, decoded);
+  const base = await mountPlayer(mountEl, { ...opts, src: doc, localPointer: true }, decoded);
   player = base;
   if (doc.events.length) await base.seek(head());
 
-  // Takeover: forward input from the stage while this viewer holds control. Pointer positions
-  // are scaled from the displayed iframe to the page's viewport. Keys go through an offscreen
+  // Takeover. The replica takes the viewer's real pointer, so the OS cursor (with the shape the
+  // page's CSS gives it), `:hover`/`:active` and the selection highlight are native and local.
+  // They change no page state. Everything that does (clicks, keys, wheel) is cancelled in the
+  // replica and sent to the page, which is the truth. Pointer moves and wheel deltas are
+  // coalesced to one per animation frame; presses, keys and text are never dropped or reordered
+  // (pending moves and wheel deltas are flushed before them). Keys go through an offscreen
   // textarea so IME composition and paste work like in a real page.
-  const toPage = (e: MouseEvent): { x: number; y: number } => {
-    const r = mountEl.querySelector("iframe")!.getBoundingClientRect();
-    const vp = doc.meta.viewport;
-    return { x: ((e.clientX - r.left) * vp.w) / r.width, y: ((e.clientY - r.top) * vp.h) / r.height };
-  };
   const mods = (e: MouseEvent | KeyboardEvent): number => (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
   const buttons = ["left", "middle", "right"];
+  let inputSeq = 0;
+  let editSeq = 0;
+  const sentAt = new Map<number, number>();
+  sentAtRef.m = sentAt;
   const sendInput = (input: LiveInput | LiveInput[]): boolean => {
     if (!hasControl) return false;
-    send(enc(INPUT, Array.isArray(input) ? input : [input]));
+    const s = ++inputSeq;
+    sentAt.set(s, wallNow());
+    if (sentAt.size > 256) sentAt.delete(s - 256);
+    send(enc(INPUT, { s, in: Array.isArray(input) ? input : [input] }));
     return true;
   };
   // Keys whose keyDown carries text (Enter submits forms only with "\r").
@@ -356,6 +647,8 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   };
   let resizeTimer = 0;
   let resizeObs: ResizeObserver | null = null;
+  let bindReplica = (): void => {};
+  let unbindReplica = (): void => {};
   if (opts.captureInput !== false) {
     const kb = document.createElement("textarea");
     kb.setAttribute("aria-label", "Keyboard input for the remote page");
@@ -364,57 +657,45 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     kb.spellcheck = false;
     Object.assign(kb.style, { position: "absolute", left: "0", top: "0", width: "1px", height: "1px", opacity: "0", border: "0", padding: "0", resize: "none", pointerEvents: "none" });
     mountEl.appendChild(kb);
-    let pendingMove: MouseEvent | null = null;
-    const move = (e: MouseEvent): void => {
-      if (!hasControl) return;
-      if (!pendingMove) {
-        requestAnimationFrame(() => {
-          const m = pendingMove;
-          pendingMove = null;
-          if (m) sendInput({ k: "mouse", t: "mouseMoved", ...toPage(m), button: m.buttons & 1 ? "left" : "none", buttons: m.buttons, mods: mods(m) });
-        });
-      }
-      pendingMove = e;
+
+    // Replica events are in the replica's CSS px, which are the page's (same viewport).
+    let move: { x: number; y: number; buttons: number; mods: number } | null = null;
+    let wheel: { x: number; y: number; dx: number; dy: number; mods: number } | null = null;
+    let raf = 0;
+    const flush = (): void => {
+      if (raf) cancelAnimationFrame(raf);
+      raf = 0;
+      const batch: LiveInput[] = [];
+      if (move) batch.push({ k: "mouse", t: "mouseMoved", x: move.x, y: move.y, button: move.buttons & 1 ? "left" : "none", buttons: move.buttons, mods: move.mods });
+      if (wheel) batch.push({ k: "wheel", x: wheel.x, y: wheel.y, dx: wheel.dx, dy: wheel.dy, mods: wheel.mods });
+      move = null;
+      wheel = null;
+      if (batch.length && sendInput(batch)) for (const o of ops) if (o.s === UNSENT) o.s = inputSeq;
+    };
+    const later = (): void => {
+      if (!raf) raf = requestAnimationFrame(flush);
+    };
+    const now = (input: LiveInput): void => {
+      flush();
+      sendInput(input);
+    };
+    const editable = (t: EventTarget | null): boolean => {
+      const el = t as HTMLElement | null;
+      if (!el || el.nodeType !== 1) return false;
+      return el.isContentEditable || /^(INPUT|TEXTAREA|SELECT|OPTION)$/.test(el.tagName);
     };
     let down = false;
-    const press = (t: "mousePressed" | "mouseReleased", e: MouseEvent): void => {
-      e.preventDefault();
-      sendInput({ k: "mouse", t, ...toPage(e), button: buttons[e.button] || "left", buttons: e.buttons, clicks: e.detail || 1, mods: mods(e) });
-    };
-    on(mountEl, "mousedown", (e: MouseEvent) => {
-      if (!hasControl) return;
-      down = true;
-      kb.focus({ preventScroll: true });
-      press("mousePressed", e);
-    });
-    // Releases outside the stage still end a drag-select.
-    on(window, "mouseup", (e: MouseEvent) => {
-      if (!down) return;
-      down = false;
-      if (hasControl) press("mouseReleased", e);
-    });
-    on(mountEl, "mousemove", move);
-    on(mountEl, "contextmenu", (e: Event) => hasControl && e.preventDefault());
-    on(
-      mountEl,
-      "wheel",
-      (e: WheelEvent) => {
-        if (!hasControl) return;
-        e.preventDefault();
-        const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? mountEl.clientHeight : 1;
-        sendInput({ k: "wheel", ...toPage(e), dx: e.deltaX * unit, dy: e.deltaY * unit, mods: mods(e) });
-      },
-      { passive: false },
-    );
-    const key = (t: "keyDown" | "keyUp") => (e: KeyboardEvent) => {
+    const press = (t: "mousePressed" | "mouseReleased", e: MouseEvent): void =>
+      now({ k: "mouse", t, x: e.clientX, y: e.clientY, button: buttons[e.button] || "left", buttons: e.buttons, clicks: e.detail || 1, mods: mods(e) });
+    const key = (t: "keyDown" | "keyUp", keepDefault = false) => (e: KeyboardEvent) => {
       if (!hasControl || e.isComposing || e.keyCode === 229) return;
       const shortcut = (e.metaKey || e.ctrlKey) && !e.altKey ? SHORTCUTS[e.key.toLowerCase()] : undefined;
       // Paste comes from the viewer's clipboard through the `paste` event.
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "v") return;
-      e.preventDefault();
+      if (!keepDefault) e.preventDefault();
       const printable = e.key.length === 1 && !e.ctrlKey && !e.metaKey;
       const text = t === "keyDown" ? (printable ? e.key : KEY_TEXT[e.key]) : undefined;
-      sendInput({
+      now({
         k: "key",
         t: t === "keyUp" ? "keyUp" : text ? "keyDown" : "rawKeyDown",
         key: e.key,
@@ -429,14 +710,185 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     on(kb, "keydown", key("keyDown"));
     on(kb, "keyup", key("keyUp"));
     on(kb, "compositionend", (e: CompositionEvent) => {
-      if (e.data) sendInput({ k: "text", text: e.data });
+      if (e.data) now({ k: "text", text: e.data });
       kb.value = "";
     });
     on(kb, "paste", (e: ClipboardEvent) => {
       const text = e.clipboardData?.getData("text/plain");
       e.preventDefault();
-      if (text) sendInput({ k: "text", text });
+      if (text) now({ k: "text", text });
     });
+    // A release outside the replica still ends a drag.
+    on(window, "mouseup", (e: MouseEvent) => {
+      if (!down) return;
+      down = false;
+      if (hasControl) press("mouseReleased", e as MouseEvent);
+    });
+
+    // The replica document is replaced on navigation (and `document.open` drops listeners), so
+    // its listeners are (re)bound whenever its root element changes.
+    let bound: Element | null = null;
+    let ac: AbortController | null = null;
+    unbindReplica = (): void => {
+      ac?.abort();
+      ac = null;
+      bound = null;
+    };
+    bindReplica = (): void => {
+      const rd = mountEl.querySelector("iframe")?.contentDocument;
+      const root = rd?.documentElement ?? null;
+      if (!rd || !root || root === bound) return;
+      unbindReplica();
+      bound = root;
+      ac = new AbortController();
+      const o = { capture: true, signal: ac.signal };
+      const w = rd.defaultView ?? rd;
+      const r = (type: string, fn: (e: never) => void, passive = true): void => w.addEventListener(type, fn as EventListener, { ...o, passive });
+      r("mousemove", (e: MouseEvent) => {
+        if (!hasControl) return;
+        move = { x: e.clientX, y: e.clientY, buttons: e.buttons, mods: mods(e) };
+        later();
+      });
+      r(
+        "mousedown",
+        (e: MouseEvent) => {
+          if (!hasControl) return;
+          down = true;
+          // Native selection and :active stay local. Editing focus only where typing is
+          // predicted (text inputs, textareas); other widgets are the page's alone.
+          if (editable(e.target) && !predictable(e.target as Element)) e.preventDefault();
+          press("mousePressed", e);
+        },
+        false,
+      );
+      r(
+        "mouseup",
+        (e: MouseEvent) => {
+          if (!hasControl || !down) return;
+          down = false;
+          press("mouseReleased", e);
+          if (!predictable(rd.activeElement)) kb.focus({ preventScroll: true });
+        },
+        false,
+      );
+      // Default actions that would change the replica's state: the page decides those.
+      for (const t of ["click", "auxclick", "dblclick", "contextmenu", "dragstart", "drop", "submit"])
+        r(t, (e: Event) => hasControl && e.preventDefault(), false);
+      r(
+        "wheel",
+        (e: WheelEvent) => {
+          if (!hasControl) return;
+          e.preventDefault();
+          const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? rd.documentElement.clientHeight : 1;
+          const dx = e.deltaX * unit;
+          const dy = e.deltaY * unit;
+          wheel = { x: e.clientX, y: e.clientY, dx: (wheel?.dx ?? 0) + dx, dy: (wheel?.dy ?? 0) + dy, mods: mods(e) };
+          later();
+          // Predict: the scroller the engine picks is the nearest one that can move this way.
+          if (e.ctrlKey) return;
+          const root = rd.scrollingElement;
+          let el = e.target as Element | null;
+          for (; el && el !== root; el = el.parentElement) {
+            const cs = el.ownerDocument.defaultView?.getComputedStyle(el);
+            const sy = /(auto|scroll|overlay)/.test(cs?.overflowY ?? "") && (dy > 0 ? el.scrollTop < el.scrollHeight - el.clientHeight - 0.5 : dy < 0 && el.scrollTop > 0);
+            const sx = /(auto|scroll|overlay)/.test(cs?.overflowX ?? "") && (dx > 0 ? el.scrollLeft < el.scrollWidth - el.clientWidth - 0.5 : dx < 0 && el.scrollLeft > 0);
+            if (sy || sx) break;
+          }
+          const target = el && el !== root ? el : root;
+          const id = !target ? null : target === root ? 0 : rid(target);
+          if (id === null || !target) return;
+          let op = ops.find((o): o is ScrollOp => o.k === "scroll" && o.id === id && o.s === UNSENT);
+          if (!op) {
+            op = { k: "scroll", s: UNSENT, id, dx: 0, dy: 0, base: remoteScroll.get(id) ?? [target.scrollLeft, target.scrollTop] };
+            ops.push(op);
+            pstats.scrolls.made++;
+          }
+          op.dx += dx;
+          op.dy += dy;
+          reconcile();
+        },
+        false,
+      );
+      // Typing into a focused text input or textarea is predicted: the replica's own editing
+      // runs natively (caret, selection, IME) and becomes an op tagged with the input's seq.
+      const before = new Map<Element, { v: string; s: number }>();
+      const snap = (el: HTMLInputElement | HTMLTextAreaElement): void => {
+        if (!before.has(el)) before.set(el, { v: el.value, s: inputSeq });
+      };
+      const record = (el: HTMLInputElement | HTMLTextAreaElement, s: number, from: string): void => {
+        const id = rid(el);
+        const to = el.value;
+        if (id === null || from === to) return;
+        let p = 0;
+        while (p < from.length && p < to.length && from[p] === to[p]) p++;
+        let q = 0;
+        while (q < from.length - p && q < to.length - p && from[from.length - 1 - q] === to[to.length - 1 - q]) q++;
+        ops.push({ k: "edit", s, id, at: p, del: from.length - p - q, ins: to.slice(p, to.length - q), caret: el.selectionStart ?? p, base: remoteVal.get(id) ?? from });
+        pstats.edits.made++;
+        reconcile();
+      };
+      const PREDICTED_INPUT = /^(insertText|insertReplacementText|insertFromPaste|insertCompositionText|deleteContentBackward|deleteContentForward)$/;
+      r(
+        "beforeinput",
+        (e: InputEvent) => {
+          if (!hasControl) return;
+          const t = e.target as Element;
+          if (!predictable(t) || !PREDICTED_INPUT.test(e.inputType)) return e.preventDefault();
+          snap(t);
+        },
+        false,
+      );
+      r("input", (e: Event) => {
+        const t = e.target as Element;
+        if (!hasControl || !predictable(t) || (e as InputEvent).isComposing || composingId !== null) return;
+        const b = before.get(t);
+        before.delete(t);
+        if (b) record(t, editSeq, b.v);
+      });
+      let compFrom = "";
+      r("compositionstart", (e: CompositionEvent) => {
+        const t = e.target as Element;
+        if (!hasControl || !predictable(t)) return;
+        composingId = rid(t);
+        compFrom = before.get(t)?.v ?? t.value;
+      });
+      r("compositionend", (e: CompositionEvent) => {
+        const t = e.target as Element;
+        if (!hasControl || !predictable(t)) return;
+        composingId = null;
+        before.delete(t);
+        if (e.data) now({ k: "text", text: e.data });
+        record(t, inputSeq, compFrom);
+      });
+      r(
+        "paste",
+        (e: ClipboardEvent) => {
+          const t = e.target as Element;
+          if (!hasControl || !predictable(t)) return;
+          const text = e.clipboardData?.getData("text/plain");
+          if (text) now({ k: "text", text });
+          editSeq = inputSeq;
+        },
+        false,
+      );
+      r(
+        "keydown",
+        (e: KeyboardEvent) => {
+          const t = e.target as Element;
+          if (!predictable(t) || !hasControl || e.isComposing || e.keyCode === 229) return key("keyDown")(e);
+          const k = e.key.toLowerCase();
+          const cmd = e.metaKey || e.ctrlKey;
+          // Text, deletion and caret movement run natively (predicted / local); the rest is
+          // the page's (Enter, Tab, cut, undo...).
+          const native = cmd ? k === "a" || k === "c" : e.key.length === 1 || /^(Backspace|Delete|Arrow\w+|Home|End|PageUp|PageDown)$/.test(e.key);
+          if (cmd && k === "v") return; // the paste event sends it
+          key("keyDown", native)(e);
+          editSeq = inputSeq;
+        },
+        false,
+      );
+      r("keyup", key("keyUp") as (e: never) => void, false);
+    };
     // Size the remote viewport to this viewer while it holds control.
     if (typeof ResizeObserver !== "undefined") {
       resizeObs = new ResizeObserver(() => {
@@ -448,6 +900,8 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     controlFns.add(({ you }) => {
       if (you) sizeToViewer();
     });
+    bindReplica();
+    afterApply = bindReplica;
   }
 
   const nav = (op: string, url?: string): boolean => {
@@ -469,6 +923,8 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       live = false;
       base.pause();
     },
+    trace: () => ({ inputs: [...trace.inputs], frames: [...trace.frames] }),
+    predictionStats: () => JSON.parse(JSON.stringify(pstats)),
     liveStats: (): LiveStats => {
       const now = wallNow();
       while (traffic.length && now - traffic[0][0] > 5000) traffic.shift();
@@ -514,6 +970,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       destroyed = true;
       clearInterval(pinger);
       for (const [t, type, fn] of listeners) t.removeEventListener(type, fn);
+      unbindReplica();
       resizeObs?.disconnect();
       clearTimeout(resizeTimer);
       ws?.close();
@@ -522,6 +979,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   };
   // Playing back from history reaches the head: follow it again.
   base.on("time", ({ ms }) => {
+    bindReplica();
     if (!live && ms >= head() && head() > 0) live = true;
   });
   return lp;
