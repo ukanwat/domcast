@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Team Todo</title>
+<style>
+  body { font: 15px/1.4 system-ui, sans-serif; margin: 24px; color: #1d2430; }
+  .card { border: 1px solid #d8dde6; border-radius: 8px; padding: 12px 16px; margin: 8px 0; }
+  .done { text-decoration: line-through; color: #8a93a3; }
+  .user-email { font-family: ui-monospace, monospace; }
+  button { padding: 6px 12px; }
+</style>
+</head>
+<body>
+  <header><h1>Team Todo</h1><p class="user-email">signed in as alice.smith@example.com</p></header>
+  <main>
+    <form id="add"><input id="title" name="title" value="Pay invoice 4532 0151 1283 0366"><button type="submit">Add</button></form>
+    <ul id="list">
+      <li class="card" data-id="1">Write release notes</li>
+      <li class="card" data-id="2">Rotate key sk-proj1234567890abcdefghijklmnop</li>
+    </ul>
+    <p id="status">3 open</p>
+  </main>
+  <script>
+    const list = document.getElementById('list');
+    const status = document.getElementById('status');
+    const items = ['Review PR #42', 'Email bob@corp.io about the demo', 'Order 1234567890123456 shipped'];
+    let i = 0;
+    const timer = setInterval(() => {
+      if (i < items.length) {
+        const li = document.createElement('li');
+        li.className = 'card';
+        li.dataset.id = String(3 + i);
+        li.textContent = items[i++];
+        list.appendChild(li);
+        status.textContent = (3 + i) + ' open';
+      } else {
+        list.firstElementChild.classList.add('done');
+        document.getElementById('title').value = 'Call the bank';
+        status.textContent = 'all synced';
+        clearInterval(timer);
+      }
+    }, 450);
+  </script>
+</body>
+</html>

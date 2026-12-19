@@ -548,6 +548,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "domcast-wasm"
+version = "1.0.0"
+dependencies = [
+ "domcast-format",
+ "domcast-opt",
+ "js-sys",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

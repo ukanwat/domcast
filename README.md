@@ -118,6 +118,7 @@ const meta = player.meta();             // { durationMs, viewport, pages, clicks
 - **Remotion (`@domcast/remotion`):** `<Domcast src={staticFile("app.dcast")} injectCSS={...} onFrame={(ms, ctx) => ...} />` — binds `useCurrentFrame()` + `delayRender()`/`continueRender()` + `doc.fonts.ready` → `player.seek(ms)`.
 - **Playwright (`@domcast/playwright`):** `attachDomcast(page, { trace: true })` → `cast.mark(...)` → `cast.save("checkout.dcast")`.
 - **React (`@domcast/react`):** `useDomcast(src)` hook returning `{ ref, ms, playing, meta, cursor, activeMarker, play, pause, seek, playUntil, rect }`.
+- **Toolchain in JS (`@domcast/core`):** the CLI's Rust code compiled to WebAssembly. `inspect`, `search`, `diff`, `patch`, `redactPii`, `trim`/`cut`/`speed`, `concat`, `verify` and lazily loaded `opt` give the same output as `domcast … --json` in Node and browsers.
 - **Deterministic MP4 hook:** expose `window.__domcastRender = async (ms) => { await player.seek(ms); ... }` in any HTML wrapper and run `domcast export demo.dcast -o out.mp4 --wrapper ./scene.html --fps 60`.
 
 ### 5. Agent Skill (`skills/domcast/`)
