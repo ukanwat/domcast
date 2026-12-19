@@ -1,5 +1,5 @@
 import { decodeAssetBytes } from "./decode";
-import { FontSubsets, LateAssets } from "./live-assets";
+import { LateAssets } from "./live-assets";
 import { LiveState } from "./live-state";
 import { loadMedia, needsMedia } from "./load-media";
 import { type LiveHooks, createPlayer, mountPlayer } from "./player";
@@ -198,7 +198,6 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   const assetUrls = new Map<string, string>();
   const cssTexts = new Map<string, string>();
   const assets = new LateAssets(assetUrls);
-  const fonts = new FontSubsets();
   const decoded: DecodedDcast = {
     doc,
     flags: 0,
@@ -206,7 +205,6 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     cssTexts,
     dispose: () => {
       for (const u of assetUrls.values()) URL.revokeObjectURL(u);
-      fonts.dispose();
     },
   };
   const db: Db = opts.cache === false || typeof indexedDB === "undefined" ? null : await openCache();
@@ -314,26 +312,28 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   // `text/css` asset like any other.
   const arrivedLog: string[] = [];
   // A platform font comes first as a subset that draws the page's text as the whole file does,
-  // then whole: see `FontSubsets`.
-  const syncFonts = async (): Promise<void> => {
-    const renderer = player?.renderer;
-    if (renderer) await Promise.all([...new Set([renderer.onScreen.contentDocument, renderer.getDoc()])].map((d) => d && fonts.sync(d)));
-  };
-  const addSubset = async (hash: string, blob: Blob, bytes: Uint8Array, v: number): Promise<void> => {
-    const had = assetUrls.has(hash);
+  // then maybe as larger ones, then whole (Infinity): the version here, by hash.
+  const subsets = new Map<string, number>();
+  const addSubset = async (hash: string, blob: Blob, v: number): Promise<void> => {
+    const old = assetUrls.get(hash);
     // (Older than the one here, or than the whole file.)
-    if (had && !(v > (fonts.version(hash) ?? Infinity))) return;
+    if (old && !(v > (subsets.get(hash) ?? Infinity))) return;
     const url = URL.createObjectURL(blob);
-    fonts.put(hash, v, bytes, url);
+    subsets.set(hash, v);
     assetUrls.set(hash, url);
-    if (had) return syncFonts();
+    if (old) {
+      const renderer = player?.renderer;
+      if (renderer) await assets.swapFont(new Set([renderer.onScreen.contentDocument, renderer.getDoc()].filter((d) => !!d) as Document[]), old, url);
+      URL.revokeObjectURL(old);
+      return;
+    }
     assets.arrived(hash);
     landed();
     if (gated()) gateSoon();
   };
   const addAsset = async (hash: string, blob: Blob, bytes?: Uint8Array): Promise<void> => {
     arrivedLog.push(`${hash}:${blob.type}:${assetUrls.has(hash) ? "dup" : "new"}`);
-    if (fonts.version(hash) !== undefined && bytes) return addSubset(hash, blob, bytes, Infinity);
+    if (subsets.has(hash)) return addSubset(hash, blob, Infinity);
     if (assetUrls.has(hash)) {
       // Sent again because we asked (WANT): whatever waits for it is redone.
       assets.arrived(hash);
@@ -685,8 +685,6 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     }
     player.renderer.reindex();
     if (live) void player.seek(head());
-    // The font rules were restated: faces over rules that are gone go too.
-    if (evs.some((e) => e[1] === "mut" && e[2].fonts)) void syncFonts();
     if (gated()) styleGate();
     if (!wantRaf) wantRaf = requestAnimationFrame(askWant);
     afterApply();
@@ -736,7 +734,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
           return;
         }
         const blob = new Blob([bytes as BlobPart], { type: a.mime });
-        if (h.sub) return addSubset(h.hash, blob, bytes, h.sub);
+        if (h.sub) return addSubset(h.hash, blob, h.sub);
         await addAsset(h.hash, blob, bytes);
         if (db && !cached.has(h.hash)) {
           cached.add(h.hash);
@@ -908,7 +906,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       connected = true;
       retry = 0;
       // Opening frame: what we have, so the server sends only what is missing.
-      const have = [...new Set([...cached, ...assetUrls.keys()])].filter((h) => (fonts.version(h) ?? Infinity) === Infinity).slice(-4096);
+      const have = [...new Set([...cached, ...assetUrls.keys()])].filter((h) => (subsets.get(h) ?? Infinity) === Infinity).slice(-4096);
       s.send(enc(RESUME, { lastSeq: lastSeq >= 0 ? lastSeq : null, have }));
       if (wantControl) s.send(enc(CONTROL_REQUEST, {}));
       receivedBytes = 0;

@@ -92,7 +92,7 @@ const checks = {
   "each text has one width from its first frame to its last": Object.values(s.seen).every((v) => v.length === 1) && Object.keys(s.seen).length === 3,
   "the widths are the whole font's": JSON.stringify(s.seen) === JSON.stringify(w.seen),
   "the pixels are the whole font's": s.png === w.png,
-  "the page's rules are untouched, one face lies on top": s.faces === 1 && s.loaded === 2,
+  "the replaced faces are gone": s.faces === 1 && s.loaded === 1,
   "the font is asked for while the stylesheet is on the way": s.wantAt !== null && s.wantAt < s.cssAt,
 };
 let ok = true;
