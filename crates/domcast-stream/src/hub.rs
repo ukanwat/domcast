@@ -43,7 +43,7 @@ pub fn wall_ms() -> f64 {
 }
 
 #[derive(Clone)]
-struct Asset {
+pub(crate) struct Asset {
     hash: String,
     mime: String,
     /// Content encoding of `bytes` (SCHEMA.md: gzip for text-like mimes), as files store it.
@@ -63,6 +63,11 @@ impl Asset {
     /// What it blocks (`layout_class`); 3: nothing.
     fn class(&self) -> u8 {
         if self.late { 3 } else { layout_class(&self.mime) }
+    }
+
+    /// Version `v` of the subset of font `hash`.
+    pub(crate) fn subset(hash: String, mime: String, raw: Vec<u8>, v: u32) -> Self {
+        Self { sub: Some(v), ..Self::encoded(hash, mime, raw) }
     }
 
     /// Names these bytes (a subset's hash is the whole file's).
@@ -702,9 +707,7 @@ impl WirePrep {
             Some(hash)
         });
         for s in self.subsets.events(&wire, || serde_json::to_string(&wire).unwrap_or_default()) {
-            if let Some((mime, bytes)) = s.bytes {
-                ready.push(Asset { sub: Some(s.version), ..Asset::encoded(s.hash.clone(), mime, bytes) });
-            }
+            ready.extend(s.new);
             lacks.push((s.hash, s.lacks));
         }
         (wire, Prepared(ready, lacks))

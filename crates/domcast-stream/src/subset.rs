@@ -7,6 +7,7 @@
 
 use domcast_format::{DcastEvent, EventPayload};
 use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed, properties::{CanonicalDecompositionBorrowed, Decomposed}};
+use crate::hub::Asset;
 use std::collections::{BTreeSet, HashMap};
 use regex::Regex;
 use std::ops::RangeInclusive;
@@ -45,19 +46,60 @@ const RTL_FORMS: [RangeInclusive<u32>; 4] = [0x2200..=0x23FF, 0x2768..=0x2BFF, 0
 /// What the document shown needs of a face's subset, and its newest subset.
 pub struct Subset {
     pub hash: String,
-    /// The newest version (each holds every character of the ones before it).
-    pub version: u32,
-    /// Its bytes and mime, when it is new.
-    pub bytes: Option<(String, Vec<u8>)>,
+    /// A new version, encoded to be sent (each holds every character of the ones before it).
+    pub new: Option<Asset>,
     /// By older version (from 1): the characters the document may draw that it lacks. Empty: it
     /// will do.
     pub lacks: Vec<String>,
 }
 
+/// A set of characters, one bit each: pages can hold tens of thousands, and every font is
+/// compared with them for every page.
+#[derive(Clone, Default, PartialEq)]
+struct Chars(Vec<u64>);
+
+impl Chars {
+    fn insert(&mut self, c: char) -> bool {
+        let (i, bit) = (c as usize / 64, 1 << (c as usize % 64));
+        if self.0.len() <= i {
+            self.0.resize(i + 1, 0);
+        }
+        let new = self.0[i] & bit == 0;
+        self.0[i] |= bit;
+        new
+    }
+
+    fn contains(&self, c: char) -> bool {
+        self.0.get(c as usize / 64).is_some_and(|w| w & (1 << (c as usize % 64)) != 0)
+    }
+
+    fn extend(&mut self, it: impl IntoIterator<Item = char>) {
+        it.into_iter().for_each(|c| {
+            self.insert(c);
+        });
+    }
+
+    /// `f` of each word of both (the shorter one is read as zeros past its end).
+    fn zip(&self, o: &Self, f: impl Fn(u64, u64) -> u64) -> Self {
+        let at = |v: &[u64], i: usize| v.get(i).copied().unwrap_or(0);
+        Self((0..self.0.len().max(o.0.len())).map(|i| f(at(&self.0, i), at(&o.0, i))).collect())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.iter().all(|w| *w == 0)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = char> + '_ {
+        self.0.iter().enumerate().filter(|(_, w)| **w != 0).flat_map(|(i, w)| (0..64).filter(move |b| w & (1 << b) != 0).filter_map(move |b| char::from_u32((i * 64 + b) as u32)))
+    }
+}
+
 #[derive(Default)]
 struct Face {
+    /// The characters the font has a glyph for.
+    all: Chars,
     /// The characters each version holds.
-    has: Vec<BTreeSet<char>>,
+    has: Vec<Chars>,
     /// Kept whole: its subset is not worth a second download.
     whole: bool,
     /// The state of `Subsets::rev` it was last judged at.
@@ -70,8 +112,10 @@ pub struct Subsets {
     files: HashMap<String, (String, Vec<u8>)>,
     faces: HashMap<String, Face>,
     /// Characters of the document shown, and of every stylesheet so far.
-    text: BTreeSet<char>,
-    css: BTreeSet<char>,
+    text: Chars,
+    css: Chars,
+    /// The fonts that document uses.
+    used: BTreeSet<String>,
     epoch: Option<u32>,
     /// Counts changes of those.
     rev: u64,
@@ -86,21 +130,19 @@ impl Subsets {
 
     /// Characters a stylesheet's text brings.
     pub fn css(&mut self, text: &str) {
-        let before = self.css.len();
-        add_css(&mut self.css, text);
-        self.rev += u64::from(self.css.len() != before);
+        self.rev += u64::from(add_css(&mut self.css, text));
     }
 
     /// The characters of `events` (as sent: `json`), and the faces whose needs they change.
     pub fn events(&mut self, events: &[DcastEvent], json: impl FnOnce() -> String) -> Vec<Subset> {
-        let mut used = BTreeSet::new();
         let mut text = false;
         for ev in events {
             let fonts = match &ev.payload {
                 EventPayload::Kf(k) => {
                     if self.epoch != Some(k.epoch) {
                         self.epoch = Some(k.epoch);
-                        self.text.clear();
+                        self.text.0.clear();
+                        self.used.clear();
                         self.rev += 1;
                     }
                     k.frame.fonts.as_deref()
@@ -111,79 +153,105 @@ impl Subsets {
             };
             text = true;
             if let Some(css) = fonts {
-                used.extend(crate::frame::referenced_assets(css, &[]));
+                self.used.extend(crate::frame::referenced_assets(css, &[]));
             }
         }
         if !text {
             return Vec::new();
         }
-        let before = self.text.len();
-        add_css(&mut self.text, &json());
-        self.rev += u64::from(self.text.len() != before);
-        for h in used {
-            if self.files.contains_key(&h) {
-                self.faces.entry(h).or_default();
+        self.rev += u64::from(add_css(&mut self.text, &json()));
+        let need = self.text.zip(&self.css, |a, b| a | b);
+        let (rev, files) = (self.rev, &self.files);
+        // The faces of the document whose needs changed, and what each needs.
+        let mut due = Vec::new();
+        for h in self.used.iter().filter(|h| files.contains_key(*h)) {
+            if !self.faces.contains_key(h) {
+                self.faces.insert(h.clone(), Face { all: covered(&files[h].1), ..Default::default() });
             }
         }
-        let mut out = Vec::new();
-        let rev = self.rev;
-        for (hash, face) in self.faces.iter_mut().filter(|(_, f)| !f.whole && f.rev != rev) {
+        for (hash, face) in self.faces.iter_mut().filter(|(h, f)| !f.whole && f.rev != rev && self.used.contains(*h)) {
             face.rev = rev;
-            let (mime, bytes) = &self.files[hash];
-            let Ok(f) = ttf_parser::Face::parse(bytes, 0) else { continue };
-            let need: BTreeSet<char> = self.text.union(&self.css).copied().filter(|c| f.glyph_index(*c).is_some()).collect();
-            let mut new = None;
-            if !face.has.last().is_some_and(|h| need.is_subset(h)) {
-                let at = std::time::Instant::now();
-                let has: BTreeSet<char> = face.has.last().map_or_else(|| need.clone(), |h| h.union(&need).copied().collect());
-                let sub = domcast_opt::subset_font(bytes, mime, &has);
-                let Some((sub, mime)) = sub.filter(|(s, _)| !face.has.is_empty() || s.len() * 10 <= bytes.len() * 6) else {
-                    face.whole = face.has.is_empty();
-                    continue;
-                };
-                face.has.push(has);
-                crate::trace(serde_json::json!({ "ev": "subset", "hash": hash, "v": face.has.len(), "chars": need.len(), "from": bytes.len(), "to": sub.len(), "ms": at.elapsed().as_millis() as u64 }));
-                new = Some((mime, sub));
-            }
-            let lacks = face.has[..face.has.len() - 1].iter().map(|h| need.difference(h).collect()).collect();
-            out.push(Subset { hash: hash.clone(), version: face.has.len() as u32, bytes: new, lacks });
+            let need = need.zip(&face.all, |a, b| a & b);
+            due.push((hash, &files[hash], face, need));
         }
-        out
+        // Subsetting and compressing take 5-20 ms a face: side by side.
+        std::thread::scope(|s| {
+            let running: Vec<_> = due.into_iter().map(|(hash, file, face, need)| s.spawn(move || face_needs(hash, file, face, &need))).collect();
+            running.into_iter().filter_map(|t| t.join().ok().flatten()).collect()
+        })
     }
 }
 
-/// Adds the characters a stylesheet's text (or an event, which may hold declarations) can draw.
-fn add_css(chars: &mut BTreeSet<char>, text: &str) {
-    add_text(chars, text);
+/// The characters a font has a glyph for.
+fn covered(font: &[u8]) -> Chars {
+    let mut all = Chars::default();
+    if let Ok(f) = ttf_parser::Face::parse(font, 0) {
+        for t in f.tables().cmap.iter().flat_map(|c| c.subtables).filter(|t| t.is_unicode()) {
+            t.codepoints(|c| all.extend(char::from_u32(c).filter(|c| f.glyph_index(*c).is_some())));
+        }
+    }
+    all
+}
+
+/// A face's state for a document that needs `need` of it: a new version if its newest lacks some.
+fn face_needs(hash: &str, (mime, bytes): &(String, Vec<u8>), face: &mut Face, need: &Chars) -> Option<Subset> {
+    let lacks = |has: &Chars| need.zip(has, |n, h| n & !h);
+    let mut new = None;
+    if face.has.last().is_none_or(|h| !lacks(h).is_empty()) {
+        let at = std::time::Instant::now();
+        let has = face.has.last().map_or_else(|| need.clone(), |h| h.zip(need, |a, b| a | b));
+        let sub = domcast_opt::subset_font(bytes, mime, &has.iter().collect());
+        let Some((sub, mime)) = sub.filter(|(s, _)| !face.has.is_empty() || s.len() * 10 <= bytes.len() * 6) else {
+            face.whole = face.has.is_empty();
+            return None;
+        };
+        face.has.push(has);
+        let (from, to) = (bytes.len(), sub.len());
+        let asset = Asset::subset(hash.to_string(), mime, sub, face.has.len() as u32);
+        crate::trace(serde_json::json!({ "ev": "subset", "hash": hash, "v": face.has.len(), "from": from, "to": to, "ms": at.elapsed().as_millis() as u64 }));
+        new = Some(asset);
+    }
+    let lacks = face.has[..face.has.len() - 1].iter().map(|h| lacks(h).iter().collect()).collect();
+    Some(Subset { hash: hash.to_string(), new, lacks })
+}
+
+/// Adds the characters a stylesheet's text (or an event, which may hold declarations) can draw;
+/// returns whether any was new.
+fn add_css(chars: &mut Chars, text: &str) -> bool {
+    let mut new = add_text(chars, text);
     for m in GENERATED_RE.find_iter(text) {
         let word = m.as_str().to_ascii_lowercase();
         for (_, range) in GENERATED.iter().filter(|(w, _)| *w == word) {
-            chars.extend(range.clone().filter_map(char::from_u32));
+            for c in range.clone().filter_map(char::from_u32) {
+                new |= chars.insert(c);
+            }
         }
     }
+    new
 }
 
-/// Adds the characters `text` can be drawn with.
-fn add_text(chars: &mut BTreeSet<char>, text: &str) {
-    if chars.is_empty() {
+/// Adds the characters `text` can be drawn with; returns whether any was new.
+fn add_text(chars: &mut Chars, text: &str) -> bool {
+    let empty = chars.is_empty();
+    if empty {
         chars.extend(BASE.into_iter().flatten().filter_map(char::from_u32));
     }
-    let mut new: BTreeSet<char> = escapes(text).collect();
+    let mut todo: Vec<char> = escapes(text).filter(|c| !chars.contains(*c)).collect();
     if !text.is_ascii() {
-        new.extend(text.chars().filter(|c| !c.is_ascii()));
+        todo.extend(text.chars().filter(|c| !c.is_ascii() && !chars.contains(*c)));
     }
-    new.retain(|c| !chars.contains(c));
     // Marks compose with ASCII letters too: a text with a new character is taken whole.
     // The shaper composes and decomposes as the font allows, step by step.
-    if new.iter().any(|c| *c >= '\u{300}') {
-        new.extend(ComposingNormalizerBorrowed::new_nfc().normalize(text).chars().filter(|c| !c.is_ascii()));
-        new.extend(DecomposingNormalizerBorrowed::new_nfd().normalize(text).chars().filter(|c| !c.is_ascii()));
+    if todo.iter().any(|c| *c >= '\u{300}') {
+        todo.extend(ComposingNormalizerBorrowed::new_nfc().normalize(text).chars().filter(|c| !c.is_ascii()));
+        todo.extend(DecomposingNormalizerBorrowed::new_nfd().normalize(text).chars().filter(|c| !c.is_ascii()));
     }
-    let mut todo: Vec<char> = new.into_iter().collect();
+    let mut new = empty;
     while let Some(c) = todo.pop() {
         if !chars.insert(c) {
             continue;
         }
+        new = true;
         // `text-transform`, small caps.
         todo.extend(c.to_uppercase().chain(c.to_lowercase()));
         match CanonicalDecompositionBorrowed::new().decompose(c) {
@@ -193,13 +261,14 @@ fn add_text(chars: &mut BTreeSet<char>, text: &str) {
         }
         let within = |r: &[RangeInclusive<u32>]| r.iter().any(|r| r.contains(&(c as u32)));
         if within(&RTL) {
-            todo.extend(RTL_FORMS.into_iter().flatten().filter_map(char::from_u32).filter(|c| !chars.contains(c)));
+            todo.extend(RTL_FORMS.into_iter().flatten().filter_map(char::from_u32).filter(|c| !chars.contains(*c)));
         }
         // Thai marks in the private use area, in fonts without layout tables.
         if ('\u{e00}'..='\u{e7f}').contains(&c) {
-            todo.extend(('\u{f700}'..='\u{f8ff}').filter(|c| !chars.contains(c)));
+            todo.extend(('\u{f700}'..='\u{f8ff}').filter(|c| !chars.contains(*c)));
         }
     }
+    new
 }
 
 /// Characters written as CSS escapes (`\201C`), with however many backslashes the text's own
@@ -216,10 +285,12 @@ mod tests {
     use super::*;
 
     fn chars(css: &[&str], text: &str) -> BTreeSet<char> {
-        let mut c = BTreeSet::new();
-        css.iter().for_each(|t| add_css(&mut c, t));
+        let mut c = Chars::default();
+        css.iter().for_each(|t| {
+            add_css(&mut c, t);
+        });
         add_text(&mut c, text);
-        c
+        c.iter().collect()
     }
 
     /// The characters text is drawn with, not only those it is written with.
@@ -237,5 +308,39 @@ mod tests {
         assert!(chars(&["ol{list-style:Hebrew}"], "").contains(&'\u{5d0}'));
         // Mirrored signs in right-to-left text.
         assert!(chars(&[], "\u{5d0} \u{2264}").contains(&'\u{2265}'));
+    }
+
+    /// Preparing a page costs little next to reading it: 1 MB of page and 20 fonts, some words of
+    /// it generating CJK, once each font's subset is made.
+    #[test]
+    fn a_page_is_prepared_in_little_time() {
+        let Some(font) = ["/System/Library/Fonts/Supplemental/Arial.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"]
+            .iter()
+            .find_map(|p| std::fs::read(p).ok())
+        else {
+            return; // a host without fonts
+        };
+        let mut s = Subsets::default();
+        s.css("ol{list-style:cjk-decimal}ul{list-style:korean-hangul-formal}");
+        let mut css = String::new();
+        for i in 0..20 {
+            s.font(&format!("{i:016x}"), "font/ttf", &font);
+            css.push_str(&format!("url(dcast://a/{i:016x})"));
+        }
+        let mut page = |epoch: u32| {
+            use crate::publish::tests::{el, frame};
+            let mut f = frame(el(1, "html", &[], vec![]), vec![], vec![]);
+            f.fonts = Some(css.clone());
+            let ev = DcastEvent::new(1, EventPayload::Kf(domcast_format::KfEvent { epoch, frame: f, extra: Default::default() }));
+            let text = format!("Page \u{416} caf\u{e9} {}", "lorem ipsum \u{201c}dolor\u{201d} ".repeat(40_000));
+            let at = std::time::Instant::now();
+            let n = s.events(&[ev], || text).len();
+            (n, at.elapsed().as_millis())
+        };
+        let first = page(1);
+        let next = page(2);
+        println!("20 fonts: first page {} ms, next {} ms", first.1, next.1);
+        assert_eq!((first.0, next.0), (20, 20));
+        assert!(next.1 < if cfg!(debug_assertions) { 1000 } else { 60 }, "{} ms", next.1);
     }
 }
