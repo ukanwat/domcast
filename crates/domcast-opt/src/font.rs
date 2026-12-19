@@ -127,7 +127,7 @@ pub fn subset_font(bytes: &[u8], mime: &str, chars: &BTreeSet<char>) -> Option<(
 /// `features`.
 ///
 /// Rebuilds a valid OpenType `cmap` table (format 4 + optional format 12) and preserves
-/// `hhea` (with updated `numberOfHMetrics`) and `OS/2` tables so browsers can load the
+/// `hhea` (with its new `numberOfHMetrics`) and `OS/2` tables so browsers can load the
 /// subsetted font directly. Returns `None` on any error or if the subset is not smaller,
 /// guaranteeing callers can safely keep original bytes.
 pub fn subset_font_for(bytes: &[u8], mime: &str, chars: &BTreeSet<char>, features: Features) -> Option<(Vec<u8>, String)> {
@@ -227,38 +227,14 @@ fn subset_sfnt(sfnt: &[u8], chars: &BTreeSet<char>, features: Features) -> Optio
         return None;
     }
 
-    // Parse tables emitted by subsetter, inject rebuilt `cmap`, and preserve `hhea` & `OS/2`.
+    // Parse tables emitted by subsetter, inject rebuilt `cmap`, and preserve `OS/2`.
+    // Its `hhea` stays: it counts the entries of the `hmtx` it wrote (fewer than the glyphs when
+    // the last ones have one advance, as in a monospace font).
     let orig_tables = read_sfnt_tables(sfnt)?;
     let mut tables = read_sfnt_tables(&sub_bytes)?;
 
     let cmap_data = build_cmap_table(&cp_to_new);
     tables.insert(*b"cmap", cmap_data);
-
-    // Determine glyph count from subsetted `maxp` table so `hhea.numberOfHMetrics` is valid.
-    let num_glyphs = tables
-        .get(b"maxp")
-        .and_then(|m| {
-            if m.len() >= 6 {
-                Some(u16::from_be_bytes([m[4], m[5]]))
-            } else {
-                None
-            }
-        })
-        .unwrap_or(1);
-
-    if let Some(hhea_orig) = orig_tables.get(b"hhea")
-        && hhea_orig.len() >= 36
-    {
-        let mut hhea = hhea_orig.clone();
-        // `subsetter` writes full hmtx with 1 longHorMetric per glyph.
-        let num_h_metrics = tables
-            .get(b"hmtx")
-            .map(|h| (h.len() / 4).min(num_glyphs as usize) as u16)
-            .unwrap_or(num_glyphs)
-            .max(1);
-        hhea[34..36].copy_from_slice(&num_h_metrics.to_be_bytes());
-        tables.insert(*b"hhea", hhea);
-    }
 
     if let Some(os2_orig) = orig_tables.get(b"OS/2") {
         tables.insert(*b"OS/2", os2_orig.clone());
@@ -512,4 +488,33 @@ fn build_cmap_format12(sorted_pairs: &[(u32, u16)]) -> Vec<u8> {
         out.extend_from_slice(&start_g.to_be_bytes());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A monospace font without layout tables: its subset's `hmtx` has as many entries as `hhea`
+    /// says (browsers reject the font otherwise, and the text falls back to another face), and
+    /// every character keeps its advance.
+    #[test]
+    fn a_monospace_subset_has_consistent_metrics() {
+        let Some(font) = ["/System/Library/Fonts/Supplemental/Andale Mono.ttf", "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf"].iter().find_map(|p| std::fs::read(p).ok()) else {
+            return; // a host without fonts
+        };
+        let mut tables = read_sfnt_tables(&font).unwrap();
+        tables.retain(|t, _| SUBSET_KEEPS.contains(&t));
+        let font = write_sfnt(0x0001_0000, tables).unwrap();
+        let chars: BTreeSet<char> = "Office affix 0123 (a-b)".chars().collect();
+        let (sub, _) = subset_font(&font, "font/ttf", &chars).expect("a subset");
+        let t = read_sfnt_tables(&sub).unwrap();
+        let u16_at = |tag: &[u8; 4], o: usize| usize::from(u16::from_be_bytes(t[tag][o..o + 2].try_into().unwrap()));
+        let (glyphs, long) = (u16_at(b"maxp", 4), u16_at(b"hhea", 34));
+        assert_eq!(t[b"hmtx"].len(), 4 * long + 2 * (glyphs - long), "{glyphs} glyphs, {long} long entries");
+        let (a, b) = (Face::parse(&font, 0).unwrap(), Face::parse(&sub, 0).unwrap());
+        for c in chars {
+            let advance = |f: &Face| f.glyph_hor_advance(f.glyph_index(c).unwrap());
+            assert_eq!(advance(&b), advance(&a), "{c}");
+        }
+    }
 }
