@@ -82,11 +82,25 @@ function sheetCtor(doc: Document): typeof CSSStyleSheet | undefined {
 /** Player base style: recorded color scheme, copy-mode selection and, when the recorded
  *  layout had no scrollbar gutter (overlay/hidden scrollbars), no replay scrollbars either so
  *  the layout width matches. */
-function baseCss(scheme: string, select: string, hideScrollbars: boolean): string {
+type Bars = FrameSnapshot["scrollbars"];
+const HIDDEN_BARS = `*,*::before,*::after{scrollbar-width:none!important;}::-webkit-scrollbar{display:none!important;}`;
+
+/** Scrollbars as the recorded browser drew them, on every scroller (a scrollbar narrows its
+ *  scroller's content and moves everything in it, so clicks would land elsewhere). */
+function barsCss(bars: Bars, scrollbar: number | undefined): string {
+  // Hidden by the browser (headless Chrome): none, whatever the page's scrollbar styles.
+  if (bars === "hidden" || (bars === undefined && scrollbar === 0)) return HIDDEN_BARS;
+  // Overlay: no room taken unless the page styles them (its rules win over these). A classic
+  // gutter: N px likewise. (Chromium and WebKit; Firefox cannot set a pixel width.)
+  const w = bars === "overlay" ? 0 : bars?.gutter;
+  return w === undefined ? "" : `:where(*)::-webkit-scrollbar{width:${w}px;height:${w}px;}`;
+}
+
+function baseCss(scheme: string, select: string, bars: string): string {
   return (
     `:root{color-scheme:${scheme};scrollbar-gutter:stable;}` +
     `html,body{user-select:${select};-webkit-user-select:${select};}` +
-    (hideScrollbars ? `html{scrollbar-width:none;}::-webkit-scrollbar{display:none;}` : "")
+    bars
   );
 }
 
@@ -162,7 +176,7 @@ function setElementAttr(
 }
 
 export class DcastRenderer {
-  private hideScrollbars = false;
+  private bars = "";
   readonly iframe: HTMLIFrameElement;
   private readonly dcast: DcastDocument;
   private readonly assetUrls: Map<string, string>;
@@ -188,6 +202,7 @@ export class DcastRenderer {
   private styleTexts = new Map<Element, Array<[number, string]>>();
   private styleOfText = new Map<number, Element>();
   private readonly cssTexts: Map<string, string>;
+  private barSheets = new WeakMap<Document, CSSStyleSheet>();
   private readonly tracker?: AssetTracker;
   private topLayerIds = new Set<number>();
   private canvasOverlays = new Map<number, HTMLImageElement>();
@@ -466,7 +481,7 @@ export class DcastRenderer {
   private updateBaseStyle(): void {
     if (!this.baseStyleEl) return;
     const select = this.copyMode ? "text" : this.localPointer ? "auto" : "none";
-    this.baseStyleEl.textContent = baseCss(this.colorScheme, select, this.hideScrollbars);
+    this.baseStyleEl.textContent = baseCss(this.colorScheme, select, this.bars);
   }
 
   private mountInjectedStyle(id: number, css: string): void {
@@ -487,6 +502,7 @@ export class DcastRenderer {
     this.frameDocs.clear();
     this.sheetMap.clear();
     this.sheetCssText.clear();
+    this.barSheets = new WeakMap();
     this.styleTexts.clear();
     this.styleOfText.clear();
     this.tracker?.reset();
@@ -563,8 +579,9 @@ export class DcastRenderer {
     baseStyle.setAttribute("data-dc-base", "");
     const scheme = frame.colorScheme || this.colorScheme;
     const select = isRoot && this.copyMode ? "text" : isRoot && this.localPointer ? "auto" : "none";
-    if (isRoot) this.hideScrollbars = frame.scrollbar === 0;
-    baseStyle.textContent = baseCss(scheme, select, frame.scrollbar === 0);
+    const bars = barsCss(frame.scrollbars, frame.scrollbar);
+    if (isRoot) this.bars = bars;
+    baseStyle.textContent = baseCss(scheme, select, bars);
     head.appendChild(baseStyle);
     if (isRoot) this.baseStyleEl = baseStyle;
 
@@ -887,6 +904,7 @@ export class DcastRenderer {
               target = el;
             }
           }
+          if (isShadowRoot(target)) this.barsInto(target);
           if (isRoot) this.registerNode(sId, target);
           if (sChildren) {
             for (const sc of sChildren) {
@@ -956,6 +974,7 @@ export class DcastRenderer {
         sheets.push(sheet);
       }
       owner.adoptedStyleSheets = sheets;
+      if (isShadowRoot(owner)) this.barsInto(owner);
       return;
     }
 
@@ -1072,6 +1091,7 @@ export class DcastRenderer {
             typeof el.attachShadow === "function"
               ? el.shadowRoot || el.attachShadow({ mode: "open" })
               : el;
+          if (isShadowRoot(target)) this.barsInto(target);
           this.registerNode(sId, target);
           if (sChildren) {
             for (const sc of sChildren) {
@@ -1559,6 +1579,17 @@ export class DcastRenderer {
         // Ignore audio seek errors before metadata loads
       }
     }
+  }
+
+  /** The scrollbar rules reach into shadow trees too (a document's rules do not). */
+  private barsInto(root: ShadowRoot): void {
+    const doc = root.ownerDocument;
+    const C = this.bars && sheetCtor(doc);
+    if (!C) return;
+    let s = this.barSheets.get(doc);
+    if (!s) this.barSheets.set(doc, (s = new C()));
+    if (s.cssRules.length === 0) s.replaceSync(this.bars);
+    if (!root.adoptedStyleSheets.includes(s)) root.adoptedStyleSheets = [...root.adoptedStyleSheets, s];
   }
 
   // ---- Writes that use assets ------------------------------------------------------------

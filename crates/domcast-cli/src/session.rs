@@ -247,6 +247,11 @@ pub fn recorder_start_error(e: domcast_cdp::RecorderError) -> CliError {
             "Pass a target id or a URL/title substring of an open tab (see http://127.0.0.1:<port>/json/list).",
         ),
         domcast_cdp::RecorderError::NavigationFailed(_) => navigation_error(e),
+        domcast_cdp::RecorderError::KeyframeTimeout { .. } => CliError::browser(
+            "KEYFRAME_TIMEOUT",
+            e.to_string(),
+            "The page never yielded its first state; the message names what the engine waited for. Retry, or report it with that message.",
+        ),
         e => CliError::browser(
             "CDP_START_FAILED",
             e.to_string(),

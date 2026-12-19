@@ -64,13 +64,15 @@ pub async fn run(args: LiveArgs) -> Result<(), CliError> {
             "/player-live.min.js",
             get(|| async { ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8")], PLAYER_LIVE_MIN_JS) }),
         );
-    let view_addr = format!("{}:{}", args.host, args.port + 1);
+    // `--port 0`: the OS picks both ports (nothing can collide); otherwise port + 1.
+    let view_addr = format!("{}:{}", args.host, if args.port == 0 { 0 } else { args.port + 1 });
     let listener = tokio::net::TcpListener::bind(&view_addr).await.map_err(|e| {
         CliError::bad_args("BIND_FAILED", format!("viewer port {view_addr}: {e}"), "Pick another --port.")
     })?;
     let shown_host = if args.host == "0.0.0.0" { "127.0.0.1" } else { args.host.as_str() };
-    eprintln!("domcast live: stream ws://{shown_host}:{} (control token required)", args.port);
-    println!("open: http://{shown_host}:{}/#t={token}", args.port + 1);
+    let view_port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+    eprintln!("domcast live: stream ws://{shown_host}:{} (control token required)", live.local_addr().port());
+    println!("open: http://{shown_host}:{view_port}/#t={token}");
     eprintln!(
         "exits after {} min with no viewer, or at the {} min deadline, or on Ctrl+C",
         args.idle_exit.as_secs() / 60,
@@ -83,10 +85,23 @@ pub async fn run(args: LiveArgs) -> Result<(), CliError> {
     // Self-kill: no viewer for `idle_exit`, the hard deadline, or a signal.
     let started = Instant::now();
     let mut last_viewer = Instant::now();
+    // SIGTERM as SIGINT: shut down cleanly, so the browser goes with us.
+    #[cfg(unix)]
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let terminated = async {
+        #[cfg(unix)]
+        if let Some(t) = term.as_mut() {
+            t.recv().await;
+            return;
+        }
+        std::future::pending::<()>().await
+    };
+    tokio::pin!(terminated);
     let reason = loop {
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(5)) => {}
             _ = tokio::signal::ctrl_c() => break "signal".to_string(),
+            _ = &mut terminated => break "terminated".to_string(),
         }
         if live.stats().clients > 0 {
             last_viewer = Instant::now();

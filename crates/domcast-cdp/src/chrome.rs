@@ -127,8 +127,57 @@ impl ChromeProcess {
 
 impl Drop for ChromeProcess {
     fn drop(&mut self) {
+        kill_group(&self.child);
         let _ = self.child.start_kill();
     }
+}
+
+/// Spawns Chrome. On Linux from one launcher thread that lives as long as the process: the
+/// parent-death signal fires when the *thread* that forked exits, and runtime threads (the
+/// blocking pool's) come and go.
+#[cfg(target_os = "linux")]
+fn spawn_chrome(cmd: Command) -> std::io::Result<Child> {
+    use std::sync::{Mutex, OnceLock, mpsc};
+    type Job = (Command, tokio::runtime::Handle, mpsc::Sender<std::io::Result<Child>>);
+    static LAUNCHER: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
+    let launcher = LAUNCHER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("domcast-chrome-launcher".into())
+            .spawn(move || {
+                for (mut cmd, rt, back) in rx {
+                    let _rt = rt.enter();
+                    let _ = back.send(cmd.spawn());
+                }
+            })
+            .expect("chrome launcher thread");
+        Mutex::new(tx)
+    });
+    let (back, result) = mpsc::channel();
+    launcher
+        .lock()
+        .unwrap()
+        .send((cmd, tokio::runtime::Handle::current(), back))
+        .map_err(|_| std::io::Error::other("chrome launcher thread is gone"))?;
+    result.recv().map_err(|_| std::io::Error::other("chrome launcher thread is gone"))?
+}
+
+#[cfg(not(target_os = "linux"))]
+fn spawn_chrome(mut cmd: Command) -> std::io::Result<Child> {
+    cmd.spawn()
+}
+
+/// Chrome runs in its own process group (see `launch_chrome`): ends it, renderers included.
+fn kill_group(child: &Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        // SAFETY: plain syscall on a process group we created; no memory is touched.
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = child;
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -269,12 +318,35 @@ pub async fn launch_chrome(opts: &ChromeLaunchOpts) -> Result<ChromeProcess, Chr
     }
 
     cmd.arg(opts.initial_url.as_deref().unwrap_or("about:blank"));
+    // Chrome lives only as long as domcast: its own process group (killed whole on drop), and
+    // on Linux the kernel kills it when domcast dies however it dies (signal, panic, SIGKILL).
+    #[cfg(unix)]
+    cmd.process_group(0);
+    // (The death signal follows the thread that forks, so Chrome is spawned from a thread that
+    // lives as long as the process: see `spawn_chrome`.)
+    #[cfg(target_os = "linux")]
+    {
+        let parent = std::process::id() as libc::pid_t;
+        // SAFETY: async-signal-safe syscalls only, between fork and exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // domcast may have died before prctl took effect.
+                if libc::getppid() != parent {
+                    libc::_exit(0);
+                }
+                Ok(())
+            });
+        }
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let mut child = cmd.spawn().map_err(|source| ChromeError::Launch {
+    let mut child = spawn_chrome(cmd).map_err(|source| ChromeError::Launch {
         path: chrome_path.clone(),
         source,
     })?;

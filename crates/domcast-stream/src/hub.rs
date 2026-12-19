@@ -539,6 +539,15 @@ impl Hub {
         .unwrap_or_default();
         let (needs, missing) = self.needs(&json, &wire);
         let bytes = Bytes::from(frame::encode_json_bytes(ty, self.seq, json.as_bytes()));
+        if crate::trace_on() {
+            // Navigation milestones: the commit (`nav`) and the new document's keyframe, at their
+            // capture time (engine timeline -> wall clock) and now, as sent.
+            let t0 = self.t0.unwrap_or(0.0);
+            for e in events.iter().filter(|e| matches!(e.payload, EventPayload::Nav(_) | EventPayload::Kf(_))) {
+                let kind = if matches!(e.payload, EventPayload::Nav(_)) { "nav" } else { "kf" };
+                crate::trace(json!({ "ev": "pub", "t": wall_ms(), "kind": kind, "at": t0 + e.t as f64, "seq": self.seq, "bytes": bytes.len(), "needs": needs.len() }));
+            }
+        }
         self.stats.bytes_published += bytes.len() as u64;
         // A new document: assets still queued for the old one are stale work. Drop them (the
         // viewer asks again with `WANT` for anything the new page references).

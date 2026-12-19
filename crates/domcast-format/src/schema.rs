@@ -188,6 +188,20 @@ pub struct AssetEntry {
     pub enc: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Scrollbars {
+    Kind(ScrollbarKind),
+    Gutter { gutter: u32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScrollbarKind {
+    Hidden,
+    Overlay,
+}
+
 /// The one content encoding besides identity.
 pub const ENC_GZIP: &str = "gzip";
 
@@ -575,6 +589,12 @@ pub struct FrameSnapshot {
     /// e.g. overlay or hidden scrollbars). Replays reproduce it so the layout width matches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scrollbar: Option<u32>,
+    /// The recorded browser's scrollbars, for every scroller (a scrollbar narrows its
+    /// scroller's content): `"hidden"` (the browser drew none whatever the page's scrollbar
+    /// styles, e.g. headless Chrome), `"overlay"` (none in the layout unless the page styles
+    /// them), or `{gutter: N}` (classic, N px).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrollbars: Option<Scrollbars>,
     /// Elements whose content is pixels, not DOM (canvas, video without a fetchable source):
     /// targets for pixel-region capture.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

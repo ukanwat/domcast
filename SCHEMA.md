@@ -148,6 +148,7 @@ export interface FrameSnapshot {
   inputs?: InputState[];
   topLayer?: TopLayerState[];
   scrollbar?: number;          // vertical scrollbar gutter (CSS px) the recorded layout reserved; 0 = none (overlay/hidden)
+  scrollbars?: "hidden" | "overlay" | { gutter: number }; // the recorded browser's scrollbars, for EVERY scroller (§3.2)
   opaque?: number[];           // node ids whose content is pixels, not DOM (canvas, video without a fetchable src)
 }
 ```
@@ -165,6 +166,15 @@ A `css` event's `rule` (one rule inserted into a sheet) is an edit of a sheet, n
 Readers resolve a reference to the asset's text before applying it. Writers store the text, so the same stylesheet costs its bytes once per file (and once per viewer cache for streams, which already skip assets a viewer has). The Rust codec does both: `DcastArchive::encode` stores the text as assets and `decode` resolves it, so in memory (`domcast-opt`, `verify`, `patch`) stylesheet text is inline and every tool sees and rewrites it as text. Assets referenced only as stylesheet text leave the in-memory archive and are re-made on encode, so an edited or redacted text never leaves its old bytes in the file.
 
 `verify` reports a reference whose asset is missing or not UTF-8 (`DANGLING_STYLESHEET_TEXT`).
+
+### 3.2 Scrollbars
+
+A scrollbar narrows its scroller's content, so text rewraps and everything inside moves. A replay must draw scrollbars as the recorded browser did, on every scroller, or positions (and clicks) differ. The recorder states the cause, not just a width:
+- `"hidden"`: the browser drew none whatever the page's scrollbar styles (headless Chrome with `--hide-scrollbars`, which the recorder knows when it launched the browser). Replays hide every scrollbar, overriding the page's scrollbar styles, in shadow trees too.
+- `"overlay"`: scrollers take no room unless the page styles their scrollbars. Replays use zero-width scrollbars at the lowest priority (`:where(*)`), so the page's own scrollbar styles still apply.
+- `{gutter: N}`: classic scrollbars of N px, again at the lowest priority. Chromium and WebKit only; Firefox cannot set a pixel width.
+
+`scrollbar` (the root's gutter width) stays for older readers. A recording with only `scrollbar: 0` replays as `"hidden"` (the earlier behaviour).
 
 ---
 

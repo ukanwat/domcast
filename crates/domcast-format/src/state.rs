@@ -123,6 +123,9 @@ pub struct VirtualDom {
     pub title: String,
     pub vp: Viewport,
     pub color_scheme: ColorScheme,
+    /// The recorded scrollbars (see [`FrameSnapshot::scrollbars`]).
+    pub scrollbar: Option<u32>,
+    pub scrollbars: Option<crate::schema::Scrollbars>,
     pub scroll: [f64; 2],
     pub scroll_map: BTreeMap<u32, (f64, f64)>,
     pub sheets: BTreeMap<u32, StyleSheetRecord>,
@@ -160,6 +163,8 @@ impl VirtualDom {
             title: frame.title.clone(),
             vp: frame.vp,
             color_scheme: frame.color_scheme.unwrap_or_default(),
+            scrollbar: frame.scrollbar,
+            scrollbars: frame.scrollbars,
             scroll: frame.scroll,
             scroll_map,
             sheets,
@@ -469,7 +474,8 @@ impl VirtualDom {
             tree,
             inputs,
             top_layer: self.top_layer.clone(),
-            scrollbar: None,
+            scrollbar: self.scrollbar,
+            scrollbars: self.scrollbars,
             opaque: Vec::new(),
         }
     }

@@ -23,6 +23,9 @@ pub struct RecordingSession<T: CdpTransport, S: EventSink = ArchiveSink> {
     transport: T,
     engine: Mutex<RecorderEngine<S>>,
     clock: Box<dyn Clock>,
+    /// CDP commands sent and not answered yet: (method, sent at), by send order.
+    in_flight: Mutex<std::collections::BTreeMap<u64, (String, u64)>>,
+    sends: std::sync::atomic::AtomicU64,
 }
 
 impl<T: CdpTransport> RecordingSession<T, ArchiveSink> {
@@ -47,6 +50,8 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
             transport,
             engine: Mutex::new(RecorderEngine::with_sink(opts, created_at, sink)),
             clock: Box::new(clock),
+            in_flight: Mutex::new(Default::default()),
+            sends: Default::default(),
         }
     }
 
@@ -116,6 +121,12 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
     }
 
     /// Where the read in flight stands, for diagnostics.
+    /// The oldest CDP command still waiting for its answer, and for how long (ms).
+    pub fn oldest_cdp_command(&self) -> Option<(String, u64)> {
+        let now = self.now_ms();
+        self.in_flight.lock().unwrap().values().next().map(|(m, at)| (m.clone(), now.saturating_sub(*at)))
+    }
+
     pub async fn read_debug(&self) -> Value {
         let now = self.now_ms();
         self.engine().read_debug(now)
@@ -173,7 +184,10 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
         let mut queue: std::collections::VecDeque<CdpCommand> = cmds.into();
         while let Some(cmd) = queue.pop_front() {
             let sent_at = self.now_ms();
+            let n = self.sends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.in_flight.lock().unwrap().insert(n, (cmd.method.clone(), sent_at));
             let res = self.transport.send(cmd.session.as_deref(), &cmd.method, cmd.params).await;
+            self.in_flight.lock().unwrap().remove(&n);
             let took = self.now_ms().saturating_sub(sent_at);
             if took > 1000 && std::env::var_os("DOMCAST_ENGINE_TRACE").is_some() {
                 // Diagnostics: a CDP command that held this command queue for over a second.

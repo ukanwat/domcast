@@ -148,6 +148,7 @@ fn make_sample_archive(with_pii: bool) -> DcastArchive {
         }],
         top_layer: vec![],
         scrollbar: None,
+        scrollbars: None,
         opaque: Vec::new(),
     };
 

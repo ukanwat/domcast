@@ -654,6 +654,7 @@ pub(crate) mod tests {
             inputs,
             top_layer: Vec::new(),
             scrollbar: None,
+            scrollbars: None,
             opaque: Vec::new(),
         }
     }

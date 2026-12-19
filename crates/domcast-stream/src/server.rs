@@ -341,12 +341,14 @@ async fn handle(tcp: TcpStream, opts: Arc<ServerOpts>, hub: Arc<Mutex<Hub>>, con
                     continue;
                 }
                 let Ok(nav) = frame::decode_json::<Nav>(p) else { continue };
+                crate::trace(json!({ "ev": "navin", "t": wall_ms(), "client": client.id, "s": nav.s, "op": nav.op }));
                 // A navigation can take as long as the server takes to answer: it runs on its
                 // own, so input keeps flowing meanwhile. Its outcome goes back to the viewer.
                 let ctl = ctl.clone();
                 let nav_client = client.clone();
                 tokio::spawn(async move {
                     let r = nav.run(ctl.as_ref()).await;
+                    crate::trace(json!({ "ev": "navrun", "t": wall_ms(), "s": nav.s, "ok": r.is_ok() }));
                     let (ok, new_doc, error) = match &r {
                         Ok(st) => (true, st.new_doc, None),
                         Err(e) => (false, false, Some(e.clone())),

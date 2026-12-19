@@ -101,6 +101,8 @@ export interface FrameSnapshot {
   topLayer?: TopLayerState[];
   /** Vertical scrollbar width (CSS px) in the recorded layout; 0 = overlay or hidden. */
   scrollbar?: number;
+  /** The recorded browser's scrollbars, for every scroller (SCHEMA.md). */
+  scrollbars?: "hidden" | "overlay" | { gutter: number };
 }
 
 export interface KfPayload {

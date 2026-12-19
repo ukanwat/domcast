@@ -10,7 +10,7 @@ use base64::Engine;
 use domcast_format::{
     ColorScheme, CssEvent, CssOp, DcastEvent, DcastMeta, DomNode, EventPayload, FrameSnapshot,
     InpEvent, InputState, KfEvent, Locator, LogEvent, MediaEvent, MediaKind, LogLevel, MarkEvent, MarkerEntry, MutEvent, Namespace, NavEvent,
-    NavKind, NetEvent, PageEntry, PtrEvent, PtrKind, ScrEvent, SelEvent, StyleSheetRecord,
+    NavKind, NetEvent, PageEntry, PtrEvent, PtrKind, ScrEvent, ScrollbarKind, Scrollbars, SelEvent, StyleSheetRecord,
     TopLayerKind, TopLayerState, Viewport, VpEvent,
 };
 use serde_json::{Value, json};
@@ -1089,6 +1089,13 @@ impl<S: EventSink> RecorderEngine<S> {
             inputs: self.values.inputs.values().cloned().collect(),
             top_layer: self.top_layer.clone(),
             scrollbar: self.scrollbar_w,
+            // A browser we launched headless draws no scrollbars at all (`--hide-scrollbars`),
+            // whatever the page's scrollbar styles; otherwise the measured gutter tells.
+            scrollbars: if self.opts.headless && self.opts.cdp_endpoint.is_none() {
+                Some(Scrollbars::Kind(ScrollbarKind::Hidden))
+            } else {
+                self.scrollbar_w.map(|w| if w == 0 { Scrollbars::Kind(ScrollbarKind::Overlay) } else { Scrollbars::Gutter { gutter: w } })
+            },
             opaque: self.opaque_ids(),
         })
     }
@@ -2219,7 +2226,9 @@ impl<S: EventSink> RecorderEngine<S> {
         let Some(root) = self.mirror.root else {
             return cmds;
         };
-        if self.mirror.document_url() == "about:blank" && self.opts.url.is_some() && self.kf_count == 0 {
+        // The tab's initial empty document stands in until the requested page commits; unless
+        // the requested page is that document (then it is the page, ready as it is).
+        if self.mirror.document_url() == "about:blank" && self.opts.url.as_deref().is_some_and(|u| u != "about:blank") && self.kf_count == 0 {
             return cmds;
         }
         let doc_gen = self.accepting_gen;

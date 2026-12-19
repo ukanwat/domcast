@@ -35,6 +35,7 @@ fn archive() -> DcastArchive {
         inputs: vec![],
         top_layer: vec![],
         scrollbar: None,
+        scrollbars: None,
         opaque: vec![],
     };
     let css = |op, sheet_id, css: Option<&str>, rule: Option<&str>| {

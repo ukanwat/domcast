@@ -32,6 +32,10 @@ pub enum RecorderError {
     NoKeyframe,
     #[error("navigation failed: {0}")]
     NavigationFailed(String),
+    /// The page's first state was not captured in time: something the engine waits for never
+    /// answered (named in the message).
+    #[error("no page state after {secs} s: {detail}")]
+    KeyframeTimeout { secs: u64, detail: String },
     #[error("recorder error: {0}")]
     Other(String),
 }
@@ -219,10 +223,22 @@ impl CdpRecorder {
             recorder.abandon().await;
             return Err(RecorderError::NavigationFailed(err));
         }
+        // Readiness comes from the page's state (with its own bound, READY_TIMEOUT_MS): the
+        // first keyframe is due well before this. Not getting one is an error, named, never a
+        // silently empty recording or stream.
         let wait = if opts.url.is_some() { 15 } else { 5 };
         let deadline = Instant::now() + Duration::from_secs(wait);
         while Instant::now() < deadline && !recorder.session.has_keyframe().await {
             tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if !recorder.session.has_keyframe().await {
+            let stuck = match recorder.session.oldest_cdp_command() {
+                Some((method, ms)) => format!("CDP {method} unanswered for {ms} ms"),
+                None => "no CDP command outstanding".into(),
+            };
+            let detail = format!("{stuck}; read: {}", recorder.session.read_debug().await);
+            recorder.abandon().await;
+            return Err(RecorderError::KeyframeTimeout { secs: wait, detail });
         }
         Ok(recorder)
     }
