@@ -33,8 +33,100 @@ pub struct BrowserVerifyReport {
     /// natively), at sampled instants. A region that does not show its pixels fails.
     #[serde(default)]
     pub tile_regions: Vec<TileRegionCheck>,
+    /// Recorded state the replay must show at sampled instants, reached both by playback and by
+    /// a fresh seek: scroll offsets, `content-visibility: auto` box sizes, and the same DOM on
+    /// both paths. A mismatch means the replay shows something other than what was on screen.
+    #[serde(default)]
+    pub state_checks: Vec<StateCheck>,
     pub passed: bool,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StateCheck {
+    pub t: u64,
+    /// `"play"` (playback reached `t`) or `"seek"` (a fresh seek to `t`).
+    pub path: String,
+    /// What differs from the recording (or from the other path); empty when it matches.
+    pub mismatches: Vec<String>,
+    pub ok: bool,
+}
+
+/// What the recording says is on screen at `t` (from the reconstructed state).
+fn state_samples(archive: &DcastArchive) -> Vec<serde_json::Value> {
+    let doc = &archive.doc;
+    let dur = doc.computed_duration_ms();
+    let n = 8u64;
+    (1..=n)
+        .map(|i| dur * i / (n + 1))
+        .chain([dur])
+        .filter_map(|t| {
+            let (t, dom) = domcast_format::state_at(doc, Some(t)).ok()?;
+            let el: Vec<_> = dom
+                .scroll_map
+                .iter()
+                .filter(|(id, _)| **id != 0 && dom.nodes.contains_key(id))
+                .map(|(id, (x, y))| json!([id, x, y]))
+                .collect();
+            let sizes: Vec<_> = dom.sizes.iter().filter(|(id, _)| dom.nodes.contains_key(id)).map(|(id, (w, h))| json!([id, w, h])).collect();
+            Some(json!({ "t": t, "scroll": dom.scroll, "el": el, "sizes": sizes }))
+        })
+        .collect()
+}
+
+/// In the page: reaches each sample by playback (fast, through the incremental path), then by a
+/// fresh seek from the end, and reports what differs from the recorded state and between paths.
+const STATE_JS: &str = r#"async (samples, dur) => {
+  const p = window.__domcastPlayer;
+  let byId = () => null;
+  const off = p.onFrame((_ms, ctx) => { byId = ctx.byId; });
+  const f = document.querySelector('iframe');
+  const dom = () => {
+    const out = [];
+    const walk = (n) => {
+      if (n.nodeType === 1) {
+        out.push('<' + n.localName + [...n.attributes].map((a) => ' ' + a.name + '=' + a.value).sort().join(''));
+        if (n.shadowRoot) walk(n.shadowRoot);
+        if (n.localName === 'iframe' && n.contentDocument) walk(n.contentDocument);
+      } else if (n.nodeType === 3) out.push(n.nodeValue);
+      for (const c of n.childNodes) walk(c);
+    };
+    walk(f.contentDocument);
+    return out.join('\n');
+  };
+  const read = (s) => {
+    const w = f.contentWindow, bad = [];
+    const near = (a, b) => Math.abs(a - b) <= 1;
+    if (!near(w.scrollX, s.scroll[0]) || !near(w.scrollY, s.scroll[1]))
+      bad.push(`window scroll ${w.scrollX},${w.scrollY} != recorded ${s.scroll[0]},${s.scroll[1]}`);
+    for (const [id, x, y] of s.el) {
+      const e = byId(id);
+      if (e && (!near(e.scrollLeft, x) || !near(e.scrollTop, y))) bad.push(`node ${id} scroll ${e.scrollLeft},${e.scrollTop} != recorded ${x},${y}`);
+    }
+    for (const [id, bw, bh] of s.sizes) {
+      const e = byId(id), b = e && e.getBoundingClientRect && e.getBoundingClientRect();
+      if (b && (!near(b.width, bw) || !near(b.height, bh))) bad.push(`node ${id} box ${Math.round(b.width)}x${Math.round(b.height)} != recorded ${bw}x${bh} (content-visibility: auto)`);
+    }
+    return { bad, dom: dom() };
+  };
+  const settle = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  const out = [];
+  await p.seek(0);
+  p.setRate(16);
+  const played = [];
+  for (const s of samples) { await p.playUntil(s.t); await settle(); played.push(read(s)); }
+  p.setRate(1);
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i];
+    await p.seek(dur); await p.seek(s.t); await settle();
+    const seek = read(s);
+    // Blob URLs are made per load but stay the same within this one player.
+    if (seek.dom !== played[i].dom) seek.bad.push('playback and seek reach different DOM at this time');
+    out.push({ t: s.t, path: 'play', mismatches: played[i].bad });
+    out.push({ t: s.t, path: 'seek', mismatches: seek.bad });
+  }
+  off();
+  return out;
+}"#;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TileRegionCheck {
@@ -415,6 +507,31 @@ html, body {{ margin: 0; padding: 0; width: {w}px; height: {h}px; overflow: hidd
         tile_regions.push(check);
     }
 
+    // Recorded state: what was on screen, by playback and by seek.
+    let samples = state_samples(archive);
+    let state_checks: Vec<StateCheck> = if samples.is_empty() {
+        Vec::new()
+    } else {
+        let expr = format!("({STATE_JS})({}, {duration_ms})", serde_json::Value::Array(samples));
+        let v = client.eval_json(None, &expr, true, Duration::from_secs(120)).await?;
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| {
+                let mismatches: Vec<String> = c["mismatches"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|m| m.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default();
+                StateCheck {
+                    t: c["t"].as_u64().unwrap_or(0),
+                    path: c["path"].as_str().unwrap_or("").to_string(),
+                    ok: mismatches.is_empty(),
+                    mismatches,
+                }
+            })
+            .collect()
+    };
+
     tokio::time::sleep(Duration::from_millis(80)).await;
     err_task.abort();
 
@@ -444,7 +561,8 @@ html, body {{ margin: 0; padding: 0; width: {w}px; height: {h}px; overflow: hidd
         && failed_fonts.is_empty()
         && ce.is_empty()
         && pe.is_empty()
-        && tile_regions.iter().all(|c| c.ok);
+        && tile_regions.iter().all(|c| c.ok)
+        && state_checks.iter().all(|c| c.ok);
 
     Ok(BrowserVerifyReport {
         broken_images,
@@ -453,6 +571,7 @@ html, body {{ margin: 0; padding: 0; width: {w}px; height: {h}px; overflow: hidd
         page_errors: pe,
         seek_latency_ms,
         tile_regions,
+        state_checks,
         passed,
     })
 }

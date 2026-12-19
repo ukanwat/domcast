@@ -2292,7 +2292,7 @@ async fn cmd_verify(args: VerifyArgs, json_mode: bool) -> Result<(), CliError> {
             violations.len(),
             if let Some(ref br) = browser_report {
                 format!(
-                    "browser_ok={} broken_imgs={} failed_fonts={} console_errs={} page_errs={} tile_regions_bad={}/{} seek_latency={:.2}ms",
+                    "browser_ok={} broken_imgs={} failed_fonts={} console_errs={} page_errs={} tile_regions_bad={}/{} state_bad={}/{} seek_latency={:.2}ms",
                     br.passed,
                     br.broken_images.len(),
                     br.failed_fonts.len(),
@@ -2300,6 +2300,8 @@ async fn cmd_verify(args: VerifyArgs, json_mode: bool) -> Result<(), CliError> {
                     br.page_errors.len(),
                     br.tile_regions.iter().filter(|c| !c.ok).count(),
                     br.tile_regions.len(),
+                    br.state_checks.iter().filter(|c| !c.ok).count(),
+                    br.state_checks.len(),
                     br.seek_latency_ms
                 )
             } else {
@@ -2312,6 +2314,11 @@ async fn cmd_verify(args: VerifyArgs, json_mode: bool) -> Result<(), CliError> {
         if let Some(br) = &browser_report {
             for e in br.console_errors.iter().chain(&br.page_errors) {
                 eprintln!("  [BROWSER_ERROR] {e}");
+            }
+            for c in br.state_checks.iter().filter(|c| !c.ok) {
+                for m in &c.mismatches {
+                    eprintln!("  [REPLAY_STATE] @{:.2}s ({}): {m}", c.t as f64 / 1000.0, c.path);
+                }
             }
             for c in br.tile_regions.iter().filter(|c| !c.ok) {
                 eprintln!(

@@ -19,13 +19,13 @@ rmSync(distDir, { recursive: true, force: true });
 // (e.g. `muted`, `load`, `viewport`, `colorScheme`, `copyMode`, `assetUrls`) can be renamed.
 const PRIVATE = (
   "animStartMs applyAdoptedSheets applyCss applyDoctype applyEvent applyInputState applyKeyframe " +
-  "applyMut applyPtr applyScroll applySelection applyTopLayer audioEntries audioInitialized " +
+  "applyMut applyPtr applyState applySelection applyTopLayer audioEntries audioInitialized " +
   "baseStyleEl buildNode canvasDue canvasLatest canvasOverlays canvasRules chain createSheetStyleEl " +
   "currentEventIdx currentKfIdx currentMs cursorState dcast docUrl ensureSafeHead frameDocs initAudio " +
   "injectedCss injectedSeq injectedStyleEls jumpMatch kfIndices mountInjectedStyle nodeMap nodeToId " +
   "onClick paintCanvas pending populateHtmlNode registerNode renderFrameIntoDocument resetEpochState " +
   "resolveUrl rootGutter runSearch scrubAnimations setActive setState setViewport sheetCssText " +
-  "sheetMap stateEls syncAttributes syncAudio teardown toggleSearch topLayerIds unregisterSubtree " +
+  "scrollState sizeState sheetMap stateEls syncAttributes syncAudio teardown toggleSearch topLayerIds unregisterSubtree " +
   "updateBaseStyle"
 ).split(" ");
 {

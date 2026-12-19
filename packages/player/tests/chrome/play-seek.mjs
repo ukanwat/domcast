@@ -1,0 +1,61 @@
+// Invariant: playback and seek produce the same replay at any time t. For real recordings, one
+// player plays (playUntil: the real playback path, events applied incrementally frame by frame)
+// to sampled times; a second player seeks to each time from the end (a rebuild from the keyframe).
+// At each t both must have the same DOM (tree, attributes, text, form values, every scroll offset)
+// and the same layout (each element's offset box). Blob URLs are per player, so they compare as
+// "blob:". DCAST_FILES=a.dcast,b.dcast adds recordings (e.g. fresh real-site ones).
+import fs from "node:fs";
+import path from "node:path";
+import { expect, run } from "./harness.mjs";
+
+const here = path.dirname(new URL(import.meta.url).pathname);
+const rec = path.join(here, "../../../../site/public/rec");
+// Every real recording the site ships (whatever the page currently shows).
+const files = fs.readdirSync(rec).filter((n) => n.endsWith(".dcast")).sort().map((n) => path.join(rec, n));
+if (process.env.DCAST_FILES) files.push(...process.env.DCAST_FILES.split(","));
+const SAMPLES = Number(process.env.SAMPLES || 8);
+
+const body = `
+const snap = (d) => {
+  const out = [];
+  const walk = (n, dep) => {
+    const pad = " ".repeat(dep);
+    if (n.nodeType === 3 || n.nodeType === 8) { out.push(pad + n.nodeName + " " + JSON.stringify(n.nodeValue)); return; }
+    if (n.nodeType === 9) out.push(pad + "#doc scroll=" + n.defaultView.scrollX + "," + n.defaultView.scrollY);
+    if (n.nodeType === 1) {
+      const a = [...n.attributes].map((x) => x.name + "=" + JSON.stringify(x.value)).sort().join(" ");
+      let s = pad + "<" + n.localName + " " + a + ">";
+      if (/^(INPUT|TEXTAREA|SELECT)$/.test(n.tagName)) s += " .value=" + JSON.stringify(n.value) + " .checked=" + n.checked;
+      if (n.scrollTop || n.scrollLeft) s += " .scroll=" + n.scrollLeft + "," + n.scrollTop;
+      if ("offsetTop" in n) s += " .box=" + [n.offsetLeft, n.offsetTop, n.offsetWidth, n.offsetHeight];
+      out.push(s);
+      if (n.shadowRoot) for (const c of n.shadowRoot.childNodes) walk(c, dep + 2);
+      if (n.localName === "iframe" && n.contentDocument) walk(n.contentDocument, dep + 2);
+    }
+    for (const c of n.childNodes) walk(c, dep + 1);
+  };
+  walk(d, 0);
+  return out.map((l) => l.replace(/blob:[^"\\\\)]*/g, "blob:"));
+};
+const div = document.createElement("div");
+div.style.cssText = "width:800px;height:500px";
+document.body.appendChild(div);
+const q = await window.domcast.createPlayer(div, { src: b });
+const g = div.querySelector("iframe");
+const dur = p.meta().durationMs;
+r.diffs = [];
+for (let i = 1; i <= ${SAMPLES}; i++) {
+  const t = Math.round((dur * i) / (${SAMPLES} + 1));
+  await p.playUntil(t);
+  await q.seek(dur);
+  await q.seek(t);
+  const a = snap(f.contentDocument), c = snap(g.contentDocument);
+  let k = 0;
+  while (k < a.length && a[k] === c[k]) k++;
+  if (k < a.length || a.length !== c.length) r.diffs.push({ t, play: (a[k] || "").slice(0, 300), seek: (c[k] || "").slice(0, 300) });
+}`;
+
+for (const file of files) {
+  const { result } = await run({ file: fs.readFileSync(file), body });
+  expect(`play-seek ${path.basename(file)}`, result, { diffs: [] });
+}

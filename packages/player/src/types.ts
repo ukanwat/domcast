@@ -99,6 +99,8 @@ export interface FrameSnapshot {
   topLayer?: TopLayerState[];
   /** Vertical scrollbar width (CSS px) in the recorded layout; 0 = overlay or hidden. */
   scrollbar?: number;
+  /** Box size `[id, w, h]` (CSS px, border box) of each `content-visibility: auto` element, as laid out live. */
+  sizes?: [number, number, number][];
 }
 
 export interface KfPayload {
@@ -119,6 +121,8 @@ export interface MutPayload {
   txt?: Array<[number, string]>;
   attr?: Array<[number, string, string | null]>;
   top?: TopLayerState[];
+  /** Changed `sizes`: `[id, [w, h]]`, or `[id, null]` when no longer recorded. */
+  size?: [number, [number, number] | null][];
 }
 
 export interface CssPayload {

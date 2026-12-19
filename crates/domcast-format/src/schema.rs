@@ -636,6 +636,11 @@ pub struct FrameSnapshot {
     /// targets for pixel-region capture.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub opaque: Vec<u32>,
+    /// Layout box size `[id, w, h]` (CSS px, border box) of every `content-visibility: auto`
+    /// element, as the engine laid it out. While its content is skipped, such an element's size is
+    /// what it last rendered at (or its placeholder): engine state no DOM carries. Replays reserve it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sizes: Vec<(u32, f64, f64)>,
 }
 
 /// A single timeline event serialized as `[t_ms, code, payload]`.
@@ -885,6 +890,10 @@ pub struct MutEvent {
     pub attr: Vec<(u32, String, Option<String>)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top: Option<Vec<TopLayerState>>,
+    /// Changed `sizes` (see `FrameSnapshot::sizes`): `[id, [w, h]]`, or `[id, null]` once the
+    /// element is no longer `content-visibility: auto`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub size: Vec<(u32, Option<(f64, f64)>)>,
 }
 
 impl MutEvent {
@@ -894,6 +903,7 @@ impl MutEvent {
             && self.txt.is_empty()
             && self.attr.is_empty()
             && self.top.is_none()
+            && self.size.is_empty()
     }
 }
 

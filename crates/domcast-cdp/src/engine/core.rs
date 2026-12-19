@@ -345,6 +345,8 @@ struct Values {
     /// `<video>`/`<audio>` currentSrc (any scheme; blob/MSE sources are not fetchable).
     media_src: HashMap<u32, String>,
     el_scroll: BTreeMap<u32, (f64, f64)>,
+    /// Box size of every `content-visibility: auto` element (engine layout; see `FrameSnapshot::sizes`).
+    sizes: BTreeMap<u32, (f64, f64)>,
 }
 
 /// What the timeline currently shows (the diff base).
@@ -353,6 +355,7 @@ struct Shown {
     tree: DomNode,
     inputs: BTreeMap<u32, InputState>,
     el_scroll: BTreeMap<u32, (f64, f64)>,
+    sizes: BTreeMap<u32, (f64, f64)>,
     win_scroll: (f64, f64),
     top_layer: Vec<TopLayerState>,
     vp: Viewport,
@@ -1139,6 +1142,7 @@ impl<S: EventSink> RecorderEngine<S> {
             .map(|s| s.num)
             .collect();
         Some(FrameSnapshot {
+            sizes: self.values.sizes.iter().map(|(id, (w, h))| (*id, *w, *h)).collect(),
             url: self.mirror.document_url(),
             title: self.mirror.title(),
             vp: self.vp(),
@@ -1774,7 +1778,7 @@ impl<S: EventSink> RecorderEngine<S> {
             CdpCommand::new("Page.getLayoutMetrics", json!({}), Followup::Metrics),
             CdpCommand::new(
                 "DOMSnapshot.captureSnapshot",
-                json!({ "computedStyles": [], "includeDOMRects": true }),
+                json!({ "computedStyles": ["content-visibility"], "includeDOMRects": true }),
                 Followup::Values,
             ),
             self.structure_cmd(),
@@ -2174,6 +2178,7 @@ impl<S: EventSink> RecorderEngine<S> {
         self.values.current_src.remove(&id);
         self.values.media_src.remove(&id);
         self.values.el_scroll.remove(&id);
+        self.values.sizes.remove(&id);
         self.canvas_hash.remove(&id);
         self.canvas_latest.remove(&id);
         self.media.remove(&id);
@@ -2268,6 +2273,7 @@ impl<S: EventSink> RecorderEngine<S> {
                 merged.current_src.extend(part.current_src);
                 merged.media_src.extend(part.media_src);
                 merged.el_scroll.extend(part.el_scroll);
+                merged.sizes.extend(part.sizes);
             }
         }
         self.values = merged;
@@ -2345,6 +2351,7 @@ impl<S: EventSink> RecorderEngine<S> {
             tree: frame.tree.clone(),
             inputs: self.values.inputs.clone(),
             el_scroll: self.values.el_scroll.clone(),
+            sizes: self.values.sizes.clone(),
             win_scroll: self.win_scroll,
             top_layer: self.top_layer.clone(),
             vp: frame.vp,
@@ -2537,6 +2544,19 @@ impl<S: EventSink> RecorderEngine<S> {
             .cloned()
             .collect();
         shown.inputs = self.values.inputs.clone();
+        for (id, wh) in &self.values.sizes {
+            if shown.sizes.get(id) != Some(wh) {
+                m.size.push((*id, Some(*wh)));
+            }
+        }
+        for id in shown.sizes.keys() {
+            if !self.values.sizes.contains_key(id)
+                && (self.mirror.nodes.contains_key(id) || self.child_frames.values().any(|c| c.nodes.contains_key(id)))
+            {
+                m.size.push((*id, None));
+            }
+        }
+        shown.sizes = self.values.sizes.clone();
         let mut scrolls: Vec<(u32, f64, f64)> = self
             .values
             .el_scroll
@@ -3355,7 +3375,7 @@ impl<S: EventSink> RecorderEngine<S> {
                 .on(Some(session)),
             CdpCommand::new(
                 "DOMSnapshot.captureSnapshot",
-                json!({ "computedStyles": [], "includeDOMRects": true }),
+                json!({ "computedStyles": ["content-visibility"], "includeDOMRects": true }),
                 Followup::ChildValues { session: session.to_string() },
             )
             .on(Some(session)),
@@ -3706,6 +3726,7 @@ impl<S: EventSink> RecorderEngine<S> {
         let mut selected: HashSet<u32> = HashSet::new();
         let mut sources: Vec<(u32, String)> = Vec::new();
         let mut scrolls: Vec<(u32, f64, f64)> = Vec::new();
+        let mut sizes: Vec<(u32, f64, f64)> = Vec::new();
         for doc in r.get("documents").and_then(|d| d.as_array()).into_iter().flatten() {
             let nodes = &doc["nodes"];
             let backends: Vec<u32> = nodes
@@ -3758,6 +3779,22 @@ impl<S: EventSink> RecorderEngine<S> {
                     }
                 }
             }
+            // Box sizes of `content-visibility: auto` elements: layout.styles[i] = [content-visibility]
+            // (the one computed style requested), layout.bounds[i] = [x, y, w, h].
+            if let (Some(node_index), Some(styles), Some(bounds)) = (
+                layout.get("nodeIndex").and_then(|n| n.as_array()),
+                layout.get("styles").and_then(|r| r.as_array()),
+                layout.get("bounds").and_then(|r| r.as_array()),
+            ) {
+                for ((ni, style), b) in node_index.iter().zip(styles).zip(bounds) {
+                    if style.get(0).map(&s) != Some("auto") {
+                        continue;
+                    }
+                    let (Some(id), Some(b)) = (id_of(ni), b.as_array()) else { continue };
+                    let px = |i: usize| (b.get(i).and_then(|v| v.as_f64()).unwrap_or(0.0) * 100.0).round() / 100.0;
+                    sizes.push((id, px(2), px(3)));
+                }
+            }
         }
         // ...then the state derived once (a frame's facts never overwrite another's).
         let mut out = Values::default();
@@ -3799,6 +3836,7 @@ impl<S: EventSink> RecorderEngine<S> {
             }
             out.el_scroll.insert(id, (x, y));
         }
+        out.sizes = sizes.into_iter().map(|(id, w, h)| (id, (w, h))).collect();
         out
     }
 

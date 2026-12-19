@@ -191,7 +191,11 @@ class TileTrack {
         v.setAttribute("data-dc-tile", "");
         el.appendChild(v);
       }
-      v.muted = true;
+      // A tile is pixels, not a media element the viewer uses: inert in every engine. (WebKit
+      // still draws its controls bar: it exposes controls on any video in a document that
+      // cannot run script, which a replay never can.)
+      v.removeAttribute("controls");
+      v.muted = v.playsInline = v.disablePictureInPicture = true;
       v.srcObject = s.captureStream();
       v.play().catch(() => {});
       this.view = v;
@@ -203,7 +207,7 @@ class TileTrack {
       for (let i = Math.max(0, this.want); i >= 0 && !box; i--) box = this.frames[i].box;
       // A block child: the canvas's base CSS indents its fallback line box out of view, and a
       // block is in no line box (the canvas is overflow:hidden, so its baseline stays its bottom).
-      const css = "display:block!important;object-fit:fill;" +
+      const css = "display:block!important;object-fit:fill;pointer-events:none;" +
         (box ? `width:${box[0]}px;height:${box[1]}px` : "width:100%;height:100%");
       if (v.style.cssText !== css) v.style.cssText = css;
     }

@@ -78,7 +78,9 @@ function sheetCtor(doc: Document): typeof CSSStyleSheet | undefined {
  *  element, from which every document and nested frame inherits it exactly as live. */
 function baseCss(select: string, gutter: number | undefined): string {
   return (
-    `html,body{user-select:${select};-webkit-user-select:${select};}` +
+    // Scroll offsets are recorded state (`scroll`, `scr`): the replay never moves them by itself,
+    // so no scroll anchoring (the live page's anchoring is already in the recorded offsets).
+    `*{overflow-anchor:none!important}html,body{user-select:${select};-webkit-user-select:${select};}` +
     // Without scripts a <canvas> renders as its fallback content (an empty inline box). Lay it out
     // like the live replaced canvas: natural size and ratio from its width/height attributes
     // (author CSS still wins), baseline at its bottom, fallback content invisible, and no new
@@ -196,6 +198,10 @@ export class DcastRenderer {
   private canvasDue = new Map<number, CanPayload>();
   private canvasLatest = new Map<number, CanPayload>();
   private canvasRules = new Map<number, string>();
+  /** Recorded scroll offset of each scroller (0 = the top document) at the current time. */
+  private scrollState = new Map<number, [number, number]>();
+  /** Recorded box size of each `content-visibility: auto` element (its skipped size is engine state). */
+  private sizeState = new Map<number, number[] | null>();
   private pending: Promise<unknown>[] = [];
   private docUrl = new WeakMap<Document, string>();
   private readonly onLink?: RendererOptions["onLink"];
@@ -392,6 +398,7 @@ export class DcastRenderer {
       const ev = events[this.currentEventIdx++];
       this.applyEvent(ev, emit);
     }
+    this.applyState();
     for (const c of this.canvasDue.values()) this.pending.push(this.paintCanvas(c));
     this.canvasDue.clear();
 
@@ -420,6 +427,8 @@ export class DcastRenderer {
       if (doc.fonts) waits.push(doc.fonts.ready);
     }
     await Promise.all(waits);
+    // Fonts and images change layout: offsets a shorter layout clamped now fit.
+    this.applyState();
   }
 
   private syncAudio(ms: number): void {
@@ -507,6 +516,8 @@ export class DcastRenderer {
     this.canvasDue.clear();
     this.canvasLatest.clear();
     this.canvasRules.clear();
+    this.scrollState.clear();
+    this.sizeState.clear();
     this.injectedStyleEls.clear();
   }
 
@@ -559,9 +570,11 @@ export class DcastRenderer {
       doc.documentElement.appendChild(body);
     }
 
-    // Clear previous document children except CSP meta
-    while (head.firstChild) head.firstChild.remove();
-    while (body.firstChild) body.firstChild.remove();
+    // Clear the previous document: <html> keeps only <head> and <body> (any other recorded child
+    // of <html> is rebuilt below, never kept from the last render), both emptied
+    doc.documentElement.replaceChildren(head, body);
+    head.replaceChildren();
+    body.replaceChildren();
 
     // Remove previous attributes on html/head/body
     for (const target of [doc.documentElement, head, body]) {
@@ -687,10 +700,9 @@ export class DcastRenderer {
       this.applyTopLayer(frame.topLayer);
     }
 
-    // Restore scroll position
-    if (frame.scroll) {
-      this.applyScroll(doc, frame.scroll[0], frame.scroll[1]);
-    }
+    // Scroll position: state, applied once the whole frame (and every event up to t) is in place
+    if (frame.scroll && tree) this.scrollState.set(isRoot ? 0 : tree[0], frame.scroll);
+    for (const [id, w, h] of frame.sizes || []) this.sizeState.set(id, [w, h]);
 
     // Re-attach user injected CSS at end of <head> so it always wins cascade
     if (isRoot) {
@@ -1010,16 +1022,10 @@ export class DcastRenderer {
         break;
       case "scr": {
         const s = payload as ScrPayload;
-        const target = s.id === 0 ? this.getDoc() : this.nodeMap.get(s.id);
-        if (target?.nodeType === 9) {
-          this.applyScroll(target as Document, s.x, s.y);
-        } else {
-          const el = target as HTMLElement | undefined;
-          if (el) {
-            el.scrollLeft = s.x;
-            el.scrollTop = s.y;
-          }
-        }
+        // Re-inserted, so offsets apply in recorded order: when two ids are one scroller (the
+        // window and its scrolling <html>), the latest recorded offset wins.
+        this.scrollState.delete(s.id);
+        this.scrollState.set(s.id, [s.x, s.y]);
         break;
       }
       case "ptr":
@@ -1187,6 +1193,8 @@ export class DcastRenderer {
     if (m.top) {
       this.applyTopLayer(m.top);
     }
+
+    for (const [id, wh] of m.size || []) this.sizeState.set(id, wh);
   }
 
   private applyCss(c: CssPayload): void {
@@ -1319,18 +1327,32 @@ export class DcastRenderer {
     this.topLayerIds = nextIds;
   }
 
-  private applyScroll(doc: Document, x: number, y: number): void {
-    const win = doc.defaultView;
-    if (win && (win.scrollX !== x || win.scrollY !== y)) {
-      try {
-        win.scrollTo(x, y);
-      } catch {
-        // Environment may not implement scrollTo
+  /**
+   * Sets every scroller to its recorded offset at the current time. Offsets are state: applied
+   * after all DOM changes up to t (an offset set before later mutations would be laid out against
+   * the wrong content) and instantly (author `scroll-behavior: smooth` would lag behind the
+   * recording). Playback and seek reach the same offsets at the same t.
+   */
+  private applyState(): void {
+    // A skipped `content-visibility: auto` element is laid out at its recorded box (its live size
+    // came from what it last rendered, which a replay that seeks never did). Content box: the
+    // recorded size minus the element's own padding and border.
+    for (const [id, wh] of this.sizeState) {
+      const el = this.nodeMap.get(id) as HTMLElement | undefined;
+      const cs = el?.style && el.ownerDocument.defaultView?.getComputedStyle(el);
+      if (!cs) continue;
+      for (const [i, d, a, b] of [[0, "width", "left", "right"], [1, "height", "top", "bottom"]] as const) {
+        const edge = [`padding-${a}`, `padding-${b}`, `border-${a}-width`, `border-${b}-width`];
+        const v = wh ? `${Math.max(0, edge.reduce((n, p) => n - parseFloat(cs.getPropertyValue(p)), wh[i]))}px` : "";
+        // Setting "" removes it (the element is no longer recorded as content-visibility: auto).
+        if (el.style.getPropertyValue(`contain-intrinsic-${d}`) !== v) el.style.setProperty(`contain-intrinsic-${d}`, v, "important");
       }
     }
-    if (doc.documentElement) {
-      if (doc.documentElement.scrollLeft !== x) doc.documentElement.scrollLeft = x;
-      if (doc.documentElement.scrollTop !== y) doc.documentElement.scrollTop = y;
+    for (const [id, [x, y]] of this.scrollState) {
+      const n = id === 0 ? this.getDoc() : this.nodeMap.get(id);
+      const el = (n?.nodeType === 9 ? (n as Document).scrollingElement : n) as Element | null | undefined;
+      // Setting the offset it already has is a no-op. (No layout, no scrollTo: jsdom.)
+      el?.scrollTo?.({ left: x, top: y, behavior: "instant" });
     }
   }
 

@@ -125,6 +125,8 @@ pub struct VirtualDom {
     pub color_scheme: ColorScheme,
     pub scroll: [f64; 2],
     pub scroll_map: BTreeMap<u32, (f64, f64)>,
+    /// Box sizes of `content-visibility: auto` elements (`FrameSnapshot::sizes`).
+    pub sizes: BTreeMap<u32, (f64, f64)>,
     pub sheets: BTreeMap<u32, StyleSheetRecord>,
     pub adopted_sheets: Vec<u32>,
     pub root_id: u32,
@@ -162,6 +164,7 @@ impl VirtualDom {
             color_scheme: frame.color_scheme.unwrap_or_default(),
             scroll: frame.scroll,
             scroll_map,
+            sizes: frame.sizes.iter().map(|(id, w, h)| (*id, (*w, *h))).collect(),
             sheets,
             adopted_sheets: frame.adopted_sheets.clone(),
             root_id,
@@ -250,6 +253,12 @@ impl VirtualDom {
                 }
                 if let Some(top) = &m.top {
                     self.top_layer = top.clone();
+                }
+                for (id, size) in &m.size {
+                    match size {
+                        Some(wh) => self.sizes.insert(*id, *wh),
+                        None => self.sizes.remove(id),
+                    };
                 }
             }
             EventPayload::Css(c) => {
@@ -448,6 +457,7 @@ impl VirtualDom {
         }
         self.nodes.remove(&node_id);
         self.inputs.remove(&node_id);
+        self.sizes.remove(&node_id);
     }
 
     /// Exports the current virtual DOM state back into a full `FrameSnapshot` (used for keyframe rebalancing).
@@ -476,6 +486,7 @@ impl VirtualDom {
             top_layer: self.top_layer.clone(),
             scrollbar: None,
             opaque: Vec::new(),
+            sizes: self.sizes.iter().filter(|(id, _)| self.nodes.contains_key(id)).map(|(id, (w, h))| (*id, *w, *h)).collect(),
         }
     }
 
