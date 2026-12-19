@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- shared-mime-info type for .dcast (SCHEMA.md §1: 8-byte magic "DCAST\x01\x00\x00"). -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-dcast">
+    <comment>Domcast recording</comment>
+    <sub-class-of type="application/octet-stream"/>
+    <generic-icon name="video-x-generic"/>
+    <glob pattern="*.dcast"/>
+    <magic priority="60">
+      <match type="string" offset="0" value="DCAST\x01\x00\x00"/>
+    </magic>
+  </mime-type>
+</mime-info>

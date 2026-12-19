@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self' blob: data:; media-src 'self' blob: data:; frame-src 'self' blob:; base-uri 'none'; form-action 'none'; object-src 'none'">
+<meta name="color-scheme" content="dark">
+<title>domcast</title>
+<style>
+html,body{margin:0;height:100%;background:#0b0d12;color:#c9d1dc;font:13px/1.45 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;overflow:hidden}
+domcast-player{position:absolute;inset:0;border-radius:0}
+domcast-player[hidden]{display:none}
+.msg{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;padding:24px;user-select:none}
+.msg[hidden]{display:none}
+.msg b{font-size:15px;color:#f4f5f7;font-weight:600}
+.msg kbd{font:inherit;padding:1px 6px;border:1px solid #353c4e;border-radius:4px;background:#161922}
+.drop{width:min(420px,80vw);padding:36px 20px;border:1.5px dashed #353c4e;border-radius:10px}
+#err{color:#fca5a5}
+#err pre{max-width:80vw;white-space:pre-wrap;color:#c9d1dc;font:12px ui-monospace,monospace}
+</style>
+</head>
+<body>
+<domcast-player id="player" tabindex="-1" controls search fit="contain" hidden></domcast-player>
+<div id="empty" class="msg" hidden><div class="drop"><b>Drop a .dcast recording here</b><div>or press <kbd id="okey">Ctrl+O</kbd> to open one</div></div></div>
+<div id="err" class="msg" hidden><b>Couldn't open this recording</b><pre id="errtext"></pre><div>Drop another .dcast here or press <kbd>Ctrl/⌘+O</kbd>.</div></div>
+<script src="/config.js"></script>
+<script src="/player.js"></script>
+<script src="/viewer.js"></script>
+</body>
+</html>

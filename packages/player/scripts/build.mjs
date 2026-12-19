@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync, readdirSync, rmSync } from "node:fs";
+import { copyFileSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { gzipSync } from "node:zlib";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -107,4 +107,10 @@ for (const file of targets) {
 if (failed) {
   console.error(`\nERROR: Bundle exceeded ${MAX_GZIP_BYTES} byte gzipped limit.`);
   process.exit(1);
+}
+
+// The Rust crates embed the player with include_str!. Their copies are this build's output,
+// never edited or merged by hand.
+for (const crate of ["domcast-cli", "domcast-viewer"]) {
+  copyFileSync(path.join(distDir, "player.min.js"), path.resolve(root, "../../crates", crate, "assets/player.min.js"));
 }

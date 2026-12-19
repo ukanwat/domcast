@@ -90,7 +90,7 @@ enum Commands {
     Annotate(primitives::AnnotateArgs),
     /// Export .dcast to standalone .html, .mp4, .webm, .gif, or Markdown SOP (.md)
     Export(ExportArgs),
-    /// Start local preview server with live-reload SSE
+    /// Open recordings in a native window (OS webview), or with --browser in a local preview server
     Play(PlayArgs),
     /// Verify structural invariants, sanitization, and optional live headless Chrome replay
     Verify(VerifyArgs),
@@ -452,20 +452,48 @@ struct ExportArgs {
 
 #[derive(Args)]
 struct PlayArgs {
-    /// Input .dcast archive
-    input: PathBuf,
-    /// Local port (0 for ephemeral)
+    /// .dcast recordings, one window each (none: an empty window that accepts drag-and-drop)
+    files: Vec<PathBuf>,
+    /// Seek here (milliseconds) before the first frame
+    #[arg(long)]
+    start: Option<u64>,
+    /// Start playing immediately
+    #[arg(long)]
+    autoplay: bool,
+    /// Loop playback
+    #[arg(long = "loop")]
+    loop_playback: bool,
+    /// Start paused with selectable, copyable text
+    #[arg(long)]
+    copy: bool,
+    /// Window title (default: the recording's title)
+    #[arg(long)]
+    title: Option<String>,
+    /// Window inner size WxH in logical px (default: the recording's viewport)
+    #[arg(long, value_parser = parse_size)]
+    size: Option<(u32, u32)>,
+    /// Serve one recording to the browser with live reload instead of opening a window
+    /// (the only mode in builds without the `viewer` feature)
+    #[arg(long)]
+    browser: bool,
+    /// Local port (0 for ephemeral) (--browser)
     #[arg(long, default_value_t = 4173)]
     port: u16,
-    /// Open browser automatically
+    /// Open the browser automatically (--browser)
     #[arg(long)]
     open: bool,
-    /// Watch .dcast and wrapper files for live reload via SSE
+    /// Watch .dcast and wrapper files for live reload via SSE (--browser)
     #[arg(long)]
     watch: bool,
-    /// Optional custom wrapper HTML file
+    /// Optional custom wrapper HTML file (--browser)
     #[arg(long)]
     wrapper: Option<PathBuf>,
+}
+
+fn parse_size(v: &str) -> Result<(u32, u32), String> {
+    let bad = || format!("'{v}' is not WxH");
+    let (w, h) = v.split_once('x').ok_or_else(bad)?;
+    Ok((w.parse().map_err(|_| bad())?, h.parse().map_err(|_| bad())?))
 }
 
 #[derive(Args)]
@@ -541,18 +569,62 @@ struct DaemonArgs {
 const STACK_BYTES: usize = 512 * 1024 * 1024;
 
 fn main() {
+    // macOS may append a process serial number when it launches the binary from Finder.
+    let cli = Cli::parse_from(std::env::args_os().filter(|a| !a.to_string_lossy().starts_with("-psn_")));
+    // The native viewer owns the main thread (AppKit) and runs without the tokio runtime.
+    #[cfg(feature = "viewer")]
+    let cli = match cli {
+        Cli { command: Commands::Play(args), json, .. } if !args.browser => {
+            if let Err(e) = play_native(args) {
+                e.print(json);
+                std::process::exit(e.exit_code);
+            }
+            std::process::exit(EXIT_OK);
+        }
+        cli => cli,
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(STACK_BYTES)
         .build()
         .expect("tokio runtime");
     // The entry future runs on a worker thread so it gets the large stack too.
-    let code = runtime.block_on(async { tokio::spawn(entry()).await.unwrap_or(1) });
+    let code = runtime.block_on(async { tokio::spawn(entry(cli)).await.unwrap_or(1) });
     std::process::exit(code);
 }
 
-async fn entry() -> i32 {
-    let cli = Cli::parse();
+/// `domcast play` in a native window: `domcast_viewer::run` (one window per file).
+#[cfg(feature = "viewer")]
+fn play_native(args: PlayArgs) -> Result<(), CliError> {
+    let opts = domcast_viewer::ViewerOptions {
+        title: args.title,
+        size: args.size,
+        start_ms: args.start.unwrap_or(0),
+        autoplay: args.autoplay,
+        loop_playback: args.loop_playback,
+        copy_mode: args.copy,
+        ..Default::default()
+    };
+    domcast_viewer::run(args.files, opts).map_err(|e| {
+        let mut err = match &e {
+            domcast_viewer::ViewerError::Io { .. } => {
+                CliError::not_found("FILE_NOT_FOUND", e.to_string(), "Check the file path.")
+            }
+            domcast_viewer::ViewerError::InvalidFile { .. } => {
+                CliError::bad_args("INVALID_DCAST", e.to_string(), "Open a .dcast v1 recording.")
+            }
+            _ => CliError::browser(
+                "VIEWER_FAILED",
+                e.to_string(),
+                "Retry with `domcast play --browser <file>` to use the browser instead.",
+            ),
+        };
+        err.exit_code = e.exit_code();
+        err
+    })
+}
+
+async fn entry(cli: Cli) -> i32 {
     let cfg = match CliConfig::load(cli.config.as_deref()) {
         Ok(c) => c,
         Err(e) => {
@@ -1996,14 +2068,21 @@ async fn cmd_export(
 }
 
 async fn cmd_play(args: PlayArgs) -> Result<(), CliError> {
-    if !args.input.is_file() {
+    let [input] = <[PathBuf; 1]>::try_from(args.files).map_err(|_| {
+        CliError::bad_args(
+            "BAD_ARGS",
+            "`domcast play --browser` serves exactly one recording",
+            "Pass one .dcast file.",
+        )
+    })?;
+    if !input.is_file() {
         return Err(CliError::not_found(
             "FILE_NOT_FOUND",
-            format!("Recording '{}' not found", args.input.display()),
+            format!("Recording '{}' not found", input.display()),
             "Check the file path.",
         ));
     }
-    play::run_play_server(args.input, args.wrapper, args.port, args.open, args.watch).await
+    play::run_play_server(input, args.wrapper, args.port, args.open, args.watch).await
 }
 
 /// `[node=n42]` references in `inspect --at` output.

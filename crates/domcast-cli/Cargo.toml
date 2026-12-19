@@ -8,7 +8,14 @@ license.workspace = true
 name = "domcast"
 path = "src/main.rs"
 
+[features]
+# `domcast play` opens a native window on the OS webview (crates/domcast-viewer). Without it,
+# `play` serves the recording to the browser.
+default = ["viewer"]
+viewer = ["dep:domcast-viewer"]
+
 [dependencies]
+domcast-viewer = { path = "../domcast-viewer", optional = true }
 regex.workspace = true
 domcast-format = { path = "../domcast-format" }
 domcast-opt = { path = "../domcast-opt" }

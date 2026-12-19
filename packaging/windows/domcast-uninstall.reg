@@ -1,0 +1,9 @@
+Windows Registry Editor Version 5.00
+
+; UNTESTED. Removes the keys written by domcast.reg / installer.nsi.
+
+[-HKEY_CURRENT_USER\Software\Classes\Domcast.Recording]
+[-HKEY_CURRENT_USER\Software\Classes\Applications\domcast.exe]
+
+[HKEY_CURRENT_USER\Software\Classes\.dcast\OpenWithProgids]
+"Domcast.Recording"=-

@@ -7,6 +7,7 @@ members = [
     "crates/domcast-cli",
     "crates/domcast-wasm",
     "crates/domcast-cdp-wasm",
+    "crates/domcast-viewer",
 ]
 
 # Size-tuned profile for the @domcast/core WebAssembly build (`cargo build --profile wasm`).
