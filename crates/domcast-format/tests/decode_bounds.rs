@@ -176,3 +176,22 @@ fn malformed_files_fail_fast_in_bounded_memory() {
     let ok = DcastArchive::decode(&file(json!({ "000000000000000a": entry(0, 10, false), "000000000000000b": entry(10, 10, false), "000000000000000c": entry(10, 0, false) }), &pack)).unwrap();
     assert_eq!(ok.assets["000000000000000c"], Vec::<u8>::new());
 }
+
+/// What `encode` writes always reads back: JSON or an asset that compresses past the readers'
+/// 64× ratio is stored uncompressed instead (found by fuzzing).
+#[test]
+fn what_encode_writes_always_decodes() {
+    let svg = format!("<svg xmlns=\"http://www.w3.org/2000/svg\">{}</svg>", "<g/>".repeat(200_000));
+    let hash = DcastArchive::asset_hash(svg.as_bytes());
+    let mark = r#",[1,"mark",{"name":"same"}]"#.repeat(50_000);
+    let json = format!(
+        r##"{{"v":1,"meta":{{"createdAt":"2026-12-22T00:00:00Z","generator":"t","title":"t","url":"https://example.test/","viewport":{{"w":800,"h":600,"dpr":1}},"colorScheme":"light","durationMs":1,"pages":[]}},"assets":{{}},"events":[[0,"kf",{{"epoch":0,"frame":{{"url":"https://example.test/","title":"t","vp":{{"w":800,"h":600,"dpr":1}},"scroll":[0,0],"sheets":[],"tree":[0,"#doc",{{}},[[1,"img",{{"src":"dcast://a/{hash}"}},[]]]]}}}}]{mark}]}}"##
+    );
+    let mut archive = DcastArchive::new(domcast_format::parse_document(json.as_bytes()).unwrap());
+    archive.add_asset(svg.clone().into_bytes(), "image/svg+xml", None);
+    let bytes = archive.encode().unwrap();
+    let back = DcastArchive::decode(&bytes).expect("encode's output decodes");
+    assert_eq!(back.assets[&hash], svg.as_bytes());
+    assert_eq!(back.doc.assets[&hash].enc, None, "stored as is: gzip would pass 64×");
+    assert_eq!(back.doc.events.len(), 50_001);
+}

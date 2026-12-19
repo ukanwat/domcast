@@ -26,7 +26,7 @@ A malformed or hostile file fails fast, in memory bounded by its own size plus t
 - **DOM depth** `MAX_DOM_DEPTH` = 1,024 levels (a keyframe tree's root is level 1; each child, and a frame's tree, one more; a mutation's added node is one below its parent). Script can build deeper; writers clip instead of refusing: a node at the limit keeps no children (a frame there is left out), the element so cut carries `data-dc-clipped=""` (set by a `mut` `attr` change when a later add is left out), and the rest of the recording is kept. `verify` reports these as the warning `DOM_DEPTH_CLIPPED`. Readers ignore an add that would land deeper (or under itself).
 - **JSON nesting** `MAX_JSON_DEPTH` = 64 + 2 × `MAX_DOM_DEPTH` arrays/objects (two per DOM level), checked in one pass before parsing (`JSON_TOO_DEEP`). At the limit, the tree walks after the parse need about 1 MiB of native stack, and WebAssembly in V8 handles about 1,700 levels; native readers parse on a growable stack.
 
-Writers therefore emit one gzip member per section or asset, packed back to back.
+Writers therefore emit one gzip member per section or asset, packed back to back, and write what would compress past 64× uncompressed (stored gzip blocks for the JSON section, no `enc` for an asset), so a reader accepts everything a writer produces.
 
 ### Decoding in Browser (Zero Dependencies)
 ```ts

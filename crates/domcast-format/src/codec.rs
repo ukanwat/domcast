@@ -217,14 +217,18 @@ impl DcastArchive {
         let mut offset: u64 = 0;
         for (key, entry) in table.iter_mut() {
             let raw = get(key)?;
-            let gz;
-            let data: &[u8] = if compressible_mime(&entry.mime) {
-                gz = gzip(raw)?;
-                entry.enc = Some(ENC_GZIP.into());
-                &gz
-            } else {
-                entry.enc = None;
-                raw
+            // Stored as gzip only within the readers' inflate ratio (SCHEMA.md §1): bytes that
+            // compress better than that are stored as they are.
+            let gz = if compressible_mime(&entry.mime) { Some(gzip(raw)?) } else { None };
+            let data: &[u8] = match &gz {
+                Some(gz) if (raw.len() as u64) <= MAX_INFLATE_RATIO * gz.len() as u64 => {
+                    entry.enc = Some(ENC_GZIP.into());
+                    gz
+                }
+                _ => {
+                    entry.enc = None;
+                    raw
+                }
             };
             entry.off = offset;
             entry.len = data.len() as u64;
@@ -270,9 +274,13 @@ impl DcastArchive {
         let json_bytes = serde_json::to_vec(&doc_clone)?;
         // Write nothing a reader would reject.
         check_json_depth(&json_bytes)?;
-        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
-        gz.write_all(&json_bytes)?;
-        let meta_gz = gz.finish()?;
+        let mut meta_gz = gzip(&json_bytes)?;
+        if json_bytes.len() as u64 > MAX_INFLATE_RATIO * meta_gz.len() as u64 {
+            // Compresses past the readers' inflate ratio (SCHEMA.md §1): stored blocks instead.
+            let mut gz = GzEncoder::new(Vec::with_capacity(json_bytes.len() + 1024), Compression::none());
+            gz.write_all(&json_bytes)?;
+            meta_gz = gz.finish()?;
+        }
 
         let mut flags = self.flags & FLAG_SANITIZED;
         if doc_clone.has_audio() {
