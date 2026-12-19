@@ -63,12 +63,27 @@ interface AudioEntry {
   track: AudioTrack;
 }
 
+/** CSSStyleSheet constructor of the realm that owns `doc` (cross-realm constructed sheets throw NotAllowedError). */
+function sheetCtor(doc: Document): typeof CSSStyleSheet | undefined {
+  const C = (doc.defaultView as (Window & typeof globalThis) | null)?.CSSStyleSheet;
+  return C && typeof C.prototype.replaceSync === "function" ? C : undefined;
+}
+
 function supportsAdoptedSheets(target: Document | ShadowRoot): boolean {
-  return (
-    typeof CSSStyleSheet !== "undefined" &&
-    typeof CSSStyleSheet.prototype.replaceSync === "function" &&
-    "adoptedStyleSheets" in target
-  );
+  const doc = target.nodeType === 9 ? (target as Document) : (target as ShadowRoot).ownerDocument;
+  return !!sheetCtor(doc) && "adoptedStyleSheets" in target;
+}
+
+/** Realm-independent check (instanceof fails across the replay iframe boundary). */
+function isConstructedSheet(x: unknown): x is CSSStyleSheet {
+  return !!x && typeof (x as CSSStyleSheet).replaceSync === "function";
+}
+
+/** The live CSSOM sheet behind a sheetMap entry, if any. */
+function liveSheet(x: CSSStyleSheet | HTMLStyleElement | undefined): CSSStyleSheet | null {
+  if (!x) return null;
+  if (isConstructedSheet(x)) return x;
+  return (x as HTMLStyleElement).sheet ?? null;
 }
 
 /** Find the index of the latest keyframe event with timestamp <= `ms`. Returns -1 if none. */
@@ -540,7 +555,7 @@ export class DcastRenderer {
         if (!this.sheetMap.has(sid)) {
           const clean = sanitizeCss(rec.css, this.resolveUrl);
           if (supportsAdoptedSheets(doc)) {
-            const sheet = new CSSStyleSheet();
+            const sheet = new (sheetCtor(doc)!)();
             sheet.replaceSync(clean);
             this.sheetMap.set(sid, sheet);
             this.sheetCssText.set(sid, clean);
@@ -843,14 +858,14 @@ export class DcastRenderer {
       const sheets: CSSStyleSheet[] = [];
       for (const sid of sheetIds) {
         const existing = this.sheetMap.get(sid);
-        if (existing && existing instanceof CSSStyleSheet) {
+        if (isConstructedSheet(existing)) {
           sheets.push(existing);
           continue;
         }
         const rec = adoptedMap.get(sid);
         if (!rec) continue;
         const clean = sanitizeCss(rec.css, this.resolveUrl);
-        const sheet = new CSSStyleSheet();
+        const sheet = new (sheetCtor(doc)!)();
         sheet.replaceSync(clean);
         if (isRoot) {
           this.sheetMap.set(sid, sheet);
@@ -858,11 +873,7 @@ export class DcastRenderer {
         }
         sheets.push(sheet);
       }
-      try {
-        owner.adoptedStyleSheets = sheets;
-      } catch {
-        // Fallback below if assignment fails
-      }
+      owner.adoptedStyleSheets = sheets;
       return;
     }
 
@@ -1097,7 +1108,7 @@ export class DcastRenderer {
       const clean = sanitizeCss(c.css || "", this.resolveUrl);
       this.sheetCssText.set(c.sheetId, clean);
       const target = this.sheetMap.get(c.sheetId);
-      if (target instanceof CSSStyleSheet) {
+      if (isConstructedSheet(target)) {
         target.replaceSync(clean);
       } else if (target) {
         target.textContent = clean;
@@ -1108,9 +1119,10 @@ export class DcastRenderer {
     if (c.op === "insert" && c.sheetId !== undefined && c.rule) {
       const cleanRule = sanitizeCss(c.rule, this.resolveUrl);
       const target = this.sheetMap.get(c.sheetId);
-      if (target instanceof CSSStyleSheet) {
+      const live = liveSheet(target);
+      if (live) {
         try {
-          target.insertRule(cleanRule, c.idx ?? target.cssRules.length);
+          live.insertRule(cleanRule, c.idx ?? live.cssRules.length);
         } catch {
           // Ignore invalid rule
         }
@@ -1118,16 +1130,16 @@ export class DcastRenderer {
         const prev = this.sheetCssText.get(c.sheetId) || "";
         const next = prev ? `${prev}\n${cleanRule}` : cleanRule;
         this.sheetCssText.set(c.sheetId, next);
-        target.textContent = next;
+        (target as HTMLStyleElement).textContent = next;
       }
       return;
     }
 
     if (c.op === "delete" && c.sheetId !== undefined && c.idx !== undefined) {
-      const target = this.sheetMap.get(c.sheetId);
-      if (target instanceof CSSStyleSheet) {
+      const live = liveSheet(this.sheetMap.get(c.sheetId));
+      if (live) {
         try {
-          target.deleteRule(c.idx);
+          live.deleteRule(c.idx);
         } catch {
           // Ignore out-of-range
         }
