@@ -1032,3 +1032,37 @@ fn inspect_at_boxes_shows_boxes_in_text_and_json() {
     assert!(!layout.is_empty());
     assert!(layout.values().any(|l| l["w"].as_f64().unwrap_or(0.0) > 0.0 && l["s"]["display"].is_string()), "{v}");
 }
+
+/// One `mark` is one marker: start, mark x3, stop, inspect lists exactly 3 (JSON and text),
+/// and the file's `meta.markers` index equals its `mark` events.
+#[tokio::test]
+async fn three_marks_are_three_markers() {
+    if domcast_cdp::find_chrome_binary().is_err() {
+        return;
+    }
+    let mut routes = std::collections::HashMap::new();
+    routes.insert("/".to_string(), ("text/html".to_string(), b"<!doctype html><title>m</title><p>marks".to_vec()));
+    let server = domcast_cdp::EphemeralServer::start(routes).await.unwrap();
+    let tmp = TempDir::new().unwrap();
+    let out_path = tmp.path().join("marks.dcast");
+    let session = format!("marks-{}", std::process::id());
+    let url = format!("{}/", server.base_url);
+    let run_async = |args: Vec<String>| tokio::task::spawn_blocking(move || domcast_bin().args(&args).output().unwrap());
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let started = run_async(s(&["start", &url, "--session", &session, "--json"])).await.unwrap();
+    assert_eq!(started.status.code(), Some(0), "{}", String::from_utf8_lossy(&started.stdout));
+    for i in 1..=3 {
+        let m = run_async(s(&["mark", &format!("step{i}"), "--session", &session, "--json"])).await.unwrap();
+        assert_eq!(m.status.code(), Some(0), "{}", String::from_utf8_lossy(&m.stdout));
+    }
+    let stopped = run_async(s(&["stop", "--session", &session, "-o", out_path.to_str().unwrap(), "--json"])).await.unwrap();
+    assert_eq!(stopped.status.code(), Some(0), "{}", String::from_utf8_lossy(&stopped.stdout));
+
+    let json: Value = serde_json::from_slice(&run(&["inspect", out_path.to_str().unwrap(), "--json"]).stdout).unwrap();
+    let names: Vec<&str> = json["markers"].as_array().unwrap().iter().map(|m| m["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["step1", "step2", "step3"]);
+    let text = String::from_utf8_lossy(&run(&["inspect", out_path.to_str().unwrap()]).stdout).to_string();
+    assert_eq!(text.matches(" step").count(), 3, "{text}");
+    let archive = DcastArchive::read_file(&out_path).unwrap();
+    assert_eq!(archive.doc.meta.markers, archive.doc.markers());
+}
