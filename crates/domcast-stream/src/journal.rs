@@ -249,6 +249,8 @@ pub fn recover(bytes: &[u8]) -> Result<(DcastArchive, Recovered), DcastError> {
         i += REC_HEAD + len;
     }
     rep.torn_bytes = if rep.complete { 0 } else { (bytes.len() - i) as u64 };
+    // Media events were journaled as captured, state events as reads finished: merge them.
+    domcast_format::sort_events(&mut events);
     if !matches!(events.first().map(|e| &e.payload), Some(EventPayload::Kf(_))) {
         return Err(DcastError::NoKeyframe { t_ms: 0 });
     }

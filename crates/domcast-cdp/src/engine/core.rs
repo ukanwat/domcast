@@ -9,7 +9,7 @@ use super::sink::{ArchiveSink, EventSink};
 use crate::assets::{absolutize_css_urls, decode_data_url, infer_mime};
 use base64::Engine;
 use domcast_format::{
-    ColorScheme, CssEvent, CssOp, DcastEvent, DcastMeta, DomNode, EventPayload, FrameSnapshot,
+    AudEvent, ColorScheme, CssEvent, CssOp, DcastEvent, DcastMeta, DomNode, EventPayload, FrameSnapshot,
     InpEvent, InputState, KfEvent, Locator, LogEvent, MediaEvent, MediaKind, LogLevel, MarkEvent, MarkerEntry, MutEvent, Namespace, NavEvent,
     NavKind, NetEvent, PageEntry, PtrEvent, PtrKind, ScrEvent, ScrollbarKind, Scrollbars, SelEvent, StyleSheetRecord,
     TileEvent, TopLayerKind, TopLayerState, Transition, Viewport, VpEvent,
@@ -21,6 +21,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Mime of a tile access unit asset (a single coded frame; the event's `codec` names the codec).
 const TILE_MIME: &str = "video/x-dcast-tile";
+/// Asset type of an `aud` run: length-prefixed (u16 LE) Opus packets.
+pub const AUD_MIME: &str = "audio/x-dcast-opus";
 
 /// Synthetic event a transport emits when it dropped CDP events (e.g. a lagging channel).
 /// With state-based capture it is just another "something changed" trigger.
@@ -107,6 +109,14 @@ pub struct RecordOpts {
     /// an agent, a script, a live controller) answers its dialogs, exactly as without domcast;
     /// reads simply wait while one is open. Only for unattended runs with no driver.
     pub answer_dialogs: bool,
+    /// Live: the bits/s pixel tiles may take, kept current by the stream from its viewers'
+    /// links (`domcast_stream::LiveStream::media_budget`). Tiles are then real-time tracks
+    /// (every compositor frame, constant rate, size fitted to the rate); `None` records them at
+    /// constant quality for a file.
+    pub tile_budget: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    /// A launched browser plays its sound into this PulseAudio sink (the host captures it, see
+    /// [`RecorderEngine::audio`]); `None` mutes it.
+    pub audio_sink: Option<String>,
 }
 
 impl Default for RecordOpts {
@@ -130,6 +140,8 @@ impl Default for RecordOpts {
             smooth_scroll: true,
             hidden_scrollbars: false,
             answer_dialogs: false,
+            tile_budget: None,
+            audio_sink: None,
         }
     }
 }
@@ -511,6 +523,13 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     last_t: u64,
     pre_kf: Vec<DcastEvent>,
     last_emit_t: u64,
+    /// The media track's latest time (tile frames, sound): see [`Self::emit_media`].
+    last_media_t: u64,
+    /// When the shown document's timeline starts (its `nav`): media is never stamped before it.
+    page_t: u64,
+    /// Videos playing their own sound (playing, not muted, volume above 0): their tile frames
+    /// say so (`snd`), and only those wait for the sound's clock in a player.
+    sounding: HashSet<u32>,
     origin_t: Option<u64>,
     /// Clips what the file and the stream hold to the format's DOM depth (SCHEMA.md §1).
     depth: domcast_format::DepthClamp,
@@ -721,7 +740,7 @@ impl RecorderEngine<ArchiveSink> {
 impl<S: EventSink> RecorderEngine<S> {
     /// `created_at` is the RFC 3339 recording start time (the host owns the wall clock).
     pub fn with_sink(opts: RecordOpts, created_at: impl Into<String>, sink: S) -> Self {
-        let tiles = if opts.tiles { native_tiles() } else { None };
+        let tiles = if opts.tiles { native_tiles(opts.tile_budget.clone()) } else { None };
         Self {
             sink,
             nav_url: opts.url.clone().unwrap_or_default(),
@@ -732,6 +751,9 @@ impl<S: EventSink> RecorderEngine<S> {
             last_t: 0,
             pre_kf: Vec::new(),
             last_emit_t: 0,
+            last_media_t: 0,
+            page_t: 0,
+            sounding: HashSet::new(),
             origin_t: None,
             depth: Default::default(),
             pages: Vec::new(),
@@ -1061,6 +1083,20 @@ impl<S: EventSink> RecorderEngine<S> {
             }
         };
         ev.t = ev.t.saturating_sub(origin).max(self.last_emit_t);
+        // A new document starts after the media already sent: those frames show the previous
+        // page (at an equal `t` media follow state, so they would land on the new one).
+        if let EventPayload::Nav(n) = &ev.payload
+            && n.kind == NavKind::Load
+        {
+            if self.last_media_t >= ev.t && self.last_media_t > 0 {
+                ev.t = self.last_media_t + 1;
+            }
+            self.page_t = ev.t;
+            // The page starts where its `nav` is.
+            if let Some(p) = self.pages.iter_mut().rfind(|p| p.epoch == n.epoch) {
+                p.t = ev.t + origin;
+            }
+        }
         self.last_emit_t = ev.t;
         Self::to_timeline(&mut ev.payload, origin);
         self.sink.on_event(ev);
@@ -1068,6 +1104,11 @@ impl<S: EventSink> RecorderEngine<S> {
 
     fn emit_asset(&mut self, key: String, mime: &str, bytes: Vec<u8>) {
         if bytes.is_empty() {
+            return;
+        }
+        // Live, the page's media files are not packed: its picture and sound are real-time
+        // tracks (tiles, `aud`), so a file would only take the link from them.
+        if self.live() && mime != TILE_MIME && mime != AUD_MIME && (mime.starts_with("video/") || mime.starts_with("audio/")) {
             return;
         }
         self.sink.on_asset(&key, mime, bytes);
@@ -1256,10 +1297,13 @@ impl<S: EventSink> RecorderEngine<S> {
         let target = |id, video| Some(Target { id, backend: self.page_backend(id)?, video });
         let mut targets: Vec<Target> = m.elements_by_tag("canvas").into_iter().filter_map(|id| target(id, false)).collect();
         // The same rule as `opaque`: a video is pixels unless it plays a fetchable (packed) source.
+        // Live, every video is pixels: a viewer sees the page's picture now, as a real-time
+        // track, never after its whole file has crossed the link (and its sound is the page's).
+        let live = self.live();
         targets.extend(
             m.elements_by_tag("video")
                 .into_iter()
-                .filter(|&id| !self.media_source(id).is_some_and(is_http))
+                .filter(|&id| live || !self.media_source(id).is_some_and(is_http))
                 .filter_map(|id| target(id, true)),
         );
         let Some(tc) = self.tiles.as_mut() else { return };
@@ -1282,10 +1326,10 @@ impl<S: EventSink> RecorderEngine<S> {
                 self.emit_asset(key.clone(), TILE_MIME, f.bytes);
                 key
             });
-            let t = self.stamp(f.now_ms);
             let epoch = self.epoch;
-            self.push(
-                t,
+            let snd = self.sounding.contains(&f.id);
+            self.emit_media(
+                f.now_ms,
                 EventPayload::Tile(TileEvent {
                     epoch,
                     id: f.id,
@@ -1296,10 +1340,35 @@ impl<S: EventSink> RecorderEngine<S> {
                     key: f.key,
                     codec: f.codec,
                     drm: f.drm,
+                    snd,
                     extra: Default::default(),
                 }),
             );
         }
+    }
+
+    /// Media events (tile frames, sound) are their own track, ordered by capture time: they go
+    /// to the sink at once, stamped with when their pixels or sound were captured, never held
+    /// behind a state read (and never pushed later by one). The two tracks are each in time
+    /// order; a file merges them (`domcast_format::sort_events`), a stream sends each as it
+    /// comes. Before the first keyframe there is no timeline yet: nothing is emitted.
+    fn emit_media(&mut self, capture_ms: u64, payload: EventPayload) {
+        let Some(origin) = self.origin_t else { return };
+        let t = capture_ms.saturating_sub(origin).max(self.last_media_t).max(self.page_t);
+        self.last_media_t = t;
+        self.sink.on_event(DcastEvent::new(t, payload));
+    }
+
+    /// The browser's sound output from `start_ms` (host clock), `d_ms` long, as Opus packets of
+    /// `f_ms` each (`packets`: each prefixed with its u16 LE length), captured by the host (the
+    /// engine has no audio). Becomes an asset and an `aud` event on the shared timeline.
+    pub fn audio(&mut self, start_ms: u64, packets: Vec<u8>, sr: u32, ch: u32, d_ms: u32, f_ms: u32) {
+        if packets.is_empty() || self.mirror.root.is_none() {
+            return;
+        }
+        let key = format!("aud:{}", hex::encode(&Sha256::digest(&packets)[..8]));
+        self.emit_asset(key.clone(), AUD_MIME, packets);
+        self.emit_media(start_ms, EventPayload::Aud(AudEvent { a: key, codec: "opus".into(), sr, ch, d: d_ms, f: f_ms, extra: Default::default() }));
     }
 
     /// Host CPU time spent on tiles (decode, crop, encode), in microseconds.
@@ -1314,7 +1383,7 @@ impl<S: EventSink> RecorderEngine<S> {
             .chain(self.child_frames.values())
             .flat_map(|m| {
                 let mut v = m.elements_by_tag("canvas");
-                v.extend(m.elements_by_tag("video").into_iter().filter(|id| !self.media_source(*id).is_some_and(is_http)));
+                v.extend(m.elements_by_tag("video").into_iter().filter(|id| self.live() || !self.media_source(*id).is_some_and(is_http)));
                 v
             })
             .collect();
@@ -2573,10 +2642,18 @@ impl<S: EventSink> RecorderEngine<S> {
     }
 
     /// Media elements whose playback is recorded as `media` state: `<video>`/`<audio>` with a
-    /// fetchable source (its bytes are packed). Others are pixels (`opaque`).
+    /// fetchable source (its bytes are packed). Others are pixels (`opaque`). Live, none: see
+    /// [`Self::live`].
     fn is_synced_media(&self, id: u32) -> bool {
-        self.mirror.tag(id).is_some_and(|t| t.eq_ignore_ascii_case("video") || t.eq_ignore_ascii_case("audio"))
+        !self.live()
+            && self.mirror.tag(id).is_some_and(|t| t.eq_ignore_ascii_case("video") || t.eq_ignore_ascii_case("audio"))
             && self.media_source(id).is_some_and(is_http)
+    }
+
+    /// A live session (`RecordOpts::tile_budget`): every video is pixels, a real-time track,
+    /// and the page's sound is captured whole; no media file is packed or replayed.
+    fn live(&self) -> bool {
+        self.opts.tile_budget.is_some()
     }
 
     /// `currentSrc` of a media element: from its own playback read, else from `DOMSnapshot`.
@@ -2595,10 +2672,19 @@ impl<S: EventSink> RecorderEngine<S> {
                 self.media_src_read.remove(&id);
             }
         }
+        let num = |key: &str| v.get(key).and_then(|x| x.as_f64());
+        // Whether it plays its own sound, from the same read (every media element's events are
+        // read, packed or not).
+        let playing = v.get("p").and_then(|x| x.as_bool()) == Some(false);
+        let muted = v.get("muted").and_then(|x| x.as_bool()) == Some(true);
+        if playing && !muted && num("vol").is_none_or(|x| x > 0.0) {
+            self.sounding.insert(id);
+        } else {
+            self.sounding.remove(&id);
+        }
         if !self.is_synced_media(id) {
             return;
         }
-        let num = |key: &str| v.get(key).and_then(|x| x.as_f64());
         let ev = MediaEvent {
             epoch: self.epoch,
             id,
@@ -3046,6 +3132,15 @@ impl<S: EventSink> RecorderEngine<S> {
         if reason == KfReason::NewDocument {
             if self.kf_count > 0 {
                 self.epoch += 1;
+            }
+            self.pages.push(PageEntry {
+                t,
+                url: frame.url.clone(),
+                title: frame.title.clone(),
+                epoch: self.epoch,
+                extra: Default::default(),
+            });
+            if self.kf_count > 0 {
                 let epoch = self.epoch;
                 self.push(
                     t,
@@ -3058,13 +3153,6 @@ impl<S: EventSink> RecorderEngine<S> {
                     }),
                 );
             }
-            self.pages.push(PageEntry {
-                t,
-                url: frame.url.clone(),
-                title: frame.title.clone(),
-                epoch: self.epoch,
-                extra: Default::default(),
-            });
         }
         let epoch = self.epoch;
         self.shown = Some(Shown {
@@ -4902,7 +4990,7 @@ impl<S: EventSink> RecorderEngine<S> {
             url,
             viewport,
             color_scheme: self.opts.color_scheme,
-            duration_ms: now.saturating_sub(origin).max(self.last_emit_t),
+            duration_ms: now.saturating_sub(origin).max(self.last_emit_t).max(self.last_media_t),
             pages,
             markers,
             extra: Default::default(),
@@ -5091,11 +5179,12 @@ fn collect_frame_resources(frame_tree: &Value, out: &mut Vec<(String, String, St
 }
 
 #[cfg(feature = "tiles")]
-fn native_tiles() -> Option<TileCapture> {
-    Some(TileCapture::new(Default::default(), Box::new(domcast_tiles::vp9::Vp9)))
+fn native_tiles(budget: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>) -> Option<TileCapture> {
+    let opts = budget.map(domcast_tiles::TileOpts::live).unwrap_or_default();
+    Some(TileCapture::new(opts, Box::new(domcast_tiles::vp9::Vp9)))
 }
 
 #[cfg(not(feature = "tiles"))]
-fn native_tiles() -> Option<TileCapture> {
+fn native_tiles(_budget: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>) -> Option<TileCapture> {
     None
 }

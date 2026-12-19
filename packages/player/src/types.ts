@@ -212,6 +212,18 @@ export interface TilePayload {
   key?: boolean;
   codec?: string;
   drm?: boolean;
+  /** A video playing its own sound: its frames show on the sound's clock (`aud`). */
+  snd?: boolean;
+}
+
+/** A run of the page's sound (`d` ms from `t`): asset `a` holds `f`-ms packets, each prefixed with its u16 LE length. */
+export interface AudPayload {
+  a: string;
+  codec: string;
+  sr: number;
+  ch: number;
+  d: number;
+  f: number;
 }
 
 /** Full playback state of a media element whose bytes are packed; `k` is the reason. */
@@ -269,6 +281,7 @@ export type DcastEvent =
   | [number, "can", CanPayload]
   | [number, "tile", TilePayload]
   | [number, "media", MediaPayload]
+  | [number, "aud", AudPayload]
   | [number, "nav", NavPayload]
   | [number, "log", LogPayload]
   | [number, "net", NetPayload]

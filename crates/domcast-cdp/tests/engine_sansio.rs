@@ -1219,3 +1219,41 @@ fn a_first_read_overtaken_by_the_commit_does_not_make_two_pages() {
     let navs = sink.events.iter().filter(|e| matches!(e.payload, EventPayload::Nav(_))).count();
     assert_eq!((kfs, navs), (1, 0), "one keyframe, no second document");
 }
+
+/// Media (tile frames, sound) are stamped at capture time and, at an equal `t`, follow state.
+/// A page's media never cross into another page: the new document starts after the media
+/// already sent (frames that show the previous page), and its own media start at its `nav`.
+#[test]
+fn media_never_cross_a_page_boundary() {
+    let mut page = Page { body: vec![(10, "p", "first".into())], input_value: String::new() };
+    let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    let setup = engine.setup_commands();
+    answer(&mut engine, &mut page, setup, 0);
+    tick(&mut engine, &mut page, 10);
+    assert_eq!(engine.read_stats().keyframes, 1);
+    engine.handle_event("Page.frameNavigated", &json!({ "frame": { "id": "main", "url": "https://other.test/", "loaderId": "L2" } }), 100);
+    page.body = vec![(10, "p", "second".into())];
+    engine.handle_event("Page.lifecycleEvent", &json!({ "frameId": "main", "loaderId": "L2", "name": "firstPaint" }), 110);
+    // The previous page's pixels until the new one paints: captured at 150, sent before the
+    // new document's read (stamped 120) lands.
+    engine.audio(150, vec![1, 0, 7], 48_000, 2, 20, 20);
+    for t in [120u64, 200, 300] {
+        tick(&mut engine, &mut page, t);
+    }
+    assert_eq!(engine.read_stats().keyframes, 2);
+    // The new page's media, captured before its timeline began.
+    engine.audio(115, vec![1, 0, 8], 48_000, 2, 20, 20);
+    let fin = engine.finalize_commands(400);
+    answer(&mut engine, &mut page, fin, 400);
+    engine.end(400);
+    let sink = engine.sink();
+    let mut events = sink.events.clone();
+    domcast_format::sort_events(&mut events);
+    let nav = events.iter().position(|e| matches!(e.payload, EventPayload::Nav(_))).expect("a nav");
+    let auds: Vec<usize> = events.iter().enumerate().filter(|(_, e)| matches!(e.payload, EventPayload::Aud(_))).map(|(i, _)| i).collect();
+    assert_eq!(auds.len(), 2);
+    assert!(auds[0] < nav && auds[1] > nav, "old page's media before the nav, new page's after: {:?}", events.iter().map(|e| (e.t, e.payload.code())).collect::<Vec<_>>());
+    let meta = sink.meta.as_ref().unwrap();
+    assert_eq!(meta.pages.last().unwrap().t, events[nav].t, "the page starts at its nav");
+}

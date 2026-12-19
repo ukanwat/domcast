@@ -43,6 +43,15 @@ pub async fn run(args: LiveArgs) -> Result<(), CliError> {
         redact: None,
     })
     .await?;
+    // The page's sound: the browser plays into a sink of its own, captured below.
+    #[cfg(feature = "audio")]
+    let sink = crate::audio::AudioSink::create()
+        .inspect_err(|e| eprintln!("domcast live: no sound ({e}); needs a PulseAudio server with pactl and parec"))
+        .ok();
+    #[cfg(feature = "audio")]
+    let audio_sink = sink.as_ref().map(|s| s.name.clone());
+    #[cfg(not(feature = "audio"))]
+    let audio_sink = None;
     let recorder = CdpRecorder::start_with_tap(
         RecordOpts {
             // The browser starts on its empty page; the page is opened once it is up (below).
@@ -52,6 +61,9 @@ pub async fn run(args: LiveArgs) -> Result<(), CliError> {
             read_pacing: ReadPacing::INTERACTIVE,
             // The viewer predicts each wheel input's final offset; the page lands there at once.
             smooth_scroll: false,
+            // Video and canvas pixels are real-time tracks at the rate the viewers' links allow.
+            tile_budget: Some(live.media_budget()),
+            audio_sink,
             ..Default::default()
         },
         Some(Box::new(tap)),
@@ -59,6 +71,8 @@ pub async fn run(args: LiveArgs) -> Result<(), CliError> {
     .await
     .map_err(crate::session::recorder_start_error)?;
     live.set_control(recorder.session());
+    #[cfg(feature = "audio")]
+    let _capture = sink.as_ref().and_then(|s| s.capture(recorder.session()).inspect_err(|e| eprintln!("domcast live: no sound ({e})")).ok());
     // Like a browser: a page that fails to load (DNS, TLS, an HTTP error) is a page, Chrome's
     // error page, streamed with its URL so the viewer can reload; it never ends the session.
     // Only the infrastructure failing (Chrome, a port) ends `live`.

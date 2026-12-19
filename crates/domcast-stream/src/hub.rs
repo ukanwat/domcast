@@ -10,7 +10,7 @@ use domcast_format::{
 };
 use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
@@ -101,6 +101,15 @@ struct Lanes {
     /// assets fill in as they land (the viewer resolves `dcast://a/<hash>` on arrival).
     frames: VecDeque<Out>,
     frame_bytes: usize,
+    /// Real-time media (pixel tile frames, audio runs), chunked and paced, after the frames and
+    /// before every other asset: they are a continuous track, worthless once late. See
+    /// [`Lanes::queue_media`].
+    media: VecDeque<MediaOut>,
+    media_off: usize,
+    /// Media dropped (superseded or too old), and media bytes written, since the budget last
+    /// looked.
+    media_dropped: u64,
+    media_sent: u64,
     /// Assets to send, chunked, whenever no frame waits; `WANT` moves the viewer's visible
     /// ones to the front.
     assets: VecDeque<Asset>,
@@ -125,6 +134,25 @@ struct Lanes {
     closing: bool,
 }
 
+/// A queued media asset and its track (`(epoch, id)` of a tile; `None` for audio).
+struct MediaOut {
+    a: Asset,
+    track: Option<(u32, u32)>,
+    at: Instant,
+}
+
+/// What the hub knows of a media asset from the event that names it.
+#[derive(Clone, Copy)]
+struct MediaInfo {
+    track: Option<(u32, u32)>,
+    key: bool,
+}
+
+/// Pixel tile frames and audio runs: real-time media (`Lanes::media`).
+pub fn is_media_mime(mime: &str) -> bool {
+    mime == "video/x-dcast-tile" || mime == "audio/x-dcast-opus"
+}
+
 /// Frames up to this size are written whole and never held by the pacer; larger ones go in
 /// pieces (`FRAME_PART`), paced like asset bytes, so control messages pass between them.
 const SMALL_FRAME: usize = 16 * 1024;
@@ -136,7 +164,7 @@ impl Lanes {
 
     /// Bulk bytes wait for the pacer: assets, or a large frame at the front.
     fn bulk_waiting(&self) -> bool {
-        !self.assets.is_empty() || self.frames.front().is_some_and(|f| f.bytes.len() > SMALL_FRAME)
+        !self.assets.is_empty() || !self.media.is_empty() || self.frames.front().is_some_and(|f| f.bytes.len() > SMALL_FRAME)
     }
 
     /// What to write next: control first; then state frames in order (small ones whole, large
@@ -168,6 +196,19 @@ impl Lanes {
         if !self.pacer.bulk_open() {
             return None;
         }
+        if let Some(m) = self.media.front() {
+            let piece = self.pacer.piece();
+            let a = &m.a;
+            let off = self.media_off;
+            let chunk = frame::asset_chunk_sized(0, &a.hash, &a.mime, a.enc, &a.bytes, off, piece);
+            self.media_off = (off + piece).min(a.bytes.len());
+            if self.media_off >= a.bytes.len() {
+                self.media.pop_front();
+                self.media_off = 0;
+            }
+            self.media_sent += chunk.len() as u64;
+            return Some(Bytes::from(chunk));
+        }
         let a = self.assets.front().cloned()?;
         if self.asset_off == 0
             && let Some(off) = self.paused.remove(&a.hash)
@@ -186,6 +227,37 @@ impl Lanes {
             self.sent.insert(a.hash);
         }
         Some(Bytes::from(chunk))
+    }
+}
+
+impl Lanes {
+    /// Queues a media asset (sound before pictures). A track's key frame makes its queued, unstarted frames obsolete
+    /// (the key decodes without them), so they are dropped: a viewer behind the link skips to
+    /// the newest picture instead of replaying the past. Media waiting longer than `max_age`
+    /// is dropped whole (the viewer resumes at each track's next key frame).
+    fn queue_media(&mut self, a: &Asset, info: MediaInfo, max_age: Duration) {
+        let started = usize::from(self.media_off > 0);
+        let before = self.media.len();
+        if info.key && info.track.is_some() {
+            let mut i = 0;
+            self.media.retain(|m| {
+                i += 1;
+                i <= started || m.track != info.track
+            });
+        }
+        if self.media.get(started).is_some_and(|m| m.at.elapsed() > max_age) {
+            self.media.truncate(started);
+        }
+        self.media_dropped += (before - self.media.len()) as u64;
+        let m = MediaOut { a: a.clone(), track: info.track, at: Instant::now() };
+        if info.track.is_none() {
+            // Sound goes ahead of queued pictures: a gap in it is heard, a late frame is only
+            // skipped (and a run is a few hundred bytes).
+            let at = started + self.media.iter().skip(started).take_while(|q| q.track.is_none()).count();
+            self.media.insert(at, m);
+        } else {
+            self.media.push_back(m);
+        }
     }
 }
 
@@ -358,8 +430,18 @@ impl Client {
     pub fn queue_state(&self) -> serde_json::Value {
         let l = self.lanes.lock().unwrap();
         let (rate, rtt, cap, inflight) = l.pacer.state();
-        json!({ "frames": l.frames.len(), "frameBytes": l.frame_bytes, "assets": l.assets.len(),
+        json!({ "frames": l.frames.len(), "frameBytes": l.frame_bytes, "assets": l.assets.len(), "media": l.media.len(),
             "rate": rate.round(), "rtt": if rtt.is_finite() { rtt.round() } else { -1.0 }, "cap": cap, "inflight": inflight, "behind": l.behind })
+    }
+
+    /// For the media budget: the link rate estimate (bytes/s), the round trip (ms), how long
+    /// the oldest queued media has waited (ms), and media dropped and bytes sent since the last
+    /// call.
+    fn media_signal(&self) -> (f64, f64, f64, u64, u64) {
+        let mut l = self.lanes.lock().unwrap();
+        let (rate, rtt, _, _) = l.pacer.state();
+        let age = l.media.front().map_or(0.0, |m| m.at.elapsed().as_secs_f64() * 1000.0);
+        (rate, rtt, age, std::mem::take(&mut l.media_dropped), std::mem::take(&mut l.media_sent))
     }
 
     /// Bytes waiting in the frame lane (for tests and stats).
@@ -422,7 +504,22 @@ pub struct Hub {
     stats: HubStats,
     /// `<style>` text nodes of the published stream, to find their text updates.
     sheet_texts: SheetTexts,
+    /// Media assets (tile frames, audio runs) by when they were added: kept as long as the
+    /// ring (a resume replays them), then dropped. Never a growing store of past video.
+    media_assets: VecDeque<(Instant, String)>,
+    media_info: HashMap<String, MediaInfo>,
+    /// Bits/s the pixel tile encoders may produce (see [`Hub::update_media_budget`]).
+    media_budget: Arc<AtomicU64>,
+    media_budget_at: AtomicU64,
 }
+
+/// Tile bits/s before any viewer's link is measured, and the bounds of the budget (the top is
+/// past what a full-HD track needs at its best quality).
+pub const MEDIA_BUDGET_START: u64 = 1_000_000;
+const MEDIA_BUDGET_MIN: u64 = 100_000;
+const MEDIA_BUDGET_MAX: u64 = 20_000_000;
+/// Media waiting this long is a queue even on a link with a shorter round trip (a frame or two).
+const MEDIA_MIN_QUEUE_MS: f64 = 50.0;
 
 /// What an asset blocks: 0 stylesheet text, 1 font (both layout), 2 the rest.
 fn layout_class(mime: &str) -> u8 {
@@ -503,18 +600,84 @@ impl Hub {
             dialog: None,
             stats: HubStats::default(),
             sheet_texts: SheetTexts::default(),
+            media_assets: VecDeque::new(),
+            media_info: HashMap::new(),
+            media_budget: Arc::new(AtomicU64::new(MEDIA_BUDGET_START)),
+            media_budget_at: AtomicU64::new(0),
         }
+    }
+
+    /// The tile encoders' rate budget (bits/s), shared with the recorder.
+    pub fn media_budget(&self) -> Arc<AtomicU64> {
+        self.media_budget.clone()
+    }
+
+    /// Adjusts the media budget once a second, as WebRTC's congestion control (GCC) does: while
+    /// every joined viewer's media lane drains (its oldest media waited under a round trip, and
+    /// nothing was dropped) and the media used at least half the budget, it grows 8% a second; when one backs up, it drops to 85%
+    /// of what that viewer's link measurably delivers (the pacer's rate, exact while the link is
+    /// full). A link's rate can't be measured while the sender keeps under it, so growth is how
+    /// a faster link is found; the media lane's queue is how a slower one shows.
+    pub fn update_media_budget(&self) {
+        let now = wall_ms() as u64;
+        if now < self.media_budget_at.load(Ordering::Relaxed) + 1000 {
+            return;
+        }
+        self.media_budget_at.store(now, Ordering::Relaxed);
+        let mut congested: Option<f64> = None;
+        let mut any = false;
+        let mut used = true;
+        let b = self.media_budget.load(Ordering::Relaxed) as f64;
+        for c in self.clients.values().filter(|c| c.is_joined()) {
+            any = true;
+            let (rate, rtt, age, dropped, sent) = c.media_signal();
+            // Media that used under half its budget proved nothing about the link (no media, a
+            // still picture): the budget holds rather than grow untested.
+            used &= sent as f64 * 8.0 >= 0.5 * b;
+            let rtt = if rtt.is_finite() { rtt } else { 0.0 };
+            if dropped > 0 || age > rtt.max(MEDIA_MIN_QUEUE_MS) {
+                congested = Some(congested.map_or(rate, |r: f64| r.min(rate)));
+            }
+        }
+        if !any {
+            return;
+        }
+        let next = match congested {
+            Some(rate) if rate > 0.0 => (rate * 8.0 * 0.85).min(b),
+            Some(_) => b * 0.85,
+            None if used => b * 1.08,
+            None => b,
+        };
+        self.media_budget.store(next.clamp(MEDIA_BUDGET_MIN as f64, MEDIA_BUDGET_MAX as f64) as u64, Ordering::Relaxed);
     }
 
     /// Adds assets encoded by a [`WirePrep`].
     pub fn insert(&mut self, ready: Prepared) {
         for a in ready.0 {
+            if is_media_mime(&a.mime) {
+                self.media_assets.push_back((Instant::now(), a.hash.clone()));
+            }
             self.assets.entry(a.hash.clone()).or_insert(a);
         }
     }
 
     pub fn add_asset(&mut self, hash: String, mime: String, bytes: Vec<u8>) {
+        if is_media_mime(&mime) {
+            self.media_assets.push_back((Instant::now(), hash.clone()));
+        }
         self.assets.insert(hash.clone(), Asset::new(hash, mime, bytes));
+    }
+
+    /// Drops media assets last added longer ago than the ring. (Media is by content: the same
+    /// bytes, e.g. silence, come again and again, and each time renews them.)
+    fn expire_media(&mut self) {
+        while self.media_assets.front().is_some_and(|(at, _)| at.elapsed() > self.cfg.ring) {
+            let (_, h) = self.media_assets.pop_front().expect("front");
+            if !self.media_assets.iter().any(|(_, x)| *x == h) {
+                self.assets.remove(&h);
+                self.media_info.remove(&h);
+            }
+        }
     }
 
     /// Sends published events: each keyframe as a `KF` frame, runs of other events as one
@@ -643,6 +806,20 @@ impl Hub {
             serde_json::to_string(&wire)
         }
         .unwrap_or_default();
+        for ev in &wire {
+            match &ev.payload {
+                EventPayload::Tile(t) => {
+                    if let Some(a) = &t.a {
+                        self.media_info.insert(a.clone(), MediaInfo { track: Some((t.epoch, t.id)), key: t.key });
+                    }
+                }
+                EventPayload::Aud(a) => {
+                    self.media_info.insert(a.a.clone(), MediaInfo { track: None, key: true });
+                }
+                _ => {}
+            }
+        }
+        self.expire_media();
         let (needs, missing) = self.needs(&json, &wire);
         let bytes = Bytes::from(frame::encode_json_bytes(ty, self.seq, json.as_bytes()));
         if crate::trace_on() {
@@ -792,6 +969,11 @@ impl Hub {
     /// fonts here are the faces the page loaded: the recorder only has those bytes.)
     fn queue_assets(&self, l: &mut Lanes, needs: &[String]) {
         for h in needs {
+            if let Some(a) = self.assets.get(h).filter(|a| is_media_mime(&a.mime)) {
+                let info = self.media_info.get(h).copied().unwrap_or(MediaInfo { track: None, key: true });
+                l.queue_media(a, info, self.cfg.max_queue_age);
+                continue;
+            }
             if !l.sent.contains(h)
                 && !l.queued.contains(h)
                 && let Some(a) = self.assets.get(h)
@@ -1211,6 +1393,51 @@ mod tests {
         let c = hub.connect(false);
         hub.join(&c, Resume::default());
         (hub, c)
+    }
+
+    fn tile(t: u64, id: u32, a: &str, key: bool) -> DcastEvent {
+        let tile = domcast_format::TileEvent { epoch: 1, id, w: 2, h: 2, css_box: key.then_some([1.0, 1.0]), a: Some(a.into()), key, codec: key.then(|| "vp09.00.10.08.01.06.06.06.00".into()), drm: false, snd: false, extra: Default::default() };
+        DcastEvent::new(t, EventPayload::Tile(tile))
+    }
+
+    fn aud(t: u64, a: &str) -> DcastEvent {
+        DcastEvent::new(t, EventPayload::Aud(domcast_format::AudEvent { a: a.into(), codec: "opus".into(), sr: 48000, ch: 2, d: 60, f: 20, extra: Default::default() }))
+    }
+
+    /// Video frames and sound are a real-time lane: after the state frames, before every other
+    /// asset (sound first), and a track's key frame drops its queued older frames.
+    #[test]
+    fn media_goes_before_assets_sound_first_and_a_key_frame_supersedes_queued_frames() {
+        let (mut hub, c) = joined_hub();
+        drain(&c);
+        hub.add_asset("00000000000000aa".into(), "image/png".into(), vec![7; 10]);
+        hub.publish(&[kf(0, mk_frame(page("dcast://a/00000000000000aa"), vec![], vec![]))]);
+        for (i, h) in ["00000000000000b1", "00000000000000b2", "00000000000000b3", "00000000000000c1"].iter().enumerate() {
+            let mime = if h.starts_with("00000000000000c") { "audio/x-dcast-opus" } else { "video/x-dcast-tile" };
+            hub.add_asset((*h).into(), mime.into(), vec![i as u8; 8]);
+        }
+        hub.publish(&[tile(10, 5, "00000000000000b1", true), tile(20, 5, "00000000000000b2", false)]);
+        hub.publish(&[aud(25, "00000000000000c1")]);
+        // A new key frame of node 5: b1 and b2 (not started) are obsolete.
+        hub.publish(&[tile(30, 5, "00000000000000b3", true)]);
+        let got = drain(&c);
+        let assets: Vec<String> = got.iter().filter(|f| f.0 == frame::ASSET).map(|f| decode_asset(&f.2).unwrap().0.hash).collect();
+        assert_eq!(assets, vec!["00000000000000c1", "00000000000000b3", "00000000000000aa"]);
+    }
+
+    /// The same media bytes (silence, a still picture) come again and again: each time they
+    /// are sent again, and a hub keeps them while they are still being used.
+    #[test]
+    fn repeated_media_bytes_are_sent_each_time() {
+        let (mut hub, c) = joined_hub();
+        drain(&c);
+        hub.publish(&[kf(0, mk_frame(page("x.png"), vec![], vec![]))]);
+        hub.add_asset("00000000000000c0".into(), "audio/x-dcast-opus".into(), vec![0; 8]);
+        hub.publish(&[aud(10, "00000000000000c0")]);
+        hub.add_asset("00000000000000c0".into(), "audio/x-dcast-opus".into(), vec![0; 8]);
+        hub.publish(&[aud(70, "00000000000000c0")]);
+        let n = drain(&c).iter().filter(|f| f.0 == frame::ASSET).count();
+        assert_eq!(n, 2);
     }
 
     #[test]

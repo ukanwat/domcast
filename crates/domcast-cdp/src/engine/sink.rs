@@ -131,7 +131,7 @@ fn fingerprint(tree: &DomNode) -> (usize, u64, u64) {
 /// Replays `doc` to its end with domcast-format's reconstructor and compares with the final
 /// state. On mismatch, appends a corrective keyframe.
 fn self_check(doc: &mut DcastDocument, epoch: u32, frame: FrameSnapshot) -> SelfCheck {
-    doc.events.sort_by_key(|e| e.t);
+    domcast_format::sort_events(&mut doc.events);
     let end = doc.events.last().map(|e| e.t).unwrap_or(0).max(doc.meta.duration_ms);
     let expected = fingerprint(&frame.tree);
     let replayed = reconstruct_at(doc, end)
@@ -294,7 +294,7 @@ impl PendingArchive {
     /// stylesheets), sanitizes and sets the header flags.
     pub fn finalize(self) -> Result<DcastArchive, domcast_format::DcastError> {
         let mut archive = self.archive;
-        archive.doc.events.sort_by_key(|e| e.t);
+        domcast_format::sort_events(&mut archive.doc.events);
         let css_by_url: HashMap<String, String> = self
             .assets
             .iter()

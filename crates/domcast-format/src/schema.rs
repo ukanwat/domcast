@@ -819,6 +819,7 @@ impl Serialize for DcastEvent {
             EventPayload::Can(p) => seq.serialize_element(p)?,
             EventPayload::Tile(p) => seq.serialize_element(p)?,
             EventPayload::Media(p) => seq.serialize_element(p)?,
+            EventPayload::Aud(p) => seq.serialize_element(p)?,
             EventPayload::Nav(p) => seq.serialize_element(p)?,
             EventPayload::Log(p) => seq.serialize_element(p)?,
             EventPayload::Net(p) => seq.serialize_element(p)?,
@@ -904,6 +905,9 @@ impl<'de> Deserialize<'de> for DcastEvent {
                     "media" => EventPayload::Media(
                         payload(payload_val).map_err(de::Error::custom)?,
                     ),
+                    "aud" => EventPayload::Aud(
+                        serde_json::from_value(payload_val).map_err(de::Error::custom)?,
+                    ),
                     "nav" => EventPayload::Nav(
                         payload(payload_val).map_err(de::Error::custom)?,
                     ),
@@ -926,7 +930,7 @@ impl<'de> Deserialize<'de> for DcastEvent {
     }
 }
 
-/// The 15 `.dcast` v1 event payload variants, and events of codes this version does not know.
+/// The 16 `.dcast` v1 event payload variants, and events of codes this version does not know.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EventPayload {
     Kf(KfEvent),
@@ -940,6 +944,7 @@ pub enum EventPayload {
     Can(CanEvent),
     Tile(TileEvent),
     Media(MediaEvent),
+    Aud(AudEvent),
     Nav(NavEvent),
     Log(LogEvent),
     Net(NetEvent),
@@ -970,6 +975,7 @@ impl EventPayload {
             EventPayload::Can(_) => "can",
             EventPayload::Tile(_) => "tile",
             EventPayload::Media(_) => "media",
+            EventPayload::Aud(_) => "aud",
             EventPayload::Nav(_) => "nav",
             EventPayload::Log(_) => "log",
             EventPayload::Net(_) => "net",
@@ -992,6 +998,7 @@ impl EventPayload {
             EventPayload::Media(e) => Some(e.epoch),
             EventPayload::Nav(e) => Some(e.epoch),
             EventPayload::Vp(_)
+            | EventPayload::Aud(_)
             | EventPayload::Log(_)
             | EventPayload::Net(_)
             | EventPayload::Mark(_)
@@ -1013,6 +1020,7 @@ impl EventPayload {
             EventPayload::Media(e) => Some(&mut e.epoch),
             EventPayload::Nav(e) => Some(&mut e.epoch),
             EventPayload::Vp(_)
+            | EventPayload::Aud(_)
             | EventPayload::Log(_)
             | EventPayload::Net(_)
             | EventPayload::Mark(_)
@@ -1281,6 +1289,31 @@ pub struct TileEvent {
     /// Protected (EME) media: pixels cannot be captured; players show a placeholder.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub drm: bool,
+    /// The element is a video playing its own sound: players show its frames on the sound's
+    /// clock (`aud`). Other tiles (canvas, WebGL, silent video) show as soon as decoded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub snd: bool,
+    /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
+    #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
+    pub extra: Extra,
+}
+
+/// A run of the page's sound as the browser played it (all tabs' output, not one element's):
+/// `d` ms of audio starting at the event's `t`, coded as packets of `f` ms each. The asset `a`
+/// holds the packets, each prefixed with its length (u16 little-endian). Players decode with
+/// WebCodecs `AudioDecoder` (`codec`, `sr`, `ch`) and play the runs back to back on one clock
+/// with the pixel tiles, which carry `t` of the same timeline.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudEvent {
+    pub a: String,
+    /// WebCodecs codec string (`"opus"`).
+    pub codec: String,
+    /// Sample rate (Hz) and channel count.
+    pub sr: u32,
+    pub ch: u32,
+    /// Duration of the run, and of each packet (ms).
+    pub d: u32,
+    pub f: u32,
     /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
     #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
     pub extra: Extra,

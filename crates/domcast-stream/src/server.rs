@@ -240,9 +240,14 @@ async fn handle(tcp: TcpStream, opts: Arc<ServerOpts>, hub: Arc<Mutex<Hub>>, con
             tick.tick().await;
             n += 1;
             if crate::trace_on() && n.is_multiple_of(2) && let Some(ctl) = ping_control.get() {
-                crate::trace(json!({ "ev": "engine", "t": wall_ms(), "state": ctl.engine_state().await, "q": ping_client.queue_state() }));
+                let budget = ping_hub.lock().unwrap().media_budget().load(std::sync::atomic::Ordering::Relaxed);
+                crate::trace(json!({ "ev": "engine", "t": wall_ms(), "state": ctl.engine_state().await, "q": ping_client.queue_state(), "budget": budget }));
             }
-            let t0 = ping_hub.lock().unwrap().t0();
+            let t0 = {
+                let hub = ping_hub.lock().unwrap();
+                hub.update_media_budget();
+                hub.t0()
+            };
             ping_client.push_urgent(frame::encode_json(frame::PING, 0, &json!({ "serverTime": wall_ms(), "t0": t0 })));
         }
     });

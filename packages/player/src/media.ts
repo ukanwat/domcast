@@ -20,7 +20,8 @@
  *   a change, which a seek never had). Each recorded one (values and timing from the engine) runs
  *   as a Web Animation on its element, at `t - start` for every t in it: playback and seek alike.
  */
-import type { DcastDocument, MediaPayload, Transition } from "./types";
+import { createLiveMedia, type LiveMediaStats } from "./live-media";
+import type { DcastDocument, DcastEvent, MediaPayload, Transition } from "./types";
 
 export interface MediaHost {
   doc: DcastDocument;
@@ -28,6 +29,9 @@ export interface MediaHost {
   byId(id: number): Node | null;
   /** The replay's animations, finished ones included (getAnimations() drops those). */
   anims(): Animation[];
+  /** A live stream: its media track (tile frames, sound, in capture order), played as
+   *  real-time tracks (`live-media.ts`). */
+  live?: DcastEvent[];
 }
 
 export interface MediaExt {
@@ -36,6 +40,10 @@ export interface MediaExt {
    *  time; rejects (`nodes`: their ids) if any can't be shown. Never on a timer. */
   settled(): Promise<void>;
   destroy(): void;
+  /** Live: events or assets landed; decode and play what is new. */
+  pump?(): void;
+  /** Live: tile and sound playback counters. */
+  stats?(): LiveMediaStats;
 }
 
 /** One frame of an element's pixels: a PNG asset (`can`) or a coded VP9 frame (`tile`). */
@@ -390,6 +398,8 @@ export function create(host: MediaHost): MediaExt {
     for (const tr of list || []) m.set(`${tr.id} ${tr.p} ${tr.t}`, tr);
   };
   let indexed = 0;
+  let muted = false;
+  const live = host.live ? createLiveMedia({ ...host, track: host.live, paint }) : null;
 
   const index = (): void => {
     const events = host.doc.events;
@@ -405,7 +415,7 @@ export function create(host: MediaHost): MediaExt {
         addVstyle(p.epoch, t, p.vstyle);
         for (const [id, n, v] of p.anim || []) addAnim(t, id, n, v);
       }
-      else if (code === "tile" || code === "can") {
+      else if ((code === "tile" && !live) || code === "can") {
         const key = `${p.epoch}:${p.id}`;
         let tr = tiles.get(key);
         if (!tr) {
@@ -518,9 +528,13 @@ export function create(host: MediaHost): MediaExt {
     });
 
   return {
-    sync(ms, playing, rate, muted) {
+    pump: live ? () => live.pump(muted) : undefined,
+    stats: live ? () => live.stats() : undefined,
+    sync(ms, playing, rate, m) {
+      muted = m;
       index();
       touched.clear();
+      live?.pump(muted);
       const k = lastAt(kfs, ms);
       if (k < 0) return;
       const epoch = kfs[k].epoch;
@@ -605,7 +619,9 @@ export function create(host: MediaHost): MediaExt {
         }
         // A replayed <video> (an <img>): its file plays host-side; its current frame is the image.
         const src = el.getAttribute("data-dc-src") || el.querySelector("source[src]")?.getAttribute("src");
-        if (!src) continue;
+        // Only the recording's own bytes (an asset's blob: URL) play here: any other URL would be
+        // fetched from this page's origin, which is not the recorded site.
+        if (!src || !/^(blob|data):/.test(src)) continue;
         let h = hosts.get(key);
         if (!h) {
           const v = document.createElement("video");
@@ -630,6 +646,7 @@ export function create(host: MediaHost): MediaExt {
       if (failed.length) throw Object.assign(new Error(`domcast: nodes ${failed.join(", ")} could not be painted`), { nodes: failed });
     },
     destroy() {
+      live?.destroy();
       for (const h of hosts.values()) {
         h.v.pause();
         h.v.removeAttribute("src");

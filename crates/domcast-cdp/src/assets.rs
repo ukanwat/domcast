@@ -402,6 +402,11 @@ pub fn rewrite_archive_assets(
                     tile.a = Some(hash.clone());
                 }
             }
+            EventPayload::Aud(aud) => {
+                if let Some(hash) = url_to_hash.get(&aud.a) {
+                    aud.a = hash.clone();
+                }
+            }
             _ => {}
         }
     }

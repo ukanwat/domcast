@@ -1,0 +1,16 @@
+<!doctype html><title>canvas</title><body style="margin:0;background:#222;color:#eee;font:16px sans-serif">
+<p>canvas animation (rAF)</p><canvas id="c" width="640" height="360"></canvas>
+<script>
+// A moving box, and the page's wall clock (ms, low 24 bits) as 24 black/white bars on the top
+// row: a viewer reads the time a frame was drawn from its pixels (glass-to-glass latency).
+const c = document.getElementById("c"), x = c.getContext("2d");
+const draw = () => {
+  const now = Date.now(), t = now / 1000;
+  x.fillStyle = "#1d3557"; x.fillRect(0, 0, 640, 360);
+  x.fillStyle = "#e63946"; x.fillRect(40 + 260 * (1 + Math.sin(t * 2)), 150, 60, 60);
+  const v = now & 0xffffff;
+  for (let i = 0; i < 24; i++) { x.fillStyle = (v >> (23 - i)) & 1 ? "#fff" : "#000"; x.fillRect(i * 26 + 7, 300, 24, 40); }
+  requestAnimationFrame(draw);
+};
+draw();
+</script>

@@ -87,16 +87,19 @@ pub struct StreamTap {
 
 impl Tap for StreamTap {
     fn on_event(&mut self, event: &DcastEvent) {
+        // Media (tile frames, sound) is its own track: sent as captured, never batched with the
+        // state read in progress.
+        let media = matches!(event.payload, domcast_format::EventPayload::Tile(_) | domcast_format::EventPayload::Aud(_));
         let out = self.publisher.event(event.clone());
         match &mut self.read {
-            Some(batch) => batch.extend(out),
-            None if !out.is_empty() => {
+            Some(batch) if !media => batch.extend(out),
+            _ if !out.is_empty() => {
                 let (wire, ready) = self.prep.events(&out);
                 let mut hub = self.hub.lock().unwrap();
                 hub.insert(ready);
                 hub.publish(&wire);
             }
-            None => {}
+            _ => {}
         }
     }
 
@@ -178,6 +181,12 @@ impl LiveStream {
     /// Enables takeover through the recorder's session.
     pub fn set_control(&self, control: Arc<dyn PageControl>) {
         let _ = self.control.set(control);
+    }
+
+    /// The bits/s the recorder's pixel tile encoders may produce, kept up to date from the
+    /// viewers' links ([`Hub::update_media_budget`]); give it to `RecordOpts::tile_budget`.
+    pub fn media_budget(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        self.hub.lock().unwrap().media_budget()
     }
 
     pub fn stats(&self) -> HubStats {

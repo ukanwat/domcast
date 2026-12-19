@@ -33,16 +33,50 @@ domcast live --host 0.0.0.0 --allow-origin https://8788-<id>.preview.example   #
 $ domcast live --help
 Drive a headless browser from a normal tab: live stream + viewer page with a URL bar
 
+Video and canvas play as real-time tracks at the link's rate. Sound needs a PulseAudio server for the user (or PipeWire's pulse server) with `pactl` and `parec` (Debian/Ubuntu: `apt install pulseaudio pulseaudio-utils`, then `pulseaudio --start --exit-idle-time=-1`); without one the session runs silent and says so.
+
 Usage: domcast live [OPTIONS] [URL]
 
 Arguments:
-  [URL]  Start URL (default https://example.com)
+  [URL]
+          Start URL (default https://example.com)
 
 Options:
-      --port <PORT>            Stream port; the viewer page is served on the next port [default: 8787]
-      --host <HOST>            Interface to bind (127.0.0.1; use 0.0.0.0 only behind a proxy such as a sandbox preview) [default: 127.0.0.1]
-      --idle-exit <IDLE_EXIT>  Exit when no viewer has been connected for this long [default: 10m]
-      --deadline <DEADLINE>    Exit after this long regardless [default: 120m]
-      --headed                 Show the browser window
-      --allow-origin <ORIGIN>  A browser origin (scheme://host[:port]) whose pages may connect to the stream, besides pages on the stream's own host, e.g. a sandbox preview URL of the viewer page (repeatable)
+          Emit machine-readable JSON only to stdout
+
+      --port <PORT>
+          Stream port; the viewer page is served on the next port
+          
+          [default: 8787]
+
+      --host <HOST>
+          Interface to bind (127.0.0.1; use 0.0.0.0 only behind a proxy such as a sandbox preview)
+          
+          [default: 127.0.0.1]
+
+          Suppress non-error progress output on stderr
+
+      --idle-exit <IDLE_EXIT>
+          Exit when no viewer has been connected for this long
+          
+          [default: 10m]
+
+          Enable verbose diagnostic logging on stderr
+
+      --deadline <DEADLINE>
+          Exit after this long regardless
+          
+          [default: 120m]
+
+          Allow overwriting existing output files
+
+          Explicit path to domcast TOML config file
+
+      --headed
+          Show the browser window
+
+      --allow-origin <ORIGIN>
+          A browser origin (scheme://host[:port]) whose pages may connect to the stream, besides pages on the stream's own host, e.g. a sandbox preview URL of the viewer page (repeatable)
+
+          Print help (see a summary with '-h')
 ```

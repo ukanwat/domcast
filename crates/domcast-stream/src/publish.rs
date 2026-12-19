@@ -343,9 +343,11 @@ impl Publisher {
         let map = &self.url_to_hash;
         match kind {
             Kind::Css => rewrite_css(raw, base, map, &self.css_by_url, &mut HashSet::new()),
-            // A URL whose bytes have not arrived stays as it is (pending; fixed up later).
-            Kind::Srcset => rewrite_url_attr(UrlAttr::Srcset, raw, base, map).unwrap_or_else(|| raw.to_string()),
-            Kind::Url => rewrite_url_attr(UrlAttr::Single, raw, base, map).unwrap_or_else(|| raw.to_string()),
+            // Every URL a viewer gets is an asset ref or nothing: one whose bytes have not
+            // arrived is published empty (and fixed up when they land), never as the page's own
+            // URL, which a viewer would resolve against its own origin.
+            Kind::Srcset => rewrite_url_attr(UrlAttr::Srcset, raw, base, map).unwrap_or_default(),
+            Kind::Url => rewrite_url_attr(UrlAttr::Single, raw, base, map).unwrap_or_default(),
             Kind::LinkHref => {
                 let mut attrs = BTreeMap::new();
                 attrs.insert("rel".to_string(), "stylesheet".to_string());
@@ -410,6 +412,12 @@ impl Publisher {
             EventPayload::Tile(tile) => {
                 if let Some(hash) = tile.a.as_ref().and_then(|a| map.get(a)) {
                     tile.a = Some(hash.clone());
+                }
+            }
+            // So do an audio run's (`aud:<key>`).
+            EventPayload::Aud(aud) => {
+                if let Some(hash) = map.get(&aud.a) {
+                    aud.a = hash.clone();
                 }
             }
             _ => {}
@@ -575,7 +583,7 @@ pub(crate) mod tests {
         p.event(kf(0, frame(page(), vec![], vec![])));
         let (asset, _) = p.asset("tile:0011223344556677", "video/x-dcast-tile", b"frame bytes");
         let hash = asset.unwrap().hash;
-        let tile = domcast_format::TileEvent { epoch: 1, id: 6, w: 2, h: 2, css_box: Some([1.0, 1.0]), a: Some("tile:0011223344556677".into()), key: true, codec: Some("vp09.00.10.08.01.06.06.06.00".into()), drm: false, extra: Default::default() };
+        let tile = domcast_format::TileEvent { epoch: 1, id: 6, w: 2, h: 2, css_box: Some([1.0, 1.0]), a: Some("tile:0011223344556677".into()), key: true, codec: Some("vp09.00.10.08.01.06.06.06.00".into()), drm: false, snd: false, extra: Default::default() };
         let out = p.event(DcastEvent::new(10, EventPayload::Tile(tile)));
         let EventPayload::Tile(t) = &out[0].payload else { panic!("{out:?}") };
         assert_eq!(t.a.as_deref(), Some(hash.as_str()));

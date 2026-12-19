@@ -194,12 +194,20 @@ pub fn decode_asset(payload: &[u8]) -> Result<(AssetHeader, &[u8]), FrameError> 
 
 static ASSET_REF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"dcast://a/([0-9a-f]{16})").unwrap());
 
-/// Asset hashes a published batch refers to (`dcast://a/<hash>` anywhere, plus `can` assets).
+/// Asset hashes a published batch refers to (`dcast://a/<hash>` anywhere, plus the assets of
+/// `can`, `tile` and `aud` events, which name theirs by hash).
 pub fn referenced_assets(json: &str, events: &[DcastEvent]) -> BTreeSet<String> {
     let mut out: BTreeSet<String> = ASSET_REF.captures_iter(json).map(|c| c[1].to_string()).collect();
     for ev in events {
-        if let EventPayload::Can(c) = &ev.payload {
-            out.insert(c.asset.clone());
+        match &ev.payload {
+            EventPayload::Can(c) => {
+                out.insert(c.asset.clone());
+            }
+            EventPayload::Tile(t) => out.extend(t.a.clone()),
+            EventPayload::Aud(a) => {
+                out.insert(a.a.clone());
+            }
+            _ => {}
         }
     }
     out
