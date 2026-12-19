@@ -18,6 +18,26 @@ The core depends only on `domcast-format`, `serde_json`, `futures-util` (for a r
 async mutex), `regex`, `url`, `sha2`, `hex` and `base64`. It has no tokio, sockets, filesystem
 access, `std::time::Instant` or wall clock. The host injects time.
 
+## Principles
+
+1. **The engine is truth.** DOM, CSS, values, layout facts and bytes come from Chrome through CDP. In-page code only reports *that* the user did something.
+2. **Record state; events only say where.** DOM events mark which subtrees changed; the engine re-reads those subtrees and diffs states. Nothing is reconstructed from events.
+3. **One event format for files and streams.** A sink receives the same events whether it writes a `.dcast` or streams them.
+4. **DOM where DOM is truth, real media bytes where media is, pixels only where pixels are truth** (canvas, blob/MSE video: `opaque`).
+5. **Recordings verify themselves.** The stop-time self-check replays the stream against the engine's final state; drift, late reads and unreadable frames make `rec` fail (exit 6) instead of reporting ok.
+
+## How state is read
+
+- **Full reads** (the document, its values, every child frame): `DOMSnapshot.captureSnapshot` + `Page.getLayoutMetrics` + the structure. Only the first read of a document uses `DOM.getDocument` (it pushes the tree so the DOM agent reports changes, and numbers nodes); later full reads use `DOM.describeNode` on the document root, which reads the same state without renumbering, so node ids stay stable for the document's life. Deep trees are read in chunks of depth 100 (Chrome's CBOR converter cannot serialize deeper responses). Full reads run for a new document, a resync, and as a heartbeat spaced to at least 20x their own cost; the heartbeat also re-reads every sheet and the top layer.
+- **Subtree reads** (everything else): DOM events mark subtree roots and single nodes dirty; a read describes just those, reads the live values of value-bearing nodes in the isolated world, and diffs only the affected units. A move whose two events land in different reads is a move, never a duplicate (`add` of a live id is a move everywhere: recorder, reconstructor, player; the verifier rejects anything else).
+- **Timestamps** are a read's start, the earliest moment its state holds; events produced while a read is in flight are emitted around it in time order.
+- **Order, not time, decides drift.** CDP delivers a connection's events and responses in order; the transport keeps that order (each response carries the wire position of the last event before it, and `send_ordered` returns a state read only after the event loop handled those events). A heartbeat read is then compared with exactly the changes reported before it: whatever it finds that no prior event marked is drift.
+- **Nothing starves a read.** Asset byte reads run off the event loop (`RecordingSession::pump`); a sheet that changed while it was read is re-read once per tick after the state read; readiness for a first keyframe waits only for first-time sheet reads.
+
+## Streaming
+
+There is one path: dirty-subtree reads feed `EventSink::on_event` in timeline order, the same events a file gets. A live sink plugs in at the seam below; nothing else changes.
+
 ## The seam
 
 ```text
@@ -60,7 +80,7 @@ session.setup(); session.begin(); ... session.end() / finish()
 
 ### `RecordingSession`: the async driver (no runtime, no timers)
 
-`setup()` enables domains and installs the reporter. `begin()` navigates if a URL is given. `run()` is the event loop. `tick()` should be called every 100–250 ms for mutation flushing, periodic keyframes and canvas frames. `mark()` adds a marker. `end()` emits `on_end`; with `ArchiveSink`, `finish()` returns a `PendingArchive`. Under the session sits the sans-IO `RecorderEngine`, usable on its own: `handle_event(method, params, now_ms)`, `handle_response(followup, result, now_ms)` and `tick(now_ms)` all return `Vec<CdpCommand>` to send. See `tests/engine_sansio.rs`.
+`setup()` enables domains and installs the reporter. `begin()` navigates if a URL is given. `run()` is the event loop. `tick()` (every ~50 ms) starts state reads, periodic keyframes and canvas frames; its reads are ordered after the events that preceded them (`CdpTransport::send_ordered`). `pump()` runs asset byte reads off the event loop; call it from its own loop. `mark()` adds a marker. `end()` emits `on_end`; with `ArchiveSink`, `finish()` returns a `PendingArchive`. Under the session sits the sans-IO `RecorderEngine`, usable on its own: `handle_event(method, params, now_ms)`, `handle_response(followup, result, now_ms)` and `tick(now_ms)` all return `Vec<CdpCommand>` to send. See `tests/engine_sansio.rs`.
 
 ### `EventSink`: where the recording goes
 
@@ -73,12 +93,12 @@ contributes only interaction signals.
 
 | Data | Source |
 |---|---|
-| DOM tree, incl. closed shadow roots and same-process iframes | `DOM.getDocument({depth:-1, pierce:true})` → engine-side mirror |
+| DOM tree, incl. closed shadow roots and same-process iframes | `DOM.getDocument` once per document, then `DOM.describeNode` (pierce, chunked by depth) → engine-side mirror |
 | DOM changes | `DOM.childNodeInserted/Removed`, `setChildNodes` (after `DOM.requestChildNodes`), `attributeModified/Removed`, `characterDataModified`, `shadowRootPushed/Popped`, `childNodeCountUpdated`, `documentUpdated` |
 | Keyframes | Serialized from the mirror (no page JS). Form values and `<img>.currentSrc` come from `DOMSnapshot.captureSnapshot`; window scroll and viewport from `Page.getLayoutMetrics` |
 | Stylesheets | `CSS.styleSheetAdded/Changed/Removed` plus `DOM.adoptedStyleSheetsModified`. Text is read from the sheet's live `cssRules` via `DOM.resolveNode` + `Runtime.callFunctionOn` in the isolated world; for cross-origin sheets the fallback is `CSS.getStyleSheetText`. `<style>`/`<link rel=stylesheet>` are recorded as `<style>` holding that text, so cascade order is kept |
-| Bytes (images, fonts, CSS, SVG) | `Network.getResponseBody` on `loadingFinished`; `Page.getResourceTree` + `getResourceContent` at stop; an HTTP fetch with the page's cookies only for leftovers |
-| Click/hover target, selector, label | `DOM.getNodeForLocation` at the reported pointer position, resolved against the mirror (pierces closed shadow) |
+| Bytes (images, fonts, CSS, SVG, media) | `Network.getResponseBody` on `loadingFinished` of successful responses (a 206 only when it covers the whole resource); `Page.getResourceTree` + `getResourceContent` at stop. Nothing is ever fetched outside the browser: a reference Chrome never loaded is removed and reported as unresolved |
+| Click target, selector, label, locator | The event's own target (reporter handle → `DOM.describeNode`); keyboard clicks use the target's box centre. Hover uses `DOM.getNodeForLocation`. Locator role/name from `Accessibility.getPartialAXTree` |
 | Focus/input/scroll/selection targets | The reporter keeps the event target in a handle table; the engine takes it via `Runtime.evaluate` (isolated world) → `DOM.requestNode` |
 | Input values, element scroll offsets | `Runtime.callFunctionOn` on the resolved node (`value`/`checked`/`selectedIndex`, `scrollLeft/Top`); passwords are masked |
 | Top layer (modal dialogs, popovers) | `DOM.topLayerElementsUpdated` + `DOM.getTopLayerElements` |
@@ -92,15 +112,18 @@ contributes only interaction signals.
 - **Live form state.** `value` and `checked` are not DOM attributes. Values come from `DOMSnapshot` at keyframes and from `callFunctionOn` on input events.
 - **Element scroll offsets between keyframes.** These are read by `callFunctionOn` when the reporter signals a scroll.
 
-**Not captured in v1:**
-- Out-of-process (cross-site) iframes; this would need `Target.setAutoAttach` sessions.
-- Mutations inside same-process iframes after the keyframe (the player registers only top-document nodes).
+**Also recorded:** out-of-process iframes (`Target.setAutoAttach`, flattened, one engine session each; a child whose reads fail is given up and counted as `unreadable_frames`), media playback state (`media` events, presented-frame time while paused), focus with `:focus-visible` (`fv`), canvas pixels and focus re-stated after every keyframe.
+
+**Known limits:**
+- Changes inside out-of-process frames are read per frame (whole child document), not per subtree; their nodes deeper than 100 levels are read only by full reads.
 - Scroll positions of elements inside closed shadow roots; the reporter sees the retargeted host.
-- `<video>` frames.
+- A recording lives in memory until stop: a killed recorder leaves no file (its Chrome is ended by a watchdog).
 
 ## Engine notes (verified against Chrome 158)
 
-- **`DOM.childNodeInserted` does not carry subtrees.** An inserted element arrives with `childNodeCount > 0` and no `children`. The engine calls `DOM.requestChildNodes({depth:-1, pierce:true})` and applies the resulting `DOM.setChildNodes`. The same holds for `DOM.shadowRootPushed`, whose content follows as `childNodeCountUpdated`.
+- **`DOM.childNodeInserted` does not carry subtrees.** An inserted element arrives with `childNodeCount > 0` and no `children`. The engine calls `DOM.requestChildNodes` (depth 100) so the agent reports changes inside it; the content itself is read by the subtree read. The same holds for `DOM.shadowRootPushed`.
+- **`DOM.getDocument` renumbers every node** (ids are monotonic across calls). Events already in flight then carry the old numbering; re-calling it on every read cascades into ever more full reads. It is called once per document.
+- **`el.style.x = …` reports no attribute change**, only `DOM.inlineStyleInvalidated`.
 - **`CSS.getStyleSheetText` is stale after CSSOM edits.** After `sheet.insertRule(...)` on an inline `<style>`, or on a constructed sheet, `CSS.styleSheetChanged` fires but `getStyleSheetText` still returns the original text. Production CSS-in-JS (styled-components, emotion) inserts every rule this way. So on `styleSheetAdded`/`styleSheetChanged`/`adoptedStyleSheetsModified` the engine re-reads `cssRules` of the owner node or the adopting document/shadow root, resolved with `DOM.resolveNode({..., executionContextId: <isolated world>})`. Reads are coalesced per sheet: one in flight, one re-read queued.
 - **Isolated-world bindings are invisible to the page.** `Runtime.addBinding({name, executionContextName:"domcast"})` plus `addScriptToEvaluateOnNewDocument({worldName:"domcast"})` exposes the binding only in that world. In the main world `typeof __dcIx === "undefined"`. Its `Runtime.executionContextCreated` has `name:"domcast"`, which gives the context id used for node resolution.
 - **`DOM.enable({includeWhitespace:"all"})` is required.** The default omits whitespace-only text nodes, which changes inline layout on replay.
