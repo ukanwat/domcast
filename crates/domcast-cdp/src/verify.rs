@@ -156,7 +156,9 @@ html, body {{ margin: 0; padding: 0; width: {w}px; height: {h}px; overflow: hidd
                         } else {
                             format!("{text} ({url})")
                         };
-                        ce.lock().await.push(full);
+                        if !is_markup_diagnostic(&full) {
+                            ce.lock().await.push(full);
+                        }
                     }
                 }
                 _ => {}
@@ -276,6 +278,17 @@ html, body {{ margin: 0; padding: 0; width: {w}px; height: {h}px; overflow: hidd
     })
 }
 
+/// Blink's attribute-parse diagnostics (`Error: <svg> attribute width: Expected length, "auto".`)
+/// for markup the page really has: the replay reproduces the DOM faithfully, and these are
+/// neither a URL nor a resource load. Every other console error counts.
+fn is_markup_diagnostic(msg: &str) -> bool {
+    let Some(rest) = msg.strip_prefix("Error: <") else { return false };
+    let Some((tag, rest)) = rest.split_once("> attribute ") else { return false };
+    let Some((attr, rest)) = rest.split_once(": ") else { return false };
+    let ident = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == ':');
+    ident(tag) && ident(attr) && rest.starts_with("Expected ")
+}
+
 /// Layout of one node of a replay at a given time: border box in recorded-viewport CSS px,
 /// and (on request) a few computed styles.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -381,4 +394,17 @@ html, body {{ margin: 0; padding: 0; width: {w}px; height: {h}px; overflow: hidd
     chrome.shutdown().await;
     server.shutdown();
     result
+}
+
+#[cfg(test)]
+mod markup_tests {
+    use super::is_markup_diagnostic;
+
+    #[test]
+    fn only_attribute_parse_diagnostics_are_markup() {
+        assert!(is_markup_diagnostic(r#"Error: <svg> attribute width: Expected length, "auto". (http://127.0.0.1:1/player.min.js)"#));
+        assert!(is_markup_diagnostic(r#"Error: <path> attribute d: Expected number, "M.87 19.x". (x)"#));
+        assert!(!is_markup_diagnostic("Loading the image 'https://x/a.png' violates the following Content Security Policy directive"));
+        assert!(!is_markup_diagnostic("Error: failed to load resource"));
+    }
 }
