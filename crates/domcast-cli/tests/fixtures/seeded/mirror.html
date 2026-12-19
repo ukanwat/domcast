@@ -1,0 +1,39 @@
+<!doctype html><title>Sign up</title>
+<input id="email"><input id="name">
+<p>Mail: <em id="replaced">Your email</em></p>
+<p id="inplace">-</p>
+<div id="markup"></div>
+<p id="echo">none</p>
+<p id="hint">Type your address</p>
+<i id="initial"></i>
+<p id="own">Free up to four berths</p>
+<script>
+// Types an address and a name with real editing commands, and copies them the ways pages do.
+const $ = (id) => document.getElementById(id);
+const node = $("inplace").firstChild;
+$("email").addEventListener("input", (e) => {
+  const v = e.target.value, done = v.endsWith(".com");
+  $("replaced").textContent = v;                                  // a new text node on every key
+  node.data = v;                                                  // the same text node
+  $("markup").innerHTML = `<small>Preview</small><b title="${v}">${v}</b>`; // new elements too
+  $("hint").textContent = done ? "Looks good" : `“${v}” is not an address yet`; // never the whole value
+  console.log("draft", v);
+  document.title = done ? "Sign up" : `${v} - Sign up`;
+  history.replaceState(null, "", done ? "?" : `?draft=${encodeURIComponent(v)}`);
+});
+$("name").addEventListener("input", (e) => { $("initial").textContent = e.target.value[0]; });
+const type = (el, text, then) => {
+  let i = 0;
+  el.focus();
+  const iv = setInterval(() => {
+    document.execCommand("insertText", false, text[i++]);
+    if (i === text.length) { clearInterval(iv); then && then(); }
+  }, 70);
+};
+// The same text with no input anywhere: only the element's own history tells.
+const echo = (text) => {
+  let i = 0;
+  const iv = setInterval(() => { $("echo").textContent = text.slice(0, ++i); if (i === text.length) clearInterval(iv); }, 70);
+};
+setTimeout(() => { echo("mary.major@example.org"); type($("email"), "jane.doe@example.com", () => type($("name"), "Jane Doe")); }, 500);
+</script>

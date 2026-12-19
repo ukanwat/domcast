@@ -9,7 +9,8 @@
 //! Pixels (images, canvas bitmaps, tiles, media) are not text and can't be text-redacted; a
 //! selector rule removes them.
 
-use domcast_format::{DcastArchive, DcastDocument, DcastError, DcastEvent, Result, parse_json};
+use crate::secrets::Said;
+use domcast_format::{Annotation, DcastArchive, DcastDocument, DcastError, DcastEvent, EventPayload, PtrEvent, Result, parse_json};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
@@ -108,6 +109,93 @@ pub(crate) fn rewrite_document_strings(doc: &mut DcastDocument, f: &mut dyn FnMu
     r
 }
 
+/// Runs `f` on every string of `ev` outside the DOM that says something: labels, titles, URLs,
+/// console and network text, marks, stylesheets. Unlike [`rewrite_event_strings`] it leaves out
+/// what is structure (enum values, CSS property names, roles), so it can take rules that match
+/// single words.
+pub(crate) fn each_said(ev: &mut DcastEvent, f: &mut dyn FnMut(&mut String, Said)) {
+    let mut text = |s: &mut String| f(s, Said::Text);
+    match &mut ev.payload {
+        EventPayload::Kf(kf) => {
+            text(&mut kf.frame.url);
+            text(&mut kf.frame.title);
+            kf.frame.sheets.iter_mut().for_each(|s| f(&mut s.css, Said::Css));
+        }
+        EventPayload::Css(c) => [&mut c.css, &mut c.rule].into_iter().flatten().for_each(|s| f(s, Said::Css)),
+        EventPayload::Ptr(p) => each_pointer_string(p, &mut text),
+        EventPayload::Nav(n) => [&mut n.url, &mut n.title].into_iter().for_each(text),
+        EventPayload::Log(l) => text(&mut l.text),
+        EventPayload::Net(n) => {
+            text(&mut n.url);
+            [&mut n.req_body, &mut n.res_body].into_iter().flatten().for_each(text);
+        }
+        EventPayload::Mark(m) => {
+            text(&mut m.name);
+            [&mut m.label, &mut m.sel].into_iter().flatten().for_each(&mut text);
+            if let Some(v) = &mut m.data {
+                each_string_mut(v, &mut text);
+            }
+        }
+        EventPayload::Unknown(u) => {
+            each_string_mut(&mut u.raw, &mut text);
+        }
+        _ => {}
+    }
+}
+
+/// [`each_said`] for an annotation.
+pub(crate) fn each_said_note(a: &mut Annotation, f: &mut dyn FnMut(&mut String, Said)) {
+    f(&mut a.text, Said::Text);
+    if let Some(v) = &mut a.meta {
+        each_string_mut(v, &mut |s| f(s, Said::Text));
+    }
+}
+
+/// [`each_said`] for a whole archive.
+pub(crate) fn each_said_everywhere(archive: &mut DcastArchive, f: &mut dyn FnMut(&mut String, Said)) -> Result<()> {
+    let doc = &mut archive.doc;
+    doc.events.iter_mut().for_each(|ev| each_said(ev, f));
+    doc.annotations.iter_mut().for_each(|a| each_said_note(a, f));
+    let meta = &mut doc.meta;
+    let mut text = |s: &mut String| f(s, Said::Text);
+    text(&mut meta.title);
+    text(&mut meta.url);
+    for p in &mut meta.pages {
+        text(&mut p.title);
+        text(&mut p.url);
+    }
+    for m in &mut meta.markers {
+        text(&mut m.name);
+        m.label.iter_mut().for_each(&mut text);
+        if let Some(v) = &mut m.data {
+            each_string_mut(v, &mut text);
+        }
+    }
+    doc.assets.values_mut().filter_map(|a| a.orig_url.as_mut()).for_each(text);
+    rewrite_text_assets_as(archive, &mut |mime, s| {
+        let m = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        f(s, match m.as_str() {
+            "text/css" => Said::Css,
+            "text/html" => Said::Markup,
+            _ if m.ends_with("xml") => Said::Markup,
+            _ => Said::Text,
+        })
+    })
+}
+
+/// Every string a pointer event says about its target: label, selector and locator (all but the
+/// role, which is structure and which a redacted element keeps).
+pub(crate) fn each_pointer_string(ptr: &mut PtrEvent, f: &mut dyn FnMut(&mut String)) {
+    for s in [ptr.label.as_mut(), ptr.sel.as_mut()].into_iter().flatten() {
+        f(s);
+    }
+    if let Some(loc) = ptr.loc.as_mut() {
+        let role = std::mem::take(&mut loc.role);
+        let _ = rewrite_strings(loc, f);
+        loc.role = role;
+    }
+}
+
 /// Called with (time, node id, location, string).
 pub(crate) type StringVisitor<'a> = dyn FnMut(u64, Option<u32>, &str, &str) + 'a;
 
@@ -176,6 +264,11 @@ pub(crate) fn text_assets(archive: &DcastArchive) -> Vec<(String, String, String
 /// its new bytes, and every reference to the old key (`dcast://a/<key>` in any string, or the
 /// bare key) follows it.
 pub(crate) fn rewrite_text_assets(archive: &mut DcastArchive, f: &mut dyn FnMut(&mut String)) -> Result<()> {
+    rewrite_text_assets_as(archive, &mut |_, s| f(s))
+}
+
+/// [`rewrite_text_assets`], with each asset's MIME type.
+fn rewrite_text_assets_as(archive: &mut DcastArchive, f: &mut dyn FnMut(&str, &mut String)) -> Result<()> {
     let keys: Vec<(String, String)> =
         archive.doc.assets.iter().filter(|(_, e)| is_text_mime(&e.mime)).map(|(k, e)| (k.clone(), e.mime.clone())).collect();
     let mut renamed = Vec::new();
@@ -183,7 +276,7 @@ pub(crate) fn rewrite_text_assets(archive: &mut DcastArchive, f: &mut dyn FnMut(
         let Some(bytes) = archive.assets.get(&key) else { continue };
         let (mut text, utf8) = bytes_to_text(bytes);
         let before = text.clone();
-        f(&mut text);
+        f(&mime, &mut text);
         if text == before {
             continue;
         }

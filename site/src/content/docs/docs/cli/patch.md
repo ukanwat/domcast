@@ -11,12 +11,19 @@ holds at every point in the timeline and the original text is no longer in the f
 `--blur`, `--redact-regex`; limit them in time with `--range`/`--from`/`--to`; or put them in a
 JSON file with `--spec`. `--blur` redacts and also writes a blur filter into the element's inline
 style, so it shows blurred in every player and export. `--dry-run` reports match counts per op. `--verify-no-pii` exits 6 if
-the output still contains something that looks like an email, JWT, API key or card number.
+the output still contains something that looks like an email, JWT, API key or card number, or has a
+field that is redacted at only some moments.
 
 Selector rules follow the page's state: an element that matches at any moment is redacted
 everywhere it appears, including copies added later by re-renders. A redacted element keeps its
-box and loses its content. Text rules see each text node and attribute value as one string,
-however the page split it up.
+box and loses its content.
+
+Text rules (`--redact-regex`, `--replace`) work on fields over time: if a text, attribute or form
+value matches at any moment, it is rewritten at every moment, so each keystroke of a typed value
+goes, also in elements that mirror the typing by replacing their text or markup. Copies of 4 or
+more characters of a typed secret go wherever they are ("No results for jane.do"). Text drawn on a
+canvas or in a video, and a value that was never finished, can't be matched: use `--redact` with a
+selector for those.
 
 ## Examples
 

@@ -112,7 +112,7 @@ and `--to-playwright`.
 - `domcast patch` rewrites the file itself, at every moment of the timeline. Selector rules follow
   the page's state (an element that matches at any moment is redacted everywhere it appears, including
   copies a re-render adds later), and text rules cover every field, so the keystroke prefixes of a
-  typed email go too. `--verify-no-pii` fails if anything that looks like an email, JWT, API key or
+  typed email go too, also where the page mirrors the typing. `--verify-no-pii` fails if anything that looks like an email, JWT, API key or
   card number is left.
 - `rec --redact rules.json` applies the same rules before anything is written.
 - Pixels (images, canvas tiles) can't be text-redacted. A selector rule drops them from the element.

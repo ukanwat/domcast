@@ -308,12 +308,15 @@ fn collect_tree(
 pub(crate) struct Hit {
     pub matched: bool,
     pub inside: bool,
-    /// The node's identity, for rules that track fields per node.
+    /// The node's identity, for rules that track fields (see `fields.rs`): in an iframe's
+    /// document too, under the page's epoch (the recorder's node ids are page-wide).
     pub key: Key,
 }
 
 /// An op, applied to every representation of the nodes in its scope.
 pub(crate) trait Rewriter {
+    /// A keyframe or a mutation batch begins; its nodes follow.
+    fn batch(&mut self, _keyframe: bool) {}
     /// An element in a keyframe tree or an added subtree. Return false to drop it with its subtree.
     fn element(&mut self, _hit: Hit, _tag: &str, _attrs: &mut BTreeMap<String, String>) -> bool {
         true
@@ -330,6 +333,8 @@ pub(crate) trait Rewriter {
     fn pointer(&mut self, _ptr: &mut PtrEvent) {}
     /// A stylesheet of an iframe document whose `<iframe>` has `hit`.
     fn frame_sheet(&mut self, _hit: Hit, _css: &mut String) {}
+    /// An iframe document (its url, title and stylesheets; its tree is handled node by node).
+    fn frame(&mut self, _hit: Hit, _frame: &mut FrameSnapshot) {}
     /// A node's pixels or playback: a `can` bitmap, a `tile` frame (its whole track goes with
     /// it, as scope is a union over time) or a `media` state. Return false to drop it.
     fn canvas(&mut self, _hit: Hit) -> bool {
@@ -394,13 +399,15 @@ impl RewriteWalk {
         match &mut ev.payload {
             EventPayload::Kf(kf) => {
                 let e = kf.epoch;
+                rw.batch(true);
                 gone.retain(|k| k.0 != e);
-                rewrite_tree(&mut kf.frame.tree, e, scope, rw, gone);
-                rewrite_inputs(&mut kf.frame.inputs, e, scope, rw, gone);
+                rewrite_tree(&mut kf.frame.tree, e, e, scope, rw, gone);
+                rewrite_inputs(&mut kf.frame.inputs, e, e, scope, rw, gone);
                 kf.frame.top_layer.retain(|t| !gone.contains(&(e, t.id)));
             }
             EventPayload::Mut(m) => {
                 let e = m.epoch;
+                rw.batch(false);
                 m.rem.retain(|id| !gone.contains(&(e, *id)));
                 let batch: HashMap<u32, usize> =
                     m.add.iter().enumerate().map(|(i, a)| (a.n.id(), i)).collect();
@@ -410,7 +417,7 @@ impl RewriteWalk {
                         mark_gone(&add.n, e, gone);
                         continue;
                     }
-                    if !rewrite_tree(&mut add.n, e, scope, rw, gone) {
+                    if !rewrite_tree(&mut add.n, e, e, scope, rw, gone) {
                         continue;
                     }
                     if let Some(prev) = add.prev
@@ -475,13 +482,18 @@ impl RewriteWalk {
 }
 
 fn hit(scope: &Scope, key: Key) -> Hit {
-    Hit { matched: scope.matched(key), inside: scope.inside(key), key }
+    hit_in(scope, key, key.0)
+}
+
+/// `hit` for a node of a tree of page `page` (`key` is its identity in the scope).
+fn hit_in(scope: &Scope, key: Key, page: u32) -> Hit {
+    Hit { matched: scope.matched(key), inside: scope.inside(key), key: (page, key.1) }
 }
 
 /// Rewrites one tree in place; false if its root is dropped.
-fn rewrite_tree(node: &mut DomNode, epoch: u32, scope: &Scope, rw: &mut dyn Rewriter, gone: &mut HashSet<Key>) -> bool {
+fn rewrite_tree(node: &mut DomNode, epoch: u32, page: u32, scope: &Scope, rw: &mut dyn Rewriter, gone: &mut HashSet<Key>) -> bool {
     let key = (epoch, node.id());
-    let h = hit(scope, key);
+    let h = hit_in(scope, key, page);
     match node {
         DomNode::Text { text, .. } => {
             gone.remove(&key);
@@ -494,12 +506,12 @@ fn rewrite_tree(node: &mut DomNode, epoch: u32, scope: &Scope, rw: &mut dyn Rewr
                 return false;
             }
             gone.remove(&key);
-            children.retain_mut(|c| rewrite_tree(c, epoch, scope, rw, gone));
+            children.retain_mut(|c| rewrite_tree(c, epoch, page, scope, rw, gone));
             true
         }
         DomNode::ShadowRoot { children, .. } => {
             gone.remove(&key);
-            children.retain_mut(|c| rewrite_tree(c, epoch, scope, rw, gone));
+            children.retain_mut(|c| rewrite_tree(c, epoch, page, scope, rw, gone));
             true
         }
         DomNode::Frame { frame, .. } => {
@@ -510,9 +522,10 @@ fn rewrite_tree(node: &mut DomNode, epoch: u32, scope: &Scope, rw: &mut dyn Rewr
             for s in &mut frame.sheets {
                 rw.frame_sheet(h, &mut s.css);
             }
+            rw.frame(h, frame);
             let mut local_gone = HashSet::new();
-            rewrite_tree(&mut frame.tree, FRAME_EPOCH, &local, rw, &mut local_gone);
-            rewrite_inputs(&mut frame.inputs, FRAME_EPOCH, &local, rw, &local_gone);
+            rewrite_tree(&mut frame.tree, FRAME_EPOCH, page, &local, rw, &mut local_gone);
+            rewrite_inputs(&mut frame.inputs, FRAME_EPOCH, page, &local, rw, &local_gone);
             frame.top_layer.retain(|t| !local_gone.contains(&(FRAME_EPOCH, t.id)));
             true
         }
@@ -523,13 +536,13 @@ fn rewrite_tree(node: &mut DomNode, epoch: u32, scope: &Scope, rw: &mut dyn Rewr
     }
 }
 
-fn rewrite_inputs(inputs: &mut Vec<InputState>, epoch: u32, scope: &Scope, rw: &mut dyn Rewriter, gone: &HashSet<Key>) {
+fn rewrite_inputs(inputs: &mut Vec<InputState>, epoch: u32, page: u32, scope: &Scope, rw: &mut dyn Rewriter, gone: &HashSet<Key>) {
     inputs.retain_mut(|inp| {
         let k = (epoch, inp.id);
         if gone.contains(&k) {
             return false;
         }
-        rw.input_value(hit(scope, k), &mut inp.val);
+        rw.input_value(hit_in(scope, k, page), &mut inp.val);
         true
     });
 }
