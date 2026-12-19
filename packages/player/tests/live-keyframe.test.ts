@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createLivePlayer, type LivePlayer } from "../src/live";
+import { gzipSync } from "node:zlib";
 import { installBlobUrlMocks, makeFrame } from "./helpers";
 
 // A keyframe of the document the viewer already shows (the engine's periodic refresh, or a
@@ -107,6 +108,24 @@ describe("live: a keyframe of the same document", () => {
     const css = [...rd().querySelectorAll("style")].map((e) => e.textContent).join("\n");
     expect(css).toContain("green");
     expect(css).toContain("i { color: red; }");
+  });
+
+  it("a gzip frame inflates within the files' bound: a bomb is dropped, a normal frame applies", async () => {
+    const gz = (type: number, seq: number, payload: unknown): Uint8Array => {
+      const body = gzipSync(JSON.stringify(payload));
+      const out = new Uint8Array(5 + body.length);
+      out[0] = type;
+      new DataView(out.buffer).setUint32(1, seq, true);
+      out.set(body, 5);
+      return out;
+    };
+    // 20 MB of one repeated text: far beyond 64× its compressed size (unbounded, it would apply).
+    ws.push(gz(0x03, 2, [[100, "mut", { epoch: 0, txt: [[7, "x".repeat(20_000_000)]] }]]));
+    await tick(200);
+    expect(rd().querySelector("p")!.textContent).toBe("one");
+    ws.push(gz(0x03, 3, [[200, "mut", { epoch: 0, txt: [[7, "two"]] }]]));
+    await tick(50);
+    expect(rd().querySelector("p")!.textContent).toBe("two");
   });
 
   it("a new document is rebuilt", async () => {

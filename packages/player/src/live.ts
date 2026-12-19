@@ -135,10 +135,10 @@ const enc = (type: number, json: unknown): Uint8Array => {
   return out;
 };
 
+/** A frame's JSON; a gzip frame inflates with the files' bound (min(64× its size, 512 MiB)). */
 async function jsonOf(p: Uint8Array): Promise<string> {
   if (p[0] !== 0x1f || p[1] !== 0x8b) return new TextDecoder().decode(p);
-  const s = new Blob([p as BlobPart]).stream().pipeThrough(new DecompressionStream("gzip"));
-  return new Response(s).text();
+  return new TextDecoder().decode(await decodeAssetBytes(p, "gzip"));
 }
 
 const percentile = (xs: number[], q: number): number => {
