@@ -61,6 +61,11 @@ impl Default for Pacer {
 }
 
 impl Pacer {
+    /// Bytes written on this connection so far.
+    pub fn written(&self) -> u64 {
+        self.sent
+    }
+
     pub fn on_write(&mut self, bytes: usize, now: f64) {
         let ahead = self.in_flight();
         self.sent += bytes as u64;

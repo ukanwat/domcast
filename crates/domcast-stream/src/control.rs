@@ -227,11 +227,13 @@ pub struct Nav {
     pub s: Option<u64>,
 }
 
-/// A navigation that started: a label for the recording, and whether a new document follows.
+/// A navigation that started: a label for the recording, whether a new document follows, and
+/// where it goes (when known).
 #[derive(Debug, Clone, PartialEq)]
 pub struct NavStarted {
     pub label: String,
     pub new_doc: bool,
+    pub url: Option<String>,
 }
 
 /// `example.com` -> `https://example.com/`; only http(s) and `about:blank` are allowed.
@@ -257,7 +259,7 @@ pub fn normalize_url(raw: &str) -> Result<String, String> {
 impl Nav {
     /// Runs the navigation on the page. Returns a label for the recording's marker.
     pub async fn run(&self, ctl: &dyn PageControl) -> Result<NavStarted, String> {
-        let started = |label: String, new_doc: bool| Ok(NavStarted { label, new_doc });
+        let started = |label: String, new_doc: bool, url: Option<String>| Ok(NavStarted { label, new_doc, url });
         match self.op.as_str() {
             "navigate" => {
                 let url = normalize_url(self.url.as_deref().unwrap_or(""))?;
@@ -266,15 +268,15 @@ impl Nav {
                     return Err(format!("{e} ({url})"));
                 }
                 // No loaderId: a same-document navigation (fragment); no new keyframe follows.
-                started(format!("navigate {url}"), r["loaderId"].as_str().is_some_and(|l| !l.is_empty()))
+                started(format!("navigate {url}"), r["loaderId"].as_str().is_some_and(|l| !l.is_empty()), Some(url))
             }
             "reload" => {
                 ctl.cdp("Page.reload", json!({})).await?;
-                started("reload".into(), true)
+                started("reload".into(), true, None)
             }
             "stop" => {
                 ctl.cdp("Page.stopLoading", json!({})).await?;
-                started("stop".into(), false)
+                started("stop".into(), false, None)
             }
             "back" | "forward" => {
                 let h = ctl.cdp("Page.getNavigationHistory", json!({})).await?;
@@ -285,7 +287,10 @@ impl Nav {
                     .and_then(|e| e.get(usize::try_from(to).ok()?))
                     .ok_or_else(|| format!("no history entry for {}", self.op))?;
                 ctl.cdp("Page.navigateToHistoryEntry", json!({ "entryId": entry["id"] })).await?;
-                started(format!("{} {}", self.op, entry["url"].as_str().unwrap_or("")), true)
+                // A history entry of the same document (an SPA route) commits as a `nav` event to
+                // its URL, not a new document.
+                let url = entry["url"].as_str().unwrap_or("").to_string();
+                started(format!("{} {url}", self.op), true, Some(url))
             }
             other => Err(format!("bad nav op '{other}'")),
         }

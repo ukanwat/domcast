@@ -18,7 +18,7 @@ pub mod publish;
 pub mod server;
 
 pub use control::{Input, PageControl};
-pub use hub::{ControlChange, Hub, HubConfig, HubStats};
+pub use hub::{ControlChange, Hub, HubConfig, HubStats, WirePrep};
 pub use publish::{PublishOpts, Publisher};
 
 /// `DOMCAST_STREAM_LOG=1`: one JSON line per input stage on stderr (received, dispatched,
@@ -74,6 +74,8 @@ pub struct StreamTap {
     hub: Arc<Mutex<Hub>>,
     /// Events of the state read being emitted, sent as one frame when it ends.
     read: Option<Vec<DcastEvent>>,
+    /// Encodes stylesheet texts and assets before the hub's lock is taken.
+    prep: WirePrep,
 }
 
 impl Tap for StreamTap {
@@ -81,7 +83,12 @@ impl Tap for StreamTap {
         let out = self.publisher.event(event);
         match &mut self.read {
             Some(batch) => batch.extend(out.iter().cloned()),
-            None if !out.is_empty() => self.hub.lock().unwrap().publish(&out),
+            None if !out.is_empty() => {
+                let (wire, ready) = self.prep.events(&out);
+                let mut hub = self.hub.lock().unwrap();
+                hub.insert(ready);
+                hub.publish(&wire);
+            }
             None => {}
         }
         out
@@ -91,18 +98,22 @@ impl Tap for StreamTap {
         if !done {
             self.read = Some(Vec::new());
         } else if let Some(batch) = self.read.take() {
-            self.hub.lock().unwrap().publish_read(index, &batch);
+            let (wire, ready) = self.prep.events(&batch);
+            let mut hub = self.hub.lock().unwrap();
+            hub.insert(ready);
+            hub.publish_read(index, &wire);
         }
     }
 
     fn on_asset(&mut self, key: &str, mime: &str, bytes: &[u8]) -> Vec<DcastEvent> {
         let (asset, fixups) = self.publisher.asset(key, mime, bytes);
+        let mut ready = asset.map(|a| self.prep.asset(a.hash, a.mime, a.bytes)).unwrap_or_default();
+        let (wire, texts) = self.prep.events(&fixups);
         let mut hub = self.hub.lock().unwrap();
-        if let Some(a) = asset {
-            hub.add_asset(a.hash, a.mime, a.bytes);
-        }
+        hub.insert(std::mem::take(&mut ready));
+        hub.insert(texts);
         if !fixups.is_empty() {
-            hub.publish(&fixups);
+            hub.publish(&wire);
         }
         fixups
     }
@@ -133,6 +144,7 @@ impl LiveStream {
             publisher,
             hub: hub.clone(),
             read: None,
+            prep: WirePrep::default(),
         };
         Ok((
             Self {

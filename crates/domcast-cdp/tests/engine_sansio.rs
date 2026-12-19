@@ -99,6 +99,7 @@ fn answer(engine: &mut RecorderEngine<Collect>, page: &mut Page, cmds: Vec<CdpCo
             Followup::SubtreeDone | Followup::Scrollbar => Some(json!({ "result": { "value": 0 } })),
             Followup::ReadyState => Some(json!({ "result": { "value": "complete" } })),
             Followup::Fonts => Some(json!({ "result": { "value": "loaded" } })),
+            Followup::FrameTree => Some(json!({ "frameTree": { "frame": { "id": "top" } } })),
             Followup::ResponseBody { .. } => Some(json!({ "body": "iVBORw0KGgo=", "base64Encoded": true })),
             _ => None,
         };
@@ -527,5 +528,38 @@ fn the_sheet_reread_cap_defers_and_never_drops() {
     }
     for sid in &ids {
         assert!(reread.contains(sid), "{sid} was deferred and then read: {reread:?}");
+    }
+}
+
+#[test]
+fn a_same_document_navigation_is_the_url_of_later_keyframes() {
+    // pushState: a `nav` event, and every later keyframe of the document (a periodic refresh, a
+    // joiner's) carries the new URL, never the one the document was read with.
+    let mut page = Page { body: vec![(10, "p", "home".into())], input_value: String::new() };
+    let opts = RecordOpts { url: None, canvas_fps: 0, keyframe_interval_ms: 500, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    let setup = engine.setup_commands();
+    answer(&mut engine, &mut page, setup, 0);
+    tick(&mut engine, &mut page, 10);
+    tick(&mut engine, &mut page, 100);
+    assert!(engine.has_keyframe());
+    engine.handle_event("Page.navigatedWithinDocument", &json!({ "frameId": "top", "url": "https://app.test/results?q=x" }), 200);
+    page.body[0].2 = "results".into();
+    engine.handle_event("DOM.characterDataModified", &json!({ "nodeId": 1010 }), 300);
+    tick(&mut engine, &mut page, 2000); // past the keyframe interval: a refresh keyframe
+    let sink = engine.sink();
+    let urls: Vec<(&str, String)> = sink
+        .events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::Kf(k) => Some(("kf", k.frame.url.clone())),
+            EventPayload::Nav(n) => Some(("nav", n.url.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(urls.first(), Some(&("kf", "https://app.test/".to_string())), "{urls:?}");
+    assert!(urls.len() >= 3, "a nav and a later keyframe: {urls:?}");
+    for (what, url) in &urls[1..] {
+        assert_eq!(url, "https://app.test/results?q=x", "{what} after the pushState: {urls:?}");
     }
 }

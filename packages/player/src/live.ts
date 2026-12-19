@@ -25,6 +25,11 @@ const WANT = 0x12;
 const GOT = 0x13;
 const MISSING = 0x14;
 const FRAME_PART = 0x09;
+/** The same page address (a trailing slash on an empty path, a fragment aside). */
+const sameUrl = (a: string, b: string): boolean => {
+  const norm = (u: string): string => u.replace(/#.*$/, "").replace(/^([a-z]+:\/\/[^/?]+)\/?(?=$|\?)/i, "$1/");
+  return norm(a) === norm(b);
+};
 
 /** One input for the recorded page, in its CSS pixels (see `domcast_stream::Input`). */
 export type LiveInput =
@@ -65,8 +70,8 @@ export interface LiveTrace {
   inputs: Array<{ s: number; sent: number; recv: number; disp: number }>;
   /** State frames: engine emit (read done), arrived here, applied to the replica, painted. */
   frames: Array<{ seq: number; emit: number; arrived: number; applied: number; painted: number; bytes: number }>;
-  /** Assets: first and last chunk arrival. */
-  assets: Array<{ hash: string; bytes: number; first: number; done: number }>;
+  /** Assets: first and last chunk arrival; `bytes` as sent (`enc`), and its type. */
+  assets: Array<{ hash: string; bytes: number; first: number; done: number; mime: string; enc?: string }>;
 }
 
 export interface PredictionStats {
@@ -204,12 +209,23 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   let hasControl = false;
   // This viewer asked for control: ask again after a reconnect, unless someone else took it.
   let wantControl = false;
-  let pendingNav: { s: number; url: string | null; epoch: number; at: number } | null = null;
+  // The address bar's intent: navigation `s` (typed `url`) shows, loading, until its commit:
+  // published after the server ran it (seq > `from`, from NAV_RESULT) and of its kind: a new
+  // document; or a same-document URL change (pushState, fragment) when the navigation is not a
+  // new document or lands on its target (an SPA history entry). The old page changing its URL
+  // meanwhile does not end it. Commits that arrive before NAV_RESULT are kept and judged when it
+  // lands: an older state never overwrites a newer intent.
+  type Commit = { seq: number; doc: boolean; url: string };
+  let pendingNav: { s: number; url: string | null; at: number; to: { from: number; newDoc: boolean; url: string | null } | null; commits: Commit[] } | null = null;
+  const commits = (to: { from: number; newDoc: boolean; url: string | null }, c: Commit): boolean =>
+    c.seq > to.from && (c.doc || !to.newDoc || (to.url !== null && sameUrl(c.url, to.url)));
   let navError: string | null = null;
   let retry = 0;
   const latencies: number[] = [];
   const trace: LiveTrace = { inputs: [], frames: [], assets: [] };
   const assetFirst = new Map<string, number>();
+  /** Assets with pieces received and not yet handled (queued, decoding): count by hash. */
+  const arriving = new Map<string, number>();
   let receivedBytes = 0;
   let ackedBytes = 0;
   let gotTimer = 0;
@@ -260,9 +276,12 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   let asked = "";
   const askWant = (): void => {
     wantRaf = 0;
-    const want = assets.missing().slice(0, 512);
+    // (One whose pieces are here, not yet handled or decoded, is not asked for again.)
+    const want = assets.missing().filter((h) => !arriving.has(h)).slice(0, 512);
     const key = want.join();
-    if (want.length && key !== asked) send(enc(WANT, { want }));
+    // `n`: what this viewer has received, so the server can tell an asset on its way from a
+    // lost one.
+    if (want.length && key !== asked) send(enc(WANT, { want, n: receivedBytes }));
     asked = key;
   };
 
@@ -351,7 +370,6 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   const track = (e: DcastEvent): void => {
     if (e[1] === "kf") {
       const f = e[2].frame;
-      if (pendingNav && e[2].epoch !== pendingNav.epoch) pendingNav = null; // committed
       if (e[2].epoch !== epoch) {
         // A new document: ops target the old one's nodes and are dropped.
         epoch = e[2].epoch;
@@ -491,6 +509,11 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   const append = (evs: DcastEvent[], seq: number, bytes: number, measure: boolean): void => {
     const now = wallNow();
     for (const e of evs) {
+      if (pendingNav && (e[1] === "nav" || (e[1] === "kf" && e[2].epoch !== epoch))) {
+        const c = { seq, doc: e[1] === "kf" || e[2].kind === "load", url: e[1] === "kf" ? e[2].frame.url : e[2].url };
+        if (!pendingNav.to) pendingNav.commits.push(c);
+        else if (commits(pendingNav.to, c)) pendingNav = null;
+      }
       if (e[1] === "kf") {
         doc.meta.viewport = { ...e[2].frame.vp };
         pageUrl = e[2].frame.url;
@@ -542,7 +565,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       a.got += data.length;
       if (a.got >= h.total) {
         partial.delete(h.hash);
-        trace.assets.push({ hash: h.hash, bytes: h.total, first: assetFirst.get(h.hash) ?? arrived, done: arrived });
+        trace.assets.push({ hash: h.hash, bytes: h.total, first: assetFirst.get(h.hash) ?? arrived, done: arrived, mime: h.mime, enc: h.enc });
         if (trace.assets.length > 300) trace.assets.shift();
         let bytes: Uint8Array;
         try {
@@ -643,7 +666,12 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       case NAV_RESULT:
         if (pendingNav && v.s === pendingNav.s) {
           if (!v.ok) navError = v.error || "navigation failed";
-          if (!v.ok || !v.newDoc) pendingNav = null;
+          const to = { from: v.from ?? -1, newDoc: !!v.newDoc, url: v.url ?? null };
+          if (!v.ok || pendingNav.commits.some((c) => commits(to, c))) pendingNav = null;
+          else {
+            pendingNav.to = to;
+            pendingNav.commits = [];
+          }
         }
         break;
       case CONTROL_GRANT:
@@ -699,7 +727,17 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         return;
       }
       // Assets (and MISSING) never wait behind a frame held for its closure.
-      if (b[0] === ASSET || b[0] === MISSING) assetChain = assetChain.then(() => onFrame(data, arrived)).catch(() => {});
+      if (b[0] === ASSET) {
+        const n = b[5] | (b[6] << 8) | (b[7] << 16) | (b[8] << 24);
+        const hash = (JSON.parse(new TextDecoder().decode(b.subarray(9, 9 + n))) as { hash: string }).hash;
+        arriving.set(hash, (arriving.get(hash) ?? 0) + 1);
+        const done = (): void => {
+          const left = (arriving.get(hash) ?? 1) - 1;
+          if (left > 0) arriving.set(hash, left);
+          else arriving.delete(hash);
+        };
+        assetChain = assetChain.then(() => onFrame(data, arrived)).then(done, done);
+      } else if (b[0] === MISSING) assetChain = assetChain.then(() => onFrame(data, arrived)).catch(() => {});
       else chain = chain.then(() => onFrame(data, arrived)).catch(() => {});
     };
     s.onclose = () => {
@@ -1047,7 +1085,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     if (op === "stop") pendingNav = null;
     else {
       const shown = op === "navigate" && url ? (/^[a-z][a-z0-9+.-]*:/i.test(url) ? url : `https://${url}`) : null;
-      pendingNav = { s, url: shown, epoch, at: wallNow() };
+      pendingNav = { s, url: shown, at: wallNow(), to: null, commits: [] };
     }
     return true;
   };

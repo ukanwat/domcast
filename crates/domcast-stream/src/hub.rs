@@ -69,7 +69,10 @@ impl Asset {
     fn encoded(hash: String, mime: String, raw: Vec<u8>) -> Self {
         if domcast_format::compressible_mime(&mime) {
             use std::io::Write;
-            let mut gz = flate2::write::GzEncoder::new(Vec::with_capacity(raw.len() / 4 + 64), flate2::Compression::fast());
+            // The default level: the bytes cross a link many times slower than this runs (a
+            // 3.8 MB stylesheet: 404 KB, against 668 KB at the fast level). It runs outside the
+            // hub's lock (see `WirePrep`).
+            let mut gz = flate2::write::GzEncoder::new(Vec::with_capacity(raw.len() / 4 + 64), flate2::Compression::default());
             if gz.write_all(&raw).is_ok()
                 && let Ok(bytes) = gz.finish()
             {
@@ -110,6 +113,9 @@ struct Lanes {
     paused: HashMap<String, usize>,
     /// Hashes the viewer has (sent on this connection, or announced with HAVE).
     sent: HashSet<String>,
+    /// Where on this connection each sent asset ends (bytes written through its last piece):
+    /// a viewer that has received less has it still on the way.
+    ends: HashMap<String, u64>,
     queued: HashSet<String>,
     /// Fell behind: new frames are dropped until the queue drains, then it gets the state.
     behind: bool,
@@ -171,6 +177,7 @@ impl Lanes {
             self.assets.pop_front();
             self.asset_off = 0;
             self.queued.remove(&a.hash);
+            self.ends.insert(a.hash.clone(), self.pacer.written() + chunk.len() as u64);
             self.sent.insert(a.hash);
         }
         Some(Bytes::from(chunk))
@@ -293,7 +300,9 @@ impl Client {
     /// lane (after the one being chunked). A WANT is authoritative: the viewer knows what it
     /// holds, so even an asset sent before is sent again, and one the hub lacks is `MISSING`.
     /// Never silence.
-    pub fn want(&self, hub: &Mutex<Hub>, hashes: &[String]) {
+    /// `received`: the bytes the viewer had received on this connection when it asked. An asset
+    /// whose last piece was written past that is on its way, not lost: not sent twice.
+    pub fn want(&self, hub: &Mutex<Hub>, hashes: &[String], received: Option<u64>) {
         let hub = hub.lock().unwrap();
         let mut l = self.lanes.lock().unwrap();
         let keep = usize::from(l.asset_off > 0);
@@ -301,6 +310,12 @@ impl Client {
         let mut missing = Vec::new();
         for h in hashes {
             if l.assets.iter().take(keep).any(|a| &a.hash == h) || front.iter().any(|a: &Asset| &a.hash == h) {
+                continue;
+            }
+            if let (Some(n), Some(&end)) = (received, l.ends.get(h))
+                && l.sent.contains(h)
+                && end > n
+            {
                 continue;
             }
             l.sent.remove(h);
@@ -413,6 +428,39 @@ fn layout_class(mime: &str) -> u8 {
 /// The events as sent: stylesheet text as `text/css` assets (SCHEMA.md §3.1), the same
 /// references a file of the session has. `put` stores a text and returns its hash, or `None`
 /// to leave it inline.
+/// Assets made ready (encoded) away from the hub's lock: [`Hub::insert`] adds them.
+#[derive(Default)]
+pub struct Prepared(Vec<Asset>);
+
+/// The producer's side of [`on_the_wire`]: stylesheet texts become refs, and their assets (and
+/// the recorder's) are encoded before the hub's lock is taken, so a large stylesheet never
+/// stalls the viewers' frames. The hub's own pass then finds nothing left to do.
+#[derive(Default)]
+pub struct WirePrep {
+    texts: SheetTexts,
+    /// Stylesheet texts already prepared (by hash).
+    seen: std::collections::HashSet<String>,
+}
+
+impl WirePrep {
+    pub fn events(&mut self, events: &[DcastEvent]) -> (Vec<DcastEvent>, Prepared) {
+        let mut ready = Vec::new();
+        let seen = &mut self.seen;
+        let wire = on_the_wire(events, &mut self.texts, |text| {
+            let hash = DcastArchive::asset_hash(text.as_bytes());
+            if seen.insert(hash.clone()) {
+                ready.push(Asset::new(hash.clone(), CSS_MIME.into(), text.as_bytes().to_vec()));
+            }
+            Some(hash)
+        });
+        (wire, Prepared(ready))
+    }
+
+    pub fn asset(&mut self, hash: String, mime: String, bytes: Vec<u8>) -> Prepared {
+        Prepared(vec![Asset::new(hash, mime, bytes)])
+    }
+}
+
 fn on_the_wire(events: &[DcastEvent], texts: &mut SheetTexts, mut put: impl FnMut(&str) -> Option<String>) -> Vec<DcastEvent> {
     let mut out = events.to_vec();
     for ev in &mut out {
@@ -444,6 +492,13 @@ impl Hub {
             controller: None,
             stats: HubStats::default(),
             sheet_texts: SheetTexts::default(),
+        }
+    }
+
+    /// Adds assets encoded by a [`WirePrep`].
+    pub fn insert(&mut self, ready: Prepared) {
+        for a in ready.0 {
+            self.assets.entry(a.hash.clone()).or_insert(a);
         }
     }
 
@@ -990,6 +1045,11 @@ impl Hub {
         }
     }
 
+    /// The seq of the last published frame.
+    pub fn seq(&self) -> u32 {
+        self.seq
+    }
+
     /// Head seq and the state after it (what a viewer at that seq must show).
     pub fn head(&self) -> (u32, Option<FrameSnapshot>) {
         (self.seq, self.state.as_ref().map(|vd| vd.to_frame_snapshot()))
@@ -1366,7 +1426,7 @@ mod tests {
         let m: serde_json::Value = decode_json(&got[1].2).unwrap();
         assert_eq!(m["missing"], json!(["00000000000000ee"]));
         let hub = Mutex::new(hub);
-        c.want(&hub, &["00000000000000ee".into()]);
+        c.want(&hub, &["00000000000000ee".into()], None);
         assert_eq!(types(&drain(&c)), vec![frame::MISSING]);
     }
 
@@ -1404,7 +1464,26 @@ mod tests {
         hub.publish(&[kf(0, mk_frame(page("dcast://a/00000000000000aa"), vec![], vec![]))]);
         assert_eq!(types(&drain(&c)), vec![frame::KF, frame::ASSET]);
         let hub = Mutex::new(hub);
-        c.want(&hub, &["00000000000000aa".into()]);
+        c.want(&hub, &["00000000000000aa".into()], Some(1 << 20));
         assert_eq!(types(&drain(&c)), vec![frame::ASSET], "sent again");
+    }
+
+    /// A WANT for an asset still on its way (written past what the viewer had received when it
+    /// asked) does not send it twice; once the viewer has had it, a WANT sends it again.
+    #[test]
+    fn a_want_for_an_asset_on_its_way_does_not_send_it_twice() {
+        let (mut hub, c) = joined_hub();
+        drain(&c);
+        hub.add_asset("00000000000000ab".into(), "image/png".into(), vec![7; 10]);
+        hub.publish(&[kf(0, mk_frame(page("dcast://a/00000000000000ab"), vec![], vec![]))]);
+        let got = drain(&c);
+        assert_eq!(types(&got), vec![frame::KF, frame::ASSET]);
+        let kf_len = got[0].2.len() as u64 + 5;
+        let hub = Mutex::new(hub);
+        // The viewer has the keyframe, not yet the asset behind it.
+        c.want(&hub, &["00000000000000ab".into()], Some(kf_len));
+        assert!(drain(&c).is_empty(), "on its way: not sent again");
+        c.want(&hub, &["00000000000000ab".into()], Some(1 << 20));
+        assert_eq!(types(&drain(&c)), vec![frame::ASSET], "had it and asks again: sent again");
     }
 }

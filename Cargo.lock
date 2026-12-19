@@ -492,6 +492,7 @@ dependencies = [
  "futures-util",
  "hex",
  "image",
+ "libc",
  "regex",
  "reqwest",
  "serde",

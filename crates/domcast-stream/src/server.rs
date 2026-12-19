@@ -321,7 +321,7 @@ async fn handle(tcp: TcpStream, opts: Arc<ServerOpts>, hub: Arc<Mutex<Hub>>, con
             frame::WANT => {
                 let v: Value = frame::decode_json(p).unwrap_or(json!({}));
                 let want: Vec<String> = v["want"].as_array().map(|a| a.iter().filter_map(|h| h.as_str().map(String::from)).collect()).unwrap_or_default();
-                client.want(&hub, &want);
+                client.want(&hub, &want, v["n"].as_u64());
             }
             frame::CONTROL_REQUEST => {
                 let change = hub.lock().unwrap().request_control(client.id);
@@ -351,16 +351,19 @@ async fn handle(tcp: TcpStream, opts: Arc<ServerOpts>, hub: Arc<Mutex<Hub>>, con
                 crate::trace(json!({ "ev": "navin", "t": wall_ms(), "client": client.id, "s": nav.s, "op": nav.op }));
                 // A navigation can take as long as the server takes to answer: it runs on its
                 // own, so input keeps flowing meanwhile. Its outcome goes back to the viewer.
+                // What the stream has published before this navigation: a commit after it (a new
+                // document, a same-document URL change) is this navigation's or a later one's.
+                let from = hub.lock().unwrap().seq();
                 let ctl = ctl.clone();
                 let nav_client = client.clone();
                 tokio::spawn(async move {
                     let r = nav.run(ctl.as_ref()).await;
                     crate::trace(json!({ "ev": "navrun", "t": wall_ms(), "s": nav.s, "ok": r.is_ok() }));
-                    let (ok, new_doc, error) = match &r {
-                        Ok(st) => (true, st.new_doc, None),
-                        Err(e) => (false, false, Some(e.clone())),
+                    let (ok, new_doc, url, error) = match &r {
+                        Ok(st) => (true, st.new_doc, st.url.clone(), None),
+                        Err(e) => (false, false, None, Some(e.clone())),
                     };
-                    nav_client.push_urgent(frame::encode_json(frame::NAV_RESULT, 0, &json!({ "s": nav.s, "ok": ok, "newDoc": new_doc, "error": error })));
+                    nav_client.push_urgent(frame::encode_json(frame::NAV_RESULT, 0, &json!({ "s": nav.s, "ok": ok, "newDoc": new_doc, "from": from, "url": url, "error": error })));
                     match r {
                         Ok(st) => {
                             ctl.mark("control".into(), Some(format!("viewer {}: {}", nav_client.id, st.label)), Some(json!({ "holder": nav_client.id, "nav": nav.op }))).await;

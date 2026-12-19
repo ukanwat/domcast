@@ -531,6 +531,9 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     top_frame_id: Option<String>,
     iso_ctx: Option<i64>,
     nav_url: String,
+    /// The top document's URL after a same-document navigation (pushState, fragment); `None`
+    /// from its load on.
+    same_doc_url: Option<String>,
     focus: Option<u32>,
     focus_visible: Option<bool>,
     last_ptr: (f64, f64),
@@ -621,6 +624,7 @@ impl<S: EventSink> RecorderEngine<S> {
         Self {
             sink,
             nav_url: opts.url.clone().unwrap_or_default(),
+            same_doc_url: None,
             opts,
             created_at: created_at.into(),
             epoch: 0,
@@ -1078,7 +1082,8 @@ impl<S: EventSink> RecorderEngine<S> {
             .map(|s| s.num)
             .collect();
         Some(FrameSnapshot {
-            url: self.mirror.document_url(),
+            // A re-read gives the URL the document was loaded with; a pushState since is the URL.
+            url: self.same_doc_url.clone().unwrap_or_else(|| self.mirror.document_url()),
             title: self.mirror.title(),
             vp: self.vp(),
             color_scheme: Some(self.opts.color_scheme),
@@ -1277,6 +1282,7 @@ impl<S: EventSink> RecorderEngine<S> {
                 if p.pointer("/frame/parentId").is_none() {
                     self.top_frame_id = Some(str_at(p, "/frame/id"));
                     self.nav_url = str_at(p, "/frame/url");
+                    self.same_doc_url = None;
                     // The browser's own error page stands in for a document that failed to load.
                     let unreachable = str_at(p, "/frame/unreachableUrl");
                     if !unreachable.is_empty() || self.nav_url.starts_with("chrome-error://") {
@@ -1302,6 +1308,7 @@ impl<S: EventSink> RecorderEngine<S> {
                 if self.top_frame_id.as_deref() == Some(str_at(p, "/frameId").as_str()) && self.shown.is_some() {
                     let url = str_at(p, "/url");
                     self.nav_url = url.clone();
+                    self.same_doc_url = Some(url.clone());
                     let t = self.stamp(now_ms);
                     let title = self.mirror.title();
                     let epoch = self.epoch;

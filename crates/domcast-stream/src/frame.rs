@@ -30,7 +30,9 @@ pub const FRAME_PART: u8 = 0x09;
 // Client -> server.
 pub const RESUME: u8 = 0x10;
 pub const HAVE: u8 = 0x11;
-/// C->S `{want: [hash…]}`: assets the viewer needs now, most urgent first (visible ones).
+/// C->S `{want: [hash…], n?}`: assets the viewer needs now, most urgent first (visible ones);
+/// `n`, the bytes it had received on this connection (one written before that is lost: sent
+/// again; one written after is on its way).
 pub const WANT: u8 = 0x12;
 /// C->S `{n}`: bytes received so far on this connection (all frames). A viewer that sends it
 /// gets bulk bytes (asset pieces, pieces of large frames) paced to about one round trip ahead
@@ -47,8 +49,9 @@ pub const CONTROL_GRANT: u8 = 0x22;
 pub const CONTROL_RELEASE: u8 = 0x23;
 /// Controller -> server: `{op: "navigate"|"back"|"forward"|"reload"|"stop", url?, s?}`.
 pub const NAV: u8 = 0x24;
-/// Server -> controller: `{s, ok, newDoc, error?}`: navigation `s` started (`newDoc`: a new
-/// document will arrive as a keyframe) or failed.
+/// Server -> controller: `{s, ok, newDoc, from, url?, error?}`: navigation `s` to `url`
+/// started (`newDoc`: a new document will arrive as a keyframe) or failed. `from`: the seq
+/// published before it ran; only a commit with a later seq can be this navigation's.
 pub const NAV_RESULT: u8 = 0x28;
 /// Controller -> server: `{w, h}`, the viewer's size; the page's viewport follows it.
 pub const VIEWPORT: u8 = 0x25;
