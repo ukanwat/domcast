@@ -23,6 +23,9 @@ const CITATIONS = [
   "https://github.com/rrweb-io/rrweb/blob/master/guide.md",
   "https://playwright.dev/docs/trace-viewer",
 ];
+// Photo credits in the landing footer (links to each wallpaper's page on Unsplash; never fetched,
+// the images themselves are self-hosted under /domcast/assets/wall/).
+const CREDIT_PREFIX = "https://unsplash.com/photos/";
 // Strings that look like URLs but are never requested by the page.
 const IGNORED_URLS = [
   "http://www.w3.org/", // XML / SVG namespaces
@@ -96,7 +99,7 @@ for (const f of files.filter((f) => TEXT.test(f))) {
       const u = v.startsWith("//") ? "https:" + v : v;
       if (ALLOWED_URLS.some((a) => u.startsWith(a))) continue;
       if (IGNORED_URLS.some((a) => u.startsWith(a))) continue;
-      if (CITATIONS.includes(u)) continue;
+      if (CITATIONS.includes(u) || u.startsWith(CREDIT_PREFIX)) continue;
       problems.push(`${at(i)}: external URL ${u}`);
     } else if (v.startsWith("/")) {
       if (v.startsWith(BASE) || v === "/domcast") continue;

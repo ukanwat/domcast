@@ -1,9 +1,10 @@
 /* Self-hosted fonts (bundled into /domcast/_astro/ at build time; no external requests).
-   Inter with its optical-size axis, so headlines get the tighter display cut automatically. */
-@import "@fontsource-variable/inter/opsz.css";
-@import "@fontsource-variable/jetbrains-mono";
+   IBM Plex Sans and IBM Plex Mono, the same pair as the landing page. */
+@import "@fontsource-variable/ibm-plex-sans";
+@import "@fontsource/ibm-plex-mono/400.css";
+@import "@fontsource/ibm-plex-mono/500.css";
 
 :root {
-  --sl-font: "Inter Variable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
-  --sl-font-mono: "JetBrains Mono Variable", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --sl-font: "IBM Plex Sans Variable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --sl-font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 }

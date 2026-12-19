@@ -4,9 +4,9 @@ const path = require('node:path');
 const { chromium } = require(require.resolve('playwright', { paths: [path.join(__dirname, '../../packages/playwright')] }));
 const { execFileSync } = require('node:child_process');
 const B = process.env.DOMCAST; const [port, out] = process.argv.slice(2);
-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const { wait, click: clickEl, moveTo } = require('./pointer.cjs');
 const dc = (...a) => { const o = execFileSync(B, a, { env: { ...process.env, CHROME_NO_SANDBOX: '1' } }).toString(); console.error('domcast', a[0], a[1] || '', '->', o.trim().slice(0, 120)); };
-async function click(page, loc) { const b = await loc.boundingBox(); await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2, { steps: 16 }); await wait(120); await page.mouse.down(); await page.mouse.up(); }
+async function click(page, loc) { await clickEl(page, loc); }
 (async () => {
   const br = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
   const page = br.contexts()[0].pages()[0];
@@ -23,8 +23,10 @@ async function click(page, loc) { const b = await loc.boundingBox(); await page.
   await page.waitForLoadState('domcontentloaded');
   await page.locator('pre').first().waitFor({ state: 'visible', timeout: 15000 }).catch(() => {});
   await wait(1200);
-  await page.mouse.move(700, 420, { steps: 12 });
+  // Mark first, then move: make.sh cuts the load wait up to just before this mark, so the
+  // pointer must still be at rest there (a move split by the cut would jump).
   dc('mark', 'find', '--label', 'Find the server code', '--session', 'stripe');
+  await moveTo(page, 700, 420);
   for (let i = 0; i < 14; i++) { await page.mouse.wheel(0, 60); await wait(70); }
   await wait(1500);
   const code = page.locator('pre').first();
@@ -32,8 +34,8 @@ async function click(page, loc) { const b = await loc.boundingBox(); await page.
     await code.scrollIntoViewIfNeeded(); await wait(600);
     dc('mark', 'copy', '--label', 'Copy the snippet', '--session', 'stripe');
     const b = await code.boundingBox();
-    await page.mouse.move(b.x + 20, b.y + 14, { steps: 12 }); await page.mouse.down();
-    await page.mouse.move(b.x + Math.min(b.width - 20, 420), b.y + 60, { steps: 20 }); await page.mouse.up();
+    await moveTo(page, b.x + 20, b.y + 14); await page.mouse.down();
+    await moveTo(page, b.x + Math.min(b.width - 20, 420), b.y + 60, { ms: 700 }); await page.mouse.up();
   }
   await wait(1800);
   dc('stop', '--session', 'stripe', '-o', out, '--opt', '--json', '-f');

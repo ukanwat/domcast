@@ -47,8 +47,29 @@ trap 'kill $chrome_pid 2>/dev/null || true' EXIT
 sleep 2
 node "$here/agent.cjs" $port "$out/stripe.dcast"
 kill $chrome_pid 2>/dev/null || true
-# The next page takes ~2 s to render its content; cut that wait so no frame is empty.
-"$domcast" edit "$out/stripe.dcast" --in-place --cut 1.7s..3.9s --force --json >/dev/null
+# The next page takes a couple of seconds to render after the click; cut that wait so no frame is
+# empty. The window comes from the take itself: from the click (the page blanks at once), until shortly before the
+# agent's "find" mark (agent.cjs marks it 1.2 s after the code block is visible).
+cut=$("$domcast" inspect "$out/stripe.dcast" --json | node -e '
+  const d = JSON.parse(require("fs").readFileSync(0));
+  const click = d.clicks[0].t_ms, find = d.markers.find((m) => m.name === "find").t; // markers use t, clicks t_ms
+  // the pointer is still between the click and the find mark (agent.cjs moves after marking)
+  if (!(find - 600 > click + 20)) { console.error("no load wait to cut", click, find); process.exit(1); }
+  process.stdout.write(`${(click + 20) / 1000}s..${(find - 600) / 1000}s`);')
+"$domcast" edit "$out/stripe.dcast" --in-place --cut "$cut" --force --json >/dev/null
+
+# 1b. The product demo: a guided walkthrough with a mark per step (the marks become the tooltips),
+#     and the same file patched later without re-recording.
+port=9335
+profile="$(mktemp -d)"
+"$chrome" --headless=new ${CHROME_NO_SANDBOX:+--no-sandbox} --remote-debugging-port=$port \
+  --user-data-dir="$profile" --window-size=1280,800 --no-first-run about:blank >/dev/null 2>&1 &
+chrome_pid=$!
+sleep 2
+node "$here/demo.cjs" $port "$out/demo.dcast"
+kill $chrome_pid 2>/dev/null || true
+"$domcast" patch "$out/demo.dcast" -o "$out/demo.patched.dcast" --force --json \
+  --replace "Start for free and scale as you grow.=Patched after recording: this line was never on the page." >/dev/null
 
 # 2. A product walkthrough, then the same file patched for a new release (no re-recording).
 rec bun https://bun.sh bun
@@ -79,36 +100,6 @@ rec astro-v7 https://docs.astro.build/en/getting-started/ still
   const changes = d.changes.filter((c) => c.path.startsWith("html > body") && ["added", "removed", "text"].includes(c.op))
     .map(({ op, a_id, b_id, path }) => ({ op, a_id, b_id, path }));
   process.stdout.write(JSON.stringify({ summary: d.summary, changes }));' >"$out/astro.diff.json"
-
-# 5. A bug report: a real failed request, captured with --trace; its moments go next to it.
-rec vercel https://vercel.com/pricing pricing --trace
-# End on the searched feature table, before the closing scroll.
-"$domcast" edit "$out/vercel.dcast" --in-place --trim 0s..6.0s --force --json >/dev/null
-"$domcast" inspect "$out/vercel.dcast" --json | node -e '
-  const d = JSON.parse(require("fs").readFileSync(0));
-  const marks = [...d.failed_network.map((n) => ({ ms: n.t_ms, kind: "err", label: `${n.method} ${new URL(n.url).pathname} → ${n.status}` })),
-    ...d.console_errors.map((c) => ({ ms: c.t_ms, kind: "err", label: String(c.text).slice(0, 60) })),
-    ...d.clicks.map((c) => ({ ms: c.t_ms, kind: "step", label: c.label || c.selector }))];
-  process.stdout.write(JSON.stringify(marks));' >"$out/vercel.marks.json"
-
-# 6. WebGL as pixel tiles. Headless Chrome has no GPU, so render with SwiftShader, and let the
-#    model load before recording.
-port=9334
-profile="$(mktemp -d)"
-"$chrome" --headless=new ${CHROME_NO_SANDBOX:+--no-sandbox} --remote-debugging-port=$port --user-data-dir="$profile" \
-  --window-size=800,500 --use-angle=swiftshader --enable-unsafe-swiftshader --hide-scrollbars --no-first-run \
-  https://threejs.org/examples/webgl_animation_keyframes.html >/dev/null 2>&1 &
-chrome_pid=$!
-sleep 25
-"$domcast" rec "$out/tokyo.dcast" --cdp $port --target three --viewport 800x500 --duration 5s --opt --force --json >/dev/null
-kill $chrome_pid 2>/dev/null || true
-
-# What the explanatory sections show, all about the agent run: its inspect output, one moment
-# frozen as static HTML, and the same run as an MP4 (the page compares their sizes honestly).
-"$domcast" inspect "$out/stripe.dcast" >"$out/stripe.inspect.txt"
-"$domcast" inspect "$out/stripe.dcast" --json >"$out/stripe.inspect.json"
-"$domcast" export "$out/stripe.dcast" --at 7.5s -o "$out/stripe.frozen.html" --force --json >/dev/null
-"$domcast" export "$out/stripe.dcast" -o "$out/stripe.mp4" --fps 30 --force --json >/dev/null
 
 # 7. The README GIF: a tiny local app, rendered from its recording by domcast itself.
 python3 -m http.server 8731 --bind 127.0.0.1 --directory "$here/todo-app" >/dev/null 2>&1 &

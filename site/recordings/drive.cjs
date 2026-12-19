@@ -5,19 +5,8 @@ const { chromium } = require(require.resolve("playwright", { paths: [path.join(_
 
 const scene = process.argv[2];
 const sceneName = scene;
-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-
-async function moveTo(page, locator) {
-  const box = await locator.boundingBox();
-  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 18 });
-  await wait(150);
-}
-
-async function click(page, locator) {
-  await moveTo(page, locator);
-  await page.mouse.down();
-  await page.mouse.up();
-}
+const { wait, moveToEl, click, moveTo: moveXY } = require("./pointer.cjs");
+const moveTo = (page, locator, opts) => moveToEl(page, locator, opts);
 
 async function scroll(page, dy, steps = 8) {
   for (let i = 0; i < steps; i++) {
@@ -54,7 +43,7 @@ const scenes = {
       await click(page, page.locator("button:visible", { hasText: new RegExp("^" + t + "$") }).first());
       await wait(1500);
     }
-    await page.mouse.move(640, 600, { steps: 10 });
+    await moveXY(page, 640, 600);
     await wait(800);
   },
   // A real sign-up form with a made-up person typed in. Never submitted.
@@ -72,7 +61,7 @@ const scenes = {
   // vercel.com/pricing: look at the plans, then search the feature table.
   async pricing(page) {
     await wait(1200);
-    await page.mouse.move(900, 400, { steps: 14 });
+    await moveXY(page, 900, 400);
     await wait(900);
     const q = page.getByPlaceholder("Search feature…").first();
     await q.scrollIntoViewIfNeeded();
