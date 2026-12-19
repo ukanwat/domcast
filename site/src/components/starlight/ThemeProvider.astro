@@ -1,12 +1,15 @@
-{/* Starlight's ThemeProvider with its localStorage key renamed to domcast:theme. */}
+{/* Starlight's ThemeProvider with its localStorage key renamed to domcast:theme, and light by */}
+{/* default like the landing page ("auto" in the theme menu stores '' and follows the system). */}
 {/* This is intentionally inlined to avoid FOUC. */}
 <script is:inline>
 	(() => {
 		const storedTheme =
-			typeof localStorage !== 'undefined' && localStorage.getItem('domcast:theme');
+			typeof localStorage !== 'undefined' ? localStorage.getItem('domcast:theme') : null;
 		const theme =
-			storedTheme ||
-			(window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+			storedTheme === null
+				? 'light'
+				: storedTheme ||
+					(window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
 		document.documentElement.dataset.theme = theme === 'light' ? 'light' : 'dark';
 	})();
 </script>

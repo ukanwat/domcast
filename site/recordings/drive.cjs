@@ -4,7 +4,7 @@ const path = require("node:path");
 const { chromium } = require(require.resolve("playwright", { paths: [path.join(__dirname, "../../packages/playwright")] }));
 
 const scene = process.argv[2];
-const sceneName = { npr: "read", danluu: "read" }[scene] || scene;
+const sceneName = scene;
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function moveTo(page, locator) {
@@ -47,37 +47,31 @@ const scenes = {
     await click(page, page.locator(".filters a[data-f=all]"));
     await wait(1000);
   },
-  async hn(page) {
+  // bun.sh: walk through the benchmark tabs.
+  async bun(page) {
+    await wait(1200);
+    for (const t of ["bun install", "Express", "Postgres", "WebSockets"]) {
+      await click(page, page.locator("button:visible", { hasText: new RegExp("^" + t + "$") }).first());
+      await wait(1500);
+    }
+    await page.mouse.move(640, 600, { steps: 10 });
+    await wait(800);
+  },
+  // A real sign-up form with a made-up person typed in. Never submitted.
+  async signup(page) {
     await wait(1000);
-    await moveTo(page, page.locator(".titleline").nth(2));
-    await scroll(page, 900);
-    await wait(700);
-    await scroll(page, -500);
-    await wait(500);
-    const comments = page.locator(".subline a", { hasText: /comment/ }).first();
-    await click(page, comments);
-    await page.waitForLoadState("domcontentloaded");
-    await wait(1500);
-    await scroll(page, 700);
+    const reject = page.locator("button:visible", { hasText: "Reject all" });
+    if (await reject.count()) { await click(page, reject.first()); await wait(500); }
+    await click(page, page.getByLabel("Email").first());
+    await page.keyboard.type("jane.doe@example.com", { delay: 45 });
+    await wait(300);
+    await click(page, page.getByLabel("Full name").first());
+    await page.keyboard.type("Jane Doe", { delay: 60 });
     await wait(1200);
   },
-  // A plain reading session: scroll, rest on a link, scroll back.
-  async read(page) {
-    await wait(1000);
-    await scroll(page, 500);
-    await wait(800);
-    const link = await page.evaluateHandle(() =>
-      [...document.querySelectorAll("a[href]")].find((a) => {
-        const r = a.getBoundingClientRect();
-        return r.top > 120 && r.bottom < innerHeight - 40 && r.width > 0;
-      }),
-    );
-    if (link.asElement()) await moveTo(page, link.asElement());
-    await wait(1200);
-    await scroll(page, 600);
-    await wait(800);
-    await scroll(page, -1100);
-    await wait(1000);
+  // Let the page settle; used for the two releases that get diffed.
+  async still() {
+    await wait(1500);
   },
 };
 

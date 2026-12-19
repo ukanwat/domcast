@@ -36,8 +36,11 @@ const install = [
     <meta property="og:url" content={canonical} />
     <meta name="color-scheme" content="light dark" />
     <script is:inline>
-      // Same key the docs use (Starlight's, renamed to domcast:theme). Light unless the toggle chose dark.
-      document.documentElement.dataset.theme = localStorage.getItem("domcast:theme") || "light";
+      // Same key and rule as the docs: light by default; '' (the docs' "auto") follows the system.
+      (() => {
+        const s = localStorage.getItem("domcast:theme");
+        document.documentElement.dataset.theme = s === null ? "light" : s || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+      })();
     </script>
     <script is:inline src={`${base}assets/player.min.js`} defer></script>
   </head>
@@ -106,7 +109,29 @@ const install = [
             <div class="rp-steps" aria-label="Clicks"></div>
             <div class="rp-foot">
               <a href={rec("bun.v16.dcast")} download>↓ bun.v16.dcast <span data-size-of="rec/bun.v16.dcast"></span></a>
-              <span class="cmdline"><span class="pr">$</span> domcast patch bun.dcast -o bun.v16.dcast --replace "1.5.0=1.6.0"</span>
+              <span class="cmdline"><span class="pr">$</span> domcast patch bun.dcast -o bun.v16.dcast --replace 're:/^1\.5\.0$/=1.6.0'</span>
+            </div>
+          </figure>
+        </div>
+      </section>
+
+      <section class="sec" id="redact">
+        <div class="wrap wide">
+          <figure class="rp" data-variants='[{"label":"as recorded","file":"signup.dcast"},{"label":"redacted","file":"signup.redacted.dcast"}]'>
+            <div class="rp-cap"><span><b>Share without leaking what was typed</b></span>
+              <span class="tabs" role="tablist" aria-label="Version"><button role="tab" aria-selected="false" data-variant="signup.dcast">as recorded</button><button role="tab" aria-selected="true" data-variant="signup.redacted.dcast">redacted</button></span></div>
+            <div class="rp-stage"><domcast-player data-src="rec/signup.redacted.dcast" copy-mode></domcast-player></div>
+              <div class="tl">
+                <button class="play" type="button" aria-label="Play or pause" aria-pressed="false">
+                  <svg class="i-play" viewBox="0 0 12 12" aria-hidden="true"><path fill="currentColor" d="M3 1.8v8.4L10 6z" /></svg>
+                  <svg class="i-pause" viewBox="0 0 12 12" aria-hidden="true"><path fill="currentColor" d="M2.5 1.5h2.5v9H2.5zM7 1.5h2.5v9H7z" /></svg>
+                </button>
+                <div class="ruler" role="slider" tabindex="0" aria-label="Recording time"></div>
+                <span class="time">0:00.0</span>
+              </div>
+            <div class="rp-foot">
+              <a href={rec("signup.redacted.dcast")} download>↓ signup.redacted.dcast <span data-size-of="rec/signup.redacted.dcast"></span></a>
+              <span class="cmdline"><span class="pr">$</span> domcast patch signup.dcast --redact 'input[type=email]' --redact 'input[name=name]' --verify-no-pii</span>
             </div>
           </figure>
         </div>

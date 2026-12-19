@@ -494,3 +494,8 @@ h2 .sn { font: 400 13px/1 var(--mono); color: var(--accent-ink); letter-spacing:
 .legend i.added { border-color: var(--add); }
 .legend i.text { border-color: var(--accent); }
 .legend i.removed { border-color: var(--del); }
+.nav nav a { white-space: nowrap; }
+.ruler .mk.step::after { display: none; }
+@media (max-width: 480px) {
+  .nav nav a { padding: 8px 4px; font-size: 12px; }
+}
