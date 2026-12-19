@@ -94,8 +94,20 @@ export function mountReplay(fig: HTMLElement, url: (p: string) => string) {
     p.on("time", (e) => { set(e.ms); if (diff) outline(); });
     p.on("state", (e) => { playing = e.playing; play.setAttribute("aria-pressed", String(playing)); });
     set(0);
-    if (first && !reduce && !fig.dataset.diff) p.play();
-    first = false;
+    // Open on the poster frame (data-poster, ms; default the first frame), and play once
+    // the figure is mostly on screen, so nobody lands on a half-finished run.
+    if (first) {
+      first = false;
+      const poster = Number(fig.dataset.poster || 0);
+      if (poster) p.seek(poster);
+      if (!reduce && !fig.dataset.diff) {
+        new IntersectionObserver((e, o) => {
+          if (!e[0].isIntersecting) return;
+          o.disconnect();
+          p.seek(0).then(() => p.play());
+        }, { threshold: 0.55 }).observe(stage);
+      }
+    }
     if (fig.dataset.diff) p.seek(0).then(outline);
   });
   loaded(el).then(() => {}); // the load listener above also covers variant switches

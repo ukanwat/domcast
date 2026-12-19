@@ -42,6 +42,8 @@ trap 'kill $chrome_pid 2>/dev/null || true' EXIT
 sleep 2
 node "$here/agent.cjs" $port "$out/stripe.dcast"
 kill $chrome_pid 2>/dev/null || true
+# The next page takes ~2 s to render its content; cut that wait so no frame is empty.
+"$domcast" edit "$out/stripe.dcast" --in-place --cut 1.7s..3.9s --force --json >/dev/null
 
 # 2. A product walkthrough, then the same file patched for a new release (no re-recording).
 rec bun https://bun.sh bun
@@ -50,6 +52,7 @@ rec bun https://bun.sh bun
 
 # 3. A sign-up with made-up details typed in, then redacted everywhere in the timeline.
 rec signup https://dashboard.stripe.com/register signup
+"$domcast" edit "$out/signup.dcast" --in-place --trim 0.6s..8.52s --force --json >/dev/null  # drop the blank first paint
 # Regex rules match per field across time: a match at any moment redacts that field at every
 # moment (so keystroke prefixes go too), on decoded text (so URL-encoded copies go too).
 "$domcast" patch "$out/signup.dcast" -o "$out/signup.redacted.dcast" --force --json --verify-no-pii \

@@ -499,3 +499,9 @@ h2 .sn { font: 400 13px/1 var(--mono); color: var(--accent-ink); letter-spacing:
 @media (max-width: 480px) {
   .nav nav a { padding: 8px 4px; font-size: 12px; }
 }
+
+/* Guard: nothing on the page may widen it past the viewport (each code line scrolls or ellipsizes in its own box). */
+html, body { overflow-x: clip; }
+.rp-cap > span:first-child { min-width: 0; }
+.cmd, .rp-foot { max-width: 100%; }
+.rp-foot .cmdline { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
