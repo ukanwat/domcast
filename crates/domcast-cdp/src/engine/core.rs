@@ -1323,7 +1323,8 @@ impl<S: EventSink> RecorderEngine<S> {
             top_layer: self.top_layer.clone(),
             scrollbar: self.scrollbar_w,
             // A browser we launched headless draws no scrollbars at all (`--hide-scrollbars`),
-            // whatever the page's scrollbar styles; otherwise the measured gutter tells.
+            // whatever the page's scrollbar styles (a `scrollbar-gutter: stable` it still keeps
+            // at the classic width); otherwise the measured gutter tells.
             scrollbars: if self.opts.headless && self.opts.cdp_endpoint.is_none() {
                 Some(Scrollbars::Kind(ScrollbarKind::Hidden))
             } else {

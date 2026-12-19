@@ -82,12 +82,15 @@ function sheetCtor(doc: Document): typeof CSSStyleSheet | undefined {
 /** Scrollbars as the recorded browser drew them, on every scroller (a scrollbar narrows its
  *  scroller's content and moves everything in it, so clicks would land elsewhere). */
 type Bars = FrameSnapshot["scrollbars"];
-const HIDDEN_BARS = `*,*::before,*::after{scrollbar-width:none!important;}::-webkit-scrollbar{display:none!important;}`;
 
 function barsCss(bars: Bars): string {
-  // Hidden by the browser (headless Chrome): none, whatever the page's scrollbar styles.
-  // (Not recorded: the browser default. `scrollbar` is the document's gutter only.)
-  if (bars === "hidden") return HIDDEN_BARS;
+  // Hidden by the browser (headless Chrome): no scrollbar takes room, whatever the page's
+  // scrollbar styles, except a gutter the page asks for (`scrollbar-gutter: stable` keeps the
+  // classic width in such a browser, on any element): the sanitizer gives those declarations
+  // `--dc-sw:auto` (not inherited), so only overflow-driven bars vanish.
+  if (bars === "hidden") {
+    return `@property --dc-sw{syntax:"*";inherits:false;initial-value:none}*{scrollbar-width:var(--dc-sw)!important}`;
+  }
   // Overlay: no room taken unless the page styles them (its rules win over these). A classic
   // gutter: N px likewise. (Chromium and WebKit; Firefox cannot set a pixel width.)
   const w = bars === "overlay" ? 0 : bars?.gutter;
@@ -115,7 +118,7 @@ function baseCss(select: string, gutter: number | undefined, bars: string): stri
     "canvas{display:inline-block;contain:size;contain-intrinsic-size:attr(width px,300px) attr(height px,150px);aspect-ratio:attr(width type(<number>),300)/attr(height type(<number>),150);width:fit-content;min-width:0;min-height:0;overflow:hidden;white-space:nowrap;text-indent:-99in}canvas>*{display:none!important}" +
     // The recorded gutter is the document scroller's only: inner scrollers keep their own (a
     // global ::-webkit-scrollbar rule also removed theirs, e.g. a `scrollbar-gutter: stable` box).
-    (gutter === undefined ? "" : gutter ? ":root{scrollbar-gutter:stable}" : "html{scrollbar-width:none}") +
+    (gutter === undefined ? "" : gutter ? ":root{scrollbar-gutter:stable;--dc-sw:auto}" : "html{scrollbar-width:none}") +
     bars
   );
 }

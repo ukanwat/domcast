@@ -251,6 +251,8 @@ export function sanitizeCss(
   let out = css.replace(/<\/style/gi, "<\\/style");
 
   out = mapStatePseudos(out);
+  // A gutter the page asks for outlives hidden scrollbars (see `barsCss` in the renderer).
+  out = out.replace(/scrollbar-gutter\s*:\s*stable[^;}]*/gi, "$&;--dc-sw:auto");
 
   // Neutralize url(...) values (quoted or unquoted)
   out = out.replace(

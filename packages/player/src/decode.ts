@@ -25,14 +25,8 @@ function isDcastDocument(src: unknown): src is DcastDocument {
 }
 
 function assertValidDoc(doc: unknown): asserts doc is DcastDocument {
-  if (!isDcastDocument(doc)) {
-    throw new Error("Invalid .dcast document payload: expected v=1 with events array");
-  }
-  if (!doc.meta || typeof doc.meta !== "object") {
-    throw new Error("Invalid .dcast document payload: missing meta");
-  }
-  if (!doc.assets || typeof doc.assets !== "object") {
-    throw new Error("Invalid .dcast document payload: missing assets table");
+  if (!isDcastDocument(doc) || typeof doc.meta !== "object" || typeof doc.assets !== "object" || !doc.meta || !doc.assets) {
+    throw new Error("Invalid .dcast document payload: expected v=1 with meta, assets and events");
   }
 }
 

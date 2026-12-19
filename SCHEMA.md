@@ -211,11 +211,11 @@ Readers resolve a reference to the asset's text before applying it. Writers stor
 ### 3.2 Scrollbars
 
 A scrollbar narrows its scroller's content, so text rewraps and everything inside moves. A replay must draw scrollbars as the recorded browser did, on every scroller, or positions (and clicks) differ. The recorder states the cause, not just a width:
-- `"hidden"`: the browser drew none whatever the page's scrollbar styles (headless Chrome with `--hide-scrollbars`, which the recorder knows when it launched the browser). Replays hide every scrollbar, overriding the page's scrollbar styles, in shadow trees too.
+- `"hidden"`: the browser drew none whatever the page's scrollbar styles (headless Chrome with `--hide-scrollbars`, which the recorder knows when it launched the browser). No scrollbar takes room, overriding the page's scrollbar styles, in shadow trees too; but a gutter the page asks for (`scrollbar-gutter: stable`, on any element) keeps the classic width, as it does in such a browser. Players hide only overflow-driven scrollbars.
 - `"overlay"`: scrollers take no room unless the page styles their scrollbars. Replays use zero-width scrollbars at the lowest priority (`:where(*)`), so the page's own scrollbar styles still apply.
 - `{gutter: N}`: classic scrollbars of N px, again at the lowest priority. Chromium and WebKit only; Firefox cannot set a pixel width.
 
-`scrollbar` (the root's gutter width) stays for older readers. A recording with only `scrollbar: 0` replays as `"hidden"` (the earlier behaviour).
+`scrollbar` is the root's measured gutter width; it applies to the root whatever `scrollbars` says.
 
 ---
 

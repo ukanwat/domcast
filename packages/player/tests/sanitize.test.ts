@@ -277,3 +277,13 @@ describe("mapStatePseudos", () => {
     expect(mapStatePseudos("::-webkit-scrollbar:hover,a:hover{}")).toBe("::-webkit-scrollbar:hover,a.dc-hover{}");
   });
 });
+
+describe("stable scrollbar gutters", () => {
+  // A gutter the page asks for keeps its room under hidden scrollbars (renderer `barsCss`).
+  it("marks every stable gutter declaration, in rules and inline styles", () => {
+    expect(sanitizeCss("#a{scrollbar-gutter:stable both-edges;color:red}")).toBe("#a{scrollbar-gutter:stable both-edges;--dc-sw:auto;color:red}");
+    expect(sanitizeCss(":root{scrollbar-gutter: stable !important}")).toBe(":root{scrollbar-gutter: stable !important;--dc-sw:auto}");
+    expect(sanitizeCss("scrollbar-gutter:stable")).toBe("scrollbar-gutter:stable;--dc-sw:auto");
+    expect(sanitizeCss("#b{scrollbar-gutter:auto}")).toBe("#b{scrollbar-gutter:auto}");
+  });
+});

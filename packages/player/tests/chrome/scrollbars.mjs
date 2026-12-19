@@ -54,4 +54,29 @@ for (const id of Object.keys(source)) {
   ok &&= same;
   console.log(`${same ? "ok  " : "FAIL"} ${id}: source ${source[id]} replay ${replay[id]}`);
 }
+
+// A gutter the page asks for stays even in a browser that draws no scrollbars
+// (`scrollbar-gutter: stable` keeps the classic width there), on the root and on any scroller;
+// only scrollbars that come from overflow alone vanish. developer.mozilla.org does this on :root.
+const css2 = ":root{scrollbar-gutter:stable}body{margin:0}#w{height:3000px;background:#eee}" +
+  ".s{width:300px;height:80px;overflow:auto}.s>div{height:400px}#s1{scrollbar-gutter:stable}#s2{scrollbar-gutter:stable both-edges}";
+const ids2 = ["w", "c1", "c2", "c3"];
+const measure2 = `(d)=>Object.fromEntries(${JSON.stringify(ids2)}.map(id=>{const r=d.getElementById(id).getBoundingClientRect();return [id,[r.left,r.width].map(Math.round)];}))`;
+const body2 = "<div class=s id=s1><div id=c1></div></div><div class=s id=s2><div id=c2></div></div><div class=s id=s3><div id=c3></div></div><div id=w></div>";
+fs.writeFileSync(path.join(tmp, "source2.html"), `<!doctype html><style>${css2}</style>${body2}<script>document.title="RESULT "+JSON.stringify({...(${measure2})(document),g:Math.round(innerWidth-document.documentElement.getBoundingClientRect().width)});</script>`);
+const source2 = run("source2.html", ["--hide-scrollbars"]);
+n = 200;
+const box = (id, cid) => [n++, "div", { class: "s", id }, [[n++, "div", { id: cid }, []]]];
+const tree2 = [0, "#doc", {}, [[1, "#d", "html"], [2, "html", {}, [[3, "head", {}, [[4, "style", {}, [t(css2)]]]], [5, "body", {}, [box("s1", "c1"), box("s2", "c2"), box("s3", "c3"), [6, "div", { id: "w" }, []]]]]]]];
+const doc2 = { ...doc, events: [[0, "kf", { epoch: 0, frame: { ...frame, tree: tree2, scrollbar: source2.g } }]] };
+const gz2 = gzipSync(Buffer.from(JSON.stringify(doc2))); const bin2 = Buffer.alloc(16 + gz2.length);
+bin2.write("DCAST\x01\x00\x00", "latin1"); bin2.writeUInt32LE(gz2.length, 8); bin2.writeUInt32LE(4, 12); gz2.copy(bin2, 16);
+fs.writeFileSync(path.join(tmp, "replay2.html"), fs.readFileSync(path.join(tmp, "replay.html"), "utf8").replace(bin.toString("base64"), bin2.toString("base64"))
+  .replace(`JSON.stringify((${measure})(d))`, `JSON.stringify((${measure2})(d))`));
+const replay2 = run("replay2.html", []);
+for (const id of ids2) {
+  const same = source2[id].every((v, i) => Math.abs(v - replay2[id][i]) <= 1);
+  ok &&= same;
+  console.log(`${same ? "ok  " : "FAIL"} ${id} (stable gutter: w=root, c1=stable, c2=both-edges; c3=overflow only): source ${source2[id]} replay ${replay2[id]}`);
+}
 process.exit(ok ? 0 : 1);
