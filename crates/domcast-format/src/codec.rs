@@ -223,7 +223,10 @@ impl DcastArchive {
                 enc: None,
             });
         }
-        let (pack, table) = Self::pack(std::mem::take(&mut doc_clone.assets), &self.assets, &css)?;
+        let mut table = std::mem::take(&mut doc_clone.assets);
+        let kept = referenced_closure(&doc_clone, &table, &self.assets, &css)?;
+        table.retain(|k, _| kept.contains(k.as_str()) || !is_hash_key(k));
+        let (pack, table) = Self::pack(table, &self.assets, &css)?;
         doc_clone.v = FORMAT_VERSION;
         doc_clone.assets = table;
 
@@ -365,6 +368,46 @@ impl DcastArchive {
     pub fn total_asset_bytes(&self) -> usize {
         self.assets.values().map(|v| v.len()).sum()
     }
+}
+
+/// A file holds exactly the closure of what its timeline references (SCHEMA.md §2): the
+/// asset keys named anywhere in the document (events, audio, annotations, metadata), plus the
+/// keys named inside referenced text assets (a stylesheet's `url()`s), transitively. A key is
+/// named by a run of exactly 16 or 64 lowercase hex digits; an extra match only keeps an asset.
+fn referenced_closure(
+    doc: &DcastDocument,
+    table: &BTreeMap<String, AssetEntry>,
+    assets: &HashMap<String, Vec<u8>>,
+    extra: &BTreeMap<String, Vec<u8>>,
+) -> Result<std::collections::HashSet<String>> {
+    let mut kept = std::collections::HashSet::new();
+    let mut todo: Vec<String> = Vec::new();
+    let scan = |bytes: &[u8], kept: &mut std::collections::HashSet<String>, todo: &mut Vec<String>| {
+        let mut i = 0;
+        while i < bytes.len() {
+            let run = bytes[i..].iter().take_while(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)).count();
+            if run == 16 || run == 64 {
+                let key = String::from_utf8_lossy(&bytes[i..i + run]).into_owned();
+                if table.contains_key(&key) && kept.insert(key.clone()) {
+                    todo.push(key);
+                }
+            }
+            i += run.max(1);
+        }
+    };
+    scan(&serde_json::to_vec(doc)?, &mut kept, &mut todo);
+    while let Some(key) = todo.pop() {
+        let text = table.get(&key).is_some_and(|e| compressible_mime(&e.mime));
+        if let Some(bytes) = assets.get(&key).or_else(|| extra.get(&key)).filter(|_| text) {
+            scan(bytes, &mut kept, &mut todo);
+        }
+    }
+    Ok(kept)
+}
+
+/// Asset keys are content hashes (16 or 64 lowercase hex digits); any other key is kept as is.
+fn is_hash_key(k: &str) -> bool {
+    (k.len() == 16 || k.len() == 64) && k.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Resolves stylesheet text references to their text. The assets used only that way leave the

@@ -98,6 +98,10 @@ export interface Locator {
 - Streams send the same encoded bytes in `ASSET` frames with `enc` in the chunk header.
 - `verify` checks that each asset's decoded bytes hash to its key (`ASSET_HASH_MISMATCH`).
 
+### Asset closure
+- A file holds exactly the closure of what its timeline references: the asset keys named anywhere in the document (events, audio, annotations, metadata) plus, transitively, the keys named inside referenced text assets (a stylesheet's `url()`s). Writers drop any other asset (`DcastArchive::encode` does; the mirror of `verify`'s dangling-reference checks). Readers need nothing new: older files with extra assets stay valid, and any decode/encode drops the extras.
+- `data:` URLs are self-contained and writers keep them inline: packed one by one, many small images (e.g. a stylesheet's SVG icons) lose the context they share under one gzip stream. `domcast opt` packs them as assets only when that makes the file smaller (e.g. one image repeated across keyframes).
+
 ### Asset URL Protocol
 - Every external asset reference inside serialized DOM attributes (`src`, `poster`, `href` on SVG `<use>`/`<image>`) and CSS (`url(...)`) MUST be rewritten to:
   `dcast://a/<asset_hash>`
