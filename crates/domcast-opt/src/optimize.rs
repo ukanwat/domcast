@@ -1,13 +1,12 @@
-use crate::css::{collect_used_font_families, prune_unused_font_faces, rewrite_css_asset_urls};
+use crate::strings::rewrite_document_strings;
 use crate::font::{collect_used_codepoints, is_font_asset, subset_font};
 use domcast_format::{
-    ASSET_URL_PREFIX, AssetEntry, DcastArchive, DcastDocument, DcastEvent, DomNode, EventPayload,
-    KfEvent, Result, reconstruct_at,
+    AssetEntry, DcastArchive, DcastDocument, DcastEvent, EventPayload, KfEvent, Result, asset_keys, reconstruct_at,
 };
 use image::codecs::webp::WebPEncoder;
 use image::{ExtendedColorType, ImageFormat};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::io::Cursor;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -18,8 +17,6 @@ pub struct OptimizeOpts {
     pub keyframe_every_ms: u64,
     /// Enable native Rust Unicode font subsetting.
     pub subset_fonts: bool,
-    /// Prune unused `@font-face` rules.
-    pub prune_font_faces: bool,
     /// Transcode raster PNG/JPEG assets to WebP when smaller.
     pub transcode_webp: bool,
     /// Pack `data:` URLs as assets (files written before the recorder did).
@@ -32,7 +29,6 @@ impl Default for OptimizeOpts {
             webp_quality: 82,
             keyframe_every_ms: 5000,
             subset_fonts: true,
-            prune_font_faces: true,
             transcode_webp: true,
             migrate_data_urls: true,
         }
@@ -51,16 +47,14 @@ pub struct OptimizeStats {
     pub webp_bytes_saved: i64,
     pub fonts_subsetted: usize,
     pub font_bytes_saved: i64,
-    pub font_faces_pruned: usize,
     pub keyframes_inserted: usize,
     pub data_urls_migrated: usize,
 }
 
 /// Optimizes a `.dcast` archive:
-/// - prunes unused `@font-face` blocks
 /// - garbage-collects unreferenced assets & deduplicates by SHA-256
 /// - transcodes PNG/JPEG raster assets to WebP when smaller
-/// - subsets TTF/OTF/WOFF1/WOFF2 font assets to the exact rendered Unicode codepoints
+/// - subsets TTF/OTF/WOFF1/WOFF2 font assets to the characters the recording can draw
 /// - rebalances periodic keyframes for O(1) backward seeking
 /// - re-runs the zero-trust sanitizer so output is guaranteed clean
 pub fn optimize(archive: &DcastArchive, opts: &OptimizeOpts) -> Result<(DcastArchive, OptimizeStats)> {
@@ -76,31 +70,24 @@ pub fn optimize(archive: &DcastArchive, opts: &OptimizeOpts) -> Result<(DcastArc
         stats.data_urls_migrated = crate::lean::migrate_data_urls(&mut out);
     }
 
-    // 1. Prune unused @font-face rules.
-    if opts.prune_font_faces {
-        let used_families = collect_used_font_families(&out.doc);
-        let pruned = map_all_css(&mut out.doc, |css| {
-            let (rewritten, count) = prune_unused_font_faces(css, &used_families);
-            (rewritten, count)
-        });
-        stats.font_faces_pruned = pruned;
-    }
+    // Every font stays: the recorder packs the ones the browser loaded, and it loads a face only
+    // when text needs it. Which fonts are used is recorded, never judged from the CSS.
 
     // Interaction pseudo-classes (`:hover`, ...) stay as written: the player maps them onto the
     // recorded state at replay (SCHEMA §5).
 
-    // 2. Garbage-collect unreferenced assets.
-    let gc1 = gc_unreferenced_assets(&mut out);
+    // 1. Garbage-collect unreferenced assets.
+    let gc1 = out.drop_unreferenced()?;
     stats.gc_removed_assets += gc1;
 
-    // 3. SHA-256 deduplicate remaining assets (in case identical bytes exist under different keys).
+    // 2. SHA-256 deduplicate remaining assets (in case identical bytes exist under different keys).
     let (dedup_count, dedup_map) = dedup_assets_by_sha256(&mut out);
     stats.deduped_assets += dedup_count;
     if !dedup_map.is_empty() {
-        apply_asset_remap(&mut out.doc, &dedup_map);
+        follow_assets(&mut out.doc, &dedup_map)?;
     }
 
-    // 4. Transcode PNG/JPEG raster assets to WebP when strictly smaller.
+    // 3. Transcode PNG/JPEG raster assets to WebP when strictly smaller.
     let mut replace_map: HashMap<String, String> = HashMap::new();
     if opts.transcode_webp {
         let keys: Vec<String> = out.doc.assets.keys().cloned().collect();
@@ -127,12 +114,12 @@ pub fn optimize(archive: &DcastArchive, opts: &OptimizeOpts) -> Result<(DcastArc
             }
         }
         if !replace_map.is_empty() {
-            apply_asset_remap(&mut out.doc, &replace_map);
+            follow_assets(&mut out.doc, &replace_map)?;
             replace_map.clear();
         }
     }
 
-    // 5. Native Rust Unicode font subsetting.
+    // 4. Native Rust Unicode font subsetting.
     if opts.subset_fonts {
         let used_chars = collect_used_codepoints(&out.doc);
         let keys: Vec<String> = out.doc.assets.keys().cloned().collect();
@@ -157,20 +144,20 @@ pub fn optimize(archive: &DcastArchive, opts: &OptimizeOpts) -> Result<(DcastArc
             }
         }
         if !replace_map.is_empty() {
-            apply_asset_remap(&mut out.doc, &replace_map);
+            follow_assets(&mut out.doc, &replace_map)?;
         }
     }
 
-    // 6. Second GC pass to drop old pre-transcode / pre-subset assets.
-    let gc2 = gc_unreferenced_assets(&mut out);
+    // 5. Second GC pass to drop old pre-transcode / pre-subset assets.
+    let gc2 = out.drop_unreferenced()?;
     stats.gc_removed_assets += gc2;
 
-    // 7. Rebalance periodic keyframes for O(1) backward seek.
+    // 6. Rebalance periodic keyframes for O(1) backward seek.
     if opts.keyframe_every_ms > 0 {
         stats.keyframes_inserted = rebalance_keyframes(&mut out.doc, opts.keyframe_every_ms)?;
     }
 
-    // 8. Re-run sanitizer so output is guaranteed clean.
+    // 7. Re-run sanitizer so output is guaranteed clean.
     out.sanitize();
     out.rebuild_asset_offsets()?;
 
@@ -225,119 +212,6 @@ fn png_is_plain_srgb(b: &[u8]) -> bool {
     !other && (srgb || !gama)
 }
 
-/// Collects every asset hash referenced anywhere in `doc` (DOM, CSS, canvas, audio).
-pub fn collect_referenced_assets(doc: &DcastDocument) -> BTreeSet<String> {
-    let mut refs = BTreeSet::new();
-    for track in &doc.audio {
-        refs.insert(track.asset.clone());
-    }
-    for ev in &doc.events {
-        match &ev.payload {
-            EventPayload::Kf(kf) => {
-                for s in &kf.frame.sheets {
-                    extract_asset_hashes(&s.css, &mut refs);
-                }
-                extract_asset_hashes(kf.frame.fonts.as_deref().unwrap_or(""), &mut refs);
-                collect_node_asset_refs(&kf.frame.tree, &mut refs);
-            }
-            EventPayload::Mut(m) => {
-                for f in m.fonts.iter().chain(m.frame_fonts.iter().map(|(_, f)| f)) {
-                    extract_asset_hashes(f, &mut refs);
-                }
-                for add in &m.add {
-                    collect_node_asset_refs(&add.n, &mut refs);
-                }
-                for (_id, _name, val) in &m.attr {
-                    if let Some(v) = val {
-                        extract_asset_hashes(v, &mut refs);
-                    }
-                }
-                // Text changes of <style> elements can carry asset URLs.
-                for (_id, text) in &m.txt {
-                    extract_asset_hashes(text, &mut refs);
-                }
-            }
-            EventPayload::Css(c) => {
-                if let Some(css) = &c.css {
-                    extract_asset_hashes(css, &mut refs);
-                }
-                if let Some(rule) = &c.rule {
-                    extract_asset_hashes(rule, &mut refs);
-                }
-            }
-            EventPayload::Can(can) => {
-                refs.insert(can.asset.clone());
-            }
-            EventPayload::Tile(tile) => {
-                refs.extend(tile.a.clone());
-            }
-            _ => {}
-        }
-    }
-    refs
-}
-
-fn collect_node_asset_refs(node: &DomNode, refs: &mut BTreeSet<String>) {
-    match node {
-        DomNode::Element {
-            tag,
-            attrs,
-            children,
-            ..
-        } => {
-            for v in attrs.values() {
-                extract_asset_hashes(v, refs);
-            }
-            if tag.eq_ignore_ascii_case("style") {
-                for c in children {
-                    if let DomNode::Text { text, .. } = c {
-                        extract_asset_hashes(text, refs);
-                    }
-                }
-            }
-            for c in children {
-                collect_node_asset_refs(c, refs);
-            }
-        }
-        DomNode::ShadowRoot { children, .. } => {
-            for c in children {
-                collect_node_asset_refs(c, refs);
-            }
-        }
-        DomNode::Frame { frame, .. } => {
-            for s in &frame.sheets {
-                extract_asset_hashes(&s.css, refs);
-            }
-            extract_asset_hashes(frame.fonts.as_deref().unwrap_or(""), refs);
-            collect_node_asset_refs(&frame.tree, refs);
-        }
-        _ => {}
-    }
-}
-
-fn extract_asset_hashes(s: &str, out: &mut BTreeSet<String>) {
-    let mut rest = s;
-    while let Some(idx) = rest.find(ASSET_URL_PREFIX) {
-        let after = &rest[idx + ASSET_URL_PREFIX.len()..];
-        let hash: String = after
-            .chars()
-            .take_while(|c| c.is_ascii_hexdigit())
-            .collect();
-        if !hash.is_empty() {
-            out.insert(hash.clone());
-        }
-        rest = &after[hash.len()..];
-    }
-}
-
-fn gc_unreferenced_assets(archive: &mut DcastArchive) -> usize {
-    let referenced = collect_referenced_assets(&archive.doc);
-    let before = archive.doc.assets.len();
-    archive.doc.assets.retain(|k, _| referenced.contains(k));
-    archive.assets.retain(|k, _| archive.doc.assets.contains_key(k));
-    before.saturating_sub(archive.doc.assets.len())
-}
-
 fn dedup_assets_by_sha256(archive: &mut DcastArchive) -> (usize, HashMap<String, String>) {
     let mut canonical: HashMap<String, String> = HashMap::new(); // sha256_16 -> kept_key
     let mut remap: HashMap<String, String> = HashMap::new();
@@ -374,196 +248,24 @@ fn dedup_assets_by_sha256(archive: &mut DcastArchive) -> (usize, HashMap<String,
     (deduped, remap)
 }
 
-fn apply_asset_remap(doc: &mut DcastDocument, hash_map: &HashMap<String, String>) {
-    let url_map: HashMap<String, String> = hash_map
-        .iter()
-        .map(|(old, new)| (DcastArchive::asset_url(old), DcastArchive::asset_url(new)))
-        .collect();
-
-    for track in &mut doc.audio {
-        if let Some(new_h) = hash_map.get(&track.asset) {
-            track.asset = new_h.clone();
-        }
-    }
-
-    let replace_in_str = |s: &mut String| {
-        if !s.contains(ASSET_URL_PREFIX) {
-            return;
-        }
-        for (old_url, new_url) in &url_map {
-            if s.contains(old_url.as_str()) {
-                *s = s.replace(old_url.as_str(), new_url.as_str());
+/// Renames asset keys wherever the document names them: any string, by the codec's own rule of
+/// what names an asset (`domcast_format::asset_keys`), so no list of fields to keep up to date.
+fn follow_assets(doc: &mut DcastDocument, renamed: &HashMap<String, String>) -> Result<()> {
+    rewrite_document_strings(doc, &mut |s| {
+        let mut out = String::new();
+        let mut done = 0;
+        for r in asset_keys(s.as_bytes()) {
+            if let Some(new) = renamed.get(&s[r.clone()]) {
+                out.push_str(&s[done..r.start]);
+                out.push_str(new);
+                done = r.end;
             }
         }
-    };
-
-    for ev in &mut doc.events {
-        match &mut ev.payload {
-            EventPayload::Kf(kf) => {
-                for s in &mut kf.frame.sheets {
-                    s.css = rewrite_css_asset_urls(&s.css, &url_map);
-                }
-                if let Some(f) = kf.frame.fonts.as_mut() {
-                    *f = rewrite_css_asset_urls(f, &url_map);
-                }
-                remap_node_urls(&mut kf.frame.tree, &url_map, &replace_in_str);
-            }
-            EventPayload::Mut(m) => {
-                for f in m.fonts.iter_mut().chain(m.frame_fonts.iter_mut().map(|(_, f)| f)) {
-                    *f = rewrite_css_asset_urls(f, &url_map);
-                }
-                for add in &mut m.add {
-                    remap_node_urls(&mut add.n, &url_map, &replace_in_str);
-                }
-                for (_id, name, val) in &mut m.attr {
-                    if let Some(v) = val {
-                        if name.eq_ignore_ascii_case("style") {
-                            *v = rewrite_css_asset_urls(v, &url_map);
-                        } else {
-                            replace_in_str(v);
-                        }
-                    }
-                }
-            }
-            EventPayload::Css(c) => {
-                if let Some(css) = c.css.as_mut() {
-                    *css = rewrite_css_asset_urls(css, &url_map);
-                }
-                if let Some(rule) = c.rule.as_mut() {
-                    *rule = rewrite_css_asset_urls(rule, &url_map);
-                }
-            }
-            EventPayload::Can(can) => {
-                if let Some(new_h) = hash_map.get(&can.asset) {
-                    can.asset = new_h.clone();
-                }
-            }
-            EventPayload::Tile(tile) => {
-                if let Some(new_h) = tile.a.as_ref().and_then(|a| hash_map.get(a)) {
-                    tile.a = Some(new_h.clone());
-                }
-            }
-            _ => {}
+        if done > 0 {
+            out.push_str(&s[done..]);
+            *s = out;
         }
-    }
-}
-
-fn remap_node_urls(
-    node: &mut DomNode,
-    url_map: &HashMap<String, String>,
-    replace_in_str: &impl Fn(&mut String),
-) {
-    match node {
-        DomNode::Element {
-            tag,
-            attrs,
-            children,
-            ..
-        } => {
-            for (k, v) in attrs.iter_mut() {
-                if k.eq_ignore_ascii_case("style") {
-                    *v = rewrite_css_asset_urls(v, url_map);
-                } else {
-                    replace_in_str(v);
-                }
-            }
-            if tag.eq_ignore_ascii_case("style") {
-                for c in children.iter_mut() {
-                    if let DomNode::Text { text, .. } = c {
-                        *text = rewrite_css_asset_urls(text, url_map);
-                    }
-                }
-            }
-            for c in children {
-                remap_node_urls(c, url_map, replace_in_str);
-            }
-        }
-        DomNode::ShadowRoot { children, .. } => {
-            for c in children {
-                remap_node_urls(c, url_map, replace_in_str);
-            }
-        }
-        DomNode::Frame { frame, .. } => {
-            for s in &mut frame.sheets {
-                s.css = rewrite_css_asset_urls(&s.css, url_map);
-            }
-            if let Some(f) = frame.fonts.as_mut() {
-                *f = rewrite_css_asset_urls(f, url_map);
-            }
-            remap_node_urls(&mut frame.tree, url_map, replace_in_str);
-        }
-        _ => {}
-    }
-}
-
-fn map_all_css(doc: &mut DcastDocument, f: impl Fn(&str) -> (String, usize)) -> usize {
-    let mut total = 0usize;
-    for ev in &mut doc.events {
-        match &mut ev.payload {
-            EventPayload::Kf(kf) => {
-                for s in &mut kf.frame.sheets {
-                    let (new_css, n) = f(&s.css);
-                    s.css = new_css;
-                    total += n;
-                }
-                total += map_node_css(&mut kf.frame.tree, &f);
-            }
-            EventPayload::Mut(m) => {
-                for add in &mut m.add {
-                    total += map_node_css(&mut add.n, &f);
-                }
-            }
-            EventPayload::Css(c) => {
-                if let Some(css) = c.css.as_mut() {
-                    let (new_css, n) = f(css);
-                    *css = new_css;
-                    total += n;
-                }
-                if let Some(rule) = c.rule.as_mut() {
-                    let (new_rule, n) = f(rule);
-                    *rule = new_rule;
-                    total += n;
-                }
-            }
-            _ => {}
-        }
-    }
-    total
-}
-
-fn map_node_css(node: &mut DomNode, f: &impl Fn(&str) -> (String, usize)) -> usize {
-    let mut total = 0usize;
-    match node {
-        DomNode::Element { tag, children, .. } => {
-            if tag.eq_ignore_ascii_case("style") {
-                for c in children.iter_mut() {
-                    if let DomNode::Text { text, .. } = c {
-                        let (new_css, n) = f(text);
-                        *text = new_css;
-                        total += n;
-                    }
-                }
-            }
-            for c in children {
-                total += map_node_css(c, f);
-            }
-        }
-        DomNode::ShadowRoot { children, .. } => {
-            for c in children {
-                total += map_node_css(c, f);
-            }
-        }
-        DomNode::Frame { frame, .. } => {
-            for s in &mut frame.sheets {
-                let (new_css, n) = f(&s.css);
-                s.css = new_css;
-                total += n;
-            }
-            total += map_node_css(&mut frame.tree, f);
-        }
-        _ => {}
-    }
-    total
+    })
 }
 
 /// Inserts periodic full keyframes so random backward seeks never replay more than `every_ms`.

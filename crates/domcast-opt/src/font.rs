@@ -1,94 +1,22 @@
-use domcast_format::{DcastDocument, DomNode, EventPayload};
+use crate::chars::{Chars, add_css};
+use crate::strings::each_event_string;
+use domcast_format::{DcastDocument, EventPayload};
 use std::collections::{BTreeMap, BTreeSet};
 use subsetter::GlyphRemapper;
 use ttf_parser::Face;
 
-/// Collects every Unicode codepoint rendered across DOM text nodes, inputs, and mutations.
+/// Every character the recording can draw: of any string of its page state (text, attributes,
+/// form values, stylesheets), by the rules of [`crate::chars`].
 pub fn collect_used_codepoints(doc: &DcastDocument) -> BTreeSet<char> {
-    let mut chars = BTreeSet::new();
-    // Always preserve space and password-mask bullet for safe fallback.
-    chars.insert(' ');
-    chars.insert('\u{00A0}');
-    chars.insert('\u{2022}');
-
+    let mut chars = Chars::default();
     for ev in &doc.events {
-        match &ev.payload {
-            EventPayload::Kf(kf) => {
-                collect_node_chars(&kf.frame.tree, &mut chars);
-                for inp in &kf.frame.inputs {
-                    if let Some(v) = &inp.val {
-                        chars.extend(v.chars());
-                    }
-                }
-            }
-            EventPayload::Mut(m) => {
-                for add in &m.add {
-                    collect_node_chars(&add.n, &mut chars);
-                }
-                for (_id, txt) in &m.txt {
-                    chars.extend(txt.chars());
-                }
-                for (_id, name, val) in &m.attr {
-                    if matches!(
-                        name.to_ascii_lowercase().as_str(),
-                        "value" | "placeholder" | "title" | "aria-label"
-                    ) && let Some(v) = val
-                    {
-                        chars.extend(v.chars());
-                    }
-                }
-            }
-            EventPayload::Inp(inp) => {
-                if let Some(v) = &inp.val {
-                    chars.extend(v.chars());
-                }
-            }
-            _ => {}
+        if matches!(ev.payload, EventPayload::Kf(_) | EventPayload::Mut(_) | EventPayload::Css(_) | EventPayload::Inp(_)) {
+            each_event_string(ev, &mut |s| {
+                add_css(&mut chars, s);
+            });
         }
     }
-
-    chars
-}
-
-fn collect_node_chars(node: &DomNode, out: &mut BTreeSet<char>) {
-    match node {
-        DomNode::Text { text, .. } => out.extend(text.chars()),
-        DomNode::Element {
-            tag,
-            attrs,
-            children,
-            ..
-        } => {
-            if matches!(
-                tag.to_ascii_lowercase().as_str(),
-                "style" | "script" | "head"
-            ) {
-                return;
-            }
-            for k in ["value", "placeholder", "title", "aria-label"] {
-                if let Some(v) = attrs.get(k) {
-                    out.extend(v.chars());
-                }
-            }
-            for c in children {
-                collect_node_chars(c, out);
-            }
-        }
-        DomNode::ShadowRoot { children, .. } => {
-            for c in children {
-                collect_node_chars(c, out);
-            }
-        }
-        DomNode::Frame { frame, .. } => {
-            collect_node_chars(&frame.tree, out);
-            for inp in &frame.inputs {
-                if let Some(v) = &inp.val {
-                    out.extend(v.chars());
-                }
-            }
-        }
-        _ => {}
-    }
+    chars.iter().collect()
 }
 
 /// Returns true if `mime` or magic bytes look like a web/desktop font asset.

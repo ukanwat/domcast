@@ -8,7 +8,7 @@ use domcast_cdp::{
     CdpClient, CdpRecorder, ChromeLaunchOpts, EphemeralServer, RecordOpts, find_chrome_binary, launch_chrome,
 };
 use domcast_format::{DcastArchive, EventPayload, verify_invariants};
-use domcast_opt::{OptimizeOpts, collect_referenced_assets, optimize_no_bigger};
+use domcast_opt::{OptimizeOpts, optimize_no_bigger};
 use serde_json::json;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -170,9 +170,7 @@ async fn recording_stays_under_budget_and_opt_never_grows_it() {
     // Exactly the referenced closure: no asset nothing points at.
     let file = DcastArchive::decode(&bytes).unwrap();
     assert!(verify_invariants(&file).is_empty(), "{:?}", verify_invariants(&file));
-    let referenced = collect_referenced_assets(&file.doc);
-    let unreferenced: Vec<_> = file.doc.assets.keys().filter(|k| !referenced.contains(*k)).collect();
-    assert!(unreferenced.is_empty(), "unreferenced assets in the file: {unreferenced:?}");
+    assert_eq!(file.clone().drop_unreferenced().unwrap(), 0, "unreferenced assets in the file");
 
     // opt never makes it bigger, and replays to the same pixels.
     let lean = optimize_no_bigger(&file, Some(&bytes), &OptimizeOpts::default()).unwrap();

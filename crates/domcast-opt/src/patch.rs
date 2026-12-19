@@ -1,5 +1,4 @@
 use crate::fields::Ids;
-use crate::optimize::collect_referenced_assets;
 use crate::normalize;
 use crate::secrets::{MIN_CHARS, Said, Secrets, each_text};
 use crate::rewrite::{Eval, Hit, Key, RewriteWalk, Rewriter, Scope, ScopeWalk, in_range, rewrite_timeline};
@@ -349,9 +348,7 @@ pub fn patch(
     }
     let report = apply_patch_inner(archive, spec)?;
     // Bytes only redacted or removed nodes used must not ship in the output.
-    let referenced = collect_referenced_assets(&archive.doc);
-    archive.doc.assets.retain(|k, _| referenced.contains(k));
-    archive.assets.retain(|k, _| referenced.contains(k));
+    archive.drop_unreferenced()?;
     archive.rebuild_asset_offsets()?;
     Ok(PatchReport {
         applied: true,

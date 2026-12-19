@@ -29,6 +29,7 @@ fn doc(tree: DomNode, sheets: Vec<StyleSheetRecord>) -> DcastDocument {
         trans: vec![],
         vstyle: vec![],
         fonts: None,
+        webfonts: Vec::new(),
         extra: Default::default(),
     };
     DcastDocument {

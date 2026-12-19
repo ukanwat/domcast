@@ -6,42 +6,11 @@
 //! that needs it says so (`Hub::font_notices`).
 
 use domcast_format::{DcastEvent, DomNode, EventPayload};
-use domcast_opt::Features;
-use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed, properties::{CanonicalDecompositionBorrowed, Decomposed}};
+use domcast_opt::{Chars, Features, add_css};
 use crate::hub::Asset;
 use std::collections::{BTreeSet, HashMap};
 use regex::Regex;
-use std::ops::RangeInclusive;
 use std::sync::LazyLock;
-
-/// Always in: what browsers draw of their own accord or a user is likely to type next. ASCII,
-/// Latin-1, dashes, quotes, ellipsis, euro, trade mark, arrows, minus, shapes (list markers,
-/// password bullets, disclosure triangles, emphasis marks), check marks, the `ic` unit's
-/// character. (Wider sets double a subset: Liberation Sans is 32 KB gzip with this, 45 KB with all
-/// Latin, punctuation and symbols, 207 KB whole.)
-const BASE: [RangeInclusive<u32>; 14] = [
-    0x20..=0x7E, 0xA0..=0xFF, 0x2010..=0x2027, 0x2030..=0x203A, 0x20AC..=0x20AC, 0x2122..=0x2122, 0x2190..=0x2193,
-    0x2212..=0x2212, 0x25A0..=0x25FF, 0x2713..=0x2717, 0x300C..=0x300F, 0x6C34..=0x6C34, 0xFE45..=0xFE46, 0xFFFD..=0xFFFD,
-];
-
-/// CSS that makes the browser write characters found nowhere in the page: counter styles, and
-/// `text-transform` / vertical text mapping to other forms.
-const GENERATED: [(&str, RangeInclusive<u32>); 36] = [
-    ("greek", 0x370..=0x3FF), ("arabic-indic", 0x660..=0x669), ("persian", 0x6F0..=0x6F9), ("urdu", 0x6F0..=0x6F9),
-    ("armenian", 0x530..=0x58F), ("bengali", 0x980..=0x9FF), ("cambodian", 0x1780..=0x17FF), ("khmer", 0x1780..=0x17FF),
-    ("devanagari", 0x900..=0x97F), ("ethiopic", 0x1200..=0x139F), ("georgian", 0x10A0..=0x10FF), ("gujarati", 0xA80..=0xAFF),
-    ("gurmukhi", 0xA00..=0xA7F), ("hebrew", 0x590..=0x5FF), ("hiragana", 0x3040..=0x309F), ("katakana", 0x30A0..=0x30FF),
-    ("kannada", 0xC80..=0xCFF), ("lao", 0xE80..=0xEFF), ("malayalam", 0xD00..=0xD7F), ("mongolian", 0x1800..=0x18AF),
-    ("myanmar", 0x1000..=0x109F), ("oriya", 0xB00..=0xB7F), ("tamil", 0xB80..=0xBFF), ("telugu", 0xC00..=0xC7F),
-    ("thai", 0xE00..=0xE7F), ("tibetan", 0xF00..=0xFFF), ("full-width", 0x3000..=0xFFEF), ("full-size-kana", 0x3040..=0x30FF),
-    ("math-auto", 0x1D400..=0x1D7FF), ("vertical-", 0xFE10..=0xFE4F), ("cjk-", 0x3000..=0x9FFF), ("japanese-", 0x3000..=0x9FFF),
-    ("korean-", 0x3000..=0xD7AF), ("chinese-", 0x3000..=0x9FFF), ("-ideograph", 0x3000..=0x9FFF), ("-earthly", 0x3000..=0x9FFF),
-];
-/// A declaration that can hold one of those words, with its value (a string in it ends it: names
-/// of fonts and languages are not counter styles). A custom property may be used as one.
-static GENERATES: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(?:--[\w-]+|\b(?:list-style|list-style-type|text-transform|writing-mode|system|content|text-orientation))\s*:([^;{}"']*(?:(?:"[^"\\]*"|'[^'\\]*')[^;{}"']*)*)"#).expect("a pattern")
-});
 
 /// A declaration that asks for layout features (its value is none of the words for "no others":
 /// anything else, or not seen here, may be), or MathML, whose layout does. Without one, text is drawn
@@ -54,11 +23,6 @@ fn asks_features(text: &str) -> bool {
     ASKS.captures_iter(text).any(|c| c.get(1).is_none())
 }
 
-/// Right-to-left text: the shaper swaps brackets and signs for their mirror images, and uses the
-/// presentation forms of fonts without layout tables.
-const RTL: [RangeInclusive<u32>; 5] = [0x590..=0x8FF, 0xFB1D..=0xFDFF, 0xFE70..=0xFEFF, 0x10800..=0x10FFF, 0x1E800..=0x1EFFF];
-const RTL_FORMS: [RangeInclusive<u32>; 4] = [0x2200..=0x23FF, 0x2768..=0x2BFF, 0x3008..=0x301B, 0xFB1D..=0xFEFF];
-
 /// What the document shown needs of a face's subset, and its newest subset.
 pub struct Subset {
     pub hash: String,
@@ -67,47 +31,6 @@ pub struct Subset {
     /// By older version (from 1): the characters the document may draw that it lacks. Empty: it
     /// will do.
     pub lacks: Vec<String>,
-}
-
-/// A set of characters, one bit each: pages can hold tens of thousands, and every font is
-/// compared with them for every page.
-#[derive(Clone, Default, PartialEq)]
-struct Chars(Vec<u64>);
-
-impl Chars {
-    fn insert(&mut self, c: char) -> bool {
-        let (i, bit) = (c as usize / 64, 1 << (c as usize % 64));
-        if self.0.len() <= i {
-            self.0.resize(i + 1, 0);
-        }
-        let new = self.0[i] & bit == 0;
-        self.0[i] |= bit;
-        new
-    }
-
-    fn contains(&self, c: char) -> bool {
-        self.0.get(c as usize / 64).is_some_and(|w| w & (1 << (c as usize % 64)) != 0)
-    }
-
-    fn extend(&mut self, it: impl IntoIterator<Item = char>) {
-        it.into_iter().for_each(|c| {
-            self.insert(c);
-        });
-    }
-
-    /// `f` of each word of both (the shorter one is read as zeros past its end).
-    fn zip(&self, o: &Self, f: impl Fn(u64, u64) -> u64) -> Self {
-        let at = |v: &[u64], i: usize| v.get(i).copied().unwrap_or(0);
-        Self((0..self.0.len().max(o.0.len())).map(|i| f(at(&self.0, i), at(&o.0, i))).collect())
-    }
-
-    fn is_empty(&self) -> bool {
-        self.0.iter().all(|w| *w == 0)
-    }
-
-    fn iter(&self) -> impl Iterator<Item = char> + '_ {
-        self.0.iter().enumerate().filter(|(_, w)| **w != 0).flat_map(|(i, w)| (0..64).filter(move |b| w & (1 << b) != 0).filter_map(move |b| char::from_u32((i * 64 + b) as u32)))
-    }
 }
 
 #[derive(Default)]
@@ -167,7 +90,7 @@ impl Subsets {
                 EventPayload::Kf(k) => {
                     if self.epoch != Some(k.epoch) {
                         self.epoch = Some(k.epoch);
-                        self.text.0.clear();
+                        self.text.clear();
                         self.asks = false;
                         self.used.clear();
                         self.using.clear();
@@ -277,105 +200,9 @@ fn face_needs(hash: &str, (mime, bytes): &(String, Vec<u8>), face: &mut Face, ne
     Some(Subset { hash: hash.to_string(), new, lacks })
 }
 
-/// Adds the characters a stylesheet's text (or an event, which may hold declarations) can draw;
-/// returns whether any was new.
-fn add_css(chars: &mut Chars, text: &str) -> bool {
-    let mut new = add_text(chars, text);
-    for m in GENERATES.captures_iter(text) {
-        let value = m[1].to_ascii_lowercase();
-        // (Outside its strings.)
-        for (_, range) in GENERATED.iter().filter(|(w, _)| value.split(['"', '\'']).step_by(2).any(|v| v.contains(w))) {
-            for c in range.clone().filter_map(char::from_u32) {
-                new |= chars.insert(c);
-            }
-        }
-    }
-    new
-}
-
-/// Adds the characters `text` can be drawn with; returns whether any was new.
-fn add_text(chars: &mut Chars, text: &str) -> bool {
-    let empty = chars.is_empty();
-    if empty {
-        chars.extend(BASE.into_iter().flatten().filter_map(char::from_u32));
-    }
-    let mut todo: Vec<char> = escapes(text).filter(|c| !chars.contains(*c)).collect();
-    if !text.is_ascii() {
-        todo.extend(text.chars().filter(|c| !c.is_ascii() && !chars.contains(*c)));
-    }
-    // Marks compose with ASCII letters too: a text with a new character is taken whole.
-    // The shaper composes and decomposes as the font allows, step by step.
-    if todo.iter().any(|c| *c >= '\u{300}') {
-        todo.extend(ComposingNormalizerBorrowed::new_nfc().normalize(text).chars().filter(|c| !c.is_ascii()));
-        todo.extend(DecomposingNormalizerBorrowed::new_nfd().normalize(text).chars().filter(|c| !c.is_ascii()));
-    }
-    let mut new = empty;
-    while let Some(c) = todo.pop() {
-        if !chars.insert(c) {
-            continue;
-        }
-        new = true;
-        // `text-transform`, small caps.
-        todo.extend(c.to_uppercase().chain(c.to_lowercase()));
-        match CanonicalDecompositionBorrowed::new().decompose(c) {
-            Decomposed::Default => {}
-            Decomposed::Singleton(a) => todo.push(a),
-            Decomposed::Expansion(a, b) => todo.extend([a, b]),
-        }
-        let within = |r: &[RangeInclusive<u32>]| r.iter().any(|r| r.contains(&(c as u32)));
-        if within(&RTL) {
-            todo.extend(RTL_FORMS.into_iter().flatten().filter_map(char::from_u32).filter(|c| !chars.contains(*c)));
-        }
-        // Thai marks in the private use area, in fonts without layout tables.
-        if ('\u{e00}'..='\u{e7f}').contains(&c) {
-            todo.extend(('\u{f700}'..='\u{f8ff}').filter(|c| !chars.contains(*c)));
-        }
-    }
-    new
-}
-
-/// Characters written as CSS escapes (`\201C`), with however many backslashes the text's own
-/// encoding (JSON) put before them.
-fn escapes(text: &str) -> impl Iterator<Item = char> + '_ {
-    text.split('\\').skip(1).filter_map(|s| {
-        let n = s.bytes().take(6).take_while(u8::is_ascii_hexdigit).count();
-        char::from_u32(u32::from_str_radix(&s[..n], 16).ok()?)
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn chars(css: &[&str], text: &str) -> BTreeSet<char> {
-        let mut c = Chars::default();
-        css.iter().for_each(|t| {
-            add_css(&mut c, t);
-        });
-        add_text(&mut c, text);
-        c.iter().collect()
-    }
-
-    /// The characters text is drawn with, not only those it is written with.
-    #[test]
-    fn characters_text_can_be_drawn_with() {
-        let c = chars(&[], "plain");
-        assert!("Aé\u{2026}\u{2022}\u{25b8}".chars().all(|x| c.contains(&x)) && !c.contains(&'\u{3a9}'));
-        // Upper case; a base letter and its mark, composed one step at a time.
-        assert!(chars(&[], "\u{3c9}").contains(&'\u{3a9}'));
-        let c = chars(&[], "a\u{302}\u{301}");
-        assert!("\u{e2}\u{1ea5}\u{302}\u{301}".chars().all(|x| c.contains(&x)));
-        // Generated content written as an escape, plain and inside JSON; counters.
-        assert!(chars(&["a::before{content:\"\\2603\"}"], "").contains(&'\u{2603}'));
-        assert!(chars(&["{\"css\":\"a{content:'\\\\2603 x'}\"}"], "").contains(&'\u{2603}'));
-        assert!(chars(&["ol{list-style:Hebrew}"], "").contains(&'\u{5d0}'));
-        assert!(chars(&["a::after{content:counter(x, thai)}"], "").contains(&'\u{e51}'));
-        // Not from words that are no counter style.
-        let c = chars(&["p{font-family:Noto Sans Hebrew}:lang(th){color:red}a{content:\"thai\"}"], "Hebrew, Thai and Georgian");
-        assert!("\u{5d0}\u{e51}\u{10d0}".chars().all(|x| !c.contains(&x)));
-        // Mirrored signs in right-to-left text.
-        assert!(chars(&[], "\u{5d0} \u{2264}").contains(&'\u{2265}'));
-    }
 
     /// Text that asks for layout features, in a stylesheet, an attribute or an inserted rule, and
     /// CSS that only turns them off or names them.

@@ -20,7 +20,6 @@ getrandom.workspace = true
 sha2.workspace = true
 hex.workspace = true
 ttf-parser.workspace = true
-icu_normalizer = { version = "2.2", default-features = false, features = ["compiled_data"] }
 
 [dev-dependencies]
 tempfile.workspace = true

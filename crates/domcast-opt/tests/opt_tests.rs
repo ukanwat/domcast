@@ -51,6 +51,7 @@ fn base_archive(tree: DomNode, sheets: Vec<StyleSheetRecord>) -> DcastArchive {
                     trans: Vec::new(),
                     vstyle: Vec::new(),
                     fonts: None,
+                    webfonts: Vec::new(),
                     url: "https://app.example.com".into(),
                     title: "Opt Test".into(),
                     vp: Viewport {
@@ -139,7 +140,6 @@ fn optimize_dedup_gc_webp_css_fonts_and_keyframes() {
     let mut css = format!(
         r#"
         @font-face {{ font-family: "UsedFont"; src: url({}); }}
-        @font-face {{ font-family: "UnusedFont"; src: url("dcast://a/0000000000000000"); }}
         body {{ font-family: "UsedFont", sans-serif; }}
         .btn:hover {{ background: #333; }}
         .btn:focus-visible {{ outline: 2px solid blue; }}
@@ -149,7 +149,6 @@ fn optimize_dedup_gc_webp_css_fonts_and_keyframes() {
             .map(DcastArchive::asset_url)
             .unwrap_or_else(|| "local(sans-serif)".into())
     );
-    // Keep unused font's dummy ref out of final invariants check after pruning.
     if h_font.is_none() {
         css = css.replace("src: url(local(sans-serif));", "");
     }
@@ -234,7 +233,6 @@ fn optimize_dedup_gc_webp_css_fonts_and_keyframes() {
 
     assert!(stats.gc_removed_assets >= 1, "should GC unreferenced asset");
     assert!(stats.deduped_assets >= 1, "should dedup duplicate asset");
-    assert_eq!(stats.font_faces_pruned, 1, "should prune UnusedFont");
     assert!(stats.keyframes_inserted >= 2, "should insert periodic keyframes: {stats:?}");
     // A font with layout tables (kerning, ligatures): HarfBuzz's subsetter keeps its rendering
     // (the `harfbuzz` feature); without it, it is kept whole.
@@ -260,7 +258,6 @@ fn optimize_dedup_gc_webp_css_fonts_and_keyframes() {
     if let EventPayload::Kf(kf) = &opt.doc.events[0].payload {
         let out_css = &kf.frame.sheets[0].css;
         assert!(out_css.contains(".btn:hover") && !out_css.contains("dc-hover"), "pseudo-states rewritten: {out_css}");
-        assert!(!out_css.contains("UnusedFont"), "UnusedFont should be pruned");
         assert!(out_css.contains("UsedFont"), "UsedFont should remain");
     } else {
         panic!("expected kf at 0");
@@ -279,8 +276,8 @@ fn optimize_dedup_gc_webp_css_fonts_and_keyframes() {
             .expect("subsetted font asset present");
         let sub_bytes = &opt.assets[sub_entry.0];
         assert!(
-            sub_bytes.len() < orig_font.len() / 5,
-            "subset ({}) should be dramatically smaller than orig ({})",
+            sub_bytes.len() < orig_font.len() / 2,
+            "subset ({}) should be much smaller than orig ({})",
             sub_bytes.len(),
             orig_font.len()
         );
@@ -927,4 +924,73 @@ fn optimize_keeps_the_fonts_of_nested_frames() {
         assert!(!refs.is_empty() && refs.iter().all(|h| out.assets.contains_key(*h)), "later {later}: {refs:?}");
         assert!(refs.iter().all(|h| out.assets[*h].len() < font.len()), "subset");
     }
+}
+
+fn el(id: u32, tag: &str, attrs: &[(&str, &str)], children: Vec<DomNode>) -> DomNode {
+    DomNode::Element { id, tag: tag.into(), attrs: attrs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), children, ns: None }
+}
+
+fn text(id: u32, t: &str) -> DomNode {
+    DomNode::Text { id, text: t.into() }
+}
+
+/// The recorder packs the font files the browser loaded, and the browser loads a face only when
+/// text needs it: which fonts are used is recorded, not to be guessed from how CSS names them.
+#[test]
+fn every_recorded_font_stays_however_the_page_names_it() {
+    let faces = ["Short", "Var", "Var Short", "Attr", "Escaped", "Two Words", "Late"];
+    let mut a = base_archive(DomNode::element(0, "#doc"), vec![]);
+    let mut css = String::new();
+    let mut keys = Vec::new();
+    for f in faces {
+        let k = a.add_asset(format!("wOF2 bytes of {f}").into_bytes(), "font/woff2", None);
+        css.push_str(&format!("@font-face{{font-family:\"{f}\";src:url({})}}\n", DcastArchive::asset_url(&k)));
+        keys.push(k);
+    }
+    css.push_str(":root{--s:Var;--t:\"Var Short\";--w:Two} a{font:600 40px/1 Short,serif} b{font-family:var(--s)} i{font:italic 1em var(--t)} u{font-family:Esc\\61 ped} s{font-family:var(--w) Words}");
+    let EventPayload::Kf(kf) = &mut a.doc.events[0].payload else { unreachable!() };
+    kf.frame.tree = el(0, "#doc", &[], vec![el(1, "style", &[], vec![text(2, &css)]), el(3, "text", &[("font-family", "Attr")], vec![text(4, "x")])]);
+    a.doc.events.push(DcastEvent::new(100, EventPayload::Mut(MutEvent { attr: vec![(3, "style".into(), Some("font:1em Late".into()))], ..Default::default() })));
+    let (out, _) = optimize(&a, &OptimizeOpts::default()).unwrap();
+    let json = serde_json::to_string(&out.doc.events).unwrap();
+    for (f, k) in faces.iter().zip(&keys) {
+        assert!(json.contains(&format!("@font-face{{font-family:\\\"{f}\\\"")), "the {f} face is gone");
+        assert!(out.assets.contains_key(k), "the {f} font is gone");
+    }
+}
+
+/// Text is drawn with characters found nowhere in the DOM's text: generated content, list
+/// markers, upper-cased or composed text, the ellipsis of a cut line. A subset keeps them.
+#[test]
+fn the_characters_css_draws_are_used() {
+    let mut a = base_archive(DomNode::element(0, "#doc"), vec![]);
+    let css = "p{text-transform:uppercase} p::before{content:\"\\201C\"} i::after{content:'\\3C0'} ol{list-style:hebrew}";
+    let EventPayload::Kf(kf) = &mut a.doc.events[0].payload else { unreachable!() };
+    kf.frame.tree = el(0, "#doc", &[], vec![el(1, "style", &[], vec![text(2, css)]), el(3, "p", &[("data-x", "\u{42f}")], vec![text(4, "z\u{e9}e\u{301}\u{3c9}")])]);
+    let used = collect_used_codepoints(&a.doc);
+    for c in "z\u{e9}Z\u{c9}\u{3a9}\u{42f}\u{201c}\u{3c0}\u{5d0}\u{2026}\u{2022}0123456789.".chars() {
+        assert!(used.contains(&c), "{c:?}");
+    }
+    assert!(!used.contains(&'\u{e51}') && !used.contains(&'\u{4e00}'), "only what can be drawn");
+}
+
+/// An asset is used if its key stands anywhere in the recording, in whatever event or field: a
+/// kind of event opt has no code for keeps its bytes, and follows a key that changes.
+#[test]
+fn assets_named_anywhere_stay_and_are_followed() {
+    let mut a = base_archive(DomNode::element(0, "#doc"), vec![]);
+    let png = a.add_asset(make_test_png(256, 256), "image/png", None);
+    let snd = a.add_asset(b"opus packets".to_vec(), "audio/x-opus-packets", None);
+    let new = a.add_asset(b"of a later version".to_vec(), "application/octet-stream", None);
+    let EventPayload::Kf(kf) = &mut a.doc.events[0].payload else { unreachable!() };
+    kf.frame.tree = el(0, "#doc", &[], vec![el(1, "style", &[], vec![text(2, "p{}")])]);
+    kf.frame.extra.insert("later".into(), serde_json::json!(new));
+    a.doc.events.push(DcastEvent::new(100, EventPayload::Mut(MutEvent { txt: vec![(2, format!("p{{background:url({})}}", DcastArchive::asset_url(&png)))], ..Default::default() })));
+    a.doc.events.push(DcastEvent::new(100, EventPayload::Aud(AudEvent { a: snd.clone(), codec: "opus".into(), sr: 48000, ch: 1, d: 20, f: 20, extra: Default::default() })));
+    let (out, stats) = optimize(&a, &OptimizeOpts::default()).unwrap();
+    assert!(out.assets.contains_key(&snd) && out.assets.contains_key(&new), "{:?}", out.doc.assets);
+    assert_eq!(stats.webp_converted, 1);
+    let webp = out.doc.assets.iter().find(|(_, e)| e.mime == "image/webp").map(|(k, _)| k.clone()).expect("the image");
+    let json = serde_json::to_string(&out.doc.events).unwrap();
+    assert!(json.contains(&webp) && !json.contains(&png) && !out.assets.contains_key(&png), "the style text still names the PNG");
 }

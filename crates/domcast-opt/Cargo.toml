@@ -19,6 +19,7 @@ base64.workspace = true
 subsetter.workspace = true
 wuff = "0.2.10"
 ttf-parser.workspace = true
+icu_normalizer = { version = "2.2", default-features = false, features = ["compiled_data"] }
 
 [features]
 # Layout-preserving font subsetting with HarfBuzz's subsetter (vendored, compiled with `cc`):

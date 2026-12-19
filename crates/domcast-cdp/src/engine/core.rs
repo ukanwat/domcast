@@ -479,6 +479,7 @@ struct Shown {
     fonts: Option<String>,
     /// The frames' ones, by `#f` node (`tree` holds none).
     frame_fonts: BTreeMap<u32, String>,
+    webfonts: Vec<String>,
     win_scroll: (f64, f64),
     top_layer: Vec<TopLayerState>,
     vp: Viewport,
@@ -726,6 +727,8 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     tile_cmds: Vec<CdpCommand>,
     /// Platform fonts of the page's documents (SCHEMA.md §3.3).
     fonts: FontState,
+    /// The web font families loaded in this document, from the last read (SCHEMA.md §3.3).
+    webfonts: Vec<String>,
     /// The last subtree read added elements (see `font_snapshot_cmd`).
     elements_added: bool,
 
@@ -898,6 +901,7 @@ impl<S: EventSink> RecorderEngine<S> {
             tiles,
             tile_cmds: Vec::new(),
             fonts: FontState::default(),
+            webfonts: Vec::new(),
             elements_added: false,
             captured: HashSet::new(),
             unsuccessful: HashSet::new(),
@@ -1590,6 +1594,7 @@ impl<S: EventSink> RecorderEngine<S> {
             },
             opaque: self.opaque_ids(),
             fonts: self.fonts.css().cloned(),
+            webfonts: self.webfonts.clone(),
             extra: Default::default(),
         })
     }
@@ -1657,6 +1662,13 @@ impl<S: EventSink> RecorderEngine<S> {
                 if self.sheets.contains_key(&sid) {
                     self.sheets_dirty.insert(sid);
                 }
+                Vec::new()
+            }
+            // A web font loaded, or the faces changed: a read says which are loaded (Chrome does
+            // not announce every one, e.g. a preloaded file's).
+            "CSS.fontsUpdated" => {
+                self.dirty.other = true;
+                self.dirty.since.get_or_insert(now_ms);
                 Vec::new()
             }
             "CSS.styleSheetRemoved" => {
@@ -1798,6 +1810,7 @@ impl<S: EventSink> RecorderEngine<S> {
                 if p.pointer("/frame/parentId").is_none() {
                     self.need_get_document = true;
                     self.doc_gen += 1;
+                    self.webfonts.clear();
                     self.held_kf = None;
                     super::trace(|| json!({ "ev": "commit", "gen": self.doc_gen, "url": str_at(p, "/frame/url") }));
                     self.value_objs.clear();
@@ -2364,13 +2377,24 @@ impl<S: EventSink> RecorderEngine<S> {
         self.push(t, EventPayload::Mark(MarkEvent { name, label, id, sel, data, extra: Default::default() }));
     }
 
-    /// Reserved scrollbar gutter (layout fact; no CDP method reports it).
-    fn scrollbar_cmd(&self, followup: Followup) -> CdpCommand {
-        let mut sb = json!({ "expression": "(() => { const h = document.documentElement; const g = Math.max(innerWidth - h.clientWidth, innerWidth - h.getBoundingClientRect().width); return g > 0 && g <= 30 ? Math.round(g) : 0; })()", "returnByValue": true });
+    /// Page facts no CDP method reports: `w`, the reserved scrollbar gutter, and `fonts`, the web
+    /// font families whose files are loaded, in the document and the frames of its origin.
+    fn page_facts_cmd(&self, followup: Followup) -> CdpCommand {
+        let mut sb = json!({ "expression": PAGE_FACTS_JS, "returnByValue": true });
         if let Some(ctx) = self.iso_ctx {
             sb["contextId"] = json!(ctx);
         }
         CdpCommand::new("Runtime.evaluate", sb, followup)
+    }
+
+    fn page_facts(&mut self, result: Result<&Value, ()>) {
+        let Some(v) = result.ok().and_then(|r| r.pointer("/result/value")) else { return };
+        if let Some(w) = v.get("w").and_then(|w| w.as_f64()) {
+            self.scrollbar_w = Some(w.round() as u32);
+        }
+        if let Some(fonts) = v.get("fonts").and_then(|f| f.as_array()) {
+            self.webfonts = fonts.iter().filter_map(|f| f.as_str().map(str::to_string)).collect();
+        }
     }
 
     /// Font requests not seen yet in a snapshot of document `doc_gen` (of an out-of-process
@@ -2418,7 +2442,7 @@ impl<S: EventSink> RecorderEngine<S> {
     /// One full state read: structure, values, metrics, structure again (consistency check).
     fn state_read_cmds(&self) -> Vec<CdpCommand> {
         let cmds = vec![
-            self.scrollbar_cmd(Followup::Scrollbar),
+            self.page_facts_cmd(Followup::Scrollbar),
             CdpCommand::new("Page.getLayoutMetrics", json!({}), Followup::Metrics),
             CdpCommand::new(
                 "DOMSnapshot.captureSnapshot",
@@ -2672,7 +2696,7 @@ impl<S: EventSink> RecorderEngine<S> {
             // Overtaken by a commit: nothing it read enters the state (the pending full read
             // shows the new document); it only ends.
             self.subtree = Some(read);
-            return vec![self.scrollbar_cmd(Followup::SubtreeDone)];
+            return vec![self.page_facts_cmd(Followup::SubtreeDone)];
         }
         let mut removed = Vec::new();
         for (root, _) in &read.parts {
@@ -2767,7 +2791,7 @@ impl<S: EventSink> RecorderEngine<S> {
                 ));
             }
         }
-        cmds.push(self.scrollbar_cmd(Followup::SubtreeDone));
+        cmds.push(self.page_facts_cmd(Followup::SubtreeDone));
         let _ = now_ms;
         self.subtree = Some(read);
         cmds
@@ -3400,6 +3424,7 @@ impl<S: EventSink> RecorderEngine<S> {
             vstyle: self.vstyle.clone(),
             fonts: frame.fonts.clone(),
             frame_fonts: self.frame_fonts(),
+            webfonts: frame.webfonts.clone(),
             win_scroll: self.win_scroll,
             top_layer: self.top_layer.clone(),
             vp: frame.vp.clone(),
@@ -3634,6 +3659,10 @@ impl<S: EventSink> RecorderEngine<S> {
         }
         m.frame_fonts = frame_fonts.iter().filter(|(id, css)| shown.frame_fonts.get(id) != Some(css) && !with.contains(id)).map(|(id, css)| (*id, css.clone())).collect();
         shown.frame_fonts = frame_fonts;
+        if shown.webfonts != self.webfonts {
+            shown.webfonts = self.webfonts.clone();
+            m.webfonts = Some(shown.webfonts.clone());
+        }
         for (key, tr) in &self.trans {
             if shown.trans.get(key) != Some(tr) && self.mirror.nodes.contains_key(&tr.id) {
                 m.tr.push(tr.clone());
@@ -4115,9 +4144,7 @@ impl<S: EventSink> RecorderEngine<S> {
                 Vec::new()
             }
             Followup::SubtreeDone => {
-                if let Some(w) = result.ok().and_then(|r| r.pointer("/result/value")).and_then(|v| v.as_f64()) {
-                    self.scrollbar_w = Some(w.round() as u32);
-                }
+                self.page_facts(result);
                 self.finish_subtree(now_ms)
             }
             Followup::Values => {
@@ -4172,9 +4199,7 @@ impl<S: EventSink> RecorderEngine<S> {
                 Vec::new()
             }
             Followup::Scrollbar => {
-                if let Some(w) = result.ok().and_then(|r| r.pointer("/result/value")).and_then(|v| v.as_f64()) {
-                    self.scrollbar_w = Some(w.round() as u32);
-                }
+                self.page_facts(result);
                 Vec::new()
             }
             Followup::Metrics => {
@@ -5473,6 +5498,17 @@ fn is_value_bearing(tag: &str) -> bool {
 fn auto_attach_params() -> Value {
     json!({ "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true })
 }
+
+const PAGE_FACTS_JS: &str = r#"(() => {
+  const h = document.documentElement, g = Math.max(innerWidth - h.clientWidth, innerWidth - h.getBoundingClientRect().width);
+  const fonts = new Set();
+  const walk = (w) => {
+    try { for (const f of w.document.fonts) if (f.status === 'loaded') fonts.add(f.family.replace(/^(["'])(.*)\1$/, '$2')); } catch { return; }
+    for (let i = 0; i < w.length; i++) walk(w[i]);
+  };
+  walk(window);
+  return { w: g > 0 && g <= 30 ? Math.round(g) : 0, fonts: [...fonts].sort() };
+})()"#;
 
 fn str_at(v: &Value, ptr: &str) -> String {
     v.pointer(ptr).and_then(|v| v.as_str()).unwrap_or("").to_string()

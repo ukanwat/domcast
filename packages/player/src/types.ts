@@ -111,6 +111,8 @@ export interface FrameSnapshot {
   vstyle?: [number, string][];
   /** The recorded browser's platform fonts: `@font-face` rules (SCHEMA.md §3.3). */
   fonts?: string;
+  /** The web font families the recorded browser loaded (what `verify` checks a replay for). */
+  webfonts?: string[];
   /** The recorded browser's scrollbars, for every scroller (SCHEMA.md). */
   scrollbars?: "hidden" | "overlay" | { gutter: number };
 }
@@ -145,6 +147,8 @@ export interface MutPayload {
   fonts?: string;
   /** Nested frames' `fonts`, by `#f` node. */
   frameFonts?: [number, string][];
+  /** The frame's `webfonts`, restated whole. */
+  webfonts?: string[];
 }
 
 export interface CssPayload {

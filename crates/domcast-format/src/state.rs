@@ -139,6 +139,8 @@ pub struct VirtualDom {
     pub vstyle: BTreeMap<u32, String>,
     /// Platform fonts (`FrameSnapshot::fonts`).
     pub fonts: Option<String>,
+    /// Loaded web font families (`FrameSnapshot::webfonts`).
+    pub webfonts: Vec<String>,
     pub sheets: BTreeMap<u32, StyleSheetRecord>,
     pub adopted_sheets: Vec<u32>,
     pub root_id: u32,
@@ -183,6 +185,7 @@ impl VirtualDom {
             trans: frame.trans.iter().map(|tr| ((tr.id, tr.p.clone()), tr.clone())).collect(),
             vstyle: frame.vstyle.iter().cloned().collect(),
             fonts: frame.fonts.clone(),
+            webfonts: frame.webfonts.clone(),
             sheets,
             adopted_sheets: frame.adopted_sheets.clone(),
             root_id,
@@ -333,6 +336,9 @@ impl VirtualDom {
                     if let Some(f) = self.frame_mut(*id) {
                         f.fonts = Some(fonts.clone());
                     }
+                }
+                if let Some(w) = &m.webfonts {
+                    self.webfonts = w.clone();
                 }
                 for tr in &m.tr {
                     self.trans.insert((tr.id, tr.p.clone()), tr.clone());
@@ -606,6 +612,7 @@ impl VirtualDom {
             trans: self.trans.iter().filter(|((id, _), _)| self.nodes.contains_key(id)).map(|(_, tr)| tr.clone()).collect(),
             vstyle: self.vstyle.iter().filter(|(id, _)| self.nodes.contains_key(id)).map(|(id, c)| (*id, c.clone())).collect(),
             fonts: self.fonts.clone(),
+            webfonts: self.webfonts.clone(),
             extra: Default::default(),
         }
     }
