@@ -110,6 +110,50 @@ impl TileEncoder for Track {
     }
 }
 
+/// Decodes a VP9 track run (a key frame followed by its deltas) and returns the last frame as
+/// RGB8 (`w`, `h`, pixels), converted with BT.601 limited range like the encoder's input. A
+/// reference decoder for checks (e.g. `verify`): the recorded pixels, independent of any player.
+pub fn decode_rgb(frames: &[&[u8]]) -> Option<(u32, u32, Vec<u8>)> {
+    // SAFETY: plain libvpx decoder API; the returned image is read before the next decode
+    // and before the context is destroyed.
+    unsafe {
+        let mut ctx: Box<vpx_codec_ctx_t> = Box::new(std::mem::zeroed());
+        if vpx_codec_dec_init_ver(&mut *ctx, vpx_codec_vp9_dx(), std::ptr::null(), 0, VPX_DECODER_ABI_VERSION as i32) != 0 {
+            return None;
+        }
+        let mut out = None;
+        for f in frames {
+            if vpx_codec_decode(&mut *ctx, f.as_ptr(), f.len() as u32, std::ptr::null_mut(), 0) != 0 {
+                out = None;
+                break;
+            }
+            let mut iter: vpx_codec_iter_t = std::ptr::null();
+            let img = vpx_codec_get_frame(&mut *ctx, &mut iter);
+            if img.is_null() || (*img).fmt != vpx_img_fmt_VPX_IMG_FMT_I420 {
+                continue;
+            }
+            let (w, h) = ((*img).d_w as usize, (*img).d_h as usize);
+            let plane = |i: usize, x: usize, y: usize| -> i32 {
+                i32::from(*(*img).planes[i].add(y * (*img).stride[i] as usize + x))
+            };
+            let mut rgb = vec![0u8; w * h * 3];
+            for y in 0..h {
+                for x in 0..w {
+                    let c = 298 * (plane(0, x, y) - 16);
+                    let (d, e) = (plane(1, x / 2, y / 2) - 128, plane(2, x / 2, y / 2) - 128);
+                    let px = &mut rgb[(y * w + x) * 3..(y * w + x) * 3 + 3];
+                    px[0] = ((c + 409 * e + 128) >> 8).clamp(0, 255) as u8;
+                    px[1] = ((c - 100 * d - 208 * e + 128) >> 8).clamp(0, 255) as u8;
+                    px[2] = ((c + 516 * d + 128) >> 8).clamp(0, 255) as u8;
+                }
+            }
+            out = Some((w as u32, h as u32, rgb));
+        }
+        vpx_codec_destroy(&mut *ctx);
+        out
+    }
+}
+
 impl Drop for Track {
     fn drop(&mut self) {
         // SAFETY: the context was initialised in `new` and is destroyed once.
@@ -133,5 +177,17 @@ mod tests {
         let b = t.encode(&frame(40), false).unwrap();
         assert!(!b.key && !b.bytes.is_empty());
         assert!(t.encode(&frame(40), true).unwrap().key);
+    }
+
+    #[test]
+    fn reference_decoder_round_trips() {
+        let mut t = Vp9.create(64, 48, 30).unwrap();
+        let rgb: Vec<u8> = (0..64 * 48).flat_map(|i| [((i % 64) * 4) as u8, 120, 60]).collect();
+        let a = t.encode(&rgb, true).unwrap();
+        let b = t.encode(&rgb, false).unwrap();
+        let (w, h, out) = decode_rgb(&[&a.bytes, &b.bytes]).unwrap();
+        assert_eq!((w, h), (64, 48));
+        let mad = rgb.iter().zip(&out).map(|(x, y)| (i32::from(*x) - i32::from(*y)).abs()).sum::<i32>() as f64 / rgb.len() as f64;
+        assert!(mad < 4.0, "mean abs diff {mad}");
     }
 }

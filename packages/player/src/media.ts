@@ -46,6 +46,26 @@ function lastAt<T extends { t: number }>(list: T[], ms: number): number {
 
 const HAS_WEBCODECS = typeof VideoDecoder !== "undefined";
 
+/**
+ * Decoder config for a codec string. Software decoding is preferred: it gives the same pixels
+ * on every machine, and hardware decoders reject some streams (e.g. Chrome's macOS VP9 path
+ * fails on small frames such as a 120x40 tile). Falls back to the default where the browser
+ * has no software decoder for the codec.
+ */
+const configs = new Map<string, Promise<VideoDecoderConfig>>();
+function decoderConfig(codec: string): Promise<VideoDecoderConfig> {
+  let c = configs.get(codec);
+  if (!c) {
+    const sw: VideoDecoderConfig = { codec, optimizeForLatency: true, hardwareAcceleration: "prefer-software" };
+    c = VideoDecoder.isConfigSupported(sw).then(
+      (r) => (r.supported ? sw : { codec, optimizeForLatency: true }),
+      () => ({ codec, optimizeForLatency: true }),
+    );
+    configs.set(codec, c);
+  }
+  return c;
+}
+
 class TileTrack {
   frames: Frame[] = [];
   private bytes: Array<Uint8Array | undefined> = [];
@@ -61,8 +81,12 @@ class TileTrack {
   private view: HTMLVideoElement | null = null;
   private presented = true;
   private last: VideoFrame | null = null;
+  private broken = false;
 
-  constructor(private readonly host: MediaHost) {}
+  constructor(
+    private readonly host: MediaHost,
+    private readonly id: number,
+  ) {}
 
   show(el: Element, idx: number): void {
     if (el !== this.el) {
@@ -75,6 +99,7 @@ class TileTrack {
     const f = this.frames[idx];
     if (f.drm) return this.placeholder("Protected video (DRM): not recorded", idx);
     if (!HAS_WEBCODECS) return this.placeholder("Video tile needs WebCodecs", idx);
+    if (this.broken) return this.placeholder("Video tile could not be decoded", idx);
     // Re-attaching to a rebuilt element: the decoder already holds this frame.
     if (this.last && this.decIdx === idx && this.last.timestamp === idx) {
       this.draw(this.last);
@@ -108,8 +133,12 @@ class TileTrack {
         this.dec?.close();
         this.dec = new VideoDecoder({
           output: (vf) => this.output(vf),
-          error: () => {
+          error: (e) => {
+            // Never a silently empty element: say so, and show it in the element's box.
             this.dec = null;
+            this.broken = true;
+            console.error(`domcast: pixel tile of node ${this.id} (${this.codec}) failed to decode: ${e.message}`);
+            if (this.el) this.placeholder("Video tile could not be decoded", this.want);
           },
         });
         this.codec = "";
@@ -120,8 +149,8 @@ class TileTrack {
         const data = this.bytes[i];
         if (!data) continue;
         if (f.key && f.codec && f.codec !== this.codec) {
-          this.dec.configure({ codec: f.codec, optimizeForLatency: true });
           this.codec = f.codec;
+          this.dec.configure(await decoderConfig(f.codec));
         }
         if (!this.codec) continue;
         this.dec.decode(new EncodedVideoChunk({ type: f.key ? "key" : "delta", timestamp: i, data }));
@@ -244,7 +273,7 @@ export function create(host: MediaHost): MediaExt {
       else if (code === "tile") {
         const key = `${p.epoch}:${p.id}`;
         let tr = tiles.get(key);
-        if (!tr) tiles.set(key, (tr = new TileTrack(host)));
+        if (!tr) tiles.set(key, (tr = new TileTrack(host, p.id)));
         tr.frames.push({ ...p, t });
       } else if (code === "media") {
         const key = `${p.epoch}:${p.id}`;

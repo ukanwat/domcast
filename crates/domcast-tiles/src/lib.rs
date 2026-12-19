@@ -617,6 +617,58 @@ pub fn rgb_to_i420(rgb: &[u8], w: usize, h: usize, out: &mut [u8]) {
     }
 }
 
+/// How a replayed region compares with the recorded pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RegionMatch {
+    /// Mean SSIM over 8x8 luma windows (1 = identical).
+    pub ssim: f64,
+    /// Mean absolute luma difference (0..255).
+    pub mad: f64,
+}
+
+impl RegionMatch {
+    /// The replay shows the recorded pixels: structure kept (SSIM) and no large shift in
+    /// brightness or colour (an all-black or missing region fails even where the recording is
+    /// mostly dark).
+    pub fn ok(&self) -> bool {
+        self.ssim >= 0.90 && self.mad <= 6.0
+    }
+}
+
+/// Compares `actual` (RGB8 `aw`x`ah`, e.g. a crop of a replay screenshot) with `reference`
+/// (RGB8 `rw`x`rh`, e.g. a decoded tile frame), resizing the reference to the actual size.
+pub fn compare_region(reference: &[u8], rw: u32, rh: u32, actual: &[u8], aw: u32, ah: u32) -> Option<RegionMatch> {
+    let r = image::RgbImage::from_raw(rw, rh, reference.to_vec())?;
+    let a = image::RgbImage::from_raw(aw, ah, actual.to_vec())?;
+    let r = image::imageops::resize(&r, aw, ah, image::imageops::FilterType::Triangle);
+    let luma = |p: &image::Rgb<u8>| 0.299 * f64::from(p[0]) + 0.587 * f64::from(p[1]) + 0.114 * f64::from(p[2]);
+    let (la, lr): (Vec<f64>, Vec<f64>) = a.pixels().zip(r.pixels()).map(|(x, y)| (luma(x), luma(y))).unzip();
+    let (w, h) = (aw as usize, ah as usize);
+    let mad = la.iter().zip(&lr).map(|(x, y)| (x - y).abs()).sum::<f64>() / la.len().max(1) as f64;
+    let (c1, c2) = ((0.01f64 * 255.0).powi(2), (0.03f64 * 255.0).powi(2));
+    let (mut total, mut n) = (0.0, 0.0);
+    for by in (0..h.saturating_sub(7)).step_by(8) {
+        for bx in (0..w.saturating_sub(7)).step_by(8) {
+            let (mut sa, mut sb, mut saa, mut sbb, mut sab) = (0.0, 0.0, 0.0, 0.0, 0.0);
+            for y in by..by + 8 {
+                for x in bx..bx + 8 {
+                    let (pa, pb) = (la[y * w + x], lr[y * w + x]);
+                    sa += pa;
+                    sb += pb;
+                    saa += pa * pa;
+                    sbb += pb * pb;
+                    sab += pa * pb;
+                }
+            }
+            let (ma, mb) = (sa / 64.0, sb / 64.0);
+            let (va, vb, cov) = (saa / 64.0 - ma * ma, sbb / 64.0 - mb * mb, sab / 64.0 - ma * mb);
+            total += ((2.0 * ma * mb + c1) * (2.0 * cov + c2)) / ((ma * ma + mb * mb + c1) * (va + vb + c2));
+            n += 1.0;
+        }
+    }
+    Some(RegionMatch { ssim: if n == 0.0 { 1.0 } else { total / n }, mad })
+}
+
 /// `[x, y, w, h]` (CSS px, viewport) of the content box from a `DOM.getBoxModel` result. A
 /// transformed element uses its quad's bounding box.
 fn content_rect(r: &Value) -> Option<[f64; 4]> {
@@ -751,6 +803,15 @@ mod tests {
         rgb_to_i420(&[255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 0, 255], 2, 2, &mut out);
         assert_eq!(&out[..4], &[235, 16, 82, 41]);
         assert_eq!((out[4], out[5]), (146, 151)); // 2x2 average (127.5, 63.75, 127.5): U 146.6, V 151.4
+    }
+
+    #[test]
+    fn region_compare_fails_black_and_passes_same() {
+        let rf: Vec<u8> = (0..64 * 64).flat_map(|i| if (i % 64) > 20 && (i / 64) > 20 && (i % 64) < 44 && (i / 64) < 44 { [150u8, 110, 60] } else { [0, 0, 0] }).collect();
+        let same = compare_region(&rf, 64, 64, &rf, 64, 64).unwrap();
+        assert!(same.ok() && same.ssim > 0.999, "{same:?}");
+        let black = compare_region(&rf, 64, 64, &vec![0; 64 * 64 * 3], 64, 64).unwrap();
+        assert!(!black.ok(), "a mostly-dark recording replayed all black must fail: {black:?}");
     }
 
     #[test]

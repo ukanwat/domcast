@@ -203,7 +203,7 @@ Pixels are used only where pixels are the only truth: the elements in `FrameSnap
 - Parts of the box outside the viewport keep their last captured pixels.
 - `drm: true` (no `a`): the element plays protected (EME) media, whose pixels the compositor cannot expose. Players show a labelled placeholder in its box.
 - Files and live streams carry the same events. In a stream each access unit is an `ASSET` frame sent before its `tile` event.
-- Player: decode with WebCodecs `VideoDecoder` from the last key frame. Show the frame in the element's own box: a replayed `<video>` plays it directly; a `<canvas>` gets a child `<video data-dc-tile>` of size `box` (the replay document runs no script, so a canvas there renders its children, not a bitmap).
+- Player: decode with WebCodecs `VideoDecoder` (software decoding preferred, for identical pixels everywhere) from the last key frame. A player that can't show a tile must say so (console error and a placeholder), never leave the element silently empty. Show the frame in the element's own box: a replayed `<video>` plays it directly; a `<canvas>` gets a child `<video data-dc-tile>` of size `box` (the replay document runs no script, so a canvas there renders its children, not a bitmap).
 
 ### 4.2 Synced media (`media`)
 

@@ -237,14 +237,21 @@ async fn rendered_lazy_images_and_fonts_are_packed() {
     assert!(events.contains("@font-face"), "the sheet is recorded");
 }
 
-/// A keyframe is the full state: each one is followed (same instant) by the latest bitmap of
-/// every canvas, and by the focus with its `:focus-visible` state (`fv`), so seeking past it
-/// never loses canvas pixels or the keyboard focus ring.
+/// A keyframe is the full state: each one is followed (same instant) by every canvas's pixels
+/// from its one source (a key `tile` frame with tiles, else the latest `can` bitmap), and by the
+/// focus with its `:focus-visible` state (`fv`), so seeking past it never loses canvas pixels or
+/// the keyboard focus ring.
 #[tokio::test]
 async fn keyframes_restate_canvas_pixels_and_focus_visible() {
     if find_chrome_binary().is_err() {
         return;
     }
+    keyframes_restate(false).await;
+    #[cfg(feature = "tiles")]
+    keyframes_restate(true).await;
+}
+
+async fn keyframes_restate(tiles: bool) {
     let page = r#"<!doctype html><title>kf</title><body>
 <canvas id=c width=40 height=20></canvas>
 <button id=first>first</button> <button id=second style="margin-left:200px">second</button>
@@ -256,6 +263,7 @@ async fn keyframes_restate_canvas_pixels_and_focus_visible() {
         viewport_h: 600,
         canvas_fps: 4,
         keyframe_interval_ms: 700,
+        tiles,
         ..Default::default()
     })
     .await
@@ -286,14 +294,23 @@ async fn keyframes_restate_canvas_pixels_and_focus_visible() {
     let id_of = |sel: &str| end.query_selector_all(sel).unwrap()[0];
     let (canvas, first, second) = (id_of("#c"), id_of("#first"), id_of("#second"));
     let events = &archive.doc.events;
-    let first_can = events.iter().position(|e| matches!(&e.payload, EventPayload::Can(c) if c.id == canvas)).expect("a canvas frame");
+    // The canvas's pixels, from exactly one source.
+    let pixels = |e: &domcast_format::DcastEvent| match &e.payload {
+        EventPayload::Can(c) => !tiles && c.id == canvas,
+        EventPayload::Tile(t) => tiles && t.id == canvas && t.key,
+        _ => false,
+    };
+    let other_source = events.iter().any(|e| match &e.payload {
+        EventPayload::Can(c) => tiles && c.id == canvas,
+        EventPayload::Tile(t) => !tiles && t.id == canvas,
+        _ => false,
+    });
+    assert!(!other_source, "tiles={tiles}: the canvas has one pixel source");
+    let first_can = events.iter().position(pixels).expect("a canvas frame");
     let later_kfs: Vec<u64> = events[first_can..].iter().filter(|e| matches!(e.payload, EventPayload::Kf(_))).map(|e| e.t).collect();
     assert!(later_kfs.len() >= 2, "refresh keyframes after the canvas frame: {later_kfs:?}");
     for t in &later_kfs {
-        assert!(
-            events.iter().any(|e| e.t == *t && matches!(&e.payload, EventPayload::Can(c) if c.id == canvas)),
-            "keyframe at {t} re-states the canvas"
-        );
+        assert!(events.iter().any(|e| e.t == *t && pixels(e)), "tiles={tiles}: keyframe at {t} re-states the canvas");
     }
     let focus: Vec<(u64, Option<u32>, Option<bool>)> = events
         .iter()

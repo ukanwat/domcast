@@ -89,6 +89,16 @@ Choice by principle: **royalty-free first**, then quality per CPU. H.264 is out:
 
 The `domcast` CLI release binary is 14.77 MB without tiles, 15.81 MB with H.264 tiles and 16.19 MB with VP9 tiles (+1.42 MB).
 
+## Replay and verify
+
+- **Shipping:** the player core loads `media.min.js` (tiles + synced media) from next to itself, only for recordings that need it. A site must ship both files together. A player build without tile support ignores `tile` events, so canvases and videos replay as empty boxes. An all-black WebGL replay was exactly this: the stored tiles were correct, and the viewer's `player.min.js` had no tile support.
+- **Loud failure:** if `media.min.js` can't be loaded, or a tile can't be decoded, the player logs a `console.error`. A tile that can't be decoded shows a labelled placeholder in the element's box.
+- **Software decoding is preferred** (`hardwareAcceleration: "prefer-software"` where supported). It gives the same pixels on every machine, and hardware decoders reject some streams: Chrome's macOS VP9 path failed on a 120×40 tile.
+- **`domcast verify --browser` checks tile pixels.** It samples up to two instants (middle and last frame) for each of up to four tracks, and compares the replayed element against the recorded frame. The reference is the tile track decoded natively (libvpx), i.e. the pixels captured from the live page.
+  - Content lying over the element is hidden for the check, so only the element's own pixels count.
+  - A region passes at SSIM ≥ 0.90 and mean abs luma diff ≤ 6. An all-black replay of a mostly-dark WebGL scene measured SSIM 0.83 and diff 11; correct replays measure 0.999–1.0 and diff ≤ 0.5.
+- **`--player <player.min.js>`** verifies with the bundle a site actually ships; a `media.min.js` next to it is included.
+
 ## Measured end to end (`DOMCAST_TILES=1 cargo test -p domcast-cdp --release --test tiles`)
 
 Live screenshot vs replay at the same instant (3 marks, then a backward re-seek). Values are SSIM per element region, luma, 8×8 windows. Chrome 158, headless, 800×600, VP9 cpu-used 6, cq 24.

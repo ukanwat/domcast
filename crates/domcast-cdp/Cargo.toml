@@ -15,6 +15,7 @@ native = [
     "dep:tempfile",
     "dep:chrono",
     "dep:serde_stacker",
+    "dep:image",
 ]
 # Pixel tiles for canvas/WebGL/MSE video, VP9-encoded by libvpx built from vendored source
 # (needs make, perl, libclang and, on x86_64, nasm; see CONTRIBUTING.md). Without it the
@@ -40,6 +41,7 @@ reqwest = { workspace = true, optional = true }
 chrono = { workspace = true, optional = true }
 serde_stacker = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
