@@ -30,5 +30,5 @@ pub use optimize::{
 };
 pub use patch::{
     LivePatch, PII_PRESET, PatchOp, PatchOpts, PatchReport, PatchSpec, PiiFinding, PiiKind, patch,
-    redact_pii, pattern_matches, verify_no_pii, verify_patterns,
+    redact_pii, verify_no_pii, verify_patched, verify_patterns,
 };

@@ -206,6 +206,14 @@ fn verify_no_pii_sees_encoded_and_typed_values() {
     // The percent-encoded email is found even with no text rule.
     let (code, v) = run(&["patch", input, "-o", out, "--redact", "#none", "--verify-no-pii"]);
     assert_eq!((code, v["error"]["code"].clone()), (6, json!("PII_DETECTED")), "{v}");
+    // The documented example: the run's own replacement may be an email, any other may not.
+    let (code, v) = run(&["patch", input, "-o", out, "--replace", "re:/jane[^@ ]*@[a-z.]+/=alex@example.com", "--redact-regex", "Jane Doe", "--verify-no-pii"]);
+    assert_eq!(code, 0, "{v}");
+    let json = serde_json::to_string(&DcastArchive::decode(&std::fs::read(out).unwrap()).unwrap().doc).unwrap();
+    assert!(json.contains("alex@example.com") && !json.contains("jane"), "{json}");
+    let (code, _) = run(&["patch", out, "-o", out, "--force", "--redact", "#none", "--verify-no-pii"]);
+    assert_eq!(code, 6, "a later run did not write it");
+    std::fs::remove_file(out).unwrap();
     // With rules for both, every typed prefix and encoded copy goes, and verification (PII plus
     // the run's own patterns, over every normalised view) passes.
     let (code, _) = run(&["patch", input, "-o", out, "--redact-regex", r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "--redact-regex", "Jane Doe", "--verify-no-pii"]);

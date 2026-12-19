@@ -93,6 +93,8 @@ enum TextMatcher {
     Literal(String),
     Regex(Regex),
     Pii,
+    /// The matches of a rule, except the listed ones (verification only: [`verify_patched`]).
+    Except(Box<TextMatcher>, HashSet<String>),
 }
 
 impl TextMatcher {
@@ -126,6 +128,7 @@ impl TextMatcher {
                     || API_KEY_RE.is_match(text)
                     || CARD_CANDIDATE_RE.find_iter(text).any(|m| is_card_number(m.as_str()))
             }
+            TextMatcher::Except(..) => !self.spans(text).is_empty(),
         }
     }
 
@@ -168,6 +171,25 @@ impl TextMatcher {
                 .chain(CARD_CANDIDATE_RE.find_iter(text).filter(|m| is_card_number(m.as_str())))
                 .map(|m| m.range())
                 .collect(),
+            TextMatcher::Except(rule, except) => {
+                let mut spans = rule.spans(text);
+                spans.retain(|r| !r.is_empty() && !except.contains(&text[r.clone()]));
+                spans
+            }
+        }
+    }
+
+    /// This rule without the matches that `texts` hold.
+    fn except(self, texts: &[&str]) -> Self {
+        let except: HashSet<String> = texts.iter().flat_map(|t| self.matches(t)).collect();
+        if except.is_empty() { self } else { TextMatcher::Except(Box::new(self), except) }
+    }
+
+    /// Whether `text` has a match by itself, an excepted one too.
+    fn matches_alone(&self, text: &str) -> bool {
+        match self {
+            TextMatcher::Except(rule, _) => rule.matches_normalized(text),
+            _ => self.matches_normalized(text),
         }
     }
 
@@ -217,6 +239,7 @@ impl TextMatcher {
                 }
                 (out, count)
             }
+            TextMatcher::Except(..) => unreachable!("only verification excepts matches"),
         }
     }
 }
@@ -777,7 +800,7 @@ impl Scan<'_> {
                 })
                 .collect();
             // One that matches by itself is found by itself.
-            if touched.iter().any(|(_, t)| self.matcher.matches_normalized(t)) {
+            if touched.iter().any(|(_, t)| self.matcher.matches_alone(t)) {
                 continue;
             }
             self.fields.extend(touched.into_iter().filter(|(k, _)| scope.inside(*k)).map(|(k, _)| (*k, Field::Text)));
@@ -1337,9 +1360,43 @@ pub struct PiiFinding {
 /// the recording is made of these strings, so a clean scan means no state shows one. Then it
 /// looks for fields a redaction covered only in part ([`residue`]).
 pub fn verify_no_pii(archive: &DcastArchive) -> Vec<PiiFinding> {
+    verify_pii(archive, TextMatcher::Pii)
+}
+
+/// [`verify_no_pii`] and [`verify_patterns`] for the output of `patch` with `spec` (`patch
+/// --verify-no-pii`): no PII is left and no text rule of the run still matches. Text the run
+/// itself wrote (a replacement, a placeholder, an attribute value) is what the person asked for,
+/// not a residue: a match equal to one in those texts is no finding, so
+/// `me@work.com=alex@example.com` passes and any other address still fails.
+pub fn verify_patched(archive: &DcastArchive, spec: &PatchSpec) -> Result<Vec<PiiFinding>> {
+    let (mut written, mut rules) = (Vec::new(), Vec::new());
+    for op in &spec.ops {
+        match op {
+            PatchOp::Replace { pattern, with, .. } => {
+                rules.push(pattern);
+                written.push(with.as_str());
+            }
+            PatchOp::Redact { pattern, placeholder, .. } => {
+                rules.extend(pattern);
+                written.extend(placeholder.as_deref());
+            }
+            PatchOp::Set { value, .. } => written.extend(value.as_deref()),
+            PatchOp::Remove { .. } => {}
+        }
+    }
+    let rules = rules.into_iter().map(|p| Ok(TextMatcher::compile(p)?.except(&written))).collect::<Result<Vec<_>>>()?;
+    let mut findings = verify_pii(archive, TextMatcher::Pii.except(&written));
+    findings.extend(verify_matchers(archive, &rules));
+    Ok(findings)
+}
+
+/// `pii` is [`TextMatcher::Pii`], maybe with exceptions.
+fn verify_pii(archive: &DcastArchive, pii: TextMatcher) -> Vec<PiiFinding> {
+    let none = HashSet::new();
+    let except = if let TextMatcher::Except(_, except) = &pii { except } else { &none };
     let mut findings = Vec::new();
-    each_archive_string(archive, &mut |t, node, loc, s| scan_str_pii(t, node, loc, s, &mut findings));
-    residue(archive, &[TextMatcher::Pii], &mut findings);
+    each_archive_string(archive, &mut |t, node, loc, s| scan_str_pii(t, node, loc, s, except, &mut findings));
+    residue(archive, &[pii], &mut findings);
     findings
 }
 
@@ -1380,15 +1437,14 @@ fn residue(archive: &DcastArchive, matchers: &[TextMatcher], out: &mut Vec<PiiFi
     }
 }
 
-/// Whether a text rule's `match` value matches any normalised view of `s`.
-pub fn pattern_matches(pattern: &str, s: &str) -> Result<bool> {
-    Ok(TextMatcher::compile(pattern)?.matches_normalized(s))
-}
-
 /// Like [`verify_no_pii`], for the `match` values of text rules (`re:/…/`, literals,
 /// `preset:pii`): reports every string whose normalised view still matches one of them.
 pub fn verify_patterns(archive: &DcastArchive, patterns: &[String]) -> Result<Vec<PiiFinding>> {
     let matchers = patterns.iter().map(|p| TextMatcher::compile(p)).collect::<Result<Vec<_>>>()?;
+    Ok(verify_matchers(archive, &matchers))
+}
+
+fn verify_matchers(archive: &DcastArchive, matchers: &[TextMatcher]) -> Vec<PiiFinding> {
     let mut findings = Vec::new();
     each_archive_string(archive, &mut |t, node, loc, s| {
         if matchers.iter().any(|m| m.matches_normalized(s)) {
@@ -1401,14 +1457,14 @@ pub fn verify_patterns(archive: &DcastArchive, patterns: &[String]) -> Result<Ve
             });
         }
     });
-    residue(archive, &matchers, &mut findings);
-    Ok(findings)
+    residue(archive, matchers, &mut findings);
+    findings
 }
 
-fn scan_str_pii(t_ms: u64, node_id: Option<u32>, location: &str, text: &str, out: &mut Vec<PiiFinding>) {
+fn scan_str_pii(t_ms: u64, node_id: Option<u32>, location: &str, text: &str, except: &HashSet<String>, out: &mut Vec<PiiFinding>) {
     let start = out.len();
     for view in normalize::views(text) {
-        scan_view_pii(t_ms, node_id, location, &view, out);
+        scan_view_pii(t_ms, node_id, location, &view, except, out);
     }
     // One finding per distinct match, whichever views revealed it.
     let mut seen = HashSet::new();
@@ -1427,9 +1483,11 @@ fn scan_view_pii(
     node_id: Option<u32>,
     location: &str,
     text: &str,
+    except: &HashSet<String>,
     out: &mut Vec<PiiFinding>,
 ) {
-    for m in EMAIL_RE.find_iter(text) {
+    let left = |m: &regex::Match| !except.contains(m.as_str());
+    for m in EMAIL_RE.find_iter(text).filter(left) {
         out.push(PiiFinding {
             kind: PiiKind::Email,
             location: location.to_string(),
@@ -1438,7 +1496,7 @@ fn scan_view_pii(
             preview: mask_preview(m.as_str()),
         });
     }
-    for m in JWT_RE.find_iter(text) {
+    for m in JWT_RE.find_iter(text).filter(left) {
         out.push(PiiFinding {
             kind: PiiKind::Jwt,
             location: location.to_string(),
@@ -1447,7 +1505,7 @@ fn scan_view_pii(
             preview: mask_preview(m.as_str()),
         });
     }
-    for m in API_KEY_RE.find_iter(text) {
+    for m in API_KEY_RE.find_iter(text).filter(left) {
         out.push(PiiFinding {
             kind: PiiKind::ApiKey,
             location: location.to_string(),
@@ -1456,7 +1514,7 @@ fn scan_view_pii(
             preview: mask_preview(m.as_str()),
         });
     }
-    for m in CARD_CANDIDATE_RE.find_iter(text) {
+    for m in CARD_CANDIDATE_RE.find_iter(text).filter(left) {
         if is_card_number(m.as_str()) {
             let digits: String = m.as_str().chars().filter(|c| c.is_ascii_digit()).collect();
             out.push(PiiFinding {

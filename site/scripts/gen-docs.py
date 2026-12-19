@@ -179,7 +179,8 @@ holds at every point in the timeline and the original text is no longer in the f
 JSON file with `--spec`. `--blur` redacts and also writes a blur filter into the element's inline
 style, so it shows blurred in every player and export. `--dry-run` reports match counts per op. `--verify-no-pii` exits 6 if
 the output still contains something that looks like an email, JWT, API key or card number, or has a
-field that is redacted at only some moments.
+field that is redacted at only some moments. Text the same run wrote, such as the
+`alex@example.com` of the first example, doesn't count.
 
 Selector rules follow the page's state: an element that matches at any moment is redacted
 everywhere it appears, including copies added later by re-renders. A redacted element keeps its

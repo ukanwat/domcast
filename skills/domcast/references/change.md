@@ -21,7 +21,8 @@ content is gone from the file (not hidden).
 
 `--dry-run --json` reports match counts per op. `--verify-no-pii` exits 6 if the output still
 contains anything that looks like an email, JWT, API key or card number, matches one of the
-run's own text patterns, or has a field that is redacted at only some moments. `--replace 'preset:pii=[REDACTED]'` uses those detectors as the match.
+run's own text patterns, or has a field that is redacted at only some moments; text the same run wrote (the `--replace` value) doesn't count.
+`--replace 'preset:pii=[REDACTED]'` uses those detectors as the match.
 
 How matching works:
 - **Selector rules follow the page's state.** An element that matches at any moment (in the

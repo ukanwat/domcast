@@ -111,7 +111,8 @@ domcast patch raw.dcast -o clean.dcast \
   --set-attr ".pricing-card@data-featured=true" \
   --from 2.0s --to 6.5s \
   --verify-no-pii
-# --verify-no-pii: exit 6 if an email, JWT, API key or card number is left
+# --verify-no-pii: exit 6 if an email, JWT, API key or card number is left (this run's own
+# replacements don't count)
 
 # Timeline edits; nothing is re-encoded
 domcast edit demo.dcast -o tight.dcast \
@@ -182,7 +183,8 @@ shared with `--verify-no-pii`: the raw string, HTML character references decoded
 percent-decoding (repeated, and with `+` as a space), and each path segment, query key/value and
 fragment of URL-shaped values. `--verify-no-pii` fails (exit 6) if any normalised view of any
 string in the file matches an email, JWT, API key or card number, or one of the run's own text
-patterns, or if a field is redacted at one moment and not at another (kind `partial`): it finds
+patterns (text the run itself wrote, such as the `--replace` value, is not counted: only an exact
+match of it, so any other address still fails), or if a field is redacted at one moment and not at another (kind `partial`): it finds
 secret fields with the code `patch` uses. What no text rule can see: pixels (a canvas or video
 that draws the text; use `--redact` with a selector), a value that never became a match (typing
 abandoned half way), and a value spread over several elements (one box per digit).

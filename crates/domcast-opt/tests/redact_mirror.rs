@@ -5,7 +5,7 @@
 #![recursion_limit = "256"]
 
 use domcast_format::{DcastArchive, DcastDocument, DcastEvent};
-use domcast_opt::{LivePatch, PatchOp, PatchOpts, PatchSpec, patch, verify_no_pii, verify_patterns};
+use domcast_opt::{LivePatch, PiiKind, PatchOp, PatchOpts, PatchSpec, patch, verify_no_pii, verify_patched, verify_patterns};
 use serde_json::{Value, json};
 
 const EMAIL: &str = r"re:/[\w.+-]+@[\w-]+\.[\w.]+/";
@@ -389,5 +389,48 @@ fn a_short_copy_set_a_key_late() {
         let mut a = doc(json!([[10, "input", {}], [20, "i", {}, []]]), events);
         patch(&mut a, &rules(&[NAME]), &PatchOpts::default()).unwrap();
         assert!(!has(&a, "J"));
+    }
+}
+
+/// `patch --replace me=you --verify-no-pii`: what the run itself wrote is no residue, exactly
+/// that and nothing near it.
+#[test]
+fn text_the_run_wrote_is_not_a_finding() {
+    let replace = |pattern: &str, with: &str| PatchSpec {
+        ops: vec![PatchOp::Replace { pattern: pattern.into(), with: with.into(), selector: None, range: None }],
+    };
+    let page = || {
+        let mut events = replaced(20, 100, 21, MAIL, 100);
+        events.extend((1..=MAIL.len()).map(|n| typed(100 + 50 * n, 10, &MAIL[..n])));
+        events.sort_by_key(|e| e[0].as_u64());
+        doc(
+            json!([[10, "input", {}], [20, "em", {}, [[21, "#t", "Your email"]]],
+                   [30, "a", {"href": "/u?to=jane.doe%40example.com"}, [[31, "#t", "Mail"]]],
+                   // The address right after another word, in one line of text.
+                   [40, "p", {}, [[41, "b", {}, [[42, "#t", "To"]]], [43, "#t", MAIL]]]]),
+            events,
+        )
+    };
+    for rule in [MAIL, EMAIL, "preset:pii"] {
+        let spec = replace(rule, "alex@example.com");
+        let mut a = page();
+        patch(&mut a, &spec, &PatchOpts::default()).unwrap();
+        assert_gone(&a, MAIL);
+        assert!(has(&a, "alex@example.com"));
+        assert_eq!(verify_patched(&a, &spec).unwrap(), [], "{rule}");
+        // Another run did not write it.
+        assert_ne!(verify_no_pii(&a), []);
+        assert_ne!(verify_patched(&a, &replace("x", "sam@example.com")).unwrap(), []);
+    }
+    // Any other address still fails, also one that ends in the replacement.
+    for other in ["bob@example.com", "jane.alex@example.com", "alex@example.com.au", "/u?to=bob%40example.com"] {
+        let mut a = doc(json!([[20, "p", {"title": other}, [[21, "#t", MAIL]]]]), vec![]);
+        let spec = replace(MAIL, "alex@example.com");
+        patch(&mut a, &spec, &PatchOpts::default()).unwrap();
+        let kinds: Vec<_> = verify_patched(&a, &spec).unwrap().iter().map(|f| f.kind).collect();
+        assert_eq!(kinds, [PiiKind::Email], "{other}");
+        // A replacement that matches its own rule does not switch the rule off.
+        let kinds: Vec<_> = verify_patched(&a, &replace(EMAIL, "alex@example.com")).unwrap().iter().map(|f| f.kind).collect();
+        assert_eq!(kinds, [PiiKind::Email, PiiKind::Pattern], "{other}");
     }
 }
