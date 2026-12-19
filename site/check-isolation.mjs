@@ -18,6 +18,11 @@ const ALLOWED_URLS = [
   "https://utkarshkanwat.com/", // his main site, and canonical URLs under /domcast/
   "https://github.com/ukanwat/domcast",
 ];
+// Outbound citations on the landing page (plain <a href> links a reader follows; never fetched).
+const CITATIONS = [
+  "https://github.com/rrweb-io/rrweb/blob/master/guide.md",
+  "https://playwright.dev/docs/trace-viewer",
+];
 // Strings that look like URLs but are never requested by the page.
 const IGNORED_URLS = [
   "http://www.w3.org/", // XML / SVG namespaces
@@ -91,6 +96,7 @@ for (const f of files.filter((f) => TEXT.test(f))) {
       const u = v.startsWith("//") ? "https:" + v : v;
       if (ALLOWED_URLS.some((a) => u.startsWith(a))) continue;
       if (IGNORED_URLS.some((a) => u.startsWith(a))) continue;
+      if (CITATIONS.includes(u)) continue;
       problems.push(`${at(i)}: external URL ${u}`);
     } else if (v.startsWith("/")) {
       if (v.startsWith(BASE) || v === "/domcast") continue;

@@ -102,6 +102,13 @@ sleep 25
 "$domcast" rec "$out/tokyo.dcast" --cdp $port --target three --viewport 800x500 --duration 5s --opt --force --json >/dev/null
 kill $chrome_pid 2>/dev/null || true
 
+# What the explanatory sections show, all about the agent run: its inspect output, one moment
+# frozen as static HTML, and the same run as an MP4 (the page compares their sizes honestly).
+"$domcast" inspect "$out/stripe.dcast" >"$out/stripe.inspect.txt"
+"$domcast" inspect "$out/stripe.dcast" --json >"$out/stripe.inspect.json"
+"$domcast" export "$out/stripe.dcast" --at 7.5s -o "$out/stripe.frozen.html" --force --json >/dev/null
+"$domcast" export "$out/stripe.dcast" -o "$out/stripe.mp4" --fps 30 --force --json >/dev/null
+
 # 7. The README GIF: a tiny local app, rendered from its recording by domcast itself.
 python3 -m http.server 8731 --bind 127.0.0.1 --directory "$here/todo-app" >/dev/null 2>&1 &
 server=$!

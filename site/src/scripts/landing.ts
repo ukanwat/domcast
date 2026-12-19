@@ -2,6 +2,7 @@
 // CLI (recordings/make.sh). All URLs are built from the base path, so the page only ever
 // requests files under /domcast/.
 import { mountShow } from "./show";
+import { mountOps } from "./ops";
 
 const $$ = <T extends Element = HTMLElement>(sel: string) => [...document.querySelectorAll<T>(sel)];
 
@@ -47,3 +48,31 @@ for (const b of $$("[data-get]")) {
 }
 
 mountShow(document.getElementById("show")!);
+mountOps(document.getElementById("bench2")!);
+
+// Agent setup tabs.
+for (const b of $$("[data-agent]")) {
+  b.addEventListener("click", () => {
+    for (const o of $$("[data-agent]")) o.setAttribute("aria-selected", String(o === b));
+    for (const p of $$("[data-agent-pane]")) p.hidden = p.dataset.agentPane !== b.dataset.agent;
+  });
+}
+
+// "How it works": the record step types itself out once, when it scrolls into view.
+const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
+for (const term of $$("[data-type-lines]")) {
+  const lines: string[] = JSON.parse(term.dataset.typeLines!);
+  const out = term.querySelector(".tx")!;
+  if (reduce) { out.textContent = lines.join("\n"); continue; }
+  new IntersectionObserver(async (e, o) => {
+    if (!e[0].isIntersecting) return;
+    o.disconnect();
+    const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    out.textContent = "";
+    for (const [i, line] of lines.entries()) {
+      if (i === 0) for (const ch of line) { out.textContent += ch; await wait(28); }
+      else { await wait(i === 1 ? 500 : 1400); out.textContent += line; }
+      if (i < lines.length - 1) out.textContent += "\n";
+    }
+  }, { threshold: 0.6 }).observe(term);
+}

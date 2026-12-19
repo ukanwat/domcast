@@ -1,4 +1,7 @@
 ---
+import { readFileSync, statSync } from "node:fs";
+import { gunzipSync } from "node:zlib";
+import path from "node:path";
 import "../styles/fonts.css";
 import "../styles/landing.css";
 
@@ -9,12 +12,38 @@ const spec = `${docs}format/`;
 const repo = "https://github.com/ukanwat/domcast";
 const title = "domcast: an open format for recording the web";
 const description =
-  "Record any browser session as one small, open file you can watch, search, fix and share. Open spec, MIT-licensed CLI, player and MCP server.";
+  "Record any browser session as one open file you can watch, search, fix and share. Open spec, MIT-licensed CLI, player, MCP server and extension.";
 const copyIcons = `<svg class="cp" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 3.5v-.5A1.5 1.5 0 0 0 9 1.5H3A1.5 1.5 0 0 0 1.5 3v6A1.5 1.5 0 0 0 3 10.5h.5"/></svg><span class="cp">copy</span><span class="ok">copied</span>`;
 const install = "cargo install --git https://github.com/ukanwat/domcast domcast-cli";
 
-// The chapters of the hero player: one job each, a real recording, and the turn it ends on.
-// Captions come from the recording (marks, clicks, typing) plus `marks` written by make.sh.
+// Facts on this page are read from the real files at build time, so they can't drift from rec/.
+const rec = path.join(process.cwd(), "public/rec");
+const size = (f: string) => statSync(path.join(rec, f)).size;
+const mb = (n: number) => (n < 1024 * 1024 ? `${Math.round(n / 1024)} KB` : `${(n / 1048576).toFixed(1)} MB`);
+const raw = readFileSync(path.join(rec, "stripe.dcast"));
+const metaLen = raw.readUInt32LE(8);
+const flags = raw.readUInt32LE(12);
+const doc = JSON.parse(gunzipSync(raw.subarray(16, 16 + metaLen)).toString("utf8"));
+const hex = (a: number, b: number) => [...raw.subarray(a, b)].map((x) => x.toString(16).padStart(2, "0")).join(" ");
+const kinds: Record<string, number> = {};
+for (const e of doc.events) kinds[e[1]] = (kinds[e[1]] || 0) + 1;
+const assetBytes = raw.length - 16 - metaLen;
+const inspect = JSON.parse(readFileSync(path.join(rec, "stripe.inspect.json"), "utf8"));
+const stripe = {
+  bytes: raw.length, metaLen, assetBytes, flags,
+  dur: (doc.meta.durationMs / 1000).toFixed(1),
+  events: doc.events.length, assets: Object.keys(doc.assets).length,
+  mp4: size("stripe.mp4"),
+};
+const bun = { dcast: size("bun.dcast") };
+const firstEvents = doc.events.filter((e: any) => ["ptr", "mark", "nav"].includes(e[1])).filter((e: any) => e[1] !== "ptr" || e[2].k === "c").slice(0, 3);
+const short = (e: any) => {
+  const p = e[2];
+  if (e[1] === "ptr") return `[${e[0]}, "ptr", { k: "c", x: ${Math.round(p.x)}, y: ${Math.round(p.y)} }]`;
+  if (e[1] === "mark") return `[${e[0]}, "mark", { name: "${p.name}" }]`;
+  return `[${e[0]}, "nav", { url: "${String(p.url).replace(/^https?:\/\//, "").slice(0, 34)}" }]`;
+};
+
 const chapters = [
   {
     id: "agent", tab: "Agent run", file: "stripe.dcast", host: "docs.stripe.com/payments",
@@ -45,11 +74,67 @@ const chapters = [
     cmd: "domcast diff astro-v4.dcast astro-v7.dcast",
   },
 ];
+
+// One recording, every operation: the command, one line, and what the panel shows.
+const verbs = [
+  { k: "watch", cmd: "domcast play stripe.dcast", line: "Play it in any browser, or the desktop viewer. Scrub to any moment instantly.", view: "player" },
+  { k: "search", cmd: "domcast inspect stripe.dcast --search payment", line: "Every time a word was on screen, with the moment and the element.", view: "search" },
+  { k: "inspect", cmd: "domcast inspect stripe.dcast", line: "What happened, as text an agent or a terminal can read. Add --json for machines.", view: "inspect" },
+  { k: "patch", cmd: "domcast patch bun.dcast --replace '1.5.0=1.6.0'", line: "Change text, attributes or elements in every frame, without re-recording.", view: "patch" },
+  { k: "redact", cmd: "domcast patch signup.dcast --redact-regex '<email>' --verify-no-pii", line: "Remove what matches from every frame, then prove nothing is left.", view: "redact" },
+  { k: "diff", cmd: "domcast diff astro-v4.dcast astro-v7.dcast", line: "What changed between two recordings, or two moments, as elements.", view: "diff" },
+  { k: "freeze", cmd: "domcast export stripe.dcast --at 7.5s -o page.html", line: "One moment as a static, script-free HTML page. The text stays selectable.", view: "freeze" },
+  { k: "export", cmd: "domcast export stripe.dcast -o stripe.mp4", line: "When you need pixels: MP4, WebM, GIF, a self-contained HTML player, or a Markdown guide.", view: "export" },
+];
+
 const ways = [
   { k: "cli", c: install },
   { k: "mcp", c: "claude mcp add domcast -- domcast mcp" },
   { k: "skill", c: "domcast skill install" },
   { k: "player", c: "curl -O https://utkarshkanwat.com/domcast/assets/player.min.js" },
+];
+
+const faq = [
+  {
+    q: "Why not rrweb or another session-replay tool?",
+    a: `rrweb runs a script inside the page and serialises the DOM from JavaScript, which is the right design for recording your own users in production. domcast records from outside the page through Chrome's DevTools protocol, so it works on any site with nothing added, reads state from the engine (closed shadow roots, cross-origin iframes, the bytes of loaded assets), and gives you one self-contained file. It doesn't do production analytics, and it records in Chromium only.`,
+  },
+  {
+    q: "Why not just a screen video (MP4, Loom)?",
+    a: `A video is pixels: you can't select or search its text, an agent needs a vision model to read it, and changing a word means recording again. A .dcast keeps the page, so all of that works. Video wins on exact pixels and on playing in any app, and domcast exports one when you need it. Size depends on the page: the agent run above is ${mb(stripe.bytes)} as .dcast and ${mb(stripe.mp4)} as a 30 fps MP4; the bun.sh demo is ${mb(bun.dcast)} as .dcast.`,
+  },
+  {
+    q: "Why not a Playwright trace, HAR, MHTML/SingleFile or WARC?",
+    a: `A Playwright trace is a zip of DOM snapshots per action plus a screencast, made during Playwright runs and opened in its trace viewer. HAR and WARC archive network traffic; MHTML and SingleFile save one moment of one page. A .dcast is a continuous timeline of the rendered page (DOM, styles, input, scroll, pointer) with its assets, played by a small player, with an open spec. HAR and WARC are better archives of raw traffic; domcast keeps what rendered.`,
+  },
+  {
+    q: "How big are the files?",
+    a: `It depends more on the page than on the length: each asset is stored once, by hash, and time adds only the changes. On this page: 6 KB for a small app over 11.6 s, ${mb(bun.dcast)} for bun.sh over 10.7 s, ${mb(stripe.bytes)} for Stripe's docs over ${stripe.dur} s. domcast opt removes duplicate assets, subsets fonts and converts images to WebP.`,
+  },
+  {
+    q: "Is it private?",
+    a: `Recording and playback run on your machine. There's no hosted service and no account, and the player makes no network requests (its CSP is default-src 'none'). Before sharing, domcast patch --redact-regex removes matches from every frame, including each keystroke of a typed value and URL-encoded copies, and --verify-no-pii fails if any of your patterns or known PII formats remain.`,
+  },
+  {
+    q: "Which browsers can record, and which can play?",
+    a: `Recording needs Chromium: Chrome, Edge, Brave, or anything that exposes the DevTools protocol. Playback is plain browser JavaScript. We test it in the Chromium, Firefox and WebKit (Safari's engine) builds that Playwright ships, including WebGL tiles, which need WebCodecs VP9.`,
+  },
+  {
+    q: "Can agents read it?",
+    a: `Yes, without a vision model. domcast inspect prints the pages, the clicks (with selectors and accessible names), the marks, the failed requests and the DOM at any moment, as text or JSON sized for a context window. domcast mcp serves record_start, record_mark, record_stop, inspect, search, patch and export as MCP tools, and every command has --json and fixed exit codes.`,
+  },
+  {
+    q: "What about canvas, WebGL and video?",
+    a: `Elements that are only pixels (canvas, WebGL, MSE or blob: video) are stored as VP9 tiles cut from Chrome's compositor, and decoded by an optional 2 KB module (media.min.js) that loads only when a file has them. A video with a real file plays that file, in sync. DRM video can't be captured; the player shows a labelled placeholder.`,
+  },
+  {
+    q: "What about cross-origin iframes?",
+    a: `They're recorded as real DOM: the recorder attaches to each out-of-process frame through the DevTools protocol, so embedded cross-site content (maps, payment fields, docs widgets) replays as a document, not a picture. Our live-site suite includes a page of cross-site iframes that verifies exactly.`,
+  },
+  {
+    q: "What's the license? Can I implement the format?",
+    a: `The spec and all the code are MIT. Spec v1 documents the binary layout and every event type, and domcast verify --browser is the conformance check for a file from any recorder. A decoder starts with the six lines shown in the format section above.`,
+  },
 ];
 ---
 
@@ -81,6 +166,8 @@ const ways = [
       <div class="wrap wide nav-in">
         <a class="wordmark" href={base} aria-label="domcast home">dom<i aria-hidden="true"></i>cast</a>
         <nav aria-label="Main">
+          <a class="hide-sm" href="#how">[ how ]</a>
+          <a class="hide-sm" href="#faq">[ faq ]</a>
           <a href={spec}>[ spec v1 ]</a>
           <a href={docs}>[ docs ]</a>
           <a href={repo}>[ github ]</a>
@@ -94,9 +181,10 @@ const ways = [
     </header>
 
     <main>
+      {/* ---------- 1. hero: what it is, playing ---------- */}
       <section class="top">
         <p class="kicker"><span class="rec-dot" aria-hidden="true"></span><b>.dcast v1</b> · open format · MIT</p>
-        <h1>Record any browser session as one small, <em>open file</em> you can watch, search, fix and share.</h1>
+        <h1>Record any browser session as one <em>open file</em> you can watch, search, fix and share.</h1>
         <div class="top-actions">
           <a class="btn solid" href={spec}>Read the spec <span class="arr">→</span></a>
           <div class="cmd" data-copy={install}><span class="pr">$</span><code>{install}</code><button type="button" class="copy" aria-label="Copy install command" set:html={copyIcons} /></div>
@@ -123,16 +211,216 @@ const ways = [
         </div>
       </section>
 
-      <section class="open" id="open">
-        <div class="wrap wide">
-          <h2>Open all the way down.</h2>
-          <div class="open-grid">
-            <a href={spec}><b>The format</b><span>One file: a 16-byte header, a gzip JSON timeline, the assets. Spec v1.</span></a>
-            <a href={repo}><b>The source</b><span>CLI, player, extension and MCP server. MIT.</span></a>
-            <a href={`${docs}agents/`}><b>For agents</b><span>Any MCP client can record, mark, inspect and redact sessions.</span></a>
-            <a href={`${docs}getting-started/`}><b>Every file here</b><span>Each recording above is downloadable, with the command that made it.</span></a>
+      {/* ---------- 2. how it works ---------- */}
+      <section class="sec" id="how">
+        <div class="wrap">
+          <p class="eyebrow">How it works</p>
+          <h2>Record from outside the page. Get one file. Play it anywhere.</h2>
+          <p class="sub">domcast reads the page from Chrome's own engine. Nothing is added to the page, and nothing from it runs on replay.</p>
+          <ol class="flow">
+            <li class="step">
+              <span class="num">1</span><h3>Record</h3>
+              <div class="term" data-type-lines={JSON.stringify(["$ domcast rec run.dcast https://docs.stripe.com/payments", "● recording · press Ctrl+C to stop", `✓ run.dcast · ${stripe.dur} s · ${stripe.events} events · ${mb(stripe.bytes)}`])}><span class="tx"></span></div>
+              <p>Any site, in any Chromium. Or attach to the browser you're signed into with <code>--cdp</code>.</p>
+            </li>
+            <li class="step">
+              <span class="num">2</span><h3>One file</h3>
+              <div class="bands" role="img" aria-label={`stripe.dcast: 16-byte header, ${mb(stripe.metaLen)} timeline, ${mb(stripe.assetBytes)} assets`}>
+                <span class="b-head" style="flex: 0 0 42px">16 B</span>
+                <span class="b-tl" style={`flex: ${Math.max(stripe.metaLen, stripe.bytes * 0.12)} 1 0`}>timeline · {mb(stripe.metaLen)}</span>
+                <span class="b-as" style={`flex: ${stripe.assetBytes} 1 0`}>assets · {mb(stripe.assetBytes)}</span>
+              </div>
+              <p class="bands-legend"><span>header</span><span>gzip JSON: DOM, styles, input, scroll, pointer</span><span>fonts &amp; images, stored once by sha-256</span></p>
+              <p>The agent run above: <b>{mb(stripe.bytes)}</b>, {stripe.dur} s, {stripe.events} events, {stripe.assets} assets.</p>
+            </li>
+            <li class="step">
+              <span class="num">3</span><h3>Play anywhere</h3>
+              <div class="term static"><span class="tx">&lt;domcast-player src="run.dcast"&gt;{"\n"}$ domcast-viewer run.dcast{"\n"}$ domcast export run.dcast -o run.mp4</span></div>
+              <p>A small player in any page, a desktop window, or a video file when you need pixels.</p>
+            </li>
+          </ol>
+        </div>
+      </section>
+
+      {/* ---------- 3. why not ---------- */}
+      <section class="sec" id="compare">
+        <div class="wrap">
+          <p class="eyebrow">Compared</p>
+          <h2>Why not a video, or a session-replay script?</h2>
+          <p class="sub">They're good tools for other jobs. Here's where each one wins.</p>
+          <div class="table-card">
+            <table class="cmp">
+              <thead><tr><th></th><th class="us">.dcast</th><th>Screen video</th><th>rrweb-style SDK</th><th>Playwright trace</th></tr></thead>
+              <tbody>
+                <tr><td>Select and search the text</td><td class="us yes">yes</td><td class="no">no</td><td class="yes">in its player</td><td>per action snapshot</td></tr>
+                <tr><td>An agent can read it without vision</td><td class="us yes">inspect --json</td><td class="no">no</td><td>raw event JSON</td><td>zip of JSON + snapshots</td></tr>
+                <tr><td>Edit or redact after recording</td><td class="us yes">every frame</td><td>re-record or blur</td><td>mask at record time</td><td class="no">no</td></tr>
+                <tr><td>Record any site, nothing added</td><td class="us yes">yes</td><td class="yes">yes</td><td class="no">script in the page</td><td>during Playwright runs</td></tr>
+                <tr><td>Continuous, scrubbable timeline</td><td class="us yes">yes</td><td class="yes">yes</td><td class="yes">yes</td><td>snapshots + screencast</td></tr>
+                <tr><td>Exact pixels, plays in any video app</td><td class="us">export to MP4</td><td class="yes">yes</td><td class="no">no</td><td class="no">no</td></tr>
+                <tr><td>Records in</td><td class="us">Chromium</td><td>any app</td><td>any browser</td><td>Playwright's browsers</td></tr>
+              </tbody>
+            </table>
+            <p class="foot-note">Measured on this page: the agent run is <b>{mb(stripe.bytes)}</b> as .dcast and <b>{mb(stripe.mp4)}</b> as a 30 fps MP4 (<code>domcast export</code>), so a .dcast isn't always smaller than video. Sources: <a href="https://github.com/rrweb-io/rrweb/blob/master/guide.md">rrweb guide</a>, <a href="https://playwright.dev/docs/trace-viewer">Playwright trace viewer</a>.</p>
           </div>
-          <div class="get" id="get">
+        </div>
+      </section>
+
+      {/* ---------- 4. what you can do with a file ---------- */}
+      <section class="sec" id="ops">
+        <div class="wrap">
+          <p class="eyebrow">One file, many operations</p>
+          <h2>Everything you can do with a recording.</h2>
+          <p class="sub">The command on the left, its result on the right.</p>
+          <div class="bench2" id="bench2" data-base={base} data-verbs={JSON.stringify(verbs)}>
+            <div class="verbs" role="tablist" aria-label="Operations">
+              {verbs.map((v, i) => <button role="tab" type="button" aria-selected={String(i === 0)} data-verb={v.k}>{v.k}</button>)}
+            </div>
+            <div class="bench2-body">
+              <div class="bench2-left">
+                <div class="term static"><span class="tx" data-vcmd>$ {verbs[0].cmd}</span></div>
+                <p class="vline" data-vline>{verbs[0].line}</p>
+                <div class="vextra" data-vextra></div>
+              </div>
+              <div class="bench2-right">
+                <div class="mini-win">
+                  <div class="win-bar"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="url" data-vurl>stripe.dcast</span><span class="turn" data-vturn hidden></span></div>
+                  <div class="vstage">
+                    <div class="screen v-player"><domcast-player studio="cursor" copy-mode></domcast-player></div>
+                    <pre class="v-pre" hidden></pre>
+                    <iframe class="v-frame" title="A frozen moment, as static HTML" sandbox="allow-same-origin" hidden></iframe>
+                    <video class="v-video" muted loop playsinline preload="none" hidden></video>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* ---------- 5. agents ---------- */}
+      <section class="sec" id="agents">
+        <div class="wrap">
+          <p class="eyebrow">For agents</p>
+          <h2>Agents can record, read and fix sessions themselves.</h2>
+          <p class="sub">An MCP server and a skill. Every command speaks JSON with fixed exit codes.</p>
+          <div class="agents">
+            <div>
+              <div class="tabs" role="tablist" aria-label="Connect an agent">
+                <button role="tab" type="button" aria-selected="true" data-agent="cc">Claude Code</button>
+                <button role="tab" type="button" aria-selected="false" data-agent="any">Cursor / any MCP client</button>
+                <button role="tab" type="button" aria-selected="false" data-agent="skill">Skill</button>
+              </div>
+              <div class="term static" data-agent-pane="cc"><span class="tx">$ claude mcp add domcast -- domcast mcp</span></div>
+              <div class="term static" data-agent-pane="any" hidden><span class="tx">{`{
+  "mcpServers": {
+    "domcast": { "command": "domcast", "args": ["mcp"] }
+  }
+}`}</span></div>
+              <div class="term static" data-agent-pane="skill" hidden><span class="tx">$ domcast skill install        # claude, codex, cursor, agy{"\n"}$ domcast skill show | less</span></div>
+              <p class="tools">Tools: <code>record_start</code> <code>record_mark</code> <code>record_stop</code> <code>inspect</code> <code>search</code> <code>patch</code> <code>export</code></p>
+            </div>
+            <div class="transcript" aria-label="The agent run in the hero, as tool calls">
+              <p class="tr-title">The run above, as an agent made it</p>
+              <ol>
+                <li><span class="tool">record_start</span><span>docs.stripe.com/payments</span></li>
+                {inspect.markers.map((m: any) => <li><span class="tool">record_mark</span><span>{`"${m.name}"`} <em>· {m.label}</em></span></li>)}
+                <li><span class="tool">record_stop</span><span>stripe.dcast · {mb(stripe.bytes)} · {stripe.dur} s</span></li>
+                <li class="res"><span class="tool">inspect</span><span>{`{ clicks: ${inspect.clicks.length}, markers: ${inspect.markers.length}, failed_network: ${inspect.failed_network.length}, console_errors: ${inspect.console_errors.length} }`}</span></li>
+              </ol>
+              <p class="tr-end">The agent checks its own work from the file, not from a screenshot.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* ---------- 6. live ---------- */}
+      <section class="sec" id="live">
+        <div class="wrap">
+          <p class="eyebrow">Live</p>
+          <h2>Watch a browser live, and take over.</h2>
+          <p class="sub">A stream is the file's events, sent as they happen, so anything that plays a file can play a stream.</p>
+          <div class="live" data-live-slot>
+            <div class="live-node"><span class="live-tag">remote browser</span><b>an agent's sandbox, a CI runner, a teammate's tab</b><code>domcast rec URL --stream 0.0.0.0:4174 --token T --control-token C</code></div>
+            <div class="live-pipe" aria-hidden="true"><i></i><i></i><i></i><span>the same events as the file</span></div>
+            <div class="live-node"><span class="live-tag on">● live</span><b>your viewer</b><code>domcast play "ws://host:4174/?t=T"</code><span class="take">Take control</span></div>
+          </div>
+          <p class="foot-note">Save the stream and you have the file: nothing is converted. With a control token, one viewer at a time can drive the remote browser.</p>
+        </div>
+      </section>
+
+      {/* ---------- 7. the format ---------- */}
+      <section class="sec" id="format">
+        <div class="wrap">
+          <p class="eyebrow">The format</p>
+          <h2>An open format, not a product.</h2>
+          <p class="sub">Spec v1 and all code are MIT. Write a recorder or a player in any language; <code>domcast verify --browser</code> checks the files.</p>
+          <div class="fmt">
+            <figure>
+              <figcaption>stripe.dcast, opened</figcaption>
+              <pre class="code"><span class="c">{"// header: 16 bytes"}</span>{"\n"}<span class="h">{hex(0, 8)}</span>  <span class="c">magic "DCAST" v1</span>{"\n"}<span class="h">{hex(8, 12)}</span>              <span class="c">timeline: {metaLen.toLocaleString("en")} B gzip</span>{"\n"}<span class="h">{hex(12, 16)}</span>              <span class="c">flags: {flags & 4 ? "sanitized" : "-"}</span>{"\n\n"}<span class="c">{"// timeline (gunzipped): "}{Object.entries(kinds).map(([k, n]) => `${k}×${n}`).join(" ")}</span>{"\n"}{firstEvents.map((e: any) => short(e)).join("\n")}{"\n\n"}<span class="c">{"// assets: "}{stripe.assets} files, {mb(assetBytes)}, keyed by sha-256</span></pre>
+            </figure>
+            <figure>
+              <figcaption>A decoder starts here (from the spec)</figcaption>
+              <pre class="code">{`const view = new DataView(buf);
+const metaLen = view.getUint32(8, true);
+const json = await new Response(
+  new Blob([new Uint8Array(buf, 16, metaLen)])
+    .stream().pipeThrough(new DecompressionStream("gzip"))
+).text();
+const { meta, events, assets } = JSON.parse(json);`}</pre>
+              <a class="btn solid fmt-btn" href={spec}>Read spec v1 <span class="arr">→</span></a>
+            </figure>
+          </div>
+        </div>
+      </section>
+
+      {/* ---------- 8. where it runs ---------- */}
+      <section class="sec" id="where">
+        <div class="wrap">
+          <p class="eyebrow">Where it runs</p>
+          <h2>Wherever you already work.</h2>
+          <div class="where">
+            <a class="w-card" href={`${docs}cli/`}><pre class="code sm">{`$ domcast rec run.dcast https://…
+$ domcast inspect run.dcast
+$ domcast export run.dcast -o run.mp4`}</pre><b>CLI</b><span>Record, inspect, patch, diff, export, verify, serve MCP.</span></a>
+            <a class="w-card" href={`${docs}player/`}><pre class="code sm">{`<script src="player.min.js"></script>
+<domcast-player src="run.dcast"
+  controls search></domcast-player>`}</pre><b>JS player</b><span>Any page, no dependencies, no network on replay.</span></a>
+            <a class="w-card" href={`${docs}engine/`}><pre class="code sm">{`const cast = await attachDomcast(page);
+await cast.mark("checkout");
+await cast.save("test.dcast");`}</pre><b>Playwright</b><span>A recording of every test, from the page you already drive.</span></a>
+            <a class="w-card img" href={`${docs}extension/`}><img src={`${base}assets/extension-popup.png`} alt="The domcast Chrome extension's popup, with a Record button" width="320" height="250" loading="lazy" /><b>Chrome extension</b><span>Record the tab you're on, trim and redact. No backend.</span></a>
+            <a class="w-card" href={`${docs}viewer/`}><pre class="code sm">{`$ domcast-viewer run.dcast
+# a native window on the OS webview:
+# WKWebView, WebView2, WebKitGTK`}</pre><b>Desktop viewer</b><span>Double-click a .dcast. No Electron, no server.</span></a>
+            <a class="w-card" href={`${docs}player/`}><pre class="code sm">{`const { ref, ms, activeMarker } =
+  useDomcast("run.dcast");
+<Domcast src="run.dcast" />  // Remotion`}</pre><b>React and Remotion</b><span>A hook, a component, and frames for video renders.</span></a>
+          </div>
+        </div>
+      </section>
+
+      {/* ---------- 9. FAQ ---------- */}
+      <section class="sec" id="faq">
+        <div class="wrap narrow">
+          <p class="eyebrow">FAQ</p>
+          <h2>Questions, answered plainly.</h2>
+          <div class="faq">
+            {faq.map((f, i) => (
+              <details open={i === 0}><summary>{f.q}</summary><p>{f.a}</p></details>
+            ))}
+          </div>
+          <p class="foot-note">More in <a href={`${docs}limits/`}>Limits</a>.</p>
+        </div>
+      </section>
+
+      {/* ---------- 10. get started ---------- */}
+      <section class="sec" id="get">
+        <div class="wrap narrow">
+          <p class="eyebrow">Get started</p>
+          <h2>Try it in a minute.</h2>
+          <div class="get">
             <div class="tabs" role="tablist" aria-label="Install">
               {ways.map((x, i) => <button role="tab" aria-selected={String(i === 0)} data-get={x.k}>{x.k}</button>)}
             </div>
@@ -140,6 +428,16 @@ const ways = [
               <div class="cmd" data-copy={x.c} data-pane-get={x.k} hidden={i !== 0}><span class="pr">$</span><code>{x.c}</code><button type="button" class="copy" aria-label={`Copy ${x.k} install`} set:html={copyIcons} /></div>
             ))}
           </div>
+          <div class="term static start"><span class="tx">{`$ domcast rec demo.dcast https://news.ycombinator.com --headed   # browse, then Ctrl+C
+$ domcast inspect demo.dcast
+$ domcast export demo.dcast -o demo.html                            # one file, plays anywhere`}</span></div>
+          <nav class="doclinks" aria-label="Docs">
+            <a href={`${docs}getting-started/`}>Getting started →</a>
+            <a href={`${docs}cli/`}>CLI reference →</a>
+            <a href={`${docs}player/`}>Player API →</a>
+            <a href={spec}>Spec v1 →</a>
+            <a href={`${docs}limits/`}>Limits →</a>
+          </nav>
         </div>
       </section>
     </main>
@@ -147,7 +445,7 @@ const ways = [
     <footer class="foot">
       <div class="wrap wide foot-in">
         <span><a class="wordmark" href={base}>dom<i aria-hidden="true"></i>cast</a>&ensp;<a href={spec}>spec v1</a> · MIT</span>
-        <span><a href={repo}>github.com/ukanwat/domcast</a></span>
+        <span><a href={repo}>github.com/ukanwat/domcast</a> · by <a href="https://utkarshkanwat.com/">Utkarsh Kanwat</a></span>
       </div>
     </footer>
 
