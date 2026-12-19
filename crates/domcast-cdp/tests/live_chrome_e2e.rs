@@ -198,6 +198,8 @@ async fn live_engine_first_record_verify_render_guide() {
         .unwrap_or_else(|| panic!("click target resolved: {clicks:?}"));
     // Clicked at (120,240) on a 160x40 button at (40,220): 50% across, 50% down.
     assert_eq!((btn_click.tx, btn_click.ty), (Some(0.5), Some(0.5)), "{btn_click:?}");
+    let loc = btn_click.loc.as_ref().expect("click locator");
+    assert_eq!((loc.role.as_str(), loc.name.as_str(), loc.css.as_str()), ("button", "Increment", "#btn"), "{loc:?}");
     assert!(doc.events.iter().any(|e| matches!(&e.payload, EventPayload::Can(_))), "canvas frame");
     assert!(doc.events.iter().any(|e| matches!(&e.payload, EventPayload::Log(l) if l.text.contains("engine test log"))));
     assert!(doc.meta.markers.iter().any(|m| m.name == "before-nav" && m.target_id.is_some()));

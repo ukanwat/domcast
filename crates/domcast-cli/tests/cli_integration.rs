@@ -197,6 +197,7 @@ fn make_sample_archive(with_pii: bool) -> DcastArchive {
                     focus: None,
                     tx: None,
                     ty: None,
+                    loc: None,
                 }),
             ),
             DcastEvent::new(

@@ -77,6 +77,19 @@ export interface AudioTrack {
 }
 ```
 
+### `Locator` (optional, on `ptr` clicks)
+
+```ts
+export interface Locator {
+  role: string;      // accessibility role of the target (nearest non-generic node), e.g. "button"
+  name: string;      // accessible name, e.g. "Sign in"
+  label?: string;    // aria-label / placeholder
+  text?: string;     // visible text when it differs from the name
+  testId?: string;   // data-testid / data-test-id / data-test
+  css: string;       // short unique CSS path
+}
+```
+
 ### Asset URL Protocol
 - Every external asset reference inside serialized DOM attributes (`src`, `poster`, `href` on SVG `<use>`/`<image>`) and CSS (`url(...)`) MUST be rewritten to:
   `dcast://a/<asset_hash>`
@@ -142,7 +155,7 @@ Every event is `[t_ms: number, code: string, payload: object]`:
 | `"css"` | `{ epoch: number, op: "add" \| "replace" \| "insert" \| "delete" \| "adopted", sheetId?: number, css?: string, idx?: number, rule?: string, ownerId?: number, sheetIds?: number[] }` | Live CSSOM / `adoptedStyleSheets` update |
 | `"inp"` | `{ epoch: number, id: number, val?: string, chk?: boolean, sel?: number }` | Form element value/checked/selectedIndex update |
 | `"scr"` | `{ epoch: number, id: number, x: number, y: number }` | Scroll (`id = 0` for window) |
-| `"ptr"` | `{ epoch: number, k: "m" \| "d" \| "u" \| "c", x: number, y: number, id?: number, tx?: number, ty?: number, sel?: string, label?: string, hover?: number[], focus?: number }` | Pointer move/down/up/click + hover/focus node IDs. `x`/`y` are raw viewport CSS px; `id` is the target node and `tx`/`ty` (0..1) the pointer offset within that node's border box, so a player can re-derive the cursor after edits reflow the layout (optional; older files omit them) |
+| `"ptr"` | `{ epoch: number, k: "m" \| "d" \| "u" \| "c", x: number, y: number, id?: number, tx?: number, ty?: number, sel?: string, label?: string, hover?: number[], focus?: number, loc?: Locator }` | Pointer move/down/up/click + hover/focus node IDs. `x`/`y` are raw viewport CSS px; `id` is the target node and `tx`/`ty` (0..1) the pointer offset within that node's border box, so a player can re-derive the cursor after edits reflow the layout (optional; older files omit them) |
 | `"sel"` | `{ epoch: number, aId: number, aOff: number, fId: number, fOff: number }` | Text selection range |
 | `"vp"` | `{ w: number, h: number, dpr: number }` | Viewport resize |
 | `"can"` | `{ epoch: number, id: number, asset: string, w: number, h: number }` | Canvas/video bitmap WebP snapshot |

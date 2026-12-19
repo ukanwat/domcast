@@ -108,12 +108,13 @@ impl DcastDocument {
         !self.audio.is_empty()
     }
 
-    /// Computes duration in milliseconds from events or `meta.duration_ms`.
+    /// Recording duration: `meta.duration_ms` when set (it includes trailing idle time after
+    /// the last event), else the last event's timestamp.
     pub fn computed_duration_ms(&self) -> u64 {
-        self.events
-            .last()
-            .map(|e| e.t)
-            .unwrap_or(self.meta.duration_ms)
+        if self.meta.duration_ms > 0 {
+            return self.meta.duration_ms;
+        }
+        self.events.last().map(|e| e.t).unwrap_or(0)
     }
 }
 
@@ -881,6 +882,24 @@ pub struct PtrEvent {
     /// Like `tx`, for the height.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ty: Option<f64>,
+    /// Semantic locator of the target (clicks), for describing and re-finding it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loc: Option<Locator>,
+}
+
+/// Semantic locator of an action target: accessibility role and name (from the engine's
+/// accessibility tree), plus optional label/text/test id and a short unique CSS path.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Locator {
+    pub role: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(rename = "testId", default, skip_serializing_if = "Option::is_none")]
+    pub test_id: Option<String>,
+    pub css: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

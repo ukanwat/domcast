@@ -5,7 +5,7 @@ use crate::sanitize::{
 };
 use crate::schema::{
     ASSET_URL_PREFIX, ColorScheme, CssOp, DcastDocument, DcastEvent, DomNode, EventPayload,
-    FORMAT_VERSION, FrameSnapshot, InputState, LogEvent, LogLevel, MarkerEntry, Namespace,
+    FORMAT_VERSION, FrameSnapshot, InputState, Locator, LogEvent, LogLevel, MarkerEntry, Namespace,
     NavKind, NetEvent, PageEntry, PtrKind, ShadowMode, StyleSheetRecord, TopLayerState, Viewport,
 };
 use crate::selector::{ElementView, SelectorList};
@@ -829,6 +829,8 @@ pub struct ClickSummary {
     pub label: Option<String>,
     pub x: f64,
     pub y: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loc: Option<Locator>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -890,6 +892,7 @@ pub fn inspect_summary(doc: &DcastDocument) -> TimelineSummary {
                     label: ptr.label.clone(),
                     x: ptr.x,
                     y: ptr.y,
+                    loc: ptr.loc.clone(),
                 });
             }
             EventPayload::Log(log) if log.lvl == LogLevel::Error => {
@@ -968,14 +971,21 @@ pub fn format_summary(s: &TimelineSummary) -> String {
     if !s.clicks.is_empty() {
         out.push_str("Clicks:\n");
         for c in &s.clicks {
-            let lbl = c.label.as_deref().unwrap_or("");
+            let role_name = c.loc.as_ref().map(|l| format!("{} ", l.role)).unwrap_or_default();
+            let lbl = c
+                .loc
+                .as_ref()
+                .map(|l| l.name.as_str())
+                .filter(|n| !n.is_empty())
+                .or(c.label.as_deref())
+                .unwrap_or("");
             let sel = c.selector.as_deref().unwrap_or("");
             let node = c
                 .node_id
                 .map(|id| format!("n{id}"))
                 .unwrap_or_else(|| "?".into());
             out.push_str(&format!(
-                "  @{:.2}s [{node}] {sel} \"{lbl}\" ({:.0},{:.0})\n",
+                "  @{:.2}s [{node}] {role_name}{sel} \"{lbl}\" ({:.0},{:.0})\n",
                 c.t_ms as f64 / 1000.0,
                 c.x,
                 c.y

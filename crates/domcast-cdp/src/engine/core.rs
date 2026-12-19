@@ -9,7 +9,7 @@ use crate::assets::{absolutize_css_urls, decode_data_url, infer_mime};
 use base64::Engine;
 use domcast_format::{
     ColorScheme, CssEvent, CssOp, DcastEvent, DcastMeta, DomNode, EventPayload, FrameSnapshot,
-    InpEvent, InputState, KfEvent, LogEvent, LogLevel, MarkEvent, MarkerEntry, MutEvent, NavEvent,
+    InpEvent, InputState, KfEvent, Locator, LogEvent, LogLevel, MarkEvent, MarkerEntry, MutEvent, NavEvent,
     NavKind, NetEvent, PageEntry, PtrEvent, PtrKind, ScrEvent, SelEvent, StyleSheetRecord,
     TopLayerKind, TopLayerState, Viewport, VpEvent,
 };
@@ -117,6 +117,8 @@ pub enum Followup {
     UserAgent,
     Pointer { t: u64, k: PtrKind, x: f64, y: f64 },
     PointerBox { t: u64, event: Box<PtrEvent> },
+    /// Accessibility role/name of a click target (`Accessibility.getPartialAXTree`).
+    PointerAx { t: u64, event: Box<PtrEvent> },
     Take { t: u64, purpose: Purpose },
     Node { t: u64, purpose: Purpose },
     CanvasObject { id: u32 },
@@ -995,6 +997,7 @@ impl<S: EventSink> RecorderEngine<S> {
                             focus: None,
                             tx: None,
                             ty: None,
+                            loc: None,
                         }),
                     );
                     return Vec::new();
@@ -1649,6 +1652,7 @@ impl<S: EventSink> RecorderEngine<S> {
                     focus: self.focus,
                     tx: None,
                     ty: None,
+                    loc: None,
                 };
                 match id {
                     // The target's box gives the element-relative offset (tx/ty).
@@ -1667,6 +1671,22 @@ impl<S: EventSink> RecorderEngine<S> {
                 if let Some((tx, ty)) = result.ok().and_then(|r| box_fraction(r, event.x, event.y)) {
                     event.tx = Some(tx);
                     event.ty = Some(ty);
+                }
+                match event.id.filter(|_| event.k == PtrKind::Click) {
+                    Some(id) => vec![CdpCommand::new(
+                        "Accessibility.getPartialAXTree",
+                        json!({ "backendNodeId": id, "fetchRelatives": true }),
+                        Followup::PointerAx { t, event },
+                    )],
+                    None => {
+                        self.push(t, EventPayload::Ptr(*event));
+                        Vec::new()
+                    }
+                }
+            }
+            Followup::PointerAx { t, mut event } => {
+                if let Some(id) = event.id {
+                    event.loc = Some(self.locator(id, result.ok()));
                 }
                 self.push(t, EventPayload::Ptr(*event));
                 Vec::new()
@@ -1716,6 +1736,7 @@ impl<S: EventSink> RecorderEngine<S> {
                                 focus: id,
                                 tx: None,
                                 ty: None,
+                                loc: None,
                             }),
                         );
                         Vec::new()
@@ -1777,6 +1798,66 @@ impl<S: EventSink> RecorderEngine<S> {
         self.stats.last_ms = cost;
         self.last_read_end = now_ms;
         self.accept_state(mirror, read.values, now_ms)
+    }
+
+    /// Semantic locator for an action target: role and accessible name from the engine's
+    /// accessibility tree (nearest meaningful node walking up from the hit node), plus test id,
+    /// label, text and a short CSS path from the state tree.
+    fn locator(&self, id: u32, ax: Option<&Value>) -> Locator {
+        let nodes: Vec<Value> = ax
+            .and_then(|r| r.get("nodes"))
+            .and_then(|n| n.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let by_id: HashMap<&str, &Value> = nodes
+            .iter()
+            .filter_map(|n| Some((n.get("nodeId")?.as_str()?, n)))
+            .collect();
+        let generic = |n: &Value| {
+            n.get("ignored").and_then(|b| b.as_bool()).unwrap_or(false)
+                || matches!(
+                    n.pointer("/role/value").and_then(|v| v.as_str()).unwrap_or(""),
+                    "" | "generic" | "none" | "StaticText" | "InlineTextBox" | "LineBreak"
+                )
+        };
+        let mut cur = nodes
+            .iter()
+            .find(|n| n.get("backendDOMNodeId").and_then(|b| b.as_u64()) == Some(u64::from(id)));
+        let mut hops = 0;
+        while let Some(n) = cur
+            && generic(n)
+            && hops < 8
+        {
+            cur = n.get("parentId").and_then(|p| p.as_str()).and_then(|p| by_id.get(p).copied());
+            hops += 1;
+        }
+        let role = cur
+            .and_then(|n| n.pointer("/role/value"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("generic")
+            .to_string();
+        let name = cur
+            .and_then(|n| n.pointer("/name/value"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let target = cur
+            .and_then(|n| n.get("backendDOMNodeId"))
+            .and_then(|b| b.as_u64())
+            .map(|b| b as u32)
+            .filter(|b| self.mirror.nodes.contains_key(b))
+            .unwrap_or(id);
+        let attr = |k: &str| self.mirror.attr(target, k).map(|s| s.to_string()).filter(|s| !s.is_empty());
+        let text = self.mirror.label_for(target).filter(|t| *t != name);
+        Locator {
+            role,
+            name,
+            label: attr("aria-label").or_else(|| attr("placeholder")),
+            text,
+            test_id: attr("data-testid").or_else(|| attr("data-test-id")).or_else(|| attr("data-test")),
+            css: self.mirror.selector_for(target).unwrap_or_default(),
+        }
     }
 
     fn abort_read(&mut self, now_ms: u64) {
