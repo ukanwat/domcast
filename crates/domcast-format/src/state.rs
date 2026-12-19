@@ -467,7 +467,7 @@ impl VirtualDom {
                     .insert(can.id, (can.asset.clone(), can.w, can.h));
             }
             // Pixel tiles and media playback state do not change the DOM.
-            EventPayload::Tile(_) | EventPayload::Media(_) => {}
+            EventPayload::Tile(_) | EventPayload::Media(_) | EventPayload::Aud(_) => {}
             EventPayload::Nav(nav) => {
                 self.url = nav.url.clone();
                 self.title = nav.title.clone();
@@ -2171,6 +2171,12 @@ pub fn verify_invariants(archive: &DcastArchive) -> Vec<InvariantViolation> {
                         can.id,
                         can.asset
                     ),
+                ));
+            }
+            EventPayload::Aud(aud) if !doc.assets.contains_key(&aud.a) => {
+                violations.push(InvariantViolation::new(
+                    "DANGLING_AUDIO_ASSET",
+                    format!("@{:.2}s audio references missing asset '{}'", ev.t as f64 / 1000.0, aud.a),
                 ));
             }
             EventPayload::Tile(tile) => {

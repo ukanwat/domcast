@@ -11,13 +11,16 @@ path = "src/main.rs"
 [features]
 # `domcast play` opens a native window on the OS webview (crates/domcast-viewer). Without it,
 # `play` serves the recording to the browser.
-default = ["viewer", "tiles", "stream"]
+default = ["viewer", "tiles", "stream", "audio"]
 viewer = ["dep:domcast-viewer"]
 # Pixel tiles (vendored libvpx; see CONTRIBUTING.md). Without it canvases are `can` bitmaps.
 tiles = ["domcast-cdp/tiles"]
 # `rec --stream` and `domcast live`: the same events streamed live. The crate domcast-stream
 # itself is always in: `rec` journals the same published events to disk (`domcast repair`).
 stream = []
+# `domcast live` plays the page's sound in the viewer: captured from a PulseAudio sink, coded
+# as Opus (libopus, built from source when the system has none).
+audio = ["stream", "dep:opus"]
 
 [dependencies]
 domcast-viewer = { path = "../domcast-viewer", optional = true }
@@ -26,6 +29,7 @@ domcast-format = { path = "../domcast-format" }
 domcast-opt = { path = "../domcast-opt" }
 domcast-cdp = { path = "../domcast-cdp", default-features = false, features = ["native"] }
 domcast-stream = { path = "../domcast-stream" }
+opus = { version = "0.3", optional = true }
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

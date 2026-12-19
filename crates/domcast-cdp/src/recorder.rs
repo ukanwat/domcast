@@ -238,6 +238,7 @@ impl CdpRecorder {
                     viewport_h: opts.viewport_h,
                     initial_url: Some("about:blank".into()),
                     extra_args: launch_args(&opts),
+                    audio_sink: opts.audio_sink.clone(),
                     ..Default::default()
                 })
                 .await?;

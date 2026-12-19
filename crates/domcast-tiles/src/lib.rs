@@ -53,6 +53,16 @@ pub struct Encoded {
 pub trait TileEncoder: MaybeSend {
     /// Encodes one RGB8 frame (`w * h * 3` bytes, both even). `None` = nothing to emit.
     fn encode(&mut self, rgb: &[u8], force_key: bool) -> Option<Encoded>;
+    /// [`Self::encode`] of a live track's frame captured at `now_ms` (its rate control spends
+    /// bits per unit of time).
+    fn encode_at(&mut self, rgb: &[u8], force_key: bool, now_ms: u64) -> Option<Encoded> {
+        let _ = now_ms;
+        self.encode(rgb, force_key)
+    }
+    /// A live track's new target rate (bits/s).
+    fn set_bitrate(&mut self, bps: u64) {
+        let _ = bps;
+    }
     /// WebCodecs codec string for the stream starting at key unit `key_unit`.
     fn codec(&self, key_unit: &[u8]) -> String;
 }
@@ -60,7 +70,23 @@ pub trait TileEncoder: MaybeSend {
 /// Makes encoders; one per track and frame size.
 pub trait EncoderFactory: MaybeSend {
     fn create(&self, w: u32, h: u32, fps: u32) -> Option<Box<dyn TileEncoder>>;
+    /// An encoder for a live track at `bps` bits/s (constant rate, see [`TileOpts::budget`]).
+    fn create_live(&self, w: u32, h: u32, fps: u32, bps: u64) -> Option<Box<dyn TileEncoder>> {
+        let _ = bps;
+        self.create(w, h, fps)
+    }
 }
+
+/// Coded size steps of a live track, as a fraction of its device-pixel size.
+const SCALES: [f64; 5] = [1.0, 0.75, 0.5, 0.375, 0.25];
+/// Bits per pixel per frame at which VP9's realtime mode still keeps a picture's structure: a
+/// track whose rate gives less is coded smaller (fewer pixels, each with enough bits) and
+/// shown stretched to its box.
+const LIVE_BITS_PER_PIXEL: f64 = 0.1;
+/// The budget swings by this factor while it probes the link (see the stream's media budget):
+/// a track codes larger again only when the budget exceeds that swing, so a probe never
+/// flips its size.
+const SCALE_UP_MARGIN: f64 = 1.25;
 
 #[derive(Debug, Clone)]
 pub struct TileOpts {
@@ -72,11 +98,24 @@ pub struct TileOpts {
     pub format: &'static str,
     /// JPEG quality when `format == "jpeg"`.
     pub quality: u8,
+    /// Live: the bits/s all tracks together may produce, kept current by the stream from its
+    /// viewers' links. Tracks are then constant-rate (their share of it), and a track whose
+    /// share is too small for its size is coded smaller ([`SCALES`]). `None`: constant quality
+    /// at device pixels (files).
+    pub budget: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl Default for TileOpts {
     fn default() -> Self {
-        Self { fps: 30, key_interval_ms: 2000, format: "jpeg", quality: 92 }
+        Self { fps: 30, key_interval_ms: 2000, format: "jpeg", quality: 92, budget: None }
+    }
+}
+
+impl TileOpts {
+    /// Live tracks: every frame the compositor makes (up to 60/s; a playing video's own rate),
+    /// at the rate `budget` allows.
+    pub fn live(budget: std::sync::Arc<std::sync::atomic::AtomicU64>) -> Self {
+        Self { fps: 60, budget: Some(budget), ..Default::default() }
     }
 }
 
@@ -150,6 +189,12 @@ struct Track {
     drm: bool,
     drm_checked_ms: Option<u64>,
     drm_inflight: bool,
+    /// Live: coded size as a fraction of `w`x`h` (one of [`SCALES`]), and its pixels.
+    scale: f64,
+    scaled: Vec<u8>,
+    /// Live: frames are timed by capture time; the frame rate it produces.
+    live: bool,
+    fps_est: f64,
 }
 
 impl Track {
@@ -170,7 +215,20 @@ impl Track {
             drm: false,
             drm_checked_ms: None,
             drm_inflight: false,
+            scale: 1.0,
+            scaled: Vec::new(),
+            live: false,
+            fps_est: 0.0,
         }
+    }
+
+    /// Coded size at `self.scale` (even).
+    fn coded(&self) -> (u32, u32) {
+        if self.scale >= 1.0 {
+            return (self.w, self.h);
+        }
+        let even = |v: f64| ((v.round() as u32).max(2) + 1) & !1;
+        (even(f64::from(self.w) * self.scale), even(f64::from(self.h) * self.scale))
     }
 }
 
@@ -498,6 +556,8 @@ impl TileCapture {
         let (dx, dy) = (scroll.0 - frame.scroll.0, scroll.1 - frame.scroll.1);
         let px = img.as_raw();
         let mut shot = Vec::new();
+        // Live: the budget is shared by the tracks that changed in the last second.
+        let active = self.tracks.values().filter(|t| t.last_frame_ms + 1000 >= frame.now_ms).count().max(1) as u64;
         for (id, q) in quads {
             let Some(tr) = self.tracks.get_mut(&id) else { continue };
             if q[2] * out_scale < 2.0 || q[3] * out_scale < 2.0 {
@@ -549,7 +609,15 @@ impl TileCapture {
                 tr.force_key = true;
             }
             tr.last_hash = Some(hash);
-            if tr.enc.is_none() {
+            if let Some(budget) = &self.opts.budget {
+                let bps = budget.load(std::sync::atomic::Ordering::Relaxed) / active;
+                tr.live = true;
+                live_rate(tr, bps, frame.now_ms);
+                if tr.enc.is_none() {
+                    let (cw, ch) = tr.coded();
+                    tr.enc = self.factory.create_live(cw, ch, self.opts.fps, bps);
+                }
+            } else if tr.enc.is_none() {
                 tr.enc = self.factory.create(w, h, self.opts.fps);
             }
             if !hidpi {
@@ -603,9 +671,41 @@ fn drm_frame(id: u32, tr: &Track, now_ms: u64) -> TileFrame {
     TileFrame { now_ms, id, w: tr.w, h: tr.h, css: tr.css, key: true, codec: None, bytes: Vec::new(), drm: true }
 }
 
+/// Live: sets a track's rate, and its coded size for it. A size change starts a new encoder
+/// (and a key frame); a rate change within a size is the encoder's own.
+fn live_rate(tr: &mut Track, bps: u64, now_ms: u64) {
+    // Frames per second this track is producing (at least 1: a still canvas).
+    let fps = tr.fps_est.max(1.0);
+    let fit = ((bps as f64 / fps) / (LIVE_BITS_PER_PIXEL * f64::from(tr.w) * f64::from(tr.h))).sqrt();
+    let down = SCALES.iter().copied().find(|s| *s <= fit).unwrap_or(SCALES[SCALES.len() - 1]);
+    let up = SCALES.iter().copied().find(|s| *s * SCALE_UP_MARGIN <= fit).unwrap_or(SCALES[SCALES.len() - 1]);
+    let next = if down < tr.scale { down } else if up > tr.scale { up } else { tr.scale };
+    if next != tr.scale {
+        tr.scale = next;
+        tr.enc = None;
+        tr.force_key = true;
+    } else if let Some(enc) = tr.enc.as_mut() {
+        enc.set_bitrate(bps);
+    }
+    // Frame rate: an exponential average of the frame intervals (one second's weight).
+    if tr.last_frame_ms > 0 && now_ms > tr.last_frame_ms {
+        let inst = 1000.0 / (now_ms - tr.last_frame_ms) as f64;
+        let k = ((now_ms - tr.last_frame_ms) as f64 / 1000.0).min(1.0);
+        tr.fps_est += (inst - tr.fps_est) * k;
+    }
+}
+
 fn encode(id: u32, tr: &mut Track, now_ms: u64) -> Option<TileFrame> {
+    let (cw, ch) = tr.coded();
+    if (cw, ch) != (tr.w, tr.h) {
+        let full = image::RgbImage::from_raw(tr.w, tr.h, std::mem::take(&mut tr.buf))?;
+        tr.scaled = image::imageops::thumbnail(&full, cw, ch).into_raw();
+        tr.buf = full.into_raw();
+    }
+    let live = tr.live;
     let enc = tr.enc.as_mut()?;
-    let e = enc.encode(&tr.buf, tr.force_key)?;
+    let px = if (cw, ch) != (tr.w, tr.h) { &tr.scaled } else { &tr.buf };
+    let e = if live { enc.encode_at(px, tr.force_key, now_ms)? } else { enc.encode(px, tr.force_key)? };
     if e.bytes.is_empty() {
         return None;
     }
@@ -619,7 +719,7 @@ fn encode(id: u32, tr: &mut Track, now_ms: u64) -> Option<TileFrame> {
         tr.last_key_ms = now_ms;
     }
     let codec = e.key.then(|| enc.codec(&e.bytes));
-    Some(TileFrame { now_ms, id, w: tr.w, h: tr.h, css: tr.css, key: e.key, codec, bytes: e.bytes, drm: false })
+    Some(TileFrame { now_ms, id, w: cw, h: ch, css: tr.css, key: e.key, codec, bytes: e.bytes, drm: false })
 }
 
 /// RGB8 (`w`x`h`, both even) to planar I420 (`w*h*3/2` bytes: Y, U, V), BT.601 limited range

@@ -34,7 +34,7 @@ pub use schema::{
     ColorScheme, CssEvent, CssOp, ENC_GZIP, ScrollbarKind, Scrollbars, compressible_mime,
     DcastDocument, DcastEvent, DcastMeta, DomNode, EventPayload, Extra, FLAG_HAS_AUDIO, FLAG_HAS_TRACE,
     FLAG_SANITIZED, FLAGS_MUST_UNDERSTAND, FLAGS_UNDERSTOOD, FORMAT_VERSION, FrameSnapshot, InpEvent, InputState, KfEvent, Locator, LogEvent,
-    LogLevel, MAGIC, MarkEvent, MarkerEntry, MediaEvent, MediaKind, MutAdd, MutEvent, Namespace, NavEvent, NavKind,
+    AudEvent, LogLevel, MAGIC, MarkEvent, MarkerEntry, MediaEvent, MediaKind, MutAdd, MutEvent, Namespace, NavEvent, NavKind,
     NetEvent, PageEntry, PtrEvent, PtrKind, ScrEvent, SelEvent, ShadowMode, StyleSheetRecord,
     TileEvent, TopLayerKind, TopLayerState, Transition, UnknownEvent, Viewport, VpEvent,
 };

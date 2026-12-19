@@ -1,8 +1,10 @@
 import { decodeAssetBytes } from "./decode";
 import { LateAssets } from "./live-assets";
 import { LiveState } from "./live-state";
+import { loadMedia } from "./load-media";
 import { type LiveHooks, createPlayer, mountPlayer } from "./player";
 import type { DcastDocument, DcastEvent, DecodedDcast, DomcastPlayer, PlayerOptions } from "./types";
+import type { LiveMediaStats } from "./live-media";
 
 // Frame types (crates/domcast-stream/src/frame.rs).
 const HELLO = 0x01;
@@ -62,6 +64,10 @@ export interface LiveStats {
   buffered: { fromMs: number; toMs: number; events: number };
   rttMs: number;
   clockOffsetMs: number;
+  /** Server wall clock (ms) of timeline time 0: engine time `t` happened at `t0Ms + t`. */
+  t0Ms: number | null;
+  /** Live video tiles and sound (once the page has any). */
+  media: LiveMediaStats | null;
   lastSeq: number;
   live: boolean;
   connected: boolean;
@@ -255,6 +261,23 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   const send = (b: Uint8Array): void => {
     if (ws && ws.readyState === 1) ws.send(b);
   };
+  let mediaLoad: Promise<void> | null = null;
+  // Events the media module plays (see player.ts, which decides the same for a file at mount).
+  const needsMedia = ([, c, p]: DcastEvent): boolean => {
+    const q = (c === "kf" ? (p as { frame: object }).frame : p) as { trans?: unknown; tr?: unknown; vstyle?: unknown; anims?: unknown; anim?: unknown };
+    return /^(tile|can|media|aud)$/.test(c) || !!(q.trans || q.tr || q.vstyle || q.anims || q.anim);
+  };
+  // The page has pixels, media or sound: the media module joins the player, in live mode (a
+  // stream starts on whatever page, so this is decided as events come, not at mount like a file).
+  const startMedia = (): void => {
+    const r = player?.renderer;
+    if (mediaLoad || !r) return;
+    mediaLoad = loadMedia(opts.mediaModule).then((m) => {
+      if (m && !destroyed) r.media = m.create({ doc, assetUrls, byId: (id) => r.byId(id), live: true });
+      else if (!m) console.error("domcast: media.min.js not loaded: no video, canvas or sound");
+      if (live && player) void player.seek(head());
+    });
+  };
   const head = (): number => (doc.events.length ? doc.events[doc.events.length - 1][0] : 0);
 
   // Frames never wait for their assets. A write that uses an asset still on the way is done
@@ -270,6 +293,8 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       return;
     }
     assetUrls.set(hash, URL.createObjectURL(blob));
+    // Video frames and sound are played as they land, not when a state needs them.
+    if (/^(video\/x-dcast-tile|audio\/x-dcast-opus)$/.test(blob.type)) return void player?.renderer.media?.pump?.();
     if (blob.type.startsWith("text/css")) cssTexts.set(hash, bytes ? new TextDecoder().decode(bytes) : await blob.text());
     assets.arrived(hash);
     landed();
@@ -573,6 +598,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     lastSeq = Math.max(lastSeq, seq);
     doc.meta.durationMs = Math.max(doc.meta.durationMs, head());
     if (!player) return;
+    if (evs.some(needsMedia)) startMedia();
     player.renderer.reindex();
     if (live) void player.seek(head());
     if (gated()) styleGate();
@@ -865,6 +891,11 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   mountEl.style.visibility = "hidden";
   const base = await mountPlayer(mountEl, { ...opts, src: doc, localPointer: true, tracker: assets }, decoded);
   player = base;
+  // The player made a file's media module if the joined state has media: live plays them as
+  // real-time tracks instead.
+  base.renderer.media?.destroy();
+  base.renderer.media = null;
+  if (doc.events.some(needsMedia)) startMedia();
   if (doc.events.length) await base.seek(head());
   styleGate();
   askWant();
@@ -1272,6 +1303,8 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         buffered: { fromMs: first ? first[0] : 0, toMs: head(), events: doc.events.length },
         rttMs: rtt,
         clockOffsetMs: offset,
+        t0Ms: t0,
+        media: player?.renderer.media?.stats?.() ?? null,
         lastSeq,
         live,
         connected,

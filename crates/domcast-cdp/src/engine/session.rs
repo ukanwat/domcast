@@ -268,6 +268,11 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
         let _ = self.execute_with(vec![cmd], true).await;
     }
 
+    /// Host-captured sound (see [`RecorderEngine::audio`]); `start_ms` on this session's clock.
+    pub fn audio(&self, start_ms: u64, packets: Vec<u8>, sr: u32, ch: u32, d_ms: u32, f_ms: u32) {
+        self.engine().audio(start_ms, packets, sr, ch, d_ms, f_ms);
+    }
+
     /// Adds a marker; returns its timeline timestamp (ms since the first keyframe).
     pub async fn mark(&self, name: &str, label: Option<&str>, selector: Option<&str>, data: Option<Value>) -> u64 {
         let now = self.now_ms();

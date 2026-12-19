@@ -42,6 +42,9 @@ pub struct ChromeLaunchOpts {
     pub initial_url: Option<String>,
     pub extra_args: Vec<String>,
     pub startup_timeout: Duration,
+    /// Play the browser's sound into this PulseAudio sink (`PULSE_SINK`), for a host that
+    /// captures it. `None`: the browser is muted.
+    pub audio_sink: Option<String>,
 }
 
 impl Default for ChromeLaunchOpts {
@@ -53,6 +56,7 @@ impl Default for ChromeLaunchOpts {
             initial_url: None,
             extra_args: Vec::new(),
             startup_timeout: Duration::from_secs(20),
+            audio_sink: None,
         }
     }
 }
@@ -300,12 +304,24 @@ pub async fn launch_chrome(opts: &ChromeLaunchOpts) -> Result<ChromeProcess, Chr
         .arg("--disable-renderer-backgrounding")
         .arg("--disable-sync")
         .arg("--metrics-recording-only")
-        .arg("--mute-audio")
         .arg("--password-store=basic")
         .arg("--use-mock-keychain")
         .arg(format!("--window-size={},{}", opts.viewport_w, opts.viewport_h));
 
+    match &opts.audio_sink {
+        Some(sink) => {
+            cmd.env("PULSE_SINK", sink).arg("--autoplay-policy=no-user-gesture-required");
+        }
+        None => {
+            cmd.arg("--mute-audio");
+        }
+    }
+
     if opts.headless {
+        // WebGL on a host without a GPU (servers, sandboxes, CI): Chrome's software renderer.
+        // Chrome no longer falls back to it on its own, and a page's WebGL canvas (maps, 3D
+        // scenes, many sites' heroes) would just fail to draw.
+        cmd.arg("--enable-unsafe-swiftshader");
         cmd.arg("--headless=new")
             .arg("--hide-scrollbars");
     }

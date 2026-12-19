@@ -1,0 +1,12 @@
+<!doctype html><title>mse</title><body style="margin:0;background:#222;color:#eee;font:16px sans-serif">
+<p>MSE &lt;video&gt; (blob: source)</p><video id="v" controls autoplay loop width="640" height="360"></video>
+<script>
+// Video and audio in their own SourceBuffers (one WebM each), like a DASH/HLS player.
+const v = document.getElementById("v"), ms = new MediaSource();
+v.src = URL.createObjectURL(ms);
+const add = (type, url) => new Promise(async (ok) => { const sb = ms.addSourceBuffer(type); sb.addEventListener("updateend", ok, { once: true }); sb.appendBuffer(await (await fetch(url)).arrayBuffer()); });
+ms.addEventListener("sourceopen", async () => {
+  await Promise.all([add('video/webm; codecs="vp9"', "mse-v.webm"), add('audio/webm; codecs="opus"', "mse-a.webm")]);
+  ms.endOfStream(); v.play().catch(() => {});
+});
+</script>

@@ -1,0 +1,28 @@
+<!doctype html><title>webgl</title><body style="margin:0;background:#222;color:#eee;font:16px sans-serif">
+<p>WebGL scene (rAF)</p><canvas id="c" width="640" height="360"></canvas>
+<script>
+// A rotating colour triangle, and the page's wall clock (ms, low 24 bits) as 24 black/white
+// bars along the bottom (scissored clears): a viewer reads when a frame was drawn.
+const gl = document.getElementById("c").getContext("webgl", { preserveDrawingBuffer: false });
+const sh = (t, src) => { const s = gl.createShader(t); gl.shaderSource(s, src); gl.compileShader(s); return s; };
+const p = gl.createProgram();
+gl.attachShader(p, sh(gl.VERTEX_SHADER, "attribute vec2 a; attribute vec3 c; uniform float r; varying vec3 v; void main(){ float s=sin(r), k=cos(r); gl_Position=vec4(k*a.x-s*a.y, s*a.x+k*a.y, 0, 1); v=c; }"));
+gl.attachShader(p, sh(gl.FRAGMENT_SHADER, "precision mediump float; varying vec3 v; void main(){ gl_FragColor=vec4(v,1); }"));
+gl.linkProgram(p); gl.useProgram(p);
+const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, .6, 1, 0, 0, -.5, -.3, 0, 1, 0, .5, -.3, 0, 0, 1]), gl.STATIC_DRAW);
+const la = gl.getAttribLocation(p, "a"), lc = gl.getAttribLocation(p, "c");
+gl.enableVertexAttribArray(la); gl.vertexAttribPointer(la, 2, gl.FLOAT, false, 20, 0);
+gl.enableVertexAttribArray(lc); gl.vertexAttribPointer(lc, 3, gl.FLOAT, false, 20, 8);
+const ur = gl.getUniformLocation(p, "r");
+const draw = () => {
+  const now = Date.now();
+  gl.disable(gl.SCISSOR_TEST); gl.clearColor(.1, .2, .35, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.uniform1f(ur, now / 600); gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.enable(gl.SCISSOR_TEST); const v = now & 0xffffff;
+  // Same layout as canvas.html: bar i at x = i*26+7, 24 px wide, y 300..340 (GL y is up).
+  for (let i = 0; i < 24; i++) { const on = (v >> (23 - i)) & 1; gl.scissor(i * 26 + 7, 360 - 340, 24, 40); gl.clearColor(on, on, on, 1); gl.clear(gl.COLOR_BUFFER_BIT); }
+  requestAnimationFrame(draw);
+};
+draw();
+</script>

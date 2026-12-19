@@ -180,6 +180,12 @@ impl LiveStream {
         let _ = self.control.set(control);
     }
 
+    /// The bits/s the recorder's pixel tile encoders may produce, kept up to date from the
+    /// viewers' links ([`Hub::update_media_budget`]); give it to `RecordOpts::tile_budget`.
+    pub fn media_budget(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        self.hub.lock().unwrap().media_budget()
+    }
+
     pub fn stats(&self) -> HubStats {
         self.hub.lock().unwrap().stats()
     }

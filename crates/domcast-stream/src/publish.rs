@@ -343,9 +343,11 @@ impl Publisher {
         let map = &self.url_to_hash;
         match kind {
             Kind::Css => rewrite_css(raw, base, map, &self.css_by_url, &mut HashSet::new()),
-            // A URL whose bytes have not arrived stays as it is (pending; fixed up later).
-            Kind::Srcset => rewrite_url_attr(UrlAttr::Srcset, raw, base, map).unwrap_or_else(|| raw.to_string()),
-            Kind::Url => rewrite_url_attr(UrlAttr::Single, raw, base, map).unwrap_or_else(|| raw.to_string()),
+            // Every URL a viewer gets is an asset ref or nothing: one whose bytes have not
+            // arrived is published empty (and fixed up when they land), never as the page's own
+            // URL, which a viewer would resolve against its own origin.
+            Kind::Srcset => rewrite_url_attr(UrlAttr::Srcset, raw, base, map).unwrap_or_default(),
+            Kind::Url => rewrite_url_attr(UrlAttr::Single, raw, base, map).unwrap_or_default(),
             Kind::LinkHref => {
                 let mut attrs = BTreeMap::new();
                 attrs.insert("rel".to_string(), "stylesheet".to_string());
@@ -410,6 +412,12 @@ impl Publisher {
             EventPayload::Tile(tile) => {
                 if let Some(hash) = tile.a.as_ref().and_then(|a| map.get(a)) {
                     tile.a = Some(hash.clone());
+                }
+            }
+            // So do an audio run's (`aud:<key>`).
+            EventPayload::Aud(aud) => {
+                if let Some(hash) = map.get(&aud.a) {
+                    aud.a = hash.clone();
                 }
             }
             _ => {}

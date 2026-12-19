@@ -79,6 +79,8 @@ pub struct Pacer {
     /// bandwidth-delay product (the whole cap at once would queue a round trip ahead of the
     /// next small frame; after it, acks clock the rest out).
     restart: Option<u64>,
+    /// When the current round-trip probe began holding bulk.
+    probe_from: Option<f64>,
     /// The viewer acknowledges bytes (a viewer that never does is not paced).
     active: bool,
     /// The latest time seen.
@@ -99,6 +101,7 @@ impl Default for Pacer {
             busy: 0.0,
             bw: VecDeque::new(),
             restart: None,
+            probe_from: None,
             active: false,
             now: 0.0,
         }
@@ -112,6 +115,7 @@ impl Pacer {
     }
 
     pub fn on_write(&mut self, bytes: usize, now: f64) {
+        self.end_probe(now);
         let ahead = self.in_flight();
         if ahead == 0 {
             // Restarting from idle: the next sample's interval starts now, not at the last ack.
@@ -205,6 +209,7 @@ impl Pacer {
             self.rtt_sample((now - w.at).max(1.0), w.size, now);
             self.exact_at = Some(now);
         }
+        self.end_probe(now);
         if self.restart.is_some_and(|r| self.got >= r) {
             self.restart = None;
         }
@@ -234,6 +239,24 @@ impl Pacer {
             self.first_sent_at = w.at;
         }
         self.delivered_at = now;
+    }
+
+    /// A probe holds bulk for at most a round trip (200 ms at least), as BBR's ProbeRTT: frames
+    /// that are never held (a playing video's tile events, many a second) can keep a few bytes
+    /// in flight for good, and bulk must not wait for a drain that never comes. Its samples
+    /// then stand for the round trip until the next probe.
+    fn end_probe(&mut self, now: f64) {
+        let stale = self.active && self.exact_at.is_none_or(|t| now - t > RTT_WINDOW_MS);
+        if !stale {
+            self.probe_from = None;
+            return;
+        }
+        let from = *self.probe_from.get_or_insert(now);
+        let rtt = self.min_rtt();
+        if now - from > if rtt.is_finite() { rtt.max(200.0) } else { 200.0 } {
+            self.exact_at = Some(now);
+            self.probe_from = None;
+        }
     }
 
     /// Ten round trips of busy time.
@@ -266,6 +289,11 @@ impl Pacer {
     /// wait behind one short.
     pub fn piece(&self) -> usize {
         ((self.btl_bw() * 20.0) as usize).clamp(4 * 1024, 64 * 1024)
+    }
+
+    /// The bottleneck rate estimate (bytes/s; 0 before the first sample).
+    pub fn rate(&self) -> f64 {
+        self.btl_bw() * 1000.0
     }
 
     /// Bytes written and not yet acknowledged.
@@ -520,6 +548,36 @@ mod tests {
             assert!(rtt >= 0.5 * rtt_ms, "{kbps} KB/s: round trip estimate {rtt:.0} ms on a {rtt_ms} ms link");
             assert!(cap >= MIN_CAP);
         }
+    }
+
+    /// A playing video sends small tile-event frames all the time, so some bytes are always
+    /// in flight. The round-trip probe used to hold bulk until they drained, which never
+    /// happened: after 10 s the media lane (and every asset) stopped for good. A probe now
+    /// ends after a round trip.
+    #[test]
+    fn constant_small_frames_never_hold_bulk_for_good() {
+        let mut p = Pacer::default();
+        let (rtt, mut now, mut sent, mut acks) = (150.0, 0.0, 0u64, std::collections::VecDeque::new());
+        let mut held_since: Option<f64> = None;
+        let mut longest: f64 = 0.0;
+        while now < 30_000.0 {
+            // A 600-byte frame every 33 ms (never paced), acknowledged a round trip later.
+            p.on_write(600, now);
+            sent += 600;
+            acks.push_back((now + rtt, sent));
+            while acks.front().is_some_and(|&(t, _)| t <= now) {
+                let (t, n) = acks.pop_front().unwrap();
+                p.on_got(n, t);
+            }
+            if p.bulk_open() {
+                held_since = None;
+            } else {
+                let from = *held_since.get_or_insert(now);
+                longest = longest.max(now - from);
+            }
+            now += 33.0;
+        }
+        assert!(longest < 2.0 * rtt + 200.0, "bulk held for {longest:.0} ms");
     }
 
     /// A15: the link (the proxy) delivered nothing either way for ~11 s. The write it caught

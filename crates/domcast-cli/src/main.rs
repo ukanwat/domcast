@@ -1,4 +1,6 @@
 mod assets;
+#[cfg(feature = "audio")]
+mod audio;
 mod config;
 mod error;
 mod export;
@@ -99,6 +101,11 @@ enum Commands {
     /// Open recordings in a native window (OS webview), or with --browser in a local preview server
     Play(PlayArgs),
     /// Drive a headless browser from a normal tab: live stream + viewer page with a URL bar
+    ///
+    /// Video and canvas play as real-time tracks at the link's rate. Sound needs a PulseAudio
+    /// server for the user (or PipeWire's pulse server) with `pactl` and `parec` (Debian/Ubuntu:
+    /// `apt install pulseaudio pulseaudio-utils`, then `pulseaudio --start --exit-idle-time=-1`);
+    /// without one the session runs silent and says so.
     #[cfg(feature = "stream")]
     Live(LiveCmdArgs),
     /// Verify structural invariants, sanitization, and optional live headless Chrome replay
