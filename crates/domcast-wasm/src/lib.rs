@@ -24,6 +24,7 @@ use domcast_opt::{OptimizeOpts, optimize};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+#[cfg(any(feature = "core", feature = "opt"))]
 use wasm_bindgen::prelude::*;
 
 /// A failure with the CLI's machine-readable error code.
@@ -303,12 +304,14 @@ pub fn opt_bytes(bytes: &[u8], opts_json: &str) -> CoreResult<Output> {
 // JS boundary
 // ---------------------------------------------------------------------------
 
+#[cfg(any(feature = "core", feature = "opt"))]
 fn js_err(e: CoreError) -> JsValue {
     let err = js_sys::Error::new(&e.message);
     let _ = js_sys::Reflect::set(&err, &"code".into(), &e.code.into());
     err.into()
 }
 
+#[cfg(any(feature = "core", feature = "opt"))]
 fn js_output(out: Output) -> JsValue {
     let obj = js_sys::Object::new();
     let _ = js_sys::Reflect::set(&obj, &"bytes".into(), &js_sys::Uint8Array::from(&out.bytes[..]));
@@ -316,6 +319,7 @@ fn js_output(out: Output) -> JsValue {
     obj.into()
 }
 
+#[cfg(any(feature = "core", feature = "opt"))]
 type JsResult<T> = std::result::Result<T, JsValue>;
 
 /// Returns `{ flags, doc: string, assets: [hash, Uint8Array][] }`.
