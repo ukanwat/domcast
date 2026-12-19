@@ -196,6 +196,10 @@ impl<'a> Ctx<'a> {
         base.push_str("dialog[data-dc-modal]{position:fixed;inset:0;margin:auto;z-index:2147483647;max-width:calc(100% - 6px - 2em);max-height:calc(100% - 6px - 2em);overflow:auto;box-shadow:0 0 0 100vmax rgba(0,0,0,.1);}");
         base.push_str("[popover][data-dc-popover]{display:block;z-index:2147483647;}");
         head.push_str(&format!("<style data-dc-base>{base}</style>"));
+        // Platform fonts (SCHEMA.md §3.3) before the page's sheets, whose @font-face win.
+        if let Some(f) = &frame.fonts {
+            head.push_str(&format!("<style data-dc-fonts>{}</style>", self.css(f)));
+        }
         for s in &frame.sheets {
             if s.adopted == Some(true) || s.disabled == Some(true) {
                 continue;

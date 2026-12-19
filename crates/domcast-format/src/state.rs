@@ -137,6 +137,8 @@ pub struct VirtualDom {
     pub trans: BTreeMap<(u32, String), crate::Transition>,
     /// Computed box styles of each `<video>` (`FrameSnapshot::vstyle`).
     pub vstyle: BTreeMap<u32, String>,
+    /// Platform fonts (`FrameSnapshot::fonts`).
+    pub fonts: Option<String>,
     pub sheets: BTreeMap<u32, StyleSheetRecord>,
     pub adopted_sheets: Vec<u32>,
     pub root_id: u32,
@@ -180,6 +182,7 @@ impl VirtualDom {
             anims: frame.anims.iter().map(|(id, n, t, r)| ((*id, n.clone()), (*t, *r))).collect(),
             trans: frame.trans.iter().map(|tr| ((tr.id, tr.p.clone()), tr.clone())).collect(),
             vstyle: frame.vstyle.iter().cloned().collect(),
+            fonts: frame.fonts.clone(),
             sheets,
             adopted_sheets: frame.adopted_sheets.clone(),
             root_id,
@@ -291,6 +294,9 @@ impl VirtualDom {
                 }
                 for (id, css) in &m.vstyle {
                     self.vstyle.insert(*id, css.clone());
+                }
+                if m.fonts.is_some() {
+                    self.fonts = m.fonts.clone();
                 }
                 for tr in &m.tr {
                     self.trans.insert((tr.id, tr.p.clone()), tr.clone());
@@ -563,6 +569,7 @@ impl VirtualDom {
             anims: self.anims.iter().filter(|((id, _), _)| self.nodes.contains_key(id)).map(|((id, n), (t, r))| (*id, n.clone(), *t, *r)).collect(),
             trans: self.trans.iter().filter(|((id, _), _)| self.nodes.contains_key(id)).map(|(_, tr)| tr.clone()).collect(),
             vstyle: self.vstyle.iter().filter(|(id, _)| self.nodes.contains_key(id)).map(|(id, c)| (*id, c.clone())).collect(),
+            fonts: self.fonts.clone(),
             extra: Default::default(),
         }
     }

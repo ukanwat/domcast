@@ -21,6 +21,7 @@ pub struct LiveArgs {
     pub idle_exit: Duration,
     pub deadline: Duration,
     pub headed: bool,
+    pub platform_fonts: bool,
     pub allow_origins: Vec<String>,
 }
 
@@ -64,6 +65,7 @@ pub async fn run(args: LiveArgs) -> Result<(), CliError> {
             // Video and canvas pixels are real-time tracks at the rate the viewers' links allow.
             tile_budget: Some(live.media_budget()),
             audio_sink,
+            platform_fonts: args.platform_fonts,
             ..Default::default()
         },
         Some(Box::new(tap)),

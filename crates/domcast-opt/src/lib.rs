@@ -6,6 +6,8 @@ pub mod css;
 pub mod data_urls;
 pub mod edit;
 pub mod font;
+#[cfg(feature = "harfbuzz")]
+mod hb;
 pub mod lean;
 pub mod optimize;
 pub mod patch;

@@ -64,6 +64,7 @@ Options:
       --allow-origin <ORIGIN>          A browser origin (scheme://host[:port]) whose pages may connect to --stream, besides pages on the stream's own host (repeatable)
       --redact <RULES_JSON>            Redaction rules (patches.json, same format as `patch --spec`) applied before frames leave the machine and to the file
       --allow-error-pages              Record Chrome's error page when the page fails to load (default: fail with exit 5)
+      --no-platform-fonts              Don't pack the platform (system) fonts the page's text used: replays then lay text out with the viewer's own fonts for names like Verdana or system-ui (SCHEMA.md §3.3)
       --allow-any-scheme               Allow a page URL that is not http(s) (file://, data:, chrome://, ...): its content (e.g. a local file) goes into a shareable recording, so it is refused by default
 ```
 

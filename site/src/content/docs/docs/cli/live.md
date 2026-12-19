@@ -75,6 +75,9 @@ Options:
       --headed
           Show the browser window
 
+      --no-platform-fonts
+          Don't pack the platform (system) fonts the page's text used: replays then lay text out with the viewer's own fonts for names like Verdana or system-ui (SCHEMA.md §3.3)
+
       --allow-origin <ORIGIN>
           A browser origin (scheme://host[:port]) whose pages may connect to the stream, besides pages on the stream's own host, e.g. a sandbox preview URL of the viewer page (repeatable)
 

@@ -16,6 +16,7 @@ native = [
     "dep:chrono",
     "dep:serde_stacker",
     "dep:image",
+    "dep:ttf-parser",
 ]
 # Pixel tiles for canvas/WebGL/MSE video, VP9-encoded by libvpx built from vendored source
 # (needs make, perl, libclang and, on x86_64, nasm; see CONTRIBUTING.md). Without it the
@@ -43,6 +44,7 @@ chrono = { workspace = true, optional = true }
 serde_stacker = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
+ttf-parser = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -41,6 +41,7 @@ fn archive() -> DcastArchive {
         anims: vec![],
         trans: vec![],
         vstyle: vec![],
+        fonts: None,
         extra: Default::default(),
     };
     let css = |op, sheet_id, css: Option<&str>, rule: Option<&str>| {

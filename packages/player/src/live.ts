@@ -353,10 +353,14 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   let latestKf = -1;
   const closure = async (text: string, superseded: () => boolean): Promise<void> => {
     const sheets = [...new Set([...text.matchAll(SHEET_REF)].map((m) => m[1]))];
-    if (!sheets.length) return;
+    const faces = (css: string, lacking: string[]): void => {
+      for (const face of css.matchAll(FONT_FACE)) for (const m of face[0].matchAll(REF_ANY)) if (!assetUrls.has(m[1]) && !assets.isGone(m[1])) lacking.push(m[1]);
+    };
     for (;;) {
       if (superseded()) return;
+      // The frame's own font rules (its platform `fonts`, inline) and its sheets' ones.
       const lacking: string[] = [];
+      faces(text, lacking);
       for (const h of sheets) {
         if (assets.isGone(h)) continue;
         const css = cssTexts.get(h);
@@ -364,7 +368,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
           lacking.push(h);
           continue;
         }
-        for (const face of css.matchAll(FONT_FACE)) for (const m of face[0].matchAll(REF_ANY)) if (!assetUrls.has(m[1]) && !assets.isGone(m[1])) lacking.push(m[1]);
+        faces(css, lacking);
       }
       if (!lacking.length) return;
       assets.need(lacking);
