@@ -272,7 +272,20 @@ pub fn navigation_error(e: domcast_cdp::RecorderError) -> CliError {
 
 /// Entrypoint for the hidden `domcast __daemon` subprocess.
 pub async fn run_daemon(session_id: String, opts: RecordOpts) -> Result<(), CliError> {
-    let recorder = CdpRecorder::start(opts.clone()).await.map_err(recorder_start_error)?;
+    // Journaled as it goes, so a killed daemon leaves `domcast repair <id>.dcast.journal`.
+    let journal = sessions_dir().join(format!("{session_id}.dcast.journal"));
+    let _ = std::fs::create_dir_all(sessions_dir());
+    let created_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let generator = format!("domcast/{}", env!("CARGO_PKG_VERSION"));
+    let tap = domcast_stream::journal::JournalTap::create(&journal, Default::default(), &created_at, &generator)
+        .map_err(|e| CliError::bad_args("IO_ERROR", format!("cannot write the journal '{}': {e}", journal.display()), ""))?;
+    let recorder = match CdpRecorder::start_with_tap(opts.clone(), Some(Box::new(tap))).await {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = std::fs::remove_file(&journal);
+            return Err(recorder_start_error(e));
+        }
+    };
 
     let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| {
         CliError::browser("CONTROL_BIND_FAILED", format!("Failed to bind control socket: {e}"), "")
@@ -314,8 +327,9 @@ pub async fn run_daemon(session_id: String, opts: RecordOpts) -> Result<(), CliE
                 let rec_slot = rec_slot.clone();
                 let shutdown_tx = shutdown_tx.clone();
                 let sf_path = sf_path.clone();
+                let journal = journal.clone();
                 tokio::spawn(async move {
-                    let _ = handle_control_conn(stream, rec_slot, shutdown_tx, sf_path).await;
+                    let _ = handle_control_conn(stream, rec_slot, shutdown_tx, sf_path, journal).await;
                 });
             }
         }
@@ -330,6 +344,7 @@ async fn handle_control_conn(
     rec_slot: Arc<Mutex<Option<CdpRecorder>>>,
     shutdown_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     sf_path: PathBuf,
+    journal: PathBuf,
 ) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
@@ -411,6 +426,9 @@ async fn handle_control_conn(
                         }
                         let save_res = finalize_write(&archive, out_str);
                         let _ = std::fs::remove_file(&sf_path);
+                        if save_res.is_ok() {
+                            let _ = std::fs::remove_file(&journal);
+                        }
                         match save_res {
                             Ok(info) => (200, info),
                             Err(e) => (500, json!({ "ok": false, "error": e })),

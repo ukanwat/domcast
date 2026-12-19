@@ -17,6 +17,7 @@
 pub mod control;
 pub mod frame;
 pub mod hub;
+pub mod journal;
 pub mod pace;
 pub mod split;
 pub mod publish;

@@ -378,6 +378,12 @@ impl Publisher {
                     can.asset = hash.to_string();
                 }
             }
+            // A tile frame's bytes arrive (as `tile:<key>`) just before its event.
+            EventPayload::Tile(tile) => {
+                if let Some(hash) = tile.a.as_ref().and_then(|a| map.get(a)) {
+                    tile.a = Some(hash.clone());
+                }
+            }
             _ => {}
         }
     }
@@ -531,6 +537,20 @@ pub(crate) mod tests {
             }
             _ => None,
         }
+    }
+
+    /// A tile frame names the packed asset its bytes became (they arrive as `tile:<key>`, just
+    /// before the event), as in a file.
+    #[test]
+    fn tile_frames_name_their_packed_asset() {
+        let mut p = Publisher::new(PublishOpts::default()).unwrap();
+        p.event(kf(0, frame(page(), vec![], vec![])));
+        let (asset, _) = p.asset("tile:0011223344556677", "video/x-dcast-tile", b"frame bytes");
+        let hash = asset.unwrap().hash;
+        let tile = domcast_format::TileEvent { epoch: 1, id: 6, w: 2, h: 2, css_box: Some([1.0, 1.0]), a: Some("tile:0011223344556677".into()), key: true, codec: Some("vp09.00.10.08.01.06.06.06.00".into()), drm: false, extra: Default::default() };
+        let out = p.event(DcastEvent::new(10, EventPayload::Tile(tile)));
+        let EventPayload::Tile(t) = &out[0].payload else { panic!("{out:?}") };
+        assert_eq!(t.a.as_deref(), Some(hash.as_str()));
     }
 
     /// Sensitive inputs are masked in one place, the engine (M2): the publisher has no second
