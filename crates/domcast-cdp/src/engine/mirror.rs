@@ -44,6 +44,10 @@ pub(crate) trait SerializeCtx {
     /// `currentSrc` of an `<img>` from `DOMSnapshot`.
     fn current_src(&self, id: u32) -> Option<String>;
     fn frame_vp(&self) -> domcast_format::Viewport;
+    /// The custom element tag was not defined in the page when recorded.
+    fn undefined_element(&self, _tag: &str) -> bool {
+        false
+    }
 }
 
 /// Stable synthetic ids, kept across state reads.
@@ -268,6 +272,21 @@ impl Mirror {
         String::new()
     }
 
+    /// Distinct custom-element tag names (contain `-`, HTML namespace).
+    pub fn custom_tags(&self) -> Vec<String> {
+        let mut tags: Vec<String> = self
+            .nodes
+            .values()
+            .filter_map(|n| match &n.kind {
+                Kind::Element { tag, svg: false, .. } if tag.contains('-') => Some(tag.to_ascii_lowercase()),
+                _ => None,
+            })
+            .collect();
+        tags.sort();
+        tags.dedup();
+        tags
+    }
+
     /// All element ids with the given tag, sorted.
     pub fn elements_by_tag(&self, tag: &str) -> Vec<u32> {
         let mut ids: Vec<u32> = self
@@ -338,6 +357,10 @@ impl Mirror {
                     });
                 }
                 let mut attrs = attrs.clone();
+                if !svg && lower.contains('-') && ctx.undefined_element(&lower) {
+                    // State for `:defined` (replays run no scripts; the player maps it).
+                    attrs.insert("data-dc-undefined".into(), String::new());
+                }
                 if lower == "img"
                     && !svg
                     && let Some(src) = ctx.current_src(id).filter(|s| !s.is_empty())

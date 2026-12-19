@@ -100,6 +100,8 @@ pub enum Followup {
     Metrics,
     /// State read, step 4: structure again; accepted only if identical to step 1.
     StructureB,
+    /// State read, step 5: which custom-element tags are undefined in the page's registry.
+    Defined,
     TopLayer,
     /// Sheet source text (`CSS.getStyleSheetText`).
     SheetSource { sheet: String },
@@ -213,6 +215,8 @@ struct ReadInFlight {
     attempt: u8,
     first_hash: Option<u64>,
     values: Option<Value>,
+    /// Consistent structure waiting for the `:defined` query.
+    accepted: Option<Mirror>,
 }
 
 /// Sans-IO, state-based recorder. CDP events are only *triggers*; the recorded timeline comes
@@ -238,6 +242,8 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     win_scroll: (f64, f64),
     measured_vp: Option<Viewport>,
     top_layer: Vec<TopLayerState>,
+    /// Custom-element tags not defined in the page's registry (state for `:defined`).
+    undefined_tags: HashSet<String>,
     synth: SynthIds,
     shown: Option<Shown>,
     read: Option<ReadInFlight>,
@@ -286,6 +292,7 @@ struct Ctx<'a> {
     sheets: &'a HashMap<String, Sheet>,
     sheet_by_owner: &'a HashMap<u32, String>,
     current_src: &'a HashMap<u32, String>,
+    undefined_tags: &'a HashSet<String>,
     vp: Viewport,
 }
 
@@ -308,6 +315,10 @@ impl SerializeCtx for Ctx<'_> {
 
     fn frame_vp(&self) -> Viewport {
         self.vp
+    }
+
+    fn undefined_element(&self, tag: &str) -> bool {
+        self.undefined_tags.contains(tag)
     }
 }
 
@@ -338,6 +349,7 @@ impl<S: EventSink> RecorderEngine<S> {
             win_scroll: (0.0, 0.0),
             measured_vp: None,
             top_layer: Vec::new(),
+            undefined_tags: HashSet::new(),
             synth: SynthIds::default(),
             shown: None,
             read: None,
@@ -553,6 +565,7 @@ impl<S: EventSink> RecorderEngine<S> {
             sheets: &self.sheets,
             sheet_by_owner: &self.sheet_by_owner,
             current_src: &self.values.current_src,
+            undefined_tags: &self.undefined_tags,
             vp: self.vp(),
         };
         self.mirror.serialize(root, &ctx, &mut self.synth, None)
@@ -1128,6 +1141,7 @@ impl<S: EventSink> RecorderEngine<S> {
             attempt: 0,
             first_hash: None,
             values: None,
+            accepted: None,
         });
         Self::state_read_cmds()
     }
@@ -1414,7 +1428,7 @@ impl<S: EventSink> RecorderEngine<S> {
                     if read.attempt == 0 {
                         // The DOM changed while values were read: read again.
                         self.stats.retries += 1;
-                        self.read = Some(ReadInFlight { attempt: 1, first_hash: None, values: None, ..read });
+                        self.read = Some(ReadInFlight { attempt: 1, first_hash: None, values: None, accepted: None, ..read });
                         return Self::state_read_cmds();
                     }
                     // Still moving: use the newer structure; values of changed nodes may lag
@@ -1422,13 +1436,37 @@ impl<S: EventSink> RecorderEngine<S> {
                     self.stats.unsettled += 1;
                     self.trigger(now_ms);
                 }
-                let cost = now_ms.saturating_sub(read.started);
-                self.stats.reads += 1;
-                self.stats.total_ms += cost;
-                self.stats.max_ms = self.stats.max_ms.max(cost);
-                self.stats.last_ms = cost;
-                self.last_read_end = now_ms;
-                self.accept_state(mirror, read.values, now_ms)
+                let tags = mirror.custom_tags();
+                if tags.is_empty() {
+                    self.undefined_tags.clear();
+                    return self.finish_read(read, mirror, now_ms);
+                }
+                let tags_js = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".into());
+                self.read = Some(ReadInFlight { accepted: Some(mirror), ..read });
+                // The page's own registry (main world): `customElements` is per world.
+                vec![CdpCommand::new(
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": format!("(t => typeof customElements === 'undefined' ? [] : t.filter(n => !customElements.get(n)))({tags_js})"),
+                        "returnByValue": true,
+                    }),
+                    Followup::Defined,
+                )]
+            }
+            Followup::Defined => {
+                let Some(mut read) = self.read.take() else {
+                    return Vec::new();
+                };
+                let Some(mirror) = read.accepted.take() else {
+                    return Vec::new();
+                };
+                self.undefined_tags = result
+                    .ok()
+                    .and_then(|r| r.pointer("/result/value"))
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|t| t.as_str().map(|s| s.to_string())).collect())
+                    .unwrap_or_default();
+                self.finish_read(read, mirror, now_ms)
             }
             Followup::TopLayer => {
                 let Ok(r) = result else { return Vec::new() };
@@ -1729,6 +1767,16 @@ impl<S: EventSink> RecorderEngine<S> {
                 Vec::new()
             }
         }
+    }
+
+    fn finish_read(&mut self, read: ReadInFlight, mirror: Mirror, now_ms: u64) -> Vec<CdpCommand> {
+        let cost = now_ms.saturating_sub(read.started);
+        self.stats.reads += 1;
+        self.stats.total_ms += cost;
+        self.stats.max_ms = self.stats.max_ms.max(cost);
+        self.stats.last_ms = cost;
+        self.last_read_end = now_ms;
+        self.accept_state(mirror, read.values, now_ms)
     }
 
     fn abort_read(&mut self, now_ms: u64) {

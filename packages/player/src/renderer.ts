@@ -69,6 +69,12 @@ function sheetCtor(doc: Document): typeof CSSStyleSheet | undefined {
   return C && typeof C.prototype.replaceSync === "function" ? C : undefined;
 }
 
+/** Realm-safe ShadowRoot check: replay nodes live in the iframe's realm, so `instanceof
+ *  ShadowRoot` (the host page's constructor) is always false for them. */
+function isShadowRoot(n: unknown): n is ShadowRoot {
+  return !!n && (n as Node).nodeType === 11 && "host" in (n as object);
+}
+
 function supportsAdoptedSheets(target: Document | ShadowRoot): boolean {
   const doc = target.nodeType === 9 ? (target as Document) : (target as ShadowRoot).ownerDocument;
   return !!sheetCtor(doc) && "adoptedStyleSheets" in target;
@@ -575,7 +581,8 @@ export class DcastRenderer {
     docHead.insertBefore(schemeMeta, cspMeta ? cspMeta.nextSibling : docHead.firstChild);
 
     // Apply document-level adoptedStyleSheets in exact order
-    const docAdoptedIds = frame.adoptedSheets || [...adoptedMap.keys()];
+    // Absent = the document adopts nothing (shadow roots list their own adopted sheets).
+    const docAdoptedIds = frame.adoptedSheets || [];
     this.applyAdoptedSheets(doc, head, docAdoptedIds, adoptedMap, isRoot);
 
     // Also store adopted sheets that weren't referenced yet into sheetMap
@@ -841,7 +848,7 @@ export class DcastRenderer {
             }
           }
           if (sheetIds && sheetIds.length > 0) {
-            if (target instanceof ShadowRoot) {
+            if (isShadowRoot(target)) {
               this.applyAdoptedSheets(target, target, sheetIds, adoptedMap, isRoot);
             } else {
               this.applyAdoptedSheets(doc, target, sheetIds, adoptedMap, isRoot);
@@ -1018,7 +1025,7 @@ export class DcastRenderer {
               if (built) target.appendChild(built);
             }
           }
-          if (sheetIds && sheetIds.length > 0 && target instanceof ShadowRoot) {
+          if (sheetIds && sheetIds.length > 0 && isShadowRoot(target)) {
             this.applyAdoptedSheets(target, target, sheetIds, emptyAdopted, true);
           }
           continue;
@@ -1178,7 +1185,7 @@ export class DcastRenderer {
 
     if (c.op === "adopted" && c.sheetIds) {
       const ownerNode = c.ownerId ? this.nodeMap.get(c.ownerId) : doc;
-      if (ownerNode === doc || ownerNode instanceof ShadowRoot) {
+      if (ownerNode === doc || isShadowRoot(ownerNode)) {
         const target = ownerNode as Document | ShadowRoot;
         this.applyAdoptedSheets(target, target, c.sheetIds, new Map(), true);
       }

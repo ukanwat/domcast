@@ -9,12 +9,15 @@ import { execFileSync } from "node:child_process"; import os from "node:os"; imp
 const here=path.dirname(new URL(import.meta.url).pathname);
 const P=path.join(here,"../../dist/player.min.js");
 const tmp=fs.mkdtempSync(path.join(os.tmpdir(),"dc-mode-"));
-const css="#t{color:rgb(0,0,255)} @media (prefers-color-scheme: dark){#t{color:rgb(255,0,0)}} #wrap{background:#eee} #full{height:100%}";
-const body=[4,"body",{},[[5,"style",{},[[50,"#t",css]]],[6,"div",{id:"wrap"},[[7,"div",{id:"full"},[[8,"p",{id:"t"},[[9,"#t","hello"]]]]]]]]];
+const css="#t{color:rgb(0,0,255)} @media (prefers-color-scheme: dark){#t{color:rgb(255,0,0)}} #wrap{background:#eee} #full{height:100%} :not(:defined){opacity:0} :defined{outline-color:rgb(1,2,3)}";
+const body=[4,"body",{},[[5,"style",{},[[50,"#t",css]]],[6,"div",{id:"wrap"},[[7,"div",{id:"full"},[[8,"p",{id:"t"},[[9,"#t","hello"]]]]]]],
+ [10,"x-defined",{id:"xd"},[[14,"#s","closed",[7],[[15,"span",{id:"in"},[[16,"#t","shadow"]]]]],[11,"#t","was defined"]]],[12,"x-pending",{id:"xp","data-dc-undefined":""},[[13,"#t","was not defined"]]]]];
 const html=[2,"html",{},[[3,"head",{},[]],body]];
 const rec=(withDoctype)=>{
   const tree=[0,"#doc",{},withDoctype?[[1,"#d","html"],html]:[html]];
-  const frame={url:"https://e.test/",title:"T",vp:{w:600,h:400,dpr:1},colorScheme:"light",scroll:[0,0],sheets:[],tree};
+  const frame={url:"https://e.test/",title:"T",vp:{w:600,h:400,dpr:1},colorScheme:"light",scroll:[0,0],
+   sheets:[{id:7,css:"span{color:rgb(0,128,0)}",adopted:true},{id:8,css:"#t{font-weight:700}",adopted:true}],tree};
+  if (withDoctype) frame.adoptedSheets=[8]; // B omits it: its document adopts nothing
   const doc={v:1,meta:{createdAt:"2026-12-21T00:00:00Z",generator:"t",title:"t",url:"https://e.test/",viewport:{w:600,h:400,dpr:1},colorScheme:"light",durationMs:100,pages:[{t:0,url:"https://e.test/",title:"T",epoch:0}]},assets:{},events:[[0,"kf",{epoch:0,frame}]]};
   const gz=gzipSync(Buffer.from(JSON.stringify(doc)));const out=Buffer.alloc(16+gz.length);
   out.write("DCAST\x01\x00\x00","latin1");out.writeUInt32LE(gz.length,8);out.writeUInt32LE(4,12);gz.copy(out,16);
@@ -28,8 +31,12 @@ const pa=await window.domcast.createPlayer(document.getElementById("a"),{src:byt
 const pb=await window.domcast.createPlayer(document.getElementById("b"),{src:bytes("${rec(false)}"),fit:"none"});
 await pa.seek(0);await pb.seek(0);
 const fa=document.querySelector("#a iframe"),fb=document.querySelector("#b iframe");
-const da=fa.contentDocument,db=fb.contentDocument,wa=fa.contentWindow;
-const r={hostDark:matchMedia("(prefers-color-scheme: dark)").matches,
+const da=fa.contentDocument,db=fb.contentDocument,wa=fa.contentWindow,wb=fb.contentWindow;
+const op=id=>wa.getComputedStyle(da.getElementById(id)).opacity;
+const sr=da.getElementById("xd").shadowRoot;
+const r={docBoldB:wb.getComputedStyle(db.getElementById("t")).fontWeight,shadowColor:sr?wa.getComputedStyle(sr.getElementById("in")).color:null,docBold:wa.getComputedStyle(da.getElementById("t")).fontWeight,
+ definedOpacity:op("xd"),undefinedOpacity:op("xp"),divDefined:wa.getComputedStyle(da.getElementById("wrap")).outlineColor,
+ hostDark:matchMedia("(prefers-color-scheme: dark)").matches,
  modeA:da.compatMode,modeB:db.compatMode,
  fullA:Math.round(da.getElementById("full").getBoundingClientRect().height),
  fullB:Math.round(db.getElementById("full").getBoundingClientRect().height),
@@ -54,6 +61,12 @@ const checks={
   "light recording is light inside a dark host":r.frameDark===false&&r.color==="rgb(0, 0, 255)",
   "prefers-color-scheme CSS kept intact":r.cssKept===true,
   "first color-scheme meta is the recorded scheme":r.meta==="light",
+  "shadow root adopted sheet applies inside the shadow root":r.shadowColor==="rgb(0, 128, 0)",
+  "document adopted sheet survives shadow adoption":r.docBold==="700",
+  "no adoptedSheets = document adopts nothing (shadow sheets stay scoped)":r.docBoldB==="400",
+  "custom element defined when recorded matches :defined":r.definedOpacity==="1",
+  "custom element undefined when recorded matches :not(:defined)":r.undefinedOpacity==="0",
+  "plain elements still match :defined":r.divDefined==="rgb(1, 2, 3)",
 };
 let ok=true; for(const [k,v] of Object.entries(checks)){ if(!v){ok=false;console.error(`FAIL ${k}: ${JSON.stringify(r)}`);} }
 console.log(ok?"PASS doc-mode":"FAIL doc-mode"); process.exit(ok?0:1);

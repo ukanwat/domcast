@@ -152,6 +152,12 @@ export function sanitizeCss(
   if (!css) return "";
   let out = css.replace(/<\/style/gi, "<\\/style");
 
+  // Custom-element definedness is recorded as state (`data-dc-undefined` marks elements whose
+  // tag was not defined when recorded). Replays run no scripts, so map `:defined` onto it.
+  out = out
+    .replace(/:not\(\s*:defined\s*\)/gi, "[data-dc-undefined]")
+    .replace(/:defined\b/gi, ":not([data-dc-undefined])");
+
   // Neutralize url(...) values (quoted or unquoted)
   out = out.replace(
     /url\(\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|([^)'"]*))\s*\)/gi,
