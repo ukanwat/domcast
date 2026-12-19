@@ -520,15 +520,19 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   const append = (evs: DcastEvent[], seq: number, bytes: number, measure: boolean): void => {
     const now = wallNow();
     for (const e of evs) {
-      if (pendingNav && (e[1] === "nav" || (e[1] === "kf" && e[2].epoch !== epoch))) {
-        const c = { seq, doc: e[1] === "kf" || e[2].kind === "load", url: e[1] === "kf" ? e[2].frame.url : e[2].url };
+      // A new document commits when its keyframe is applied (with its render-blocking closure):
+      // the `nav` that heralds it comes first, in its own frame, and the bar and the page change
+      // together. A same-document navigation commits with its `nav`.
+      const spa = e[1] === "nav" && e[2].kind === "spa";
+      if (pendingNav && (spa || (e[1] === "kf" && e[2].epoch !== epoch))) {
+        const c = { seq, doc: e[1] === "kf", url: e[1] === "kf" ? e[2].frame.url : e[2].url };
         if (!pendingNav.to) pendingNav.commits.push(c);
         else if (commits(pendingNav.to, c)) pendingNav = null;
       }
       if (e[1] === "kf") {
         doc.meta.viewport = { ...e[2].frame.vp };
         pageUrl = e[2].frame.url;
-      } else if (e[1] === "nav") pageUrl = e[2].url;
+      } else if (spa) pageUrl = e[2].url;
       else if (e[1] === "vp") doc.meta.viewport = { w: e[2].w, h: e[2].h, dpr: e[2].dpr };
       track(e);
       doc.events.push(e);

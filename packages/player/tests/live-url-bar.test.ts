@@ -102,6 +102,27 @@ describe("live: the address bar", () => {
     expect(player.url()).toBe("https://b.test/landed?q=1");
   });
 
+  it("the nav that heralds a new document does not commit it: the bar and the page change together", async () => {
+    player.navigate("https://d.test/");
+    const s = lastNav();
+    ws.push(frame(0x28, 1, { s, ok: true, newDoc: true, from: 1, url: "https://d.test/" }));
+    await tick();
+    // The engine's `nav` (load) for the new document, ahead of its keyframe.
+    ws.push(frame(0x03, 2, [[0, "nav", { epoch: 1, url: "https://d.test/", title: "", kind: "load" }]]));
+    await tick();
+    expect([player.url(), player.loading()]).toEqual(["https://d.test/", true]);
+    // A cancelled navigation would leave the old page: its URL is what shows then.
+    player.stop();
+    await tick();
+    expect([player.url(), player.loading()]).toEqual(["https://a.test/", false]);
+    player.navigate("https://d.test/");
+    const s2 = lastNav();
+    ws.push(frame(0x28, 2, { s: s2, ok: true, newDoc: true, from: 2, url: "https://d.test/" }));
+    ws.push(frame(0x02, 3, page("https://d.test/", 1)));
+    await tick();
+    expect([player.url(), player.loading()]).toEqual(["https://d.test/", false]);
+  });
+
   it("a document commit published before the navigation ran does not end it", async () => {
     player.navigate("https://c.test/");
     const s = lastNav();
