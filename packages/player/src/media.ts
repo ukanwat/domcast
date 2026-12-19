@@ -506,7 +506,11 @@ export function create(host: MediaHost): MediaExt {
       const im = new Image();
       im.src = url;
       await im.decode?.().catch(() => {});
+      // Shown once the element itself has loaded it. (Firefox's decode() right after a new src
+      // resolves for the picture before it, still up: a seek ended with the old frame.)
+      const loaded = new Promise((r) => (el.onload = el.onerror = r));
       el.setAttribute("src", url);
+      await loaded;
       await (el as HTMLImageElement).decode?.().catch(() => {});
       if (h.url) URL.revokeObjectURL(h.url);
       h.url = url;

@@ -22,6 +22,7 @@ try {
   process.exit(0);
 }
 
+// A seek ends with its own frame on the image, not the one before it (each seek below, read at once).
 const page = `<!doctype html><style>body{margin:0}</style><div id=m style="width:1280px;height:800px"></div>
 <script src="/player.min.js"></script><script>
 // Which tenth of a second the replayed video shows, from the colour of its image.
@@ -39,7 +40,9 @@ const d=()=>[...document.querySelectorAll("#m iframe")].pop().contentDocument;co
 await p.seek(2086);const img=d().querySelector("img[data-dc-video]");const cs=d().defaultView.getComputedStyle(img);
 r.videos=d().querySelectorAll("video").length;r.fit=cs.objectFit;r.radius=cs.borderTopLeftRadius;r.width=cs.width;r.seek=tenth(img,20);
 // Seeking back rebuilds the document: the image is a new element.
-await p.seek(1000);await p.playUntil(2832);await p.seek(2832);r.play=tenth(d().querySelector("img[data-dc-video]"),28);return r})();</script>`;
+await p.seek(1000);await p.playUntil(2832);await p.seek(2832);r.play=tenth(d().querySelector("img[data-dc-video]"),28);
+r.seeks=[];for(let i=0;i<8;i++){const t=[2250,2450][i%2]+i*100;await p.seek(t);const want=Math.floor(t/100);r.seeks.push(tenth(d().querySelector("img[data-dc-video]"),want)-want);}
+return r})();</script>`;
 const server = http.createServer((q, r) => {
   if (q.url === "/") return r.writeHead(200, { "content-type": "text/html" }).end(page);
   if (q.url === "/f.dcast") return r.end(fs.readFileSync(file));
@@ -68,7 +71,7 @@ for (const name of ["chromium", "firefox", "webkit"]) {
     // Frames: the recorded currentTime at t=2086 is 2.08 s (tenth 20), at t=2832 2.83 s (28); one
     // tenth either way is a frame boundary.
     const near = (got, want) => Math.abs(got - want) <= 1;
-    const pass = r.videos === 0 && r.fit === "cover" && r.radius === "24px" && r.width === "480px" && near(r.seek, 20) && near(r.play, 28);
+    const pass = r.videos === 0 && r.fit === "cover" && r.radius === "24px" && r.width === "480px" && near(r.seek, 20) && near(r.play, 28) && r.seeks.every((x) => near(x, 0));
     if (!pass) ok = false;
     console.log(`${pass ? "PASS" : "FAIL"} video ${name} ${b.version()}: ${JSON.stringify(r)}`);
   } finally {
