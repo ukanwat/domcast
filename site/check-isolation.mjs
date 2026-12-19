@@ -81,7 +81,11 @@ for (const f of files.filter((f) => TEXT.test(f))) {
     }
   }
 
-  for (const [i, v] of refs) {
+  // rec/ holds recordings and the CLI's output about them (inspect, diff, a frozen page). URLs
+  // inside are data about the recorded sites and are never requested: players and frozen pages
+  // run them under CSP default-src 'none'. Storage and service-worker rules still apply below.
+  const isRecData = rel(f).startsWith(path.join("domcast", "rec") + path.sep);
+  for (const [i, v] of isRecData ? [] : refs) {
     if (v.startsWith("#") || v.startsWith("data:") || v.startsWith("mailto:") || /^[a-z]+:$/.test(v)) continue;
     if (/^https?:\/\//.test(v) || v.startsWith("//")) {
       const u = v.startsWith("//") ? "https:" + v : v;

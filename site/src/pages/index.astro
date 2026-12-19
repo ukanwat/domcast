@@ -10,7 +10,30 @@ const install = "cargo install --git https://github.com/ukanwat/domcast domcast-
 const title = "domcast: screen recordings you can edit like code";
 const description =
   "domcast records web pages as DOM, not pixels: one small self-contained file you can scrub, search, inspect, edit and export. Open source, MIT.";
-const copyIcons = `<svg class="cp" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 3.5v-.5A1.5 1.5 0 0 0 9 1.5H3A1.5 1.5 0 0 0 1.5 3v6A1.5 1.5 0 0 0 3 10.5h.5"/></svg><span class="cp">Copy</span><span class="ok">Copied</span>`;
+const copyIcons = `<svg class="cp" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 3.5v-.5A1.5 1.5 0 0 0 9 1.5H3A1.5 1.5 0 0 0 1.5 3v6A1.5 1.5 0 0 0 3 10.5h.5"/></svg><span class="cp">copy</span><span class="ok">copied</span>`;
+const rec = (f: string) => `${base}rec/${f}`;
+
+// The row under every figure: the file, its raw source, and the command that made it.
+type Acts = { file: string; source?: string; cmd: string };
+const esc = (t: string) => t.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
+const acts = ({ file, source, cmd }: Acts) =>
+  `<div class="acts"><a class="act" href="${rec(file)}" download>↓ ${file} <span data-size-of="rec/${file}"></span></a>` +
+  (source ? `<a class="act" href="${rec(source)}">view source</a>` : "") +
+  `<div class="cmd" data-copy="${esc(cmd)}"><span class="pr">$</span><code>${esc(cmd)}</code><button type="button" class="copy" aria-label="Copy the command that made this">${copyIcons}</button></div></div>`;
+const impls = [
+  { name: "domcast-format", kind: "crate", what: "Read and write .dcast; the reference codec." },
+  { name: "domcast-cdp", kind: "crate", what: "Record any page through Chrome's DevTools protocol." },
+  { name: "domcast", kind: "cli", what: "rec, inspect, patch, diff, edit, export, verify, mcp." },
+  { name: "@domcast/player", kind: "npm", what: "Play a file in any page. 14 KB gzip, no dependencies." },
+  { name: "@domcast/core", kind: "npm · wasm", what: "The Rust toolchain in WebAssembly, for Node and browsers." },
+  { name: "domcast mcp", kind: "mcp", what: "The CLI as MCP tools for any agent." },
+  { name: "extension", kind: "chrome", what: "Record, trim and redact from the browser. No backend." },
+];
+const mcp = `{
+  "mcpServers": {
+    "domcast": { "command": "domcast", "args": ["mcp"] }
+  }
+}`;
 ---
 
 <!doctype html>
@@ -25,14 +48,10 @@ const copyIcons = `<svg class="cp" viewBox="0 0 16 16" fill="none" stroke="curre
     <meta property="og:title" content={title} />
     <meta property="og:description" content={description} />
     <meta property="og:url" content={canonical} />
-    <meta name="color-scheme" content="dark light" />
+    <meta name="color-scheme" content="light dark" />
     <script is:inline>
-      // Same key the docs use (Starlight's, renamed to domcast:theme). '' = follow the system.
-      (() => {
-        const stored = localStorage.getItem("domcast:theme");
-        const theme = stored || "light"; // light by default; the toggle remembers dark
-        document.documentElement.dataset.theme = theme;
-      })();
+      // Same key the docs use (Starlight's, renamed to domcast:theme). Light unless the toggle chose dark.
+      document.documentElement.dataset.theme = localStorage.getItem("domcast:theme") || "light";
     </script>
     <script is:inline src={`${base}assets/player.min.js`} defer></script>
   </head>
@@ -42,7 +61,7 @@ const copyIcons = `<svg class="cp" viewBox="0 0 16 16" fill="none" stroke="curre
         <a class="wordmark" href={base} aria-label="domcast home">dom<i aria-hidden="true"></i>cast</a>
         <nav aria-label="Main">
           <a href={docs}>[ docs ]</a>
-          <a class="hide-sm" href={`${docs}format/`}>[ spec ]</a>
+          <a href={`${docs}format/`}>[ spec v1 ]</a>
           <a href={repo}>[ github ]</a>
           <button class="icon-btn theme" type="button" aria-label="Switch between light and dark">
             <svg class="i-moon" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M6.2 1.6a6.5 6.5 0 1 0 8.2 8.2A5.5 5.5 0 0 1 6.2 1.6z" /></svg>
@@ -53,22 +72,22 @@ const copyIcons = `<svg class="cp" viewBox="0 0 16 16" fill="none" stroke="curre
       <div class="nav-progress" aria-hidden="true"></div>
     </header>
 
-    <main class="frame">
+    <main>
       <section class="hero">
         <div class="wrap">
-          <p class="kicker"><span class="rec-dot" aria-hidden="true"></span>an open format for web recordings · MIT</p>
+          <p class="kicker"><span class="rec-dot" aria-hidden="true"></span><b>.dcast v1</b> an open format for recording the web as DOM · MIT</p>
           <h1>Screen recordings you can <em>edit like code</em>.</h1>
-          <p class="lead">domcast records the page itself, not pixels. Try it on the recording below.</p>
+          <p class="lead">A recording is the page itself, not pixels. Every file here is downloadable.</p>
           <div class="actions">
             <div class="cmd" data-copy={install}>
               <span class="pr">$</span><code>{install}</code>
               <button type="button" class="copy" aria-label="Copy install command" set:html={copyIcons} />
             </div>
             {/* TODO(release): swap for binaries / crates.io once published */}
-            <a class="btn solid" href={`${docs}getting-started/`}>Get started <span class="arr">→</span></a>
+            <a class="btn solid" href={`${docs}format/`}>Read the spec <span class="arr">→</span></a>
           </div>
 
-          <div class="figcap fig1"><span><b>fig. 1</b> a live replay, not a video</span><span class="hide-sm">hover to inspect · select text · search · scrub</span></div>
+          <div class="figcap fig1"><span><b>fig. 1</b>a live replay, not a video</span><span class="hide-sm">hover · select · search · scrub</span></div>
           <div class="bench" id="bench" data-autoplay data-start="7000" data-pin="li:last-child label">
             <div class="bench-bar">
               <span class="rec-dot" aria-hidden="true"></span>
@@ -107,111 +126,146 @@ const copyIcons = `<svg class="cp" viewBox="0 0 16 16" fill="none" stroke="curre
         </div>
       </section>
 
-      <section class="sec" id="inspect">
+      <section class="sec" id="format">
         <div class="wrap">
-          <div class="sec-head">
-            <h2><span class="sn">§1</span>Read it without watching it.</h2>
-            <p><code>domcast inspect</code> prints a recording as text or JSON, so an agent can check it.</p>
-          </div>
-          <div class="split">
-            <div class="panel fit">
-              <div class="panel-h">
-                <div class="tabs" role="tablist" aria-label="inspect flags">
-                  <button role="tab" aria-selected="true" data-tab="at">--at 7s</button>
-                  <button role="tab" aria-selected="false" data-tab="search">--search review</button>
-                  <button role="tab" aria-selected="false" data-tab="diff">--diff 6s..8s</button>
-                  <button role="tab" aria-selected="false" data-tab="summary">--json</button>
-                </div>
-              </div>
-              <pre class="out" id="inspect-out" tabindex="0">loading…</pre>
-              <div class="seeks" id="inspect-jump" aria-label="Show these moments in the replay"></div>
-            </div>
-            <div class="panel">
-              <div class="panel-h"><b>todo.dcast</b><span class="sp"></span><span data-clock="inspect-player">00:07.00</span></div>
-              <div class="mini"><domcast-player id="inspect-player" data-src="rec/todo.dcast" data-at="7000"></domcast-player></div>
+          <h2><span class="sn">§1</span>One file, three parts</h2>
+          <div class="panel anat" id="anatomy" data-file="agent.dcast">
+            <div class="panel-h"><b>agent.dcast</b><span class="sp"></span><span>decoded in your browser, per SCHEMA.md §1</span></div>
+            <div class="anat-body">
+              <div class="anat-part"><span class="lab"><b>0–15</b>header</span><pre class="out" id="anat-hex">…</pre></div>
+              <div class="anat-part"><span class="lab"><b>16–</b>gzip JSON</span><pre class="out" id="anat-json">…</pre></div>
+              <div class="anat-part"><span class="lab"><b>tail</b>assets</span><pre class="out" id="anat-assets">…</pre></div>
             </div>
           </div>
+          <Fragment set:html={acts({ file: "agent.dcast", source: "agent.inspect.json", cmd: "domcast inspect agent.dcast --json" })} />
         </div>
       </section>
 
-      <section class="sec" id="edit">
+      <section class="sec" id="agents">
         <div class="wrap">
-          <div class="sec-head">
-            <h2><span class="sn">§2</span>Change it after recording.</h2>
-            <p>Restyle a replay live, or rewrite the file so the old text is gone for good.</p>
-            {/* TODO(patch): show --redact here once it also covers nodes added by later mutations. */}
-          </div>
-          <div class="split">
+          <h2><span class="sn">§2</span>Use it from any agent</h2>
+          <div class="case two">
             <div class="panel">
-              <div class="panel-h">
-                <div class="tabs" role="tablist" aria-label="Version">
-                  <button role="tab" aria-selected="true" data-variant="original">original</button>
-                  <button role="tab" aria-selected="false" data-variant="css">restyled</button>
-                  <button role="tab" aria-selected="false" data-variant="patch">patched</button>
-                </div>
-              </div>
-              <div class="mini"><domcast-player id="editor" data-src="rec/todo.dcast"></domcast-player></div>
+              <div class="panel-h"><b>agent.dcast</b><span class="sp"></span><span>en.wikipedia.org · 10.1 s</span></div>
+              <div class="mini" style="aspect-ratio: 1200 / 760"><domcast-player id="agent" data-src="rec/agent.dcast" data-at="8200"></domcast-player></div>
+              <div class="steps-bar" id="agent-steps" aria-label="Steps the agent marked"></div>
             </div>
             <div class="panel fit">
-              <div class="panel-h"><b id="edit-file">todo.dcast</b></div>
-              <pre class="out" id="edit-code"></pre>
+              <div class="panel-h">
+                <div class="tabs" role="tablist" aria-label="Agent setup">
+                  <button role="tab" aria-selected="true" data-pane="a-inspect">inspect</button>
+                  <button role="tab" aria-selected="false" data-pane="a-mcp">mcp</button>
+                  <button role="tab" aria-selected="false" data-pane="a-skill">skill</button>
+                  <button role="tab" aria-selected="false" data-pane="a-cli">cli</button>
+                </div>
+              </div>
+              <pre class="out pane" id="a-inspect" data-file="agent.inspect.txt" data-cmd="domcast inspect agent.dcast">loading…</pre>
+              <pre class="out pane" id="a-mcp" hidden><span class="c"># Claude Code</span>
+<span class="s">claude mcp add domcast -- domcast mcp</span>
+
+<span class="c"># Cursor, Claude Desktop, any MCP client</span>
+<span class="s">{mcp}</span>
+
+<span class="c"># tools: record_start, mark, stop, inspect,</span>
+<span class="c">#        search, patch, export</span></pre>
+              <pre class="out pane" id="a-skill" hidden><span class="c"># SKILL.md + references/ for claude, codex, cursor</span>
+<span class="s">domcast skill install</span>
+
+<span class="c"># or read it first</span>
+<span class="s">domcast skill show | less</span></pre>
+              <pre class="out pane" id="a-cli" hidden><span class="c"># how this recording was made</span>
+<span class="s">domcast start --cdp 9222 --session agent</span>
+<span class="s">domcast mark search  --label "Search for the topic"</span>
+<span class="s">domcast mark article --label "Open the article"</span>
+<span class="s">domcast mark answer  --label "Find when DOM Level 1 shipped"</span>
+<span class="s">domcast stop --session agent -o agent.dcast --opt</span>
+
+<span class="c"># every command speaks JSON, with fixed exit codes</span>
+<span class="s">domcast inspect agent.dcast --json | jq .clicks</span></pre>
             </div>
           </div>
+          <Fragment set:html={acts({ file: "agent.dcast", source: "agent.inspect.json", cmd: "domcast start --cdp 9222" })} />
         </div>
       </section>
 
-      <section class="sec" id="real">
+      <section class="sec" id="bug">
         <div class="wrap">
-          <div class="sec-head">
-            <h2><span class="sn">§3</span>Works on the real web.</h2>
-            <p>Three recordings of live sites, unedited. Press play.</p>
+          <h2><span class="sn">§3</span>Bug reports you can inspect</h2>
+          <div class="case two">
+            <div class="panel">
+              <div class="panel-h"><b>bug.dcast</b><span class="sp"></span><span>recorded with --trace</span></div>
+              <div class="mini"><domcast-player id="bug" data-src="rec/bug.dcast" data-at="2000" copy-mode></domcast-player></div>
+            </div>
+            <div class="panel fit">
+              <div class="panel-h"><b>$ domcast inspect bug.dcast</b></div>
+              <pre class="out" data-file="bug.inspect.txt">loading…</pre>
+            </div>
           </div>
-          <div class="gal">
-            {[
-              { src: "rec/hn.dcast", name: "news.ycombinator.com" },
-              { src: "rec/npr.dcast", name: "text.npr.org" },
-              { src: "rec/danluu.dcast", name: "danluu.com" },
-            ].map((s) => (
-              <figure class="panel shot" data-src={s.src}>
-                <div class="panel-h"><b>{s.name}</b><span class="sp"></span><span data-size-of={s.src}></span></div>
-                <div class="mini">
-                  <button type="button" class="load"><svg viewBox="0 0 10 10" aria-hidden="true"><path fill="currentColor" d="M2 1v8l7-4z" /></svg>Play</button>
-                </div>
-              </figure>
+          <Fragment set:html={acts({ file: "bug.dcast", source: "bug.inspect.txt", cmd: "domcast rec bug.dcast https://the-internet.herokuapp.com/broken_images --trace" })} />
+        </div>
+      </section>
+
+      <section class="sec" id="redact">
+        <div class="wrap">
+          <h2><span class="sn">§4</span>Share without leaking data</h2>
+          <div class="panel">
+            <div class="panel-h">
+              <div class="tabs" role="tablist" aria-label="Version">
+                <button role="tab" aria-selected="false" data-redact="table.dcast">original</button>
+                <button role="tab" aria-selected="true" data-redact="table.redacted.dcast">redacted</button>
+              </div>
+              <span class="sp"></span><span id="redact-count">0 names or emails left in the file</span>
+            </div>
+            <div class="mini" style="aspect-ratio: 1000 / 480"><domcast-player id="redact" data-src="rec/table.redacted.dcast" data-at="4200" fit="cover"></domcast-player></div>
+          </div>
+          <Fragment set:html={acts({ file: "table.redacted.dcast", cmd: `domcast patch table.dcast -o table.redacted.dcast --redact-regex '[\\w.]+@[\\w.]+\\.\\w+' --blur '#table2 .email' --verify-no-pii` })} />
+        </div>
+      </section>
+
+      <section class="sec" id="diff">
+        <div class="wrap">
+          <h2><span class="sn">§5</span>What changed between releases</h2>
+          <div class="case pair">
+            <div class="panel">
+              <div class="panel-h"><b>glob-3.12.dcast</b><span class="sp"></span><span class="del-k">− removed</span></div>
+              <div class="mini diffstage"><domcast-player id="diff-a" data-src="rec/glob-3.12.dcast" copy-mode></domcast-player></div>
+            </div>
+            <div class="panel">
+              <div class="panel-h"><b>glob-3.13.dcast</b><span class="sp"></span><span class="add-k">+ added · ~ changed</span></div>
+              <div class="mini diffstage"><domcast-player id="diff-b" data-src="rec/glob-3.13.dcast" copy-mode></domcast-player></div>
+            </div>
+          </div>
+          <p class="caption tally" id="diff-tally"></p>
+          <Fragment set:html={acts({ file: "glob-3.13.dcast", source: "glob.diff.txt", cmd: "domcast diff glob-3.12.dcast glob-3.13.dcast" })} />
+        </div>
+      </section>
+
+      <section class="sec" id="freeze">
+        <div class="wrap">
+          <h2><span class="sn">§6</span>Docs that don't rot</h2>
+          <div class="panel">
+            <div class="panel-h"><b>docs.frozen.html</b><span class="sp"></span><span><span data-size-of="rec/docs.frozen.html"></span> · no scripts · select the text</span></div>
+            <iframe class="frozen" id="frozen" title="A frozen moment of the Python pathlib docs" sandbox="allow-same-origin" loading="lazy"></iframe>
+          </div>
+          <Fragment set:html={acts({ file: "docs.dcast", cmd: "domcast export docs.dcast --at 6s -o docs.frozen.html" })} />
+        </div>
+      </section>
+
+      <section class="sec" id="impl">
+        <div class="wrap">
+          <h2><span class="sn">§7</span>Implementations</h2>
+          <ul class="impls">
+            {impls.map((i) => (
+              <li><code>{i.name}</code><span class="kind">{i.kind}</span><span>{i.what}</span></li>
             ))}
-          </div>
-        </div>
-      </section>
-
-      <section class="sec" id="compare">
-        <div class="wrap">
-          <div class="sec-head">
-            <h2><span class="sn">§4</span>Why not just a video?</h2>
-            <p>Use video when you need pixels; domcast exports to MP4 too.</p>
-          </div>
-          <div class="table-scroll">
-            <table class="cmp">
-              <thead>
-                <tr><th></th><th class="us">.dcast</th><th>Screen video</th><th>rrweb</th></tr>
-              </thead>
-              <tbody>
-                <tr><td>Select and search the text</td><td class="us">yes</td><td>no</td><td>no search</td></tr>
-                <tr><td>Readable by an agent</td><td class="us">text or JSON</td><td>vision model</td><td>raw events</td></tr>
-                <tr><td>Edit after recording</td><td class="us">yes</td><td>re-record</td><td>by hand</td></tr>
-                <tr><td>Records any site</td><td class="us">yes</td><td>yes</td><td>only your own</td></tr>
-                <tr><td>Size of the recording above</td><td class="us" data-size-of="rec/todo.dcast">6.2 KB</td><td>70 KB</td><td>n/a</td></tr>
-              </tbody>
-            </table>
-          </div>
+          </ul>
+          <p class="build">Write your own recorder or player against <a href={`${docs}format/`}>the spec</a>, then check its files with <code>domcast verify --browser</code>.</p>
         </div>
       </section>
 
       <section class="sec" id="start">
         <div class="wrap">
-          <div class="sec-head">
-            <h2><span class="sn">§5</span>Three commands.</h2>
-            <p>Recording needs Chrome. Playback needs only a browser.</p>
-          </div>
+          <h2><span class="sn">§8</span>Get it</h2>
           <ol class="steps">
             {[
               ["install", install],
@@ -225,12 +279,12 @@ const copyIcons = `<svg class="cp" viewBox="0 0 16 16" fill="none" stroke="curre
             ))}
           </ol>
           <nav class="docs" aria-label="Docs">
-            <a href={`${docs}getting-started/`}>Getting started <span>→</span></a>
+            <a href={`${docs}format/`}>Format spec <span>→</span></a>
             <a href={`${docs}cli/`}>CLI reference <span>→</span></a>
             <a href={`${docs}player/`}>Player API <span>→</span></a>
-            <a href={`${docs}agents/`}>MCP and agents <span>→</span></a>
-            <a href={`${docs}format/`}>File format <span>→</span></a>
+            <a href={`${docs}agents/`}>MCP and skill <span>→</span></a>
             <a href={`${docs}limits/`}>Limits <span>→</span></a>
+            <a href={repo}>Source, issues, PRs <span>→</span></a>
           </nav>
         </div>
       </section>
@@ -238,8 +292,8 @@ const copyIcons = `<svg class="cp" viewBox="0 0 16 16" fill="none" stroke="curre
 
     <footer class="foot">
       <div class="wrap foot-in">
-        <span><a class="wordmark" href={base}>dom<i aria-hidden="true"></i>cast</a>&ensp;open source, MIT</span>
-        <span><a href={repo}>GitHub</a> · <a href={docs}>Docs</a> · by <a href="https://utkarshkanwat.com/">Utkarsh Kanwat</a></span>
+        <span><a class="wordmark" href={base}>dom<i aria-hidden="true"></i>cast</a>&ensp;MIT · <a href={`${docs}format/`}>open spec</a></span>
+        <span><a href={repo}>github.com/ukanwat/domcast</a> · by <a href="https://utkarshkanwat.com/">Utkarsh Kanwat</a></span>
       </div>
     </footer>
 
@@ -248,3 +302,4 @@ const copyIcons = `<svg class="cp" viewBox="0 0 16 16" fill="none" stroke="curre
     </script>
   </body>
 </html>
+
