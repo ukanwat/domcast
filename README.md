@@ -4,8 +4,8 @@ An open format for recording the web.
 
 ![A domcast recording of a small todo app, exported to GIF by domcast itself](docs/media/demo.gif)
 
-<sub>That's a 16-second recording of a small todo app, turned into a GIF by <code>domcast export todo.dcast -o demo.gif</code>.
-The recording itself, <a href="site/public/rec/todo.dcast">todo.dcast</a>, is 8 KB; the GIF is 51 KB.</sub>
+<sub>That's a 12-second recording of a small todo app, turned into a GIF by <code>domcast export todo.dcast -o demo.gif</code>.
+The recording itself, <a href="site/public/rec/todo.dcast">todo.dcast</a>, is 37 KB; the GIF is 45 KB.</sub>
 
 domcast records a web page as the page itself (DOM, CSS, fonts, images) instead of pixels, into one
 self-contained `.dcast` file. It plays in any browser with a ~16 KB player, and the CLI can read it,
@@ -33,19 +33,23 @@ all of that as text. When you do need pixels, `domcast export` renders MP4, WebM
 recording.
 
 It isn't always smaller, though. A `.dcast` grows with the page's own assets (images, fonts, CSS),
-not with its length or resolution, so it depends on the page. Three recordings made with v1.0.0,
+not with its length or resolution, so it depends on the page. Four recordings made with v1.0.0,
 each next to the MP4 that `domcast export` renders from it (H.264, CRF 20, 30 fps, at the recorded
 viewport):
 
 | Recording | `.dcast` | MP4 |
 |---|---:|---:|
-| the todo app above, 16 s, 1000×640 | 8 KB | 70 KB |
-| a walkthrough of bun.sh, 15 s, 1280×800 | 234 KB | 407 KB |
-| an agent's run on Stripe's docs, 17 s, 1280×800 | 995 KB | 781 KB |
+| the todo app above, 12 s, 1000×640 | 37 KB | 65 KB |
+| an agent's run through a docs site, 9 s, 1280×800 | 76 KB | 444 KB |
+| a busy planning app, 22 s, 1280×800 | 387 KB | 966 KB |
+| the same app's 3D view, video and embedded map, 35 s, 1280×800 | 1,785 KB | 2,666 KB |
 
-The Stripe one is bigger than its video because the page loads two PNGs (472 KB and 200 KB), and a
-`.dcast` stores the bytes the page actually loaded. `domcast opt` dedupes assets, converts PNGs to
-WebP where that's lossless-safe and subsets fonts, but it can't make a page's own images small.
+The last one saves the least. It holds the page's own video file, and a WebGL canvas has no DOM to keep,
+so its pixels are stored as small video tiles. A page full of large photos can come out bigger than
+its MP4. `domcast opt` dedupes assets, converts PNGs to WebP where that's lossless-safe and subsets
+fonts, but it can't make a page's own media small.
+
+All four are of [our own pages](site/recordings), made by `site/recordings/make.sh`.
 
 ## Why not rrweb?
 

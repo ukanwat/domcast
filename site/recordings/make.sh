@@ -4,8 +4,12 @@
 # domcast CLI from this repo; nothing is hand-edited. Each one must pass
 # `domcast verify --browser --player` with the player the site ships, or the script fails.
 #
-#   site/recordings/make.sh        # needs Chrome, network (the sites below), node + pnpm install
+# Every page recorded here is our own: Slackwater, a demo app in its own repo
+# (static, MIT, OFL fonts), and the little to-do page next to this script.
 #
+#   DEMO_APP=<checkout of the demo app> site/recordings/make.sh   # needs Chrome, node + pnpm install
+#
+# DEMO_APP defaults to ../domcast-demo-app next to this repo.
 # Inside a sandbox where Chrome's own sandbox can't start, run with CHROME_NO_SANDBOX=1.
 set -euo pipefail
 
@@ -16,7 +20,10 @@ out="$site/public/rec"
 assets="$site/public/assets"
 domcast="${DOMCAST:-$root/target/release/domcast}"
 chrome="${CHROME:-/Applications/Google Chrome.app/Contents/MacOS/Google Chrome}"
+demo_app="${DEMO_APP:-$root/../domcast-demo-app}"
+export APP="http://127.0.0.1:8732"
 mkdir -p "$out" "$assets" "$root/docs/media"
+[ -f "$demo_app/build.mjs" ] || { echo "no demo app at $demo_app: set DEMO_APP" >&2; exit 1; }
 
 if [ ! -x "$domcast" ]; then
   (cd "$root" && cargo build --release -p domcast-cli)
@@ -32,84 +39,85 @@ if [ -z "${PLAYER_DIST:-}" ]; then
 fi
 cp "$PLAYER_DIST/player.min.js" "$PLAYER_DIST/media.min.js" "$PLAYER_DIST/studio.min.js" "$assets/"
 
-rec() { # rec <name> <url> <scene> [extra rec flags]
-  local name=$1 url=$2 scene=$3; shift 3
-  "$domcast" rec "$out/$name.dcast" "$url" --viewport 1280x800 --opt --force --json "$@" -- node "$here/drive.cjs" "$scene" >/dev/null
+# The demo app and the to-do page, served for as long as this script runs.
+pids=()
+trap 'kill "${pids[@]}" 2>/dev/null || true' EXIT
+node "$demo_app/build.mjs" >/dev/null
+node "$demo_app/serve.mjs" 8732 >/dev/null & pids+=($!)
+python3 -m http.server 8731 --bind 127.0.0.1 --directory "$here/todo-app" >/dev/null 2>&1 & pids+=($!)
+for u in "$APP/" http://127.0.0.1:8731/; do curl -s -o /dev/null --retry 20 --retry-delay 1 --retry-connrefused "$u"; done
+
+rec() { # rec <name> <url> <scene> [viewport]
+  # domcast refuses a take that isn't faithful to the page (another job hogging the machine can
+  # make one read late). A refused take is never used: it's taken again, three times at most.
+  local report try
+  for try in 1 2 3; do
+    report=$("$domcast" rec "$out/$1.dcast" "$2" --viewport "${4:-1280x800}" --no-platform-fonts --opt --force --json -- node "$here/drive.cjs" "$3") && return
+    echo "$1, take $try refused: $report" >&2
+  done
+  exit 1
+}
+chrome_on() { # chrome_on <port>: a browser for the start/mark/stop scripts to attach to
+  "$chrome" --headless=new --mute-audio ${CHROME_NO_SANDBOX:+--no-sandbox} --remote-debugging-port="$1" \
+    --disable-features=OptimizationGuideModelDownloading,OptimizationHintsFetching,OptimizationTargetPrediction,OptimizationHints \
+    --user-data-dir="$(mktemp -d)" --window-size=1280,800 --no-first-run about:blank >/dev/null 2>&1 &
+  chrome_pid=$!; pids+=($chrome_pid)
+  curl -s -o /dev/null --retry 20 --retry-delay 1 --retry-connrefused "http://127.0.0.1:$1/json/version"
 }
 
-# 1. An agent's run, the way an agent records: start, mark each step, stop.
-port=9333
-profile="$(mktemp -d)"
-"$chrome" --headless=new --mute-audio ${CHROME_NO_SANDBOX:+--no-sandbox} --remote-debugging-port=$port \
-  --user-data-dir="$profile" --window-size=1280,800 --no-first-run about:blank >/dev/null 2>&1 &
-chrome_pid=$!
-trap 'kill $chrome_pid 2>/dev/null || true' EXIT
-sleep 2
-node "$here/agent.cjs" $port "$out/stripe.dcast"
+# 1. An agent's run through the docs, the way an agent records: start, mark each step, stop.
+chrome_on 9333
+node "$here/agent.cjs" 9333 "$out/agent-run.dcast"
 kill $chrome_pid 2>/dev/null || true
-# The next page takes a couple of seconds to render after the click; cut that wait so no frame is
-# empty. The window comes from the take itself: from the click (the page blanks at once), until shortly before the
-# agent's "find" mark (agent.cjs marks it 1.2 s after the code block is visible).
-cut=$("$domcast" inspect "$out/stripe.dcast" --json | node -e '
-  const d = JSON.parse(require("fs").readFileSync(0));
-  const click = d.clicks[0].t_ms, find = d.markers.find((m) => m.name === "find").t; // markers use t, clicks t_ms
-  // the pointer is still between the click and the find mark (agent.cjs moves after marking)
-  if (!(find - 600 > click + 20)) { console.error("no load wait to cut", click, find); process.exit(1); }
-  process.stdout.write(`${(click + 20) / 1000}s..${(find - 600) / 1000}s`);')
-"$domcast" edit "$out/stripe.dcast" --in-place --cut "$cut" --force --json >/dev/null
 
-# 1b. The product demo: a guided walkthrough with a mark per step (the marks become the tooltips),
-#     and the same file patched later without re-recording.
-port=9335
-profile="$(mktemp -d)"
-"$chrome" --headless=new --mute-audio ${CHROME_NO_SANDBOX:+--no-sandbox} --remote-debugging-port=$port \
-  --user-data-dir="$profile" --window-size=1280,800 --no-first-run about:blank >/dev/null 2>&1 &
-chrome_pid=$!
-sleep 2
-node "$here/demo.cjs" $port "$out/demo.dcast"
+# 2. The product demo: a guided walkthrough with a mark per step (the marks become the tooltips),
+#    and the same file patched later without re-recording.
+chrome_on 9335
+node "$here/demo.cjs" 9335 "$out/pricing-tour.dcast"
 kill $chrome_pid 2>/dev/null || true
-"$domcast" patch "$out/demo.dcast" -o "$out/demo.patched.dcast" --force --json \
-  --replace "Start for free and scale as you grow.=Patched after recording: this line was never on the page." >/dev/null
+"$domcast" patch "$out/pricing-tour.dcast" -o "$out/pricing-tour.patched.dcast" --force --json \
+  --replace "Ships, tides and people are free.=Patched after recording: this line was never on the page." >/dev/null
 
-# 2. A product walkthrough, then the same file patched for a new release (no re-recording).
-rec bun https://bun.sh bun
-"$domcast" patch "$out/bun.dcast" -o "$out/bun.v16.dcast" --force --json \
-  --replace 're:/^1\.5\.0$/=1.6.0' --replace "Compile TypeScript to machine code.=A new release, without re-recording." >/dev/null
+# 3. The app in use, then the same file patched for a new release (no re-recording).
+rec release "$APP/app/" release
+"$domcast" patch "$out/release.dcast" -o "$out/release.patched.dcast" --force --json \
+  --replace 're:/^4\.2\.0$/=4.3.0' --replace "One click moves each clashing ship to its nearest free slot.=A new release, without re-recording." >/dev/null
 
-# 3. A sign-up with made-up details typed in, then redacted everywhere in the timeline.
-rec signup https://dashboard.stripe.com/register signup
-# Start just before the first click: the page has painted by then, so no frame is empty.
-window=$("$domcast" inspect "$out/signup.dcast" --json | node -e 'const d=JSON.parse(require("fs").readFileSync(0));process.stdout.write(`${Math.max(0,d.clicks[0].t_ms-400)/1000}s..${d.duration_ms/1000}s`)')
-"$domcast" edit "$out/signup.dcast" --in-place --trim "$window" --force --json >/dev/null
+# 3b. The hard parts of the web in one take: WebGL, video, shadow DOM, another site's frame.
+rec harbour "$APP/app/" harbour
+
+# 4. A sign-up with made-up details typed in, then redacted everywhere in the timeline.
+rec signup-form "$APP/signup/" signup
 # Regex rules match per field across time: a match at any moment redacts that field at every
 # moment (so keystroke prefixes go too), on decoded text (so URL-encoded copies go too).
-"$domcast" patch "$out/signup.dcast" -o "$out/signup.redacted.dcast" --force --json --verify-no-pii \
+"$domcast" patch "$out/signup-form.dcast" -o "$out/signup-form.redacted.dcast" --force --json --verify-no-pii \
   --redact-regex '[\w.+-]+@[\w-]+\.[\w.]+' --redact-regex 'Jane Doe' >/dev/null
-for gone in jane Doe %40; do
-  "$domcast" inspect "$out/signup.redacted.dcast" --search "$gone" --json |
-    node -e 'const h=JSON.parse(require("fs").readFileSync(0));process.exit(h.some(x=>x.node_id<2e9)?1:0)' ||
-    { echo "redaction left '$gone' in the file" >&2; exit 1; }
-done
+node "$here/typed-gone.mjs" "$out/signup-form.redacted.dcast" jane.doe@example.com "Jane Doe"
 
-# 4. Two releases of the same docs page, and what changed between them (body changes only;
+# 5. Two versions of the same docs page, and what changed between them (body changes only;
 #    the page draws them on the replay).
-rec astro-v4 https://v4.docs.astro.build/en/getting-started/ still
-rec astro-v7 https://docs.astro.build/en/getting-started/ still
-"$domcast" diff "$out/astro-v4.dcast" "$out/astro-v7.dcast" --json | node -e '
+rec docs-v3 "$APP/docs/v3/tidal-windows/" still
+rec docs-v4 "$APP/docs/tidal-windows/" still
+"$domcast" diff "$out/docs-v3.dcast" "$out/docs-v4.dcast" --json | node -e '
   const d = JSON.parse(require("fs").readFileSync(0));
   const changes = d.changes.filter((c) => c.path.startsWith("html > body") && ["added", "removed", "text"].includes(c.op))
     .map(({ op, a_id, b_id, path }) => ({ op, a_id, b_id, path }));
-  process.stdout.write(JSON.stringify({ summary: d.summary, changes }));' >"$out/astro.diff.json"
+  process.stdout.write(JSON.stringify({ summary: d.summary, changes }));' >"$out/docs-v3-v4.json"
 
-# 7. The README GIF: a tiny local app, rendered from its recording by domcast itself.
-python3 -m http.server 8731 --bind 127.0.0.1 --directory "$here/todo-app" >/dev/null 2>&1 &
-server=$!
-trap 'kill $server 2>/dev/null || true' EXIT
-sleep 1
-"$domcast" rec "$out/todo.dcast" "http://127.0.0.1:8731/" --viewport 1000x640 --opt --force --json -- node "$here/drive.cjs" todo >/dev/null
-"$domcast" export "$out/todo.dcast" -o "$root/docs/media/demo.gif" --fps 12 --size 800x512 --force --json >/dev/null
+# 5b. The streaming section: the app as the site embeds it, and one real stream of it.
+node "$demo_app/build.mjs" --out "$site/public/slackwater" --base /domcast/slackwater/ --only /app/ --chart /domcast/slackwater/chart/ --session >/dev/null
+cp "$PLAYER_DIST/player-live.min.js" "$assets/"
+embed="$(mktemp -d)"; mkdir "$embed/domcast"; ln -s "$site/public/slackwater" "$embed/domcast/slackwater"
+node "$demo_app/serve.mjs" 8734 "$embed" >/dev/null & pids+=($!)
+curl -s -o /dev/null --retry 20 --retry-delay 1 --retry-connrefused http://127.0.0.1:8734/domcast/slackwater/app/
+node "$here/stream.mjs" http://127.0.0.1:8734/domcast/slackwater/app/ "$out/stream-session.bin" "$PLAYER_DIST/player-live.min.js"
 
-# Every shipped file is optimized, including the ones patch and edit wrote (opt never makes a file
+# 5c. The extension's popup, as a picture.
+node "$here/extension.cjs" "$assets/extension.png"
+
+# 6. The to-do page. The README GIF is rendered from this recording by domcast itself.
+rec todo http://127.0.0.1:8731/ todo 1000x640
+# Every shipped file is optimized, including the ones patch wrote (opt never makes a file
 # bigger, and a second pass changes nothing).
 for f in "$out"/*.dcast; do
   "$domcast" opt "$f" --in-place --force --json >/dev/null
@@ -117,15 +125,23 @@ done
 
 # What the explanatory sections show, all about the agent run: its inspect output, one moment
 # frozen as static HTML, and the same run as an MP4 (the page compares their sizes honestly).
-"$domcast" inspect "$out/stripe.dcast" >"$out/stripe.inspect.txt"
-"$domcast" inspect "$out/stripe.dcast" --json >"$out/stripe.inspect.json"
-"$domcast" export "$out/stripe.dcast" --at 7.5s -o "$out/stripe.frozen.html" --force --json >/dev/null
-"$domcast" export "$out/stripe.dcast" -o "$out/stripe.mp4" --fps 30 --force --json >/dev/null
-(cd "$out" && "$domcast" verify stripe.dcast --browser --player "$assets/player.min.js" >stripe.verify.txt 2>&1)  # names the file, not this machine's path
-for f in demo demo.patched bun.v16 signup.redacted astro-v7; do "$domcast" inspect "$out/$f.dcast" >"$out/$f.inspect.txt"; done  # "view source" links
+# The two video renders are the slow part and don't depend on each other.
+"$domcast" export "$out/agent-run.dcast" -o "$out/agent-run.mp4" --fps 30 --force --json >/dev/null & mp4=$!
+"$domcast" export "$out/todo.dcast" -o "$root/docs/media/demo.gif" --fps 12 --size 800x512 --force --json >/dev/null & gif=$!
+"$domcast" inspect "$out/agent-run.dcast" >"$out/agent-run.inspect.txt"
+"$domcast" inspect "$out/agent-run.dcast" --json >"$out/agent-run.inspect.json"
+"$domcast" export "$out/agent-run.dcast" --at 7.5s -o "$out/agent-run.frozen.html" --force --json >/dev/null
+(cd "$out" && "$domcast" verify agent-run.dcast --browser --player "$assets/player.min.js" >agent-run.verify.txt 2>&1)  # names the file, not this machine's path
+for f in harbour pricing-tour pricing-tour.patched release.patched signup-form.redacted docs-v4; do "$domcast" inspect "$out/$f.dcast" >"$out/$f.inspect.txt"; done  # "view source" links
+wait $mp4; wait $gif
 
-# Every shipped file replays cleanly with the player the site ships.
-for f in "$out"/*.dcast; do
-  "$domcast" verify "$f" --browser --player "$assets/player.min.js" --json >/dev/null || { echo "verify failed: $f" >&2; exit 1; }
+# Every shipped file replays cleanly with the player the site ships (three at a time).
+files=("$out"/*.dcast)
+for ((i = 0; i < ${#files[@]}; i += 3)); do
+  checks=()
+  for f in "${files[@]:i:3}"; do
+    { "$domcast" verify "$f" --browser --player "$assets/player.min.js" --json >/dev/null || { echo "verify failed: $f" >&2; exit 1; }; } & checks+=($!)
+  done
+  for c in "${checks[@]}"; do wait "$c"; done
 done
 ls -la "$out"

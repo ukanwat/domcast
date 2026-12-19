@@ -1,0 +1,4 @@
+Tidal windows: Slackwater docs (http://127.0.0.1:8732/docs/tidal-windows/)
+  duration: 1.75s | viewport: 1280x800@1x (light) | events: 3 (kf: 1) | assets: 2 (52528 B)
+Pages:
+  @0.00s http://127.0.0.1:8732/docs/tidal-windows/ (Tidal windows: Slackwater docs)

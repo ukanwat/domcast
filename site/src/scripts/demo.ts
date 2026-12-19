@@ -1,11 +1,11 @@
 // The product-demos section: a click-through guided demo, driven by <domcast-player>, like an
-// interactive demo embed. Everything comes from the recording (rec/demo.dcast, made by
+// interactive demo embed. Everything comes from the recording (rec/pricing-tour.dcast, made by
 // recordings/demo.cjs):
 //   - steps are the file's marks (`domcast mark --label "…"`), and their labels are the tooltips;
 //   - each step's hotspot is the first recorded click after its mark, at the recorded position,
 //     with the clicked element outlined (its box measured in the replay);
 //   - Next plays the real recording up to the next step's click and waits there.
-// Tabs: "Patched later" swaps in demo.patched.dcast at the same step; "Made by an agent" shows how
+// Tabs: "Patched later" swaps in pricing-tour.patched.dcast at the same step; "Made by an agent" shows how
 // it was recorded.
 import { rectOf } from "./ops";
 
@@ -40,7 +40,7 @@ export function mountDemo(screen: HTMLElement, base: string) {
   screen.append(hole);
 
   let p: Player | null = null, steps: Step[] = [], i = 0, busy = false, byId: ((id: number) => Node | null) | null = null;
-  let file = "demo.dcast";
+  let file = "pricing-tour.dcast";
 
   const load = (f: string) => new Promise<Player>((res) => {
     const src = `${base}rec/${f}`;
@@ -126,9 +126,9 @@ export function mountDemo(screen: HTMLElement, base: string) {
       if (t.dataset.cap) cap.innerHTML = t.dataset.cap;
       const mode = t.dataset.demoTab;
       agentPane.hidden = mode !== "agent";
-      if (mode === "agent") { screen.classList.remove("waiting"); hole.hidden = true; p?.pause(); urlEl.textContent = "how demo.dcast was made"; return; }
-      const f = mode === "patched" ? "demo.patched.dcast" : "demo.dcast";
-      urlEl.textContent = mode === "patched" ? "resend.com/pricing · patched" : "resend.com/pricing · guided demo";
+      if (mode === "agent") { screen.classList.remove("waiting"); hole.hidden = true; p?.pause(); urlEl.textContent = "how pricing-tour.dcast was made"; return; }
+      const f = mode === "patched" ? "pricing-tour.patched.dcast" : "pricing-tour.dcast";
+      urlEl.textContent = mode === "patched" ? "slackwater.example/pricing · patched" : "slackwater.example/pricing · guided demo";
       const keep = i;
       if (f !== file) await ready(f);
       await show(mode === "patched" ? 0 : keep);

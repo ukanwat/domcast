@@ -1,5 +1,5 @@
-// Landing page behaviour (the cap.so-style page). Every replay is a <domcast-player> playing a
-// real file under rec/ (made by recordings/make.sh); the studio add-on draws the pointer.
+// Landing page behaviour. Every replay is a <domcast-player> playing a real
+// file under rec/ (made by recordings/make.sh); the studio add-on draws the pointer.
 // - the hero: show.ts plays the chapters in the laptop frame, one after another;
 // - each section card: its tab bar switches what the window shows (a moment of a recording,
 //   another file, a live search, a diff drawn on the page, or a text pane), and the caption
@@ -7,6 +7,7 @@
 import { mountShow } from "./show";
 import { rectOf } from "./ops";
 import { mountDemo } from "./demo";
+import { mountDuo } from "./live";
 
 type Player = {
   seek(ms: number): Promise<void>;
@@ -42,6 +43,7 @@ addEventListener("scroll", () => nav.classList.toggle("scrolled", scrollY > 8), 
 
 mountShow(document.getElementById("show")!);
 mountDemo(document.getElementById("demo")!, base);
+mountDuo(document.querySelector<HTMLElement>("[data-duo]")!);
 
 // ---- section cards ----
 function loaded(el: PlayerEl, src: string): Promise<Player> {

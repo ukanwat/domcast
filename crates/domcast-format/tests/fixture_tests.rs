@@ -33,7 +33,7 @@ fn fixtures(root: &Path) -> Vec<PathBuf> {
 fn committed_fixtures_verify() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let files = fixtures(&root);
-    assert!(files.iter().any(|p| p.ends_with("packages/player/tests/fixtures/focus-take.dcast")), "fixtures found: {files:?}");
+    assert!(files.iter().any(|p| p.ends_with("packages/player/tests/fixtures/focus-invite.dcast")), "fixtures found: {files:?}");
     let bad: Vec<String> = files
         .iter()
         .filter_map(|p| {

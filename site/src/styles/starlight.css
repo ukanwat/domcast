@@ -1,4 +1,4 @@
-/* Docs theme: the landing page's palette (src/styles/cap.css), so docs and landing read as one
+/* Docs theme: the landing page's palette (src/styles/landing.css), so docs and landing read as one
    site. One accent, red; neutral greys; light first. */
 :root {
   --sl-color-accent-low: #450a0a;

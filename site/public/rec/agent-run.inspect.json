@@ -1,0 +1,68 @@
+{
+  "title": "Plan a deep arrival: Slackwater docs",
+  "url": "http://127.0.0.1:8732/docs/deep-draught/",
+  "generator": "domcast/1.0.0",
+  "duration_ms": 9322,
+  "viewport": {
+    "w": 1280,
+    "h": 800,
+    "dpr": 1.0
+  },
+  "color_scheme": "light",
+  "pages": [
+    {
+      "t": 0,
+      "url": "http://127.0.0.1:8732/docs/",
+      "title": "Slackwater docs: Slackwater docs",
+      "epoch": 0
+    },
+    {
+      "t": 2149,
+      "url": "http://127.0.0.1:8732/docs/deep-draught/",
+      "title": "Plan a deep arrival: Slackwater docs",
+      "epoch": 1
+    }
+  ],
+  "clicks": [
+    {
+      "t_ms": 7503,
+      "node_id": 508,
+      "selector": "div > article > div:nth-of-type(2) > header > button",
+      "label": "Copy",
+      "x": 954.0,
+      "y": 182.0,
+      "loc": {
+        "role": "sectionheader",
+        "name": "",
+        "text": "plan.js Copy",
+        "css": "main > div > article > div:nth-of-type(2) > header"
+      }
+    }
+  ],
+  "console_errors": [],
+  "failed_network": [],
+  "markers": [
+    {
+      "t": 1108,
+      "name": "navigate",
+      "label": "Open \"Plan a deep arrival\""
+    },
+    {
+      "t": 3422,
+      "name": "find",
+      "label": "Find the code"
+    },
+    {
+      "t": 6685,
+      "name": "copy",
+      "label": "Copy the snippet"
+    }
+  ],
+  "stats": {
+    "events": 89,
+    "keyframes": 3,
+    "assets": 2,
+    "total_asset_bytes": 52528,
+    "audio_tracks": 0
+  }
+}

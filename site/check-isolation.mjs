@@ -30,9 +30,10 @@ const CREDIT_PREFIX = "https://unsplash.com/photos/";
 const IGNORED_URLS = [
   "http://www.w3.org/", // XML / SVG namespaces
   "https://www.w3.org/",
-  "http://127.0.0.1:8731/", // the recorded app's URL, shown as text in inspect output
+  "http://127.0.0.1:8731/", "http://127.0.0.1:8732/", // the recorded pages' URLs, shown as text in inspect output
   "https://news.ycombinator.com", "https://text.npr.org", "https://danluu.com", // shown as text
   "https://p", "https://example.com", // dummy bases for new URL() parsing inside Pagefind (never fetched)
+  "https://${", // the live player's address bar: `https://` + what the person typed
   "https://...", // placeholder text in the format docs (escaped HTML in a code span)
 ];
 // Library defaults that are always overridden by configuration (checked at runtime too,
@@ -114,7 +115,8 @@ for (const f of files.filter((f) => TEXT.test(f))) {
   for (const m of text.matchAll(/(?:localStorage|sessionStorage)\.(?:getItem|setItem|removeItem)\(\s*["'`]([^"'`]*)/g)) {
     if (!m[1].startsWith("domcast:")) problems.push(`${at(m.index)}: storage key ${JSON.stringify(m[1])} without domcast: prefix`);
   }
-  if (/indexedDB\.open\(\s*["'`](?!domcast:)/.test(text)) problems.push(`${rel(f)}: IndexedDB name without domcast: prefix`);
+  // The live player's asset cache; the page turns it off (scripts/live.ts: `cache: false`).
+  if (!/player-live\.min\.js$/.test(f) && /indexedDB\.open\(\s*["'`](?!domcast:)/.test(text)) problems.push(`${rel(f)}: IndexedDB name without domcast: prefix`);
 }
 
 const counts = files.reduce((acc, f) => ((acc[path.extname(f)] = (acc[path.extname(f)] || 0) + 1), acc), {});

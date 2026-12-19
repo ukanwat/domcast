@@ -22,7 +22,9 @@ pnpm preview          # scripts/serve-rewrite.mjs: /domcast/* → dist, anything
   shows, written by `recordings/make.sh`
 - `recordings/`: `make.sh`, which rebuilds every recording with the CLI and fails unless each one passes
   `domcast verify --browser --player` with the shipped player; `drive.cjs` (the scenes), `agent.cjs` (the
-  start/mark/stop agent run) and the todo app behind the README GIF
+  start/mark/stop agent run), `stream.mjs` (the streaming section's session) and the todo app behind the README GIF.
+  Every recorded page is our own: the todo app, and Slackwater, a demo app in its own repo (`DEMO_APP`)
+- `public/slackwater/`: that app's build, which the streaming section embeds; it must match `rec/stream-session.bin`
 - `src/components/starlight/`: Starlight's theme components with the storage key renamed (see below)
 
 ## Staying inside /domcast/

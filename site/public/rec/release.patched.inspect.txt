@@ -1,0 +1,10 @@
+Skarhaven: Slackwater (http://127.0.0.1:8732/app/)
+  duration: 21.63s | viewport: 1280x800@1x (light) | events: 483 (kf: 5) | assets: 4 (266970 B)
+Pages:
+  @0.00s http://127.0.0.1:8732/app/ (Skarhaven: Slackwater)
+Clicks:
+  @3.57s [n647] button div > div:nth-of-type(1) > div > div:nth-of-type(4) > button:nth-of-type(10) "Aldis" (778,222)
+  @5.42s [n379] generic section > header > div:nth-of-type(2) > button:nth-of-type(2) > span "Settle clashes" (1204,23)
+  @8.45s [n63] button body > main > div:nth-of-type(1) > aside > button "Search K" (103,70)
+  @12.07s [n359] generic section > header > div:nth-of-type(2) > button:nth-of-type(1) > span "Run the day" (1077,23)
+  @19.80s [n163] button div:nth-of-type(1) > aside > div:nth-of-type(3) > div > button "What's new 4.2.0" (103,745)

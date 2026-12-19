@@ -78,26 +78,26 @@ export function mountOps(root: HTMLElement) {
     const setUrl = (s: string) => (q("[data-vurl]").textContent = s);
 
     if (v.view === "player") {
-      only(screen); setUrl("stripe.dcast");
-      const p = await load("stripe.dcast");
+      only(screen); setUrl("agent-run.dcast");
+      const p = await load("agent-run.dcast");
       if (my !== token) return;
       await p.seek(0);
       if (visible) p.play();
     } else if (v.view === "search") {
-      only(screen); setUrl("stripe.dcast · search");
-      const p = await load("stripe.dcast");
+      only(screen); setUrl("agent-run.dcast · search");
+      const p = await load("agent-run.dcast");
       if (my !== token) return;
-      searchUi(p, "Accept a payment", my);
+      searchUi(p, "Find a window", my);
     } else if (v.view === "inspect") {
-      only(pre); setUrl("$ domcast inspect stripe.dcast");
-      const t = await text("stripe.inspect.txt");
+      only(pre); setUrl("$ domcast inspect agent-run.dcast");
+      const t = await text("agent-run.inspect.txt");
       if (my !== token) return;
       pre.textContent = t.trim();
     } else if (v.view === "patch" || v.view === "redact") {
       only(screen);
       const [a, b, at, la, lb] = v.view === "patch"
-        ? ["bun.dcast", "bun.v16.dcast", 900, "as recorded", "patched"]
-        : ["signup.dcast", "signup.redacted.dcast", -1, "as recorded", "redacted"];
+        ? ["release.dcast", "release.patched.dcast", 900, "as recorded", "patched"]
+        : ["signup-form.dcast", "signup-form.redacted.dcast", -1, "as recorded", "redacted"];
       const go = async (f: string, label: string) => {
         setUrl(f);
         const p = await load(f);
@@ -110,7 +110,7 @@ export function mountOps(root: HTMLElement) {
       await go(b as string, lb as string);
     } else if (v.view === "diff") {
       only(screen);
-      const d = await fetch(url("astro.diff.json")).then((r) => r.json());
+      const d = await fetch(url("docs-v3-v4.json")).then((r) => r.json());
       const go = async (f: string, newer: boolean) => {
         setUrl(f);
         for (const o of screen.querySelectorAll(".dbox")) o.remove();
@@ -122,23 +122,23 @@ export function mountOps(root: HTMLElement) {
         off();
         drawDiff(d, byId, newer, p.meta().viewport.w);
       };
-      extra.append(chip("v4", false, () => go("astro-v4.dcast", false)), chip("current", true, () => go("astro-v7.dcast", true)));
+      extra.append(chip("v3", false, () => go("docs-v3.dcast", false)), chip("v4", true, () => go("docs-v4.dcast", true)));
       const s = document.createElement("p");
       s.className = "vnote";
       s.textContent = `${d.summary.added} added · ${d.summary.removed} removed · ${d.summary.text} text edits`;
       extra.append(s);
-      await go("astro-v7.dcast", true);
+      await go("docs-v4.dcast", true);
     } else if (v.view === "freeze") {
       only(frame); setUrl("page.html · static, no scripts");
-      if (!frame.src) frame.src = url("stripe.frozen.html");
+      if (!frame.src) frame.src = url("agent-run.frozen.html");
       fitFrame();
     } else if (v.view === "export") {
-      only(video); setUrl("stripe.mp4 · pixels");
-      if (!video.src) video.src = url("stripe.mp4");
+      only(video); setUrl("agent-run.mp4 · pixels");
+      if (!video.src) video.src = url("agent-run.mp4");
       if (visible) video.play().catch(() => {});
       const s = document.createElement("p");
       s.className = "vnote";
-      s.innerHTML = `<b>stripe.dcast</b> ${sizes["stripe.dcast"] || ""} &nbsp;·&nbsp; <b>stripe.mp4</b> ${sizes["stripe.mp4"] || ""}`;
+      s.innerHTML = `<b>agent-run.dcast</b> ${sizes["agent-run.dcast"] || ""} &nbsp;·&nbsp; <b>agent-run.mp4</b> ${sizes["agent-run.mp4"] || ""}`;
       extra.append(s);
     }
   }
@@ -218,7 +218,7 @@ export function mountOps(root: HTMLElement) {
 
   const sizes: Record<string, string> = {};
   const kb = (n: number) => (n < 1048576 ? `${Math.round(n / 1024)} KB` : `${(n / 1048576).toFixed(1)} MB`);
-  for (const f of ["stripe.dcast", "stripe.mp4"]) {
+  for (const f of ["agent-run.dcast", "agent-run.mp4"]) {
     fetch(url(f), { method: "HEAD" }).then((r) => { const n = Number(r.headers.get("content-length")); if (n) sizes[f] = kb(n); }).catch(() => {});
   }
 

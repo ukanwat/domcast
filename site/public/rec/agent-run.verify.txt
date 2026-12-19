@@ -1,0 +1,1 @@
+verify agent-run.dcast: sanitized=true violations=0 browser_ok=true broken_imgs=0 unpainted=0 failed_fonts=0 console_errs=0 page_errs=0 tile_regions_bad=0/0 state_bad=0/18 seek_latency=12.40ms

@@ -1,0 +1,9 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Handover, Skarhaven</title><style>
+@font-face { font-family: Geist; src: url(/domcast/slackwater/assets/fonts/geist-latin-wght-normal.woff2) format("woff2"); font-weight: 100 900; }
+body { margin: 0; padding: 32px 36px; font-family: Geist; font-size: 13px; line-height: 1.45; color: #10222e; background: #fff; } h1 { font-size: 24px; font-weight: 560; letter-spacing: -.03em; margin: 0; } p { margin: 4px 0 20px; color: #4a5e6b; }
+table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; } thead th { position: sticky; top: 0; background: #fff; } th { text-align: left; font-weight: 540; border-bottom: 1.5px solid #10222e; padding: 6px 8px 6px 0; } td { border-bottom: 1px solid #dbe3e8; padding: 6px 8px 6px 0; } td:first-child { font-weight: 540; } .sign { display: flex; gap: 40px; margin-top: 44px; } .sign span { flex: 1; border-top: 1px solid #10222e; padding-top: 5px; color: #4a5e6b; }
+</style></head><body><h1>Night handover</h1><p>Skarhaven, Tue 14 October, written 07:36</p><table><thead><tr><th>Ship</th><th>Berth</th><th>Arrives</th><th>Leaves</th><th>Draught</th><th>Agent</th></tr></thead><tbody></tbody></table><div class="sign"><span>Going off</span><span>Coming on</span></div>
+<script src="/domcast/slackwater/assets/session.js" type="module"></script>
+<script type="module">import { ships, berths, clock, NOW } from "/domcast/slackwater/assets/harbour.js";
+document.querySelector("tbody").innerHTML = ships.filter((s) => s.arr + s.stay > NOW).sort((a, b) => a.arr - b.arr).map((s) => `<tr><td>${s.name}</td><td>${berths[s.berth].n}</td><td>${clock(s.arr)}</td><td>${clock(s.arr + s.stay)}</td><td>${s.draught.toFixed(1)} m</td><td>${s.agent.replace("&", "&amp;")}</td></tr>`).join("");</script></body></html>

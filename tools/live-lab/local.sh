@@ -41,7 +41,7 @@ up() {
   docker image inspect $C:run >/dev/null 2>&1 || docker build -q --target run -t $C:run "$HERE/local" >/dev/null
   docker rm -f $C >/dev/null 2>&1 || true
   # The media page's video: any short mp4 (the repo's sample).
-  [ -f "$HERE/site/clip.mp4" ] || cp "$REPO/site/public/rec/stripe.mp4" "$HERE/site/clip.mp4"
+  [ -f "$HERE/site/clip.mp4" ] || cp "$REPO/site/public/rec/agent-run.mp4" "$HERE/site/clip.mp4"
   docker run -d --init --name $C --cpus "${LAB_CPUS:-3}" --memory "${LAB_MEM:-3g}" --memory-swap "${LAB_MEM:-3g}" --shm-size 512m --cap-add NET_ADMIN \
     -e RTT -e JITTER -e KBPS -v "$HERE:/root/lab:ro" -v "$WORK/bin:/root/bin:ro" \
     -p 127.0.0.1:8080:8080 -p 127.0.0.1:8787:8787 -p 127.0.0.1:8788:8788 -p 127.0.0.1:9100:9100 $C:run sleep infinity >/dev/null

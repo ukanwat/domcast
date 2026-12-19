@@ -73,8 +73,8 @@ for (let i = 1; i <= ${SAMPLES}; i++) {
 }`;
 
 // Plus recordings of what real ones may hold: a scroll-driven animation, focus changes.
-// tests/fixtures/focus-take.dcast: a real take whose focus moves in a ptr with no id or x/y.
-const synthetic = [["scroll-timeline", scrollTimelineFile()], ["focus", focusFile()], ["focus-take.dcast", fs.readFileSync(path.join(here, "../fixtures/focus-take.dcast"))],
+// tests/fixtures/focus-invite.dcast: a real take whose focus moves in a ptr that names no node.
+const synthetic = [["scroll-timeline", scrollTimelineFile()], ["focus", focusFile()], ["focus-invite.dcast", fs.readFileSync(path.join(here, "../fixtures/focus-invite.dcast"))],
   // REVIEW-V1 M4: hover across a keyframe and a recorded class write (compared via data-dc-s).
   ...["hoverkf.dcast", "hoverclass.dcast"].map((n) => [n, fs.readFileSync(path.join(here, "../fixtures", n))])];
 for (const [name, file] of [...files.map((f) => [path.basename(f), fs.readFileSync(f)]), ...synthetic]) {

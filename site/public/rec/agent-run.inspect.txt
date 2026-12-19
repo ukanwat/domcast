@@ -1,0 +1,11 @@
+Plan a deep arrival: Slackwater docs (http://127.0.0.1:8732/docs/deep-draught/)
+  duration: 9.32s | viewport: 1280x800@1x (light) | events: 89 (kf: 3) | assets: 2 (52528 B)
+Pages:
+  @0.00s http://127.0.0.1:8732/docs/ (Slackwater docs: Slackwater docs)
+  @2.15s http://127.0.0.1:8732/docs/deep-draught/ (Plan a deep arrival: Slackwater docs)
+Clicks:
+  @7.50s [n508] sectionheader div > article > div:nth-of-type(2) > header > button "Copy" (954,182)
+Markers:
+  @1.11s navigate Open "Plan a deep arrival"
+  @3.42s find Find the code
+  @6.68s copy Copy the snippet

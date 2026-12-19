@@ -1,0 +1,7 @@
+Start free: Slackwater (http://127.0.0.1:8732/signup/)
+  duration: 5.34s | viewport: 1280x800@1x (light) | events: 185 (kf: 2) | assets: 43 (109891 B)
+Pages:
+  @0.00s http://127.0.0.1:8732/signup/ (Start free: Slackwater)
+Clicks:
+  @1.88s [n172] textbox #email "[REDACTED]" (252,316)
+  @3.63s [n180] textbox #name "" (252,405)
