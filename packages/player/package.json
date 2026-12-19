@@ -26,7 +26,8 @@
     "build": "node scripts/build.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "size": "node scripts/build.mjs --check-size"
+    "size": "node scripts/build.mjs --check-size",
+    "test:chrome": "node tests/chrome/cssom-realm.mjs"
   },
   "devDependencies": {
     "esbuild": "^0.25.0",
