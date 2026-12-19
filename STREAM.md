@@ -160,6 +160,16 @@ Hover, menu, typing, backspace and scroll use 15 reps; navigation uses 8, with 1
 | click → new page, first paint | 1579 / 2575 | 1714 / 4156 | 391 / 1259 |
 | click → new page, all visible images | 1579 / 2575 | 7785 / 16189 | 3145 / 14197 |
 
+**After the merge with dirty-subtree reads** (same harness, 15 reps):
+- hover 0.3 / 4.7 ms;
+- menu 172 / 366 ms (read stage 4.6 ms);
+- typing echo 7.6 / 17 ms (min 0.4; the p50 is the harness's frame polling);
+- Backspace 13.9 / 17 ms (min 0.5);
+- scroll 2.9 / 35 ms; nested scroller 3.8 / 18 ms;
+- first paint 559 / 1705 ms (8 reps);
+- visible images 6.7 / 14.5 s (8 reps);
+- corrections: 12 of 47 edits (all on the mask, veto and phone inputs), 0 of 30 scrolls.
+
 **Stages for the A+B build** (p50, ms):
 - *JS menu:* input up 77, CDP dispatch 2.3, read 7.6, frame down 80, apply 0.1, paint 8.
 - *Typing:* the remote confirmation arrives in about 2×one-way + 36 ms (read stage 36 ms, including the 33 ms reaction wait). The echo itself is local.
