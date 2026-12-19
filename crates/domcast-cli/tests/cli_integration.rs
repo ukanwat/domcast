@@ -1066,3 +1066,44 @@ async fn three_marks_are_three_markers() {
     let archive = DcastArchive::read_file(&out_path).unwrap();
     assert_eq!(archive.doc.meta.markers, archive.doc.markers());
 }
+
+/// M15: a recorder killed with SIGKILL takes its launched Chrome (and helpers) down with it.
+#[cfg(unix)]
+#[tokio::test]
+async fn sigkill_of_rec_does_not_orphan_chrome() {
+    if domcast_cdp::find_chrome_binary().is_err() {
+        return;
+    }
+    let mut routes = std::collections::HashMap::new();
+    routes.insert("/".to_string(), ("text/html".to_string(), b"<!doctype html><title>k</title><p>kill me".to_vec()));
+    let server = domcast_cdp::EphemeralServer::start(routes).await.unwrap();
+    let tmp = TempDir::new().unwrap();
+    let marker = format!("--dc-orphan-test={}", std::process::id());
+    // The pattern without its leading dashes (pgrep would take it for an option).
+    let pattern = marker.trim_start_matches('-').to_string();
+    let running = || Command::new("pgrep").args(["-f", &pattern]).output().map(|o| !o.stdout.is_empty()).unwrap_or(false);
+    let mut rec = domcast_bin()
+        .args(["rec", &format!("{}/", server.base_url), "--duration", "60s", "-o", tmp.path().join("k.dcast").to_str().unwrap()])
+        .env("CHROME_ARGS", &marker)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create(tmp.path().join("rec.log")).unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !running() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Chrome never started: {}",
+            std::fs::read_to_string(tmp.path().join("rec.log")).unwrap_or_default()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    rec.kill().unwrap(); // SIGKILL
+    rec.wait().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while running() {
+        assert!(std::time::Instant::now() < deadline, "Chrome outlived the killed recorder");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}

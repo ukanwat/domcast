@@ -60,6 +60,9 @@ impl Default for ChromeLaunchOpts {
 /// Owned Chrome/Chromium child process with automatic temp profile cleanup on drop.
 pub struct ChromeProcess {
     child: Child,
+    /// Write end of the watchdog's pipe: when this process dies (even by SIGKILL) the pipe
+    /// closes and the watchdog ends Chrome's process group.
+    watchdog: Option<std::process::ChildStdin>,
     user_data_dir: Option<tempfile::TempDir>,
     pub debug_port: u16,
     pub browser_ws_url: String,
@@ -121,6 +124,8 @@ impl ChromeProcess {
     pub async fn shutdown(mut self) {
         let _ = self.child.kill().await;
         let _ = self.child.wait().await;
+        // Closing the pipe also ends any Chrome helper still in the group.
+        self.watchdog.take();
         let _ = self.user_data_dir.take();
     }
 }
@@ -273,11 +278,15 @@ pub async fn launch_chrome(opts: &ChromeLaunchOpts) -> Result<ChromeProcess, Chr
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // Its own process group, so the watchdog can end Chrome and all its helpers at once.
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     let mut child = cmd.spawn().map_err(|source| ChromeError::Launch {
         path: chrome_path.clone(),
         source,
     })?;
+    let watchdog = child.id().and_then(spawn_watchdog);
 
     let stderr = child.stderr.take().expect("stderr piped");
     let ws_url = wait_for_devtools_ws(stderr, user_data_dir.path(), opts.startup_timeout).await;
@@ -300,6 +309,7 @@ pub async fn launch_chrome(opts: &ChromeLaunchOpts) -> Result<ChromeProcess, Chr
 
     Ok(ChromeProcess {
         child,
+        watchdog,
         user_data_dir: Some(user_data_dir),
         debug_port,
         browser_ws_url: ws_url,
@@ -549,6 +559,35 @@ fn urlencoding_component(s: &str) -> String {
         }
     }
     out
+}
+
+/// Starts a watchdog that ends Chrome's process group (`pgid`) once this process is gone: it
+/// blocks reading a pipe only we write to, which the OS closes when we die, however we die.
+/// Not polling; no-op off Unix.
+#[cfg(unix)]
+fn spawn_watchdog(pgid: u32) -> Option<std::process::ChildStdin> {
+    use std::os::unix::process::CommandExt;
+    let script = "cat >/dev/null; kill -TERM -\"$0\" 2>/dev/null && { sleep 2; kill -KILL -\"$0\" 2>/dev/null; }; exit 0";
+    let mut wd = std::process::Command::new("/bin/sh")
+        .args(["-c", script, &pgid.to_string()])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        // Its own group too: a Ctrl-C to our group must not take the watchdog down first.
+        .process_group(0)
+        .spawn()
+        .ok()?;
+    let stdin = wd.stdin.take();
+    // Reap it whenever it finishes.
+    std::thread::spawn(move || {
+        let _ = wd.wait();
+    });
+    stdin
+}
+
+#[cfg(not(unix))]
+fn spawn_watchdog(_pgid: u32) -> Option<std::process::ChildStdin> {
+    None
 }
 
 #[cfg(test)]
