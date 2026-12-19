@@ -2575,12 +2575,7 @@ impl<S: EventSink> RecorderEngine<S> {
         }
         let child_queue: Vec<String> =
             d.children.into_iter().filter(|s| self.child_sessions.contains_key(s) && !self.unreadable.contains(s)).collect();
-        if let Some(first) = child_queue.first() {
-            self.child_attempt = 0;
-            self.child_first_hash = None;
-            self.child_values = None;
-            cmds.extend(Self::child_read_cmds(first));
-        }
+        cmds.extend(self.children_read_cmds(&child_queue));
         cmds.extend(self.video_style_cmds());
         let boxes: Vec<u32> = self.values.sizes.keys().copied().filter(|id| self.mirror.nodes.contains_key(id)).collect();
         cmds.extend(boxes.into_iter().map(|id| CdpCommand::new("DOM.getBoxModel", json!({ "backendNodeId": self.page_backend(id) }), Followup::BoxSize { id })));
@@ -4609,8 +4604,9 @@ impl<S: EventSink> RecorderEngine<S> {
             return Vec::new();
         };
         let child_queue: Vec<String> = self.child_sessions.keys().filter(|s| !self.unreadable.contains(*s)).cloned().collect();
+        let cmds = self.children_read_cmds(&child_queue);
         self.read = Some(ReadInFlight { accepted: Some(mirror), child_queue, ..read });
-        self.next_child_read(now_ms)
+        if cmds.is_empty() { self.children_done(now_ms) } else { cmds }
     }
 
     fn child_structure_b(&mut self, session: String, mut mirror: Mirror, now_ms: u64) -> Vec<CdpCommand> {
@@ -4649,7 +4645,8 @@ impl<S: EventSink> RecorderEngine<S> {
         }
     }
 
-    /// One child frame read finished (`None`: failed); continues with the next one.
+    /// One child frame read finished (`None`: failed). The others' commands are already queued
+    /// behind it; the last one done continues the read.
     fn child_read_done(&mut self, session: &str, state: Option<(String, Mirror, Option<Value>)>, now_ms: u64) -> Vec<CdpCommand> {
         self.child_attempt = 0;
         self.child_first_hash = None;
@@ -4663,8 +4660,11 @@ impl<S: EventSink> RecorderEngine<S> {
                     read.children.insert(frame, (m, v));
                 }
                 read.child_queue.retain(|s| s != session);
+                if !read.child_queue.is_empty() {
+                    return Vec::new();
+                }
             }
-            return self.next_child_read(now_ms);
+            return self.children_done(now_ms);
         }
         let Some(read) = self.subtree.as_mut() else {
             return Vec::new();
@@ -4673,7 +4673,19 @@ impl<S: EventSink> RecorderEngine<S> {
             read.children.insert(frame, (m, v));
         }
         read.child_queue.retain(|s| s != session);
-        read.child_queue.first().map(|s| Self::child_read_cmds(s)).unwrap_or_default()
+        Vec::new()
+    }
+
+    /// Reads of all these child frames, sent at once: each frame is its own renderer (or at least
+    /// its own CDP session), so they answer side by side, and the read costs its slowest frame
+    /// instead of the sum. The answers are handled in this order, each with its follow-ups first,
+    /// so one frame's state (`child_*`) is settled before the next one's and ids are given in the
+    /// same order as one frame at a time.
+    fn children_read_cmds(&mut self, sessions: &[String]) -> Vec<CdpCommand> {
+        self.child_attempt = 0;
+        self.child_first_hash = None;
+        self.child_values = None;
+        sessions.iter().flat_map(|s| Self::child_read_cmds(s)).collect()
     }
 
     fn child_read_cmds(session: &str) -> Vec<CdpCommand> {
@@ -4692,16 +4704,11 @@ impl<S: EventSink> RecorderEngine<S> {
         cmds.into_iter().map(CdpCommand::pipelined).collect()
     }
 
-    /// Reads the next child frame, or continues with the `:defined` query once all are read.
-    fn next_child_read(&mut self, now_ms: u64) -> Vec<CdpCommand> {
+    /// Every child frame is read: continues with the `:defined` query.
+    fn children_done(&mut self, now_ms: u64) -> Vec<CdpCommand> {
         let Some(read) = self.read.as_mut() else {
             return Vec::new();
         };
-        if let Some(session) = read.child_queue.first().cloned() {
-            self.child_first_hash = None;
-            self.child_values = None;
-            return Self::child_read_cmds(&session);
-        }
         let tags = read.accepted.as_ref().map(|m| m.custom_tags()).unwrap_or_default();
         if tags.is_empty() {
             self.undefined_tags.clear();

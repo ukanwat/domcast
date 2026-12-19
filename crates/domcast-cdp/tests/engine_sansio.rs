@@ -4,6 +4,7 @@
 use domcast_cdp::engine::{CdpCommand, EventSink, Followup, RecordOpts, RecorderEngine};
 use domcast_format::{DcastEvent, DcastMeta, EventPayload, FrameSnapshot};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 #[derive(Default)]
 struct Collect {
@@ -1329,4 +1330,63 @@ fn a_held_keyframe_starts_the_capture_of_its_pixel_elements() {
     assert!(engine.has_keyframe(), "the held read became the keyframe: {methods:?}");
     let methods: Vec<&str> = methods.iter().map(String::as_str).collect();
     assert!(methods.contains(&"Page.startScreencast"), "the canvas's capture starts with its keyframe: {methods:?}");
+}
+
+/// A read asks every child frame at once (each answers in its own process), handles the answers
+/// one frame after the other, a frame that changed meanwhile read again included, and shows them
+/// all together.
+#[test]
+fn child_frames_are_read_at_once_and_shown_together() {
+    let mut page = Page { body: vec![(20, "iframe", String::new()), (30, "iframe", String::new()), (40, "iframe", String::new())], input_value: String::new() };
+    let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    let setup = engine.setup_commands();
+    answer(&mut engine, &mut page, setup, 0);
+    tick(&mut engine, &mut page, 10);
+    assert!(engine.has_keyframe());
+    for (s, f) in [("S1", "F20"), ("S2", "F30"), ("S3", "F40")] {
+        let attached = json!({ "sessionId": s, "targetInfo": { "type": "iframe", "targetId": f }, "waitingForDebugger": true });
+        for c in engine.handle_event("Target.attachedToTarget", &attached, 100) {
+            engine.handle_response(c.followup, Ok(&json!({})), 100);
+        }
+    }
+    let before = engine.sink().events.len();
+    let cmds = engine.tick(300);
+    let docs = |s: &str| cmds.iter().filter(|c| c.session.as_deref() == Some(s) && c.pipelined).count();
+    assert_eq!((docs("S1"), docs("S2"), docs("S3")), (3, 3, 3), "every frame's read goes out in the first batch");
+    // S2 changes between its two structure reads once; S3 is gone.
+    let mut s2_reads = 0;
+    let mut order = Vec::new();
+    let mut queue = cmds;
+    while !queue.is_empty() {
+        let cmd = queue.remove(0);
+        let more = match cmd.session.clone().as_deref() {
+            None => {
+                answer(&mut engine, &mut page, vec![cmd], 300);
+                Vec::new()
+            }
+            Some("S3") => engine.handle_response(cmd.followup, Err(()), 300),
+            Some(s) => {
+                order.push(s.to_string());
+                let r = if cmd.method == "DOM.getDocument" {
+                    s2_reads += usize::from(s == "S2");
+                    let text = if s == "S1" { "frame one" } else if s2_reads == 1 { "frame two, early" } else { "frame two" };
+                    Page { body: vec![(10, "p", text.into())], input_value: String::new() }.document()
+                } else {
+                    json!({ "strings": [], "documents": [] })
+                };
+                engine.handle_response(cmd.followup, Ok(&r), 300)
+            }
+        };
+        for (i, c) in more.into_iter().enumerate() {
+            queue.insert(i, c);
+        }
+    }
+    assert_eq!(order, ["S1", "S1", "S1", "S2", "S2", "S2", "S2", "S2", "S2"], "one frame's answers, its second try included, before the next one's");
+    let shown: Vec<String> = engine.sink().events[before..].iter().map(|e| serde_json::to_string(e).unwrap()).filter(|e| e.contains("frame ")).collect();
+    assert!(shown.iter().all(|e| !e.contains("early")), "{shown:?}");
+    let ts: BTreeSet<u64> = engine.sink().events[before..].iter().filter(|e| serde_json::to_string(e).unwrap().contains("frame ")).map(|e| e.t).collect();
+    assert_eq!(ts.len(), 1, "both frames at one time: {shown:?}");
+    assert!(shown.concat().contains("frame one") && shown.concat().contains("frame two"), "{shown:?}");
+    assert_eq!(engine.read_stats().unreadable_frames, 1);
 }
