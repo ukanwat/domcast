@@ -538,3 +538,69 @@ fn the_heartbeat_reads_bounded_chunks_on_large_pages() {
     let root = structure[0].params["backendNodeId"].as_u64().expect("a subtree read, not getDocument");
     assert!(![1, 2, 6].contains(&root), "a unit below the 6000-node body, not the document/html/body: {root}");
 }
+
+/// A sheet whose source cannot be read and whose CSSOM is hidden (a cross-origin sheet
+/// without its text) ends its read: source and CSSOM are each tried once, never in a loop.
+/// (stream-feel 184f1b5)
+#[test]
+fn an_unreadable_sheet_does_not_loop() {
+    let mut page = Page { body: vec![(10, "p", "a".into())], input_value: String::new() };
+    let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    let setup = engine.setup_commands();
+    answer(&mut engine, &mut page, setup, 0);
+    tick(&mut engine, &mut page, 10);
+    tick(&mut engine, &mut page, 60);
+    let added = json!({ "header": { "styleSheetId": "X1", "origin": "regular", "ownerNode": 4, "sourceURL": "https://cdn.other.test/a.css", "isConstructed": false, "disabled": false } });
+    let mut q = engine.handle_event("CSS.styleSheetAdded", &added, 100);
+    let mut sent = 0;
+    while !q.is_empty() {
+        sent += 1;
+        assert!(sent < 50, "the sheet read loops: {:?}", q.iter().map(|c| c.method.clone()).collect::<Vec<_>>());
+        let cmd = q.remove(0);
+        let more = match cmd.followup {
+            // No source text; the CSSOM node resolves, but its rules are hidden.
+            Followup::SheetSource { .. } => engine.handle_response(cmd.followup, Err(()), 100),
+            Followup::SheetObject { .. } => engine.handle_response(cmd.followup, Ok(&json!({ "object": { "objectId": "sheet-1" } })), 100),
+            Followup::SheetRules { .. } => engine.handle_response(cmd.followup, Ok(&json!({ "result": { "value": { "x": true } } })), 100),
+            f => engine.handle_response(f, Err(()), 100),
+        };
+        for (i, c) in more.into_iter().enumerate() {
+            q.insert(i, c);
+        }
+    }
+    // The next tick's state read starts and completes normally.
+    page.body.push((40, "p", "b".into()));
+    engine.handle_event("DOM.childNodeInserted", &json!({ "parentNodeId": 6, "previousNodeId": 10, "node": { "nodeId": 40, "backendNodeId": 40, "nodeType": 1, "localName": "p", "childNodeCount": 1 } }), 150);
+    let before = engine.read_stats().reads;
+    tick(&mut engine, &mut page, 200);
+    assert!(engine.read_stats().reads > before, "reads go on");
+}
+
+/// A cross-site navigation swaps renderer processes, whose backend node ids start over: the
+/// new document can have the same root id as the old one. It is still a new document (a new
+/// epoch, a nav event, a keyframe), not a diff. (stream-feel 184f1b5)
+#[test]
+fn a_new_document_with_the_same_root_id_is_a_new_document() {
+    let mut page = Page { body: vec![(10, "p", "first site".into())], input_value: String::new() };
+    let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    let setup = engine.setup_commands();
+    answer(&mut engine, &mut page, setup, 0);
+    tick(&mut engine, &mut page, 10);
+    tick(&mut engine, &mut page, 60);
+    assert_eq!(engine.read_stats().keyframes, 1);
+    // The main frame commits a navigation; the new document's ids repeat the old ones.
+    engine.handle_event("Page.frameNavigated", &json!({ "frame": { "id": "main", "url": "https://other.test/", "loaderId": "L2" } }), 100);
+    page.body = vec![(10, "p", "second site".into())];
+    engine.handle_event("Page.loadEventFired", &json!({}), 120);
+    for t in [130u64, 200, 300] {
+        tick(&mut engine, &mut page, t);
+    }
+    assert_eq!(engine.read_stats().keyframes, 2, "a keyframe for the new document");
+    let sink = engine.sink();
+    assert!(sink.events.iter().any(|e| matches!(e.payload, EventPayload::Nav(_))), "a nav event");
+    let epochs: Vec<u32> = sink.events.iter().filter_map(|e| match &e.payload { EventPayload::Kf(k) => Some(k.epoch), _ => None }).collect();
+    assert_eq!(epochs.len(), 2);
+    assert_ne!(epochs[0], epochs[1], "a new epoch");
+}

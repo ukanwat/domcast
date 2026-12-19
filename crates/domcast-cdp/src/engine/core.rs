@@ -25,6 +25,8 @@ pub const RESYNC_EVENT: &str = "Domcast.resync";
 /// After it, the heartbeat is a round-robin of bounded chunks: it catches what no event reports (values set by
 /// script, media sources) and checks the event-driven path (drift).
 const HEARTBEAT_MS: u64 = 1000;
+/// Dirty stylesheets re-read per tick (the rest wait for the next ticks).
+const SHEET_READS_PER_TICK: usize = 4;
 /// Largest heartbeat chunk (nodes): the most a subtree read can wait behind a heartbeat.
 const HEARTBEAT_CHUNK_NODES: usize = 2000;
 /// A change that waited longer than this for its read is reported (`ReadStats::late_reads`):
@@ -340,6 +342,8 @@ struct Values {
 /// What the timeline currently shows (the diff base).
 struct Shown {
     root: u32,
+    /// The main-frame document generation it belongs to (see `doc_gen`).
+    doc_gen: u64,
     tree: DomNode,
     inputs: BTreeMap<u32, InputState>,
     el_scroll: BTreeMap<u32, (f64, f64)>,
@@ -400,6 +404,8 @@ struct SubtreeRead {
 }
 
 struct ReadInFlight {
+    /// The main-frame document generation when it began.
+    doc_gen: u64,
     started: u64,
     values: Option<Value>,
     /// Consistent structure waiting for the child reads and the `:defined` query.
@@ -452,10 +458,19 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     shown: Option<Shown>,
     read: Option<ReadInFlight>,
     subtree: Option<SubtreeRead>,
+    /// Main-frame document generation: +1 at every committed main-frame navigation. A new
+    /// document is a new generation even when its node ids repeat the old one's (a cross-site
+    /// navigation swaps renderer processes, whose backend node ids start over).
+    doc_gen: u64,
+    /// The generation of the full read being accepted.
+    accepting_gen: u64,
     /// A structure being completed chunk by chunk: slot, partial state, chunks in flight.
     building: Option<(Slot, Mirror, usize)>,
     /// Heartbeat units still to verify in this cycle (popped from the end).
     hb_queue: Vec<u32>,
+    /// Earliest time of the next heartbeat chunk, and the spacing within the current cycle.
+    hb_next: u64,
+    hb_gap: u64,
     /// Child-frame read in progress: attempt, first structure hash, snapshot values.
     child_attempt: u8,
     child_first_hash: Option<u64>,
@@ -610,8 +625,12 @@ impl<S: EventSink> RecorderEngine<S> {
             shown: None,
             read: None,
             subtree: None,
+            doc_gen: 0,
+            accepting_gen: 0,
             building: None,
             hb_queue: Vec::new(),
+            hb_next: 0,
+            hb_gap: 0,
             child_attempt: 0,
             child_first_hash: None,
             child_values: None,
@@ -1121,7 +1140,13 @@ impl<S: EventSink> RecorderEngine<S> {
                 if let Some(s) = self.sheets.get_mut(&sid) {
                     s.mutated = true;
                 }
-                self.read_sheet(&sid)
+                // Only marked: the tick re-reads it. The event loop never waits on a read (a page
+                // editing rules every few ms would put it behind the wire, and with it every
+                // state read ordered after those events).
+                if self.sheets.contains_key(&sid) {
+                    self.sheets_dirty.insert(sid);
+                }
+                Vec::new()
             }
             "CSS.styleSheetRemoved" => {
                 let sid = str_at(p, "/styleSheetId");
@@ -1257,6 +1282,7 @@ impl<S: EventSink> RecorderEngine<S> {
             "Page.frameNavigated" => {
                 if p.pointer("/frame/parentId").is_none() {
                     self.need_get_document = true;
+                    self.doc_gen += 1;
                     self.top_frame_id = Some(str_at(p, "/frame/id"));
                     self.nav_url = str_at(p, "/frame/url");
                     // The browser's own error page stands in for a document that failed to load.
@@ -1718,7 +1744,7 @@ impl<S: EventSink> RecorderEngine<S> {
 
     /// Is the shown state the current document's (so changes can be read as subtrees)?
     fn shown_current(&self) -> bool {
-        self.shown.as_ref().is_some_and(|s| Some(s.root) == self.mirror.root)
+        self.shown.as_ref().is_some_and(|s| Some(s.root) == self.mirror.root && s.doc_gen == self.doc_gen)
     }
 
     /// How long the oldest pending change waited for this read.
@@ -1743,6 +1769,7 @@ impl<S: EventSink> RecorderEngine<S> {
         self.dirty = Dirty::default();
         self.building = None;
         self.read = Some(ReadInFlight {
+            doc_gen: self.doc_gen,
             started: now_ms,
             values: None,
             accepted: None,
@@ -1764,9 +1791,15 @@ impl<S: EventSink> RecorderEngine<S> {
     /// [`HEARTBEAT_CHUNK_NODES`] nodes), as an ordinary subtree read with its values. A cycle
     /// starts by re-reading sheets, the top layer and child frames.
     fn begin_heartbeat_chunk(&mut self, now_ms: u64) -> Vec<CdpCommand> {
+        // A cycle covers the document about once per HEARTBEAT_MS: chunks are spread over it
+        // (each still bounded), not run back to back.
+        if now_ms < self.hb_next {
+            return Vec::new();
+        }
         if self.hb_queue.is_empty() {
             self.hb_queue = self.heartbeat_units();
             self.hb_queue.reverse();
+            self.hb_gap = HEARTBEAT_MS / (self.hb_queue.len().max(1) as u64);
             self.top_dirty = true;
             self.sheets_dirty.extend(self.sheets.keys().cloned());
             self.dirty.children.extend(self.child_sessions.keys().filter(|s| !self.unreadable.contains(*s)).cloned());
@@ -1787,6 +1820,7 @@ impl<S: EventSink> RecorderEngine<S> {
                 stack.extend(Mirror::kids_of_pub(n));
             }
         }
+        self.hb_next = now_ms + self.hb_gap;
         let d = Dirty { trees: [unit].into_iter().collect(), values, ..Default::default() };
         self.begin_subtree_with(d, now_ms, true)
     }
@@ -2154,6 +2188,9 @@ impl<S: EventSink> RecorderEngine<S> {
     /// Some of `changed` is not explained (at or below it) by a change that events handled so
     /// far marked: the event-driven reads would have missed it.
     fn unexplained(&self, changed: &HashSet<u32>) -> bool {
+        // Synthetic nodes (sheet text, frame wrappers) are tracked by their own events (CSS,
+        // child sessions), not DOM events.
+        let changed: Vec<u32> = changed.iter().copied().filter(|c| *c < super::mirror::SYNTHETIC_ID_BASE).collect();
         let marks: Vec<u32> = self
             .dirty
             .trees
@@ -2289,7 +2326,8 @@ impl<S: EventSink> RecorderEngine<S> {
         if self.mirror.document_url() == "about:blank" && self.opts.url.is_some() && self.kf_count == 0 {
             return cmds;
         }
-        let new_doc = self.shown.as_ref().is_none_or(|s| s.root != root);
+        let doc_gen = self.accepting_gen;
+        let new_doc = self.shown.as_ref().is_none_or(|s| s.root != root || s.doc_gen != doc_gen);
         if new_doc {
             if !self.ready(now_ms) {
                 // Nothing partial is recorded: the readiness signals (load, fonts, sheets, the
@@ -2344,6 +2382,7 @@ impl<S: EventSink> RecorderEngine<S> {
         let epoch = self.epoch;
         self.shown = Some(Shown {
             root,
+            doc_gen: self.accepting_gen,
             tree: frame.tree.clone(),
             inputs: self.values.inputs.clone(),
             el_scroll: self.values.el_scroll.clone(),
@@ -2603,9 +2642,10 @@ impl<S: EventSink> RecorderEngine<S> {
         }
         // Sheets that changed while they were read (or that the heartbeat re-reads): once per
         // tick each, queued after this tick's state read so they never hold it up.
-        if !self.sheets_dirty.is_empty() {
+        if !self.sheets_dirty.is_empty() && self.sheets_reading.len() < SHEET_READS_PER_TICK {
             let mut sids: Vec<String> = self.sheets_dirty.iter().filter(|s| !self.sheets_reading.contains(*s)).cloned().collect();
             sids.sort();
+            sids.truncate(SHEET_READS_PER_TICK - self.sheets_reading.len());
             for sid in sids {
                 self.sheets_dirty.remove(&sid);
                 cmds.extend(self.read_sheet(&sid));
@@ -2938,13 +2978,17 @@ impl<S: EventSink> RecorderEngine<S> {
                         self.sheet_text_done(&sheet, Some(css), now_ms)
                     }
                     // Cross-origin sheets hide cssRules (and cannot be scripted): source is exact.
-                    None => {
+                    // Only when the CSSOM was read because the sheet was mutated: if the source
+                    // already failed (that is how we got here), the sheet is unreadable, and
+                    // asking for the source again would loop forever. (stream-feel 184f1b5)
+                    None if self.sheets.get(&sheet).is_some_and(|s| s.mutated) => {
                         if let Some(s) = self.sheets.get_mut(&sheet) {
                             s.mutated = false;
                         }
                         self.sheets_reading.remove(&sheet);
                         self.read_sheet(&sheet)
                     }
+                    None => self.sheet_text_done(&sheet, None, now_ms),
                 }
             }
             Followup::ResponseBody { url, mime, res_type } => {
@@ -3517,6 +3561,7 @@ impl<S: EventSink> RecorderEngine<S> {
             self.child_frames.insert(frame, m);
         }
         self.flush_held_until(read.started);
+        self.accepting_gen = read.doc_gen;
         let cmds = self.accept_state(mirror, read.values, child_values, read.started);
         self.flush_held();
         cmds
