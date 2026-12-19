@@ -1,7 +1,7 @@
 use super::core::{CdpCommand, RecordOpts, RecorderEngine};
 use super::sink::{ArchiveSink, EventSink, PendingArchive};
 use super::transport::{CdpTransport, Clock, TransportError, TransportEvent};
-use futures_util::lock::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use serde_json::Value;
 use thiserror::Error;
 
@@ -23,6 +23,9 @@ pub struct RecordingSession<T: CdpTransport, S: EventSink = ArchiveSink> {
     transport: T,
     engine: Mutex<RecorderEngine<S>>,
     clock: Box<dyn Clock>,
+    /// Asset byte reads (response bodies, resource contents): they change no page state, so
+    /// they run off the event loop ([`Self::pump`]) and never delay it.
+    background: Mutex<std::collections::VecDeque<CdpCommand>>,
 }
 
 impl<T: CdpTransport> RecordingSession<T, ArchiveSink> {
@@ -34,9 +37,7 @@ impl<T: CdpTransport> RecordingSession<T, ArchiveSink> {
     /// Ends the recording and returns the archive to pack.
     pub async fn finish(&self) -> PendingArchive {
         self.end().await;
-        self.engine
-            .lock()
-            .await
+        self.engine()
             .sink_mut()
             .take()
             .expect("ArchiveSink receives on_end from RecorderEngine::end")
@@ -49,12 +50,20 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
             transport,
             engine: Mutex::new(RecorderEngine::with_sink(opts, created_at, sink)),
             clock: Box::new(clock),
+            background: Mutex::new(std::collections::VecDeque::new()),
         }
+    }
+
+    /// The engine. Held only for synchronous engine calls, never across an await, so a plain
+    /// (blocking, starvation-free) mutex: an async mutex let a burst of page events starve the
+    /// task that drives state reads. (feat/stream-feel 19c3a53)
+    fn engine(&self) -> MutexGuard<'_, RecorderEngine<S>> {
+        self.engine.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Runs `f` on the sink (e.g. to read a live sink's state).
     pub async fn with_sink_mut<R>(&self, f: impl FnOnce(&mut S) -> R) -> R {
-        f(self.engine.lock().await.sink_mut())
+        f(self.engine().sink_mut())
     }
 
     pub fn transport(&self) -> &T {
@@ -67,13 +76,13 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
 
     /// Enables domains, installs the interaction reporter and snapshots the document.
     pub async fn setup(&self) -> Result<(), SessionError> {
-        let cmds = self.engine.lock().await.setup_commands();
+        let cmds = self.engine().setup_commands();
         self.execute(cmds).await
     }
 
     /// Navigates to `opts.url` if set.
     pub async fn begin(&self) -> Result<(), SessionError> {
-        let cmds = self.engine.lock().await.start_commands();
+        let cmds = self.engine().start_commands();
         self.execute(cmds).await
     }
 
@@ -87,47 +96,70 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
     /// Feeds one page event (for push-style transports such as `chrome.debugger.onEvent`).
     pub async fn handle_event(&self, ev: TransportEvent) {
         let now = self.now_ms();
-        let cmds = self.engine.lock().await.handle_event_from(ev.session.as_deref(), &ev.method, &ev.params, now);
+        let cmds = self.engine().handle_event_from(ev.session.as_deref(), &ev.method, &ev.params, now);
+        let (bytes, cmds): (Vec<CdpCommand>, Vec<CdpCommand>) = cmds.into_iter().partition(|c| c.is_asset_read());
+        self.background.lock().unwrap_or_else(|e| e.into_inner()).extend(bytes);
         let _ = self.execute(cmds).await;
+    }
+
+    /// Runs queued asset byte reads; returns how many ran. Call it from its own loop (natively
+    /// a task), so the event loop stays as current as the wire.
+    pub async fn pump(&self) -> usize {
+        let mut n = 0;
+        // A command leaves the queue only once handled: one interrupted (e.g. the host stops
+        // this loop) is run again by `end`, so no asset read is lost.
+        loop {
+            let next = self.background.lock().unwrap_or_else(|e| e.into_inner()).front().cloned();
+            let Some(cmd) = next else { break };
+            let _ = self.execute(vec![cmd]).await;
+            self.background.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+            n += 1;
+        }
+        n
     }
 
     pub async fn tick(&self) {
         let now = self.now_ms();
-        let cmds = self.engine.lock().await.tick(now);
+        let cmds = self.engine().tick(now);
         let _ = self.execute_with(cmds, true).await;
     }
 
     pub async fn read_stats(&self) -> super::core::ReadStats {
-        self.engine.lock().await.read_stats().clone()
+        self.engine().read_stats().clone()
     }
 
     pub async fn loading_frames(&self) -> usize {
-        self.engine.lock().await.loading_frames()
+        self.engine().loading_frames()
     }
 
     pub async fn navigation_error(&self) -> Option<String> {
-        self.engine.lock().await.navigation_error().map(|s| s.to_string())
+        self.engine().navigation_error().map(|s| s.to_string())
+    }
+
+    pub async fn read_in_flight(&self) -> bool {
+        self.engine().read_in_flight()
     }
 
     pub async fn has_keyframe(&self) -> bool {
-        self.engine.lock().await.has_keyframe()
+        self.engine().has_keyframe()
     }
 
     /// Adds a marker; returns its timeline timestamp (ms since the first keyframe).
     pub async fn mark(&self, name: &str, label: Option<&str>, selector: Option<&str>, data: Option<Value>) -> u64 {
         let now = self.now_ms();
-        let (t, cmd) = self.engine.lock().await.mark(name, label, selector, data, now);
+        let (t, cmd) = self.engine().mark(name, label, selector, data, now);
         let _ = self.execute_with(cmd.into_iter().collect(), true).await;
-        self.engine.lock().await.timeline_ms(t)
+        self.engine().timeline_ms(t)
     }
 
     /// Collects cached resources and fetch hints, then ends the stream (`EventSink::on_end`).
     /// Stop calling `run`/`tick` first.
     pub async fn end(&self) {
-        let cmds = self.engine.lock().await.finalize_commands();
+        self.pump().await;
+        let cmds = self.engine().finalize_commands();
         let _ = self.execute(cmds).await;
         let now = self.now_ms();
-        self.engine.lock().await.end(now);
+        self.engine().end(now);
     }
 
     /// Sends commands depth-first, feeding each result back and queueing follow-ups.
@@ -155,11 +187,7 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
                 });
             }
             let now = self.now_ms();
-            let more = self
-                .engine
-                .lock()
-                .await
-                .handle_response(cmd.followup, res.as_ref().map_err(|_| ()), now);
+            let more = self.engine().handle_response(cmd.followup, res.as_ref().map_err(|_| ()), now);
             for c in more.into_iter().rev() {
                 queue.push_front(c);
             }

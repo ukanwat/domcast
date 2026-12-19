@@ -235,6 +235,14 @@ impl CdpRecorder {
 
         let runner = session.clone();
         let run_task = tokio::spawn(async move { runner.run().await });
+        let pumper = session.clone();
+        let pump_task = tokio::spawn(async move {
+            loop {
+                if pumper.pump().await == 0 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        });
         let ticker = session.clone();
         let tick_task = tokio::spawn(async move {
             let mut every = tokio::time::interval(Duration::from_millis(50));
@@ -246,7 +254,7 @@ impl CdpRecorder {
         let recorder = Self {
             session,
             chrome,
-            tasks: vec![tick_task, run_task],
+            tasks: vec![tick_task, run_task, pump_task],
             cdp_ws_url,
             target_id,
             allow_error_pages: opts.allow_error_pages,
@@ -269,6 +277,11 @@ impl CdpRecorder {
     /// The first keyframe was captured (the recording is replayable from here on).
     pub async fn has_keyframe(&self) -> bool {
         self.session.has_keyframe().await
+    }
+
+    /// The recording session (engine + transport), e.g. to inspect read progress.
+    pub fn session(&self) -> &Arc<RecordingSession<WsTransport>> {
+        &self.session
     }
 
     pub fn cdp_ws_url(&self) -> &str {

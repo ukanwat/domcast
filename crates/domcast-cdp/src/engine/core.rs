@@ -228,6 +228,11 @@ impl CdpCommand {
         self.session = session.map(|s| s.to_string());
         self
     }
+
+    /// Reads asset bytes only (no page state): may run off the event loop.
+    pub fn is_asset_read(&self) -> bool {
+        matches!(self.followup, Followup::ResponseBody { .. } | Followup::ResourceContent { .. })
+    }
 }
 
 /// Cost, consistency and latency of state reads. Full reads are `getDocument` +
@@ -758,6 +763,11 @@ impl<S: EventSink> RecorderEngine<S> {
     /// browser's error page, not the requested document.
     pub fn navigation_error(&self) -> Option<&str> {
         self.nav_error.as_deref()
+    }
+
+    /// A state read (full or subtree) is in flight.
+    pub fn read_in_flight(&self) -> bool {
+        self.read.is_some() || self.subtree.is_some()
     }
 
     /// True once the first keyframe was emitted (the recording is replayable).
@@ -1433,12 +1443,13 @@ impl<S: EventSink> RecorderEngine<S> {
             // Owned sheets are part of the tree: the next diff carries the new text.
             self.reserialize_owner(sheet.owner, now_ms);
         }
-        if self.awaiting_ready && self.sheets_reading.is_empty() && self.loaded && self.fonts_ok {
+        if self.awaiting_ready && !self.first_sheet_reads_pending() && self.loaded && self.fonts_ok {
             self.trigger(now_ms);
         }
-        if self.sheets_dirty.remove(sid) {
-            return self.read_sheet(sid);
-        }
+        // Changed while it was read: the next tick reads it again. Not a follow-up here: a sheet
+        // that changes continuously (an animation editing its rules) would otherwise chain reads
+        // forever in front of whatever this command queue holds next (a state read, which then
+        // never completes). (feat/stream-feel 19c3a53)
         Vec::new()
     }
 
@@ -2124,8 +2135,13 @@ impl<S: EventSink> RecorderEngine<S> {
 
     /// Is the current document ready for its first keyframe?
     fn ready(&self, now_ms: u64) -> bool {
-        (self.loaded && self.fonts_ok && self.sheets_reading.is_empty())
-            || now_ms >= self.doc_started + READY_TIMEOUT_MS
+        (self.loaded && self.fonts_ok && !self.first_sheet_reads_pending()) || now_ms >= self.doc_started + READY_TIMEOUT_MS
+    }
+
+    /// A sheet is being read for the first time (its text is not known yet). Re-reads of a sheet
+    /// already read do not count: a page that changes a sheet continuously would never be ready.
+    fn first_sheet_reads_pending(&self) -> bool {
+        self.sheets_reading.iter().any(|sid| self.sheets.get(sid).is_some_and(|s| s.text.is_none()))
     }
 
     /// A consistent full state was read at `now_ms` (its start): emit a keyframe or the diff
@@ -2475,15 +2491,21 @@ impl<S: EventSink> RecorderEngine<S> {
                     // The heartbeat re-reads every state class, not only the DOM: an event that
                     // was missed (or never sent) cannot leave sheets or the top layer stale.
                     self.top_dirty = true;
-                    let mut sids: Vec<String> = self.sheets.keys().cloned().collect();
-                    sids.sort();
-                    for sid in sids {
-                        cmds.extend(self.read_sheet(&sid));
-                    }
+                    self.sheets_dirty.extend(self.sheets.keys().cloned());
                 }
                 cmds.extend(self.begin_read(now_ms));
             } else if self.shown_current() && !self.dirty.is_empty() {
                 cmds.extend(self.begin_subtree(now_ms));
+            }
+        }
+        // Sheets that changed while they were read (or that the heartbeat re-reads): once per
+        // tick each, queued after this tick's state read so they never hold it up.
+        if !self.sheets_dirty.is_empty() {
+            let mut sids: Vec<String> = self.sheets_dirty.iter().filter(|s| !self.sheets_reading.contains(*s)).cloned().collect();
+            sids.sort();
+            for sid in sids {
+                self.sheets_dirty.remove(&sid);
+                cmds.extend(self.read_sheet(&sid));
             }
         }
         if self.read.is_none() && self.subtree.is_none() {
