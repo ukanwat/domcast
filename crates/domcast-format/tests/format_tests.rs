@@ -1075,3 +1075,26 @@ fn focus_at_t_is_the_last_focus_or_blur_in_its_document() {
         assert_eq!(dom.cursor.as_ref().and_then(|c| c.focus), focus(t), "at {t}");
     }
 }
+
+/// `verify` flags a document whose children stop being one element (plus doctype/comments):
+/// events of a new document attributed to the old one (its `<head>` content added under the old
+/// root before the new keyframe) made a replay's documentElement a `<meta>`/text.
+#[test]
+fn verify_flags_a_corrupted_document_element() {
+    let root = match &make_base_doc(simple_tree(), Vec::new()).events[0].payload {
+        EventPayload::Kf(k) => k.frame.tree.id(),
+        _ => unreachable!(),
+    };
+    let clean = make_base_doc(simple_tree(), Vec::new());
+    assert!(!verify_invariants(&DcastArchive::new(clean)).iter().any(|v| v.code == "BAD_DOCUMENT_ELEMENT"));
+    let mut doc = make_base_doc(simple_tree(), Vec::new());
+    doc.events.push(
+        serde_json::from_str(&format!(
+            r##"[500,"mut",{{"epoch":0,"add":[{{"p":{root},"prev":null,"n":[900,"meta",{{"charset":"utf-8"}}]}},{{"p":{root},"prev":900,"n":[901,"#t","x"]}}]}}]"##
+        ))
+        .unwrap(),
+    );
+    let v = verify_invariants(&DcastArchive::new(doc));
+    assert!(v.iter().any(|x| x.code == "BAD_DOCUMENT_ELEMENT" && x.message.contains("<meta>")), "{v:?}");
+    assert!(v.iter().any(|x| x.code == "BAD_DOCUMENT_ELEMENT" && x.message.contains("text")), "{v:?}");
+}

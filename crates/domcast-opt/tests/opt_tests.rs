@@ -471,13 +471,20 @@ fn patch_pii_redaction_remove_set_dry_run_and_verify_no_pii() {
 
 #[test]
 fn edit_trim_cut_compress_idle_speed_and_audio() {
+    // A document's text lives in its element (a text child of the document fails `verify`).
     let tree = DomNode::Element {
         id: 0,
         tag: "#doc".into(),
         attrs: BTreeMap::new(),
-        children: vec![DomNode::Text {
-            id: 1,
-            text: "t0".into(),
+        children: vec![DomNode::Element {
+            id: 2,
+            tag: "html".into(),
+            attrs: BTreeMap::new(),
+            children: vec![DomNode::Text {
+                id: 1,
+                text: "t0".into(),
+            }],
+            ns: None,
         }],
         ns: None,
     };
@@ -568,7 +575,7 @@ fn edit_trim_cut_compress_idle_speed_and_audio() {
     assert_eq!(fast.doc.meta.duration_ms, 6000);
     assert!(fast.has_audio());
     assert_eq!(fast.doc.audio.len(), 1);
-    assert!(verify_invariants(&fast).is_empty());
+    assert!(verify_invariants(&fast).is_empty(), "{:?}", verify_invariants(&fast));
 }
 
 #[test]

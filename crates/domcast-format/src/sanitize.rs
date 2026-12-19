@@ -68,8 +68,9 @@ pub fn is_forbidden_attr(tag: &str, attr_name: &str) -> bool {
         return true;
     }
     // Page behaviour, not state: a replay runs none (focus is recorded as `ptr` focus/fv), and a
-    // player would only trigger the browser's blocked-autofocus warnings.
-    lower == "autofocus"
+    // player would only trigger the browser's blocked-autofocus warnings. `data-dc-s` is the
+    // replay's interaction state, set only from `ptr` (SCHEMA §5).
+    lower == "autofocus" || lower == "data-dc-s"
 }
 
 pub fn is_uri_attr(attr_name: &str) -> bool {

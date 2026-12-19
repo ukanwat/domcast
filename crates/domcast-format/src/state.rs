@@ -2177,8 +2177,58 @@ pub fn verify_invariants(archive: &DcastArchive) -> Vec<InvariantViolation> {
             _ => {}
         }
     }
+    verify_document_element(doc, &mut violations);
 
     violations
+}
+
+/// A document's children are at most one element (its `documentElement`, the keyframe's) plus
+/// doctype and comments, at every instant: a text node or a second element there means events of
+/// another document were attributed to this one (`BAD_DOCUMENT_ELEMENT`); a replay would make, e.g.,
+/// a `<head>` its document element.
+fn verify_document_element(doc: &DcastDocument, violations: &mut Vec<InvariantViolation>) {
+    // The current keyframe's document: its id, root element tag and element children.
+    let mut cur: Option<(u32, String, BTreeSet<u32>)> = None;
+    let mut bad = |t: u64, what: String| {
+        violations.push(InvariantViolation::new("BAD_DOCUMENT_ELEMENT", format!("@{:.2}s the document {what}", t as f64 / 1000.0)));
+    };
+    for ev in &doc.events {
+        match &ev.payload {
+            EventPayload::Kf(kf) => {
+                let DomNode::Element { id, children, .. } = &kf.frame.tree else { continue };
+                let elems: Vec<&DomNode> = children.iter().filter(|c| matches!(c, DomNode::Element { .. })).collect();
+                if children.iter().any(|c| matches!(c, DomNode::Text { .. })) || elems.len() > 1 {
+                    bad(ev.t, "has a text child or more than one element in its keyframe".into());
+                }
+                let tag = match elems.first() {
+                    Some(DomNode::Element { tag, .. }) => tag.clone(),
+                    _ => String::new(),
+                };
+                cur = Some((*id, tag, elems.iter().map(|e| e.id()).collect()));
+            }
+            EventPayload::Mut(m) => {
+                let Some((root, tag, elems)) = cur.as_mut() else { continue };
+                for id in &m.rem {
+                    elems.remove(id);
+                }
+                for a in m.add.iter().filter(|a| a.p == *root) {
+                    match &a.n {
+                        DomNode::Text { .. } => bad(ev.t, "gains a text node".into()),
+                        DomNode::Element { id, tag: t, .. } => {
+                            elems.insert(*id);
+                            if elems.len() > 1 {
+                                bad(ev.t, format!("gains a second element <{t}>"));
+                            } else if !tag.is_empty() && t != tag {
+                                bad(ev.t, format!("element becomes <{t}> (was <{tag}>)"));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn verify_frame_invariants(
