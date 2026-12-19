@@ -102,6 +102,9 @@ pub struct RecordOpts {
     /// Animate wheel scrolling in a launched browser (Chrome's default). Off makes each wheel
     /// input land at its final offset at once, so a state read never sees a scroll mid-way.
     pub smooth_scroll: bool,
+    /// The browser draws no scrollbars at all (`--hide-scrollbars`). Only a host that launched
+    /// the browser knows this; the native recorder sets it when it launched one headless.
+    pub hidden_scrollbars: bool,
 }
 
 impl Default for RecordOpts {
@@ -124,6 +127,7 @@ impl Default for RecordOpts {
             allow_error_pages: false,
             read_pacing: ReadPacing::RELAXED,
             smooth_scroll: true,
+            hidden_scrollbars: false,
         }
     }
 }
@@ -1322,10 +1326,10 @@ impl<S: EventSink> RecorderEngine<S> {
             inputs: self.values.inputs.values().cloned().collect(),
             top_layer: self.top_layer.clone(),
             scrollbar: self.scrollbar_w,
-            // A browser we launched headless draws no scrollbars at all (`--hide-scrollbars`),
-            // whatever the page's scrollbar styles (a `scrollbar-gutter: stable` it still keeps
-            // at the classic width); otherwise the measured gutter tells.
-            scrollbars: if self.opts.headless && self.opts.cdp_endpoint.is_none() {
+            // A browser launched with `--hide-scrollbars` draws no scrollbars at all, whatever
+            // the page's scrollbar styles (a `scrollbar-gutter: stable` it still keeps at the
+            // classic width); otherwise the measured gutter tells.
+            scrollbars: if self.opts.hidden_scrollbars {
                 Some(Scrollbars::Kind(ScrollbarKind::Hidden))
             } else {
                 self.scrollbar_w.map(|w| if w == 0 { Scrollbars::Kind(ScrollbarKind::Overlay) } else { Scrollbars::Gutter { gutter: w } })

@@ -197,6 +197,9 @@ impl CdpRecorder {
     /// Like [`start`](Self::start), with a live [`Tap`](crate::engine::Tap) (e.g. a stream) in
     /// front of the archive.
     pub async fn start_with_tap(opts: RecordOpts, tap: Option<Box<dyn crate::engine::Tap>>) -> Result<Self, RecorderError> {
+        let mut opts = opts;
+        // A browser launched here headless gets `--hide-scrollbars` (see `launch_chrome`).
+        opts.hidden_scrollbars = opts.cdp_endpoint.is_none() && opts.headless;
         let (chrome, resolved) = match opts.cdp_endpoint {
             Some(ref ep) => (None, resolve_cdp_endpoint(ep, opts.target.as_deref()).await?),
             None => {

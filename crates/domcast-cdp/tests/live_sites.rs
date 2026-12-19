@@ -455,11 +455,13 @@ async fn run_site(site: &Site, out: &Path) -> SiteResult {
     let browser_check = match domcast_cdp::verify_in_browser(&archive, &bytes, &format!("{MEDIA_MIN_JS}\n{PLAYER_MIN_JS}")).await {
         Ok(b) if b.passed => "ok".to_string(),
         Ok(b) => format!(
-            "FAIL fonts={:?} broken={:?} console={:?} page={:?}",
+            "FAIL fonts={:?} broken={:?} console={:?} page={:?} state={:?} tiles={:?}",
             b.failed_fonts,
             b.broken_images.iter().take(3).collect::<Vec<_>>(),
             b.console_errors.iter().take(3).map(|c| c.chars().take(160).collect::<String>()).collect::<Vec<_>>(),
-            b.page_errors.iter().take(2).collect::<Vec<_>>()
+            b.page_errors.iter().take(2).collect::<Vec<_>>(),
+            b.state_checks.iter().filter(|c| !c.ok).take(2).map(|c| format!("{}@{}: {:?}", c.path, c.t, c.mismatches.iter().take(2).collect::<Vec<_>>())).collect::<Vec<_>>(),
+            b.tile_regions.iter().filter(|c| !c.ok).take(2).map(|c| format!("{}@{} {:?} {:?}", c.id, c.t, c.ssim, c.note)).collect::<Vec<_>>()
         ),
         Err(e) => format!("FAIL {e}"),
     };
