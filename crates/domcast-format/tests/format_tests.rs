@@ -285,6 +285,7 @@ fn binary_roundtrip_and_asset_offsets() {
                 tx: None,
                 ty: None,
                 loc: None,
+                fv: None,
             }),
         ),
         DcastEvent::new(
@@ -596,6 +597,7 @@ fn virtual_dom_reconstruct_diff_search_playwright() {
             tx: None,
             ty: None,
             loc: None,
+            fv: None,
         }),
     ));
     doc.events.push(DcastEvent::new(

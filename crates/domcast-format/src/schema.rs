@@ -883,6 +883,9 @@ pub struct PtrEvent {
     pub hover: Option<Vec<u32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<u32>,
+    /// The focused element matches `:focus-visible` (keyboard focus ring); absent = not visible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fv: Option<bool>,
     /// Pointer position inside the target `id`'s border box as a fraction (0..1) of its
     /// width, so players can re-derive the cursor when edits reflow the layout.
     #[serde(default, skip_serializing_if = "Option::is_none")]

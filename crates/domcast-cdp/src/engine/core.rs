@@ -108,7 +108,8 @@ impl Slot {
 /// What an interaction-handle resolution is for.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Purpose {
-    Focus,
+    /// Focus moved; `fv` once its `:focus-visible` state is read.
+    Focus { fv: Option<bool> },
     SelAnchor { ao: usize, fo: usize, focus_handle: u64 },
     SelFocus { anchor: u32, ao: usize, fo: usize },
     Mark { name: String, label: Option<String>, sel: Option<String>, data: Option<Value> },
@@ -166,6 +167,8 @@ pub enum Followup {
     /// Accessibility role/name of a click target (`Accessibility.getPartialAXTree`).
     PointerAx { t: u64, event: Box<PtrEvent> },
     Take { t: u64, purpose: Purpose },
+    /// `:focus-visible` of a newly focused element (then its node id).
+    FocusVisible { t: u64, object: String },
     Node { t: u64, purpose: Purpose },
     /// Subtree read: a dirty subtree (`DOM.describeNode`, chunked like full reads).
     Subtree { root: u32 },
@@ -467,6 +470,7 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     iso_ctx: Option<i64>,
     nav_url: String,
     focus: Option<u32>,
+    focus_visible: Option<bool>,
     last_ptr: (f64, f64),
     last_hover_probe: Option<u64>,
 
@@ -477,6 +481,8 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     next_sheet_num: u32,
 
     canvas_hash: HashMap<u32, String>,
+    /// Latest frame of each canvas (asset key, width, height), re-stated after keyframes.
+    canvas_latest: HashMap<u32, (String, u32, u32)>,
     canvas_inflight: usize,
     last_canvas_t: u64,
     last_release_t: u64,
@@ -593,6 +599,7 @@ impl<S: EventSink> RecorderEngine<S> {
             top_frame_id: None,
             iso_ctx: None,
             focus: None,
+            focus_visible: None,
             last_ptr: (0.0, 0.0),
             last_hover_probe: None,
             sheets: HashMap::new(),
@@ -601,6 +608,7 @@ impl<S: EventSink> RecorderEngine<S> {
             sheets_dirty: HashSet::new(),
             next_sheet_num: 1,
             canvas_hash: HashMap::new(),
+            canvas_latest: HashMap::new(),
             canvas_inflight: 0,
             last_canvas_t: 0,
             last_release_t: 0,
@@ -1435,6 +1443,7 @@ impl<S: EventSink> RecorderEngine<S> {
                             tx: None,
                             ty: None,
                             loc: None,
+                            fv: None,
                         }),
                     );
                     return Vec::new();
@@ -1476,9 +1485,11 @@ impl<S: EventSink> RecorderEngine<S> {
             "f" => match handle("s") {
                 0 => {
                     self.focus = None;
+                    self.focus_visible = None;
+                    self.emit_focus(t);
                     Vec::new()
                 }
-                h => self.take(h, t, Purpose::Focus),
+                h => self.take(h, t, Purpose::Focus { fv: None }),
             },
             "sel" => self.take(
                 handle("a"),
@@ -1843,6 +1854,31 @@ impl<S: EventSink> RecorderEngine<S> {
         cmds
     }
 
+    /// The focus state (`focus` + `fv`) as a pointer-move event at `t`.
+    fn emit_focus(&mut self, t: u64) {
+        let (x, y) = self.last_ptr;
+        let epoch = self.epoch;
+        let (focus, fv) = (self.focus, self.focus_visible);
+        self.push(
+            t,
+            EventPayload::Ptr(PtrEvent {
+                epoch,
+                k: PtrKind::Move,
+                x,
+                y,
+                id: None,
+                sel: None,
+                label: None,
+                hover: None,
+                focus,
+                tx: None,
+                ty: None,
+                loc: None,
+                fv,
+            }),
+        );
+    }
+
     /// Drops the live values of a node that left the state.
     fn note_status(&mut self, url: &str, response: &Value) {
         if is_success(response) {
@@ -1858,6 +1894,7 @@ impl<S: EventSink> RecorderEngine<S> {
         self.values.media_src.remove(&id);
         self.values.el_scroll.remove(&id);
         self.canvas_hash.remove(&id);
+        self.canvas_latest.remove(&id);
     }
 
     /// Live values of one node, read by the engine in the isolated world (native getters the
@@ -2024,6 +2061,21 @@ impl<S: EventSink> RecorderEngine<S> {
         let scrolls: Vec<(u32, (f64, f64))> = self.values.el_scroll.iter().map(|(k, v)| (*k, *v)).collect();
         for (id, (x, y)) in scrolls {
             self.push(t, EventPayload::Scr(ScrEvent { epoch, id, x, y }));
+        }
+        // A keyframe is the full state: canvas pixels and focus are not in the tree, so they are
+        // re-stated right after it (seeking to any later time never depends on older events).
+        let mut canvases: Vec<(u32, (String, u32, u32))> = self
+            .canvas_latest
+            .iter()
+            .filter(|(id, _)| self.mirror.nodes.contains_key(id) || self.child_frames.values().any(|m| m.nodes.contains_key(id)))
+            .map(|(id, v)| (*id, v.clone()))
+            .collect();
+        canvases.sort_by_key(|(id, _)| *id);
+        for (id, (asset, w, h)) in canvases {
+            self.push(t, EventPayload::Can(domcast_format::CanEvent { epoch, id, asset, w, h }));
+        }
+        if self.focus.is_some() {
+            self.emit_focus(t);
         }
         self.kf_count += 1;
         self.stats.keyframes += 1;
@@ -2594,6 +2646,14 @@ impl<S: EventSink> RecorderEngine<S> {
             }
             Followup::Take { t, purpose } => {
                 match result.ok().and_then(|r| r.pointer("/result/objectId")).and_then(|o| o.as_str()) {
+                    // Focus: first whether it shows a focus ring (`:focus-visible`, read by the
+                    // engine with the isolated world's native matcher).
+                    Some(oid) if purpose == (Purpose::Focus { fv: None }) => vec![Self::call_on(
+                        oid,
+                        "function(){try{return this.matches(':focus-visible')}catch(e){return false}}",
+                        Vec::new(),
+                        Followup::FocusVisible { t, object: oid.to_string() },
+                    )],
                     Some(oid) => vec![CdpCommand::new(
                         "DOM.describeNode",
                         json!({ "objectId": oid }),
@@ -2606,6 +2666,14 @@ impl<S: EventSink> RecorderEngine<S> {
                         Vec::new()
                     }
                 }
+            }
+            Followup::FocusVisible { t, object } => {
+                let fv = result.ok().and_then(|r| r.pointer("/result/value")).and_then(|v| v.as_bool()).unwrap_or(false);
+                vec![CdpCommand::new(
+                    "DOM.describeNode",
+                    json!({ "objectId": object }),
+                    Followup::Node { t, purpose: Purpose::Focus { fv: Some(fv) } },
+                )]
             }
             Followup::Node { t, purpose } => {
                 let id = result
@@ -2630,27 +2698,10 @@ impl<S: EventSink> RecorderEngine<S> {
                         self.dirty.since.get_or_insert(t);
                         Vec::new()
                     }
-                    Purpose::Focus => {
+                    Purpose::Focus { fv } => {
                         self.focus = id;
-                        let (x, y) = self.last_ptr;
-                        let epoch = self.epoch;
-                        self.push(
-                            t,
-                            EventPayload::Ptr(PtrEvent {
-                                epoch,
-                                k: PtrKind::Move,
-                                x,
-                                y,
-                                id: None,
-                                sel: None,
-                                label: None,
-                                hover: None,
-                                focus: id,
-                                tx: None,
-                                ty: None,
-                                loc: None,
-                            }),
-                        );
+                        self.focus_visible = fv.filter(|v| *v);
+                        self.emit_focus(t);
                         Vec::new()
                     }
                     Purpose::SelAnchor { ao, fo, focus_handle } => self.take(
@@ -2694,6 +2745,7 @@ impl<S: EventSink> RecorderEngine<S> {
                 self.emit_asset(key.clone(), &mime, bytes);
                 let w = v.get("w").and_then(|w| w.as_u64()).unwrap_or(0) as u32;
                 let h = v.get("h").and_then(|h| h.as_u64()).unwrap_or(0) as u32;
+                self.canvas_latest.insert(id, (key.clone(), w, h));
                 let t = self.stamp(now_ms);
                 let epoch = self.epoch;
                 self.push(t, EventPayload::Can(domcast_format::CanEvent { epoch, id, asset: key, w, h }));
@@ -3068,6 +3120,7 @@ impl<S: EventSink> RecorderEngine<S> {
             tx: None,
             ty: None,
             loc: None,
+            fv: self.focus_visible,
         };
         match id {
             // The target's box gives the element-relative offset (tx/ty).

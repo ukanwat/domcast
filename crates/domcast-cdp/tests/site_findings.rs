@@ -236,3 +236,75 @@ async fn rendered_lazy_images_and_fonts_are_packed() {
     assert!(!events.contains("fonts/probe.woff2"), "font url() rewritten to its asset");
     assert!(events.contains("@font-face"), "the sheet is recorded");
 }
+
+/// A keyframe is the full state: each one is followed (same instant) by the latest bitmap of
+/// every canvas, and by the focus with its `:focus-visible` state (`fv`), so seeking past it
+/// never loses canvas pixels or the keyboard focus ring.
+#[tokio::test]
+async fn keyframes_restate_canvas_pixels_and_focus_visible() {
+    if find_chrome_binary().is_err() {
+        return;
+    }
+    let page = r#"<!doctype html><title>kf</title><body>
+<canvas id=c width=40 height=20></canvas>
+<button id=first>first</button> <button id=second style="margin-left:200px">second</button>
+<script>const g = c.getContext('2d'); g.fillStyle = 'red'; g.fillRect(0, 0, 40, 20);</script></body>"#;
+    let server = EphemeralServer::start(routes(&[("/", "text/html; charset=utf-8", page)])).await.unwrap();
+    let recorder = CdpRecorder::start(RecordOpts {
+        url: Some(format!("{}/", server.base_url)),
+        viewport_w: 800,
+        viewport_h: 600,
+        canvas_fps: 4,
+        keyframe_interval_ms: 700,
+        ..Default::default()
+    })
+    .await
+    .expect("start");
+    let user = user_of(&recorder).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    // Keyboard focus: a focus ring.
+    for ty in ["keyDown", "keyUp"] {
+        user.call("Input.dispatchKeyEvent", json!({ "type": ty, "key": "Tab", "code": "Tab", "windowsVirtualKeyCode": 9 }))
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    // Pointer focus: no ring.
+    let rect = eval(&user, "(() => { const r = document.getElementById('second').getBoundingClientRect(); return [r.x + 5, r.y + 5]; })()").await;
+    for ty in ["mousePressed", "mouseReleased"] {
+        user.call(
+            "Input.dispatchMouseEvent",
+            json!({ "type": ty, "x": rect[0], "y": rect[1], "button": "left", "clickCount": 1 }),
+        )
+        .await
+        .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    let (archive, _) = recorder.stop_with_report().await.expect("stop");
+
+    let end = reconstruct_at(&archive.doc, archive.doc.meta.duration_ms).unwrap();
+    let id_of = |sel: &str| end.query_selector_all(sel).unwrap()[0];
+    let (canvas, first, second) = (id_of("#c"), id_of("#first"), id_of("#second"));
+    let events = &archive.doc.events;
+    let first_can = events.iter().position(|e| matches!(&e.payload, EventPayload::Can(c) if c.id == canvas)).expect("a canvas frame");
+    let later_kfs: Vec<u64> = events[first_can..].iter().filter(|e| matches!(e.payload, EventPayload::Kf(_))).map(|e| e.t).collect();
+    assert!(later_kfs.len() >= 2, "refresh keyframes after the canvas frame: {later_kfs:?}");
+    for t in &later_kfs {
+        assert!(
+            events.iter().any(|e| e.t == *t && matches!(&e.payload, EventPayload::Can(c) if c.id == canvas)),
+            "keyframe at {t} re-states the canvas"
+        );
+    }
+    let focus: Vec<(u64, Option<u32>, Option<bool>)> = events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::Ptr(p) if p.focus.is_some() => Some((e.t, p.focus, p.fv)),
+            _ => None,
+        })
+        .collect();
+    assert!(focus.iter().any(|f| f.1 == Some(first) && f.2 == Some(true)), "keyboard focus is visible: {focus:?}");
+    assert!(focus.iter().any(|f| f.1 == Some(second) && f.2.is_none()), "pointer focus is not: {focus:?}");
+    for t in later_kfs.iter().filter(|t| focus.iter().any(|f| f.0 < **t)) {
+        assert!(focus.iter().any(|f| f.0 == *t), "keyframe at {t} re-states the focus");
+    }
+}
