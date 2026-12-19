@@ -29,6 +29,12 @@ pub struct EditOpts {
     pub audio_additions: Vec<AudioAddition>,
 }
 
+/// `compress_idle` setting for a pause threshold: pauses longer than `threshold_ms`
+/// collapse to a third of it, capped at 500ms.
+pub fn compress_idle_opts(threshold_ms: u64) -> (u64, u64) {
+    (threshold_ms, (threshold_ms / 3).min(500))
+}
+
 /// Applies trim, cut, idle compression, speed scaling, and audio additions to an archive.
 pub fn edit(archive: &DcastArchive, opts: &EditOpts) -> Result<DcastArchive> {
     let mut out = archive.clone();
