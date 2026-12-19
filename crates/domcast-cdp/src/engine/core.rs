@@ -1,6 +1,6 @@
 use super::boot::{
     INTERACTION_BINDING, INTERACTION_JS, ISOLATED_WORLD, OBJECT_GROUP, READ_CANVAS_FN,
-    READ_SHEET_FN, READ_VALUE_FN, VERIFY_SHEET_FN,
+    READ_MEDIA_FN, READ_SHEET_FN, READ_VALUE_FN, VERIFY_SHEET_FN,
 };
 use super::diff::{diff_attrs, diff_subtree_into, diff_trees, find, find_mut};
 use super::mirror::{Kind, Mirror, SerializeCtx, SynthIds, walk_pushed};
@@ -9,7 +9,7 @@ use crate::assets::{absolutize_css_urls, decode_data_url, infer_mime};
 use base64::Engine;
 use domcast_format::{
     ColorScheme, CssEvent, CssOp, DcastEvent, DcastMeta, DomNode, EventPayload, FrameSnapshot,
-    InpEvent, InputState, KfEvent, Locator, LogEvent, LogLevel, MarkEvent, MarkerEntry, MutEvent, Namespace, NavEvent,
+    InpEvent, InputState, KfEvent, Locator, LogEvent, MediaEvent, MediaKind, LogLevel, MarkEvent, MarkerEntry, MutEvent, Namespace, NavEvent,
     NavKind, NetEvent, PageEntry, PtrEvent, PtrKind, ScrEvent, SelEvent, StyleSheetRecord,
     TopLayerKind, TopLayerState, Viewport, VpEvent,
 };
@@ -115,6 +115,8 @@ pub enum Purpose {
     Mark { name: String, label: Option<String>, sel: Option<String>, data: Option<Value> },
     /// An input / scroll interaction: the node's live values are read next.
     Values,
+    /// A media element reported a playback event (`k`).
+    Media { k: MediaKind },
     /// A pointer down / up / click on the reported target; `kb`: no pointer (keyboard or
     /// `element.click()`), so the coordinates are the target's centre.
     Ptr { k: PtrKind, x: f64, y: f64, kb: bool },
@@ -167,6 +169,12 @@ pub enum Followup {
     /// Accessibility role/name of a click target (`Accessibility.getPartialAXTree`).
     PointerAx { t: u64, event: Box<PtrEvent> },
     Take { t: u64, purpose: Purpose },
+    /// Playback state of a media element reported by an event (then its node id).
+    MediaEventState { t: u64, k: MediaKind, object: String },
+    MediaNode { t: u64, k: MediaKind, state: Value },
+    /// Playback state read for a known media element (`DOM.resolveNode`, then the read).
+    MediaObject { id: u32, t: u64 },
+    MediaRead { id: u32, t: u64, k: MediaKind },
     /// `:focus-visible` of a newly focused element (then its node id).
     FocusVisible { t: u64, object: String },
     Node { t: u64, purpose: Purpose },
@@ -481,6 +489,15 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     next_sheet_num: u32,
 
     canvas_hash: HashMap<u32, String>,
+    /// Latest playback state of each synced media element (sampled at `t`).
+    media: HashMap<u32, (u64, MediaEvent)>,
+    /// Media elements to sample again (time due): just discovered, or settling after pause/seek.
+    media_due: HashMap<u32, u64>,
+    last_media_sample: u64,
+    /// `currentSrc` of media elements, from their playback reads.
+    media_src_read: HashMap<u32, String>,
+    /// Media elements read at least once.
+    media_seen: HashSet<u32>,
     /// Latest frame of each canvas (asset key, width, height), re-stated after keyframes.
     canvas_latest: HashMap<u32, (String, u32, u32)>,
     canvas_inflight: usize,
@@ -609,6 +626,11 @@ impl<S: EventSink> RecorderEngine<S> {
             next_sheet_num: 1,
             canvas_hash: HashMap::new(),
             canvas_latest: HashMap::new(),
+            media: HashMap::new(),
+            media_due: HashMap::new(),
+            last_media_sample: 0,
+            media_seen: HashSet::new(),
+            media_src_read: HashMap::new(),
             canvas_inflight: 0,
             last_canvas_t: 0,
             last_release_t: 0,
@@ -948,9 +970,7 @@ impl<S: EventSink> RecorderEngine<S> {
             .chain(self.child_frames.values())
             .flat_map(|m| {
                 let mut v = m.elements_by_tag("canvas");
-                v.extend(m.elements_by_tag("video").into_iter().filter(|id| {
-                    !self.values.media_src.get(id).is_some_and(|u| is_http(u))
-                }));
+                v.extend(m.elements_by_tag("video").into_iter().filter(|id| !self.media_source(*id).is_some_and(is_http)));
                 v
             })
             .collect();
@@ -1477,6 +1497,18 @@ impl<S: EventSink> RecorderEngine<S> {
                 }
                 h => self.take(h, t, Purpose::Values),
             },
+            "md" => {
+                let k = match v.get("r").and_then(|r| r.as_str()).unwrap_or("") {
+                    "play" => MediaKind::Play,
+                    "pause" => MediaKind::Pause,
+                    "seeked" => MediaKind::Seeked,
+                    "ratechange" => MediaKind::Rate,
+                    "volumechange" => MediaKind::Vol,
+                    "ended" => MediaKind::Ended,
+                    _ => return Vec::new(),
+                };
+                self.take(handle("s"), t, Purpose::Media { k })
+            }
             "v" => {
                 self.dirty.other = true;
                 self.dirty.since.get_or_insert(now_ms);
@@ -1854,6 +1886,101 @@ impl<S: EventSink> RecorderEngine<S> {
         cmds
     }
 
+    /// Media elements whose playback is recorded as `media` state: `<video>`/`<audio>` with a
+    /// fetchable source (its bytes are packed). Others are pixels (`opaque`).
+    fn is_synced_media(&self, id: u32) -> bool {
+        self.mirror.tag(id).is_some_and(|t| t.eq_ignore_ascii_case("video") || t.eq_ignore_ascii_case("audio"))
+            && self.media_source(id).is_some_and(is_http)
+    }
+
+    /// `currentSrc` of a media element: from its own playback read, else from `DOMSnapshot`.
+    fn media_source(&self, id: u32) -> Option<&str> {
+        self.media_src_read.get(&id).or_else(|| self.values.media_src.get(&id)).map(|s| s.as_str())
+    }
+
+    /// A playback state read at `t` for `id` (reason `k`): emitted, and kept for keyframes.
+    fn media_sampled(&mut self, id: u32, t: u64, k: MediaKind, v: &Value) {
+        // The same read says what the element plays (DOMSnapshot omits it for <audio>).
+        match v.get("src").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) {
+            Some(src) => {
+                self.media_src_read.insert(id, src.to_string());
+            }
+            None => {
+                self.media_src_read.remove(&id);
+            }
+        }
+        if !self.is_synced_media(id) {
+            return;
+        }
+        let num = |key: &str| v.get(key).and_then(|x| x.as_f64());
+        let ev = MediaEvent {
+            epoch: self.epoch,
+            id,
+            k,
+            ct: num("ct").unwrap_or(0.0),
+            p: v.get("p").and_then(|x| x.as_bool()).unwrap_or(true),
+            r: num("r").unwrap_or(1.0),
+            vol: num("vol"),
+            muted: v.get("muted").and_then(|x| x.as_bool()),
+        };
+        if matches!(k, MediaKind::Pause | MediaKind::Seeked) {
+            // The presented frame settles a moment later: read it again.
+            self.media_due.insert(id, t + 150);
+        }
+        self.media.insert(id, (t, ev.clone()));
+        self.push(t, EventPayload::Media(ev));
+    }
+
+    /// Media state at `t` extrapolated from the latest sample (position advances while playing).
+    fn media_state_at(&self, id: u32, t: u64) -> Option<MediaEvent> {
+        let (ts, ev) = self.media.get(&id)?;
+        let mut ev = MediaEvent { k: MediaKind::Time, epoch: self.epoch, ..ev.clone() };
+        if !ev.p {
+            ev.ct += t.saturating_sub(*ts) as f64 / 1000.0 * ev.r;
+        }
+        Some(ev)
+    }
+
+    /// Reads for media elements due a sample: newly seen ones, settling ones, and a drift
+    /// sample about once a second while playing.
+    fn media_reads(&mut self, now_ms: u64) -> Vec<CdpCommand> {
+        let Some(ctx) = self.iso_ctx else { return Vec::new() };
+        if self.shown.is_none() {
+            return Vec::new();
+        }
+        let mut ids: Vec<u32> = Vec::new();
+        // Every media element is read once; the read tells whether its source is packable.
+        for id in self.mirror.elements_by_tag("video").into_iter().chain(self.mirror.elements_by_tag("audio")) {
+            if self.media_seen.insert(id) {
+                self.media_due.insert(id, now_ms);
+            }
+        }
+        self.media_due.retain(|id, due| {
+            if *due <= now_ms {
+                ids.push(*id);
+                false
+            } else {
+                true
+            }
+        });
+        if now_ms >= self.last_media_sample + 1000 {
+            self.last_media_sample = now_ms;
+            ids.extend(self.media.iter().filter(|(_, (_, e))| !e.p).map(|(id, _)| *id));
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        ids.retain(|id| self.mirror.nodes.contains_key(id));
+        ids.into_iter()
+            .map(|id| {
+                CdpCommand::new(
+                    "DOM.resolveNode",
+                    json!({ "backendNodeId": id, "executionContextId": ctx, "objectGroup": OBJECT_GROUP }),
+                    Followup::MediaObject { id, t: now_ms },
+                )
+            })
+            .collect()
+    }
+
     /// The focus state (`focus` + `fv`) as a pointer-move event at `t`.
     fn emit_focus(&mut self, t: u64) {
         let (x, y) = self.last_ptr;
@@ -1895,6 +2022,10 @@ impl<S: EventSink> RecorderEngine<S> {
         self.values.el_scroll.remove(&id);
         self.canvas_hash.remove(&id);
         self.canvas_latest.remove(&id);
+        self.media.remove(&id);
+        self.media_due.remove(&id);
+        self.media_src_read.remove(&id);
+        self.media_seen.remove(&id);
     }
 
     /// Live values of one node, read by the engine in the isolated world (native getters the
@@ -2077,6 +2208,13 @@ impl<S: EventSink> RecorderEngine<S> {
         if self.focus.is_some() {
             self.emit_focus(t);
         }
+        let mut media: Vec<u32> = self.media.keys().copied().filter(|id| self.is_synced_media(*id)).collect();
+        media.sort_unstable();
+        for id in media {
+            if let Some(ev) = self.media_state_at(id, t) {
+                self.push(t, EventPayload::Media(ev));
+            }
+        }
         self.kf_count += 1;
         self.stats.keyframes += 1;
         self.kf_due = false;
@@ -2250,6 +2388,9 @@ impl<S: EventSink> RecorderEngine<S> {
             } else if self.shown_current() && !self.dirty.is_empty() {
                 cmds.extend(self.begin_subtree(now_ms));
             }
+        }
+        if self.read.is_none() && self.subtree.is_none() {
+            cmds.extend(self.media_reads(now_ms));
         }
         if self.opts.canvas_fps > 0
             && self.shown.is_some()
@@ -2648,6 +2789,13 @@ impl<S: EventSink> RecorderEngine<S> {
                 match result.ok().and_then(|r| r.pointer("/result/objectId")).and_then(|o| o.as_str()) {
                     // Focus: first whether it shows a focus ring (`:focus-visible`, read by the
                     // engine with the isolated world's native matcher).
+                    // Media: the playback state first (closest to the event), then the node.
+                    Some(oid) if let Purpose::Media { k } = purpose => vec![Self::call_on(
+                        oid,
+                        READ_MEDIA_FN,
+                        Vec::new(),
+                        Followup::MediaEventState { t, k, object: oid.to_string() },
+                    )],
                     Some(oid) if purpose == (Purpose::Focus { fv: None }) => vec![Self::call_on(
                         oid,
                         "function(){try{return this.matches(':focus-visible')}catch(e){return false}}",
@@ -2666,6 +2814,32 @@ impl<S: EventSink> RecorderEngine<S> {
                         Vec::new()
                     }
                 }
+            }
+            Followup::MediaEventState { t, k, object } => {
+                let Some(state) = result.ok().and_then(|r| r.pointer("/result/value")).cloned() else {
+                    return Vec::new();
+                };
+                vec![CdpCommand::new(
+                    "DOM.describeNode",
+                    json!({ "objectId": object }),
+                    Followup::MediaNode { t, k, state },
+                )]
+            }
+            Followup::MediaNode { t, k, state } => {
+                if let Some(id) = result.ok().and_then(|r| r.pointer("/node/backendNodeId")).and_then(|n| n.as_u64()) {
+                    self.media_sampled(id as u32, t, k, &state);
+                }
+                Vec::new()
+            }
+            Followup::MediaObject { id, t } => match result.ok().and_then(|r| r.pointer("/object/objectId")).and_then(|o| o.as_str()) {
+                Some(oid) => vec![Self::call_on(oid, READ_MEDIA_FN, Vec::new(), Followup::MediaRead { id, t, k: MediaKind::Time })],
+                None => Vec::new(),
+            },
+            Followup::MediaRead { id, t, k } => {
+                if let Some(state) = result.ok().and_then(|r| r.pointer("/result/value")).cloned() {
+                    self.media_sampled(id, t, k, &state);
+                }
+                Vec::new()
             }
             Followup::FocusVisible { t, object } => {
                 let fv = result.ok().and_then(|r| r.pointer("/result/value")).and_then(|v| v.as_bool()).unwrap_or(false);
@@ -2693,6 +2867,8 @@ impl<S: EventSink> RecorderEngine<S> {
                         self.pointer_on(t, k, x, y, id, kb)
                     }
                     _ if id.is_none() => Vec::new(),
+                    // Media events resolve through MediaEventState / MediaNode instead.
+                    Purpose::Media { .. } => Vec::new(),
                     Purpose::Values => {
                         self.dirty.values.extend(id);
                         self.dirty.since.get_or_insert(t);
@@ -3516,7 +3692,28 @@ fn is_non_asset_type(res_type: &str) -> bool {
 /// error page: only those are what the browser loaded.
 fn is_success(p: &Value) -> bool {
     let status = p.pointer("/response/status").and_then(|s| s.as_u64()).unwrap_or(0);
-    (200..300).contains(&status) || status == 304
+    match status {
+        // A range response is the resource only if the range is all of it.
+        206 => is_whole_range(p),
+        _ => (200..300).contains(&status) || status == 304,
+    }
+}
+
+/// `Content-Range: bytes 0-(N-1)/N`: a 206 that carries the whole resource.
+fn is_whole_range(p: &Value) -> bool {
+    let range = p
+        .pointer("/response/headers")
+        .and_then(|h| h.as_object())
+        .and_then(|h| h.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-range")))
+        .and_then(|(_, v)| v.as_str())
+        .unwrap_or("");
+    let Some((span, total)) = range.trim().strip_prefix("bytes ").and_then(|r| r.split_once('/')) else {
+        return false;
+    };
+    let (Some((start, end)), Ok(total)) = (span.split_once('-'), total.trim().parse::<u64>()) else {
+        return false;
+    };
+    start.trim() == "0" && end.trim().parse::<u64>().is_ok_and(|e| e + 1 == total)
 }
 
 fn collect_frame_resources(frame_tree: &Value, out: &mut Vec<(String, String, String, String)>) {

@@ -372,3 +372,98 @@ async fn recorded_scroll_matches_the_live_page_at_rest() {
     }
     assert!((scrolls.last().unwrap().1 - at_rest.last().unwrap()).abs() < 1.0, "{scrolls:?} vs {samples:?}");
 }
+
+/// 8 kHz mono 8-bit PCM WAV of `secs` seconds (a quiet tone).
+fn wav(secs: u32) -> Vec<u8> {
+    let n = 8000 * secs;
+    let mut b = Vec::new();
+    b.extend(b"RIFF");
+    b.extend((36 + n).to_le_bytes());
+    b.extend(b"WAVEfmt ");
+    b.extend(16u32.to_le_bytes());
+    b.extend(1u16.to_le_bytes());
+    b.extend(1u16.to_le_bytes());
+    b.extend(8000u32.to_le_bytes());
+    b.extend(8000u32.to_le_bytes());
+    b.extend(1u16.to_le_bytes());
+    b.extend(8u16.to_le_bytes());
+    b.extend(b"data");
+    b.extend(n.to_le_bytes());
+    b.extend((0..n).map(|i| 128u8.wrapping_add(((i / 8) % 2 * 16) as u8)));
+    b
+}
+
+/// Media with a fetchable source: its bytes are packed and its playback is recorded as `media`
+/// state (full state per event; a `time` sample after every keyframe; drift samples while
+/// playing), matching the live element.
+#[tokio::test]
+async fn media_playback_is_recorded_as_state() {
+    if find_chrome_binary().is_err() {
+        return;
+    }
+    let page = r#"<!doctype html><title>media</title><body><audio id=a src="/tone.wav" muted preload="auto" controls></audio></body>"#;
+    let mut r = routes(&[("/", "text/html; charset=utf-8", page)]);
+    r.insert("/tone.wav".into(), ("audio/wav".into(), wav(4)));
+    let server = EphemeralServer::start(r).await.unwrap();
+    let recorder = CdpRecorder::start(RecordOpts {
+        url: Some(format!("{}/", server.base_url)),
+        viewport_w: 800,
+        viewport_h: 600,
+        canvas_fps: 0,
+        keyframe_interval_ms: 900,
+        ..Default::default()
+    })
+    .await
+    .expect("start");
+    let user = user_of(&recorder).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    // A user gesture, like a real click on play.
+    let played = user
+        .call(
+            "Runtime.evaluate",
+            json!({ "expression": "document.getElementById('a').play().then(() => 'ok', (e) => String(e))", "awaitPromise": true, "returnByValue": true, "userGesture": true }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(played["result"]["value"], "ok");
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    let paused_at = eval(&user, "(() => { const a = document.getElementById('a'); a.pause(); return a.currentTime; })()").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    eval(&user, "document.getElementById('a').currentTime = 0.5").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Where the seek landed live (a source without range support is not seekable: 0).
+    let seeked_to = eval(&user, "document.getElementById('a').currentTime").await.as_f64().unwrap();
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let (archive, _) = recorder.stop_with_report().await.expect("stop");
+
+    let end = reconstruct_at(&archive.doc, archive.doc.meta.duration_ms).unwrap();
+    let id = end.query_selector_all("#a").unwrap()[0];
+    let src = match end.nodes.get(&id) {
+        Some(domcast_format::VNode::Element { attrs, .. }) => attrs.get("src").cloned(),
+        _ => None,
+    };
+    assert!(src.is_some_and(|s| s.starts_with("dcast://a/")), "media bytes packed and referenced");
+    let media: Vec<(u64, domcast_format::MediaEvent)> = archive
+        .doc
+        .events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::Media(m) if m.id == id => Some((e.t, m.clone())),
+            _ => None,
+        })
+        .collect();
+    use domcast_format::MediaKind as K;
+    let of = |k: K| media.iter().filter(move |(_, m)| m.k == k).collect::<Vec<_>>();
+    assert!(of(K::Play).iter().any(|(_, m)| !m.p), "{media:?}");
+    let paused_at = paused_at.as_f64().unwrap();
+    assert!(of(K::Pause).iter().any(|(_, m)| m.p && (m.ct - paused_at).abs() < 0.1), "pause at {paused_at}: {media:?}");
+    assert!(of(K::Seeked).iter().any(|(_, m)| m.p && (m.ct - seeked_to).abs() < 0.05), "seek to {seeked_to}: {media:?}");
+    let play_t = of(K::Play)[0].0;
+    let pause_t = of(K::Pause)[0].0;
+    assert!(of(K::Time).iter().any(|(t, m)| *t > play_t && *t < pause_t && !m.p), "drift samples while playing: {media:?}");
+    let first = media[0].0;
+    for e in archive.doc.events.iter().filter(|e| e.t > first && matches!(e.payload, EventPayload::Kf(_))) {
+        assert!(media.iter().any(|(t, m)| *t == e.t && m.k == K::Time), "keyframe at {} has a media sample", e.t);
+    }
+    assert!(domcast_format::verify_invariants(&archive).is_empty());
+}

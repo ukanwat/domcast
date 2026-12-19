@@ -18,7 +18,7 @@ pub use sanitize::{
     sanitize_frame, sanitize_node, sanitize_stylesheet,
 };
 pub use schema::{
-    ASSET_URL_PREFIX, AssetEntry, AudioKind, AudioTrack, CanEvent, ColorScheme, CssEvent, CssOp,
+    ASSET_URL_PREFIX, AssetEntry, AudioKind, AudioTrack, CanEvent, MediaEvent, MediaKind, ColorScheme, CssEvent, CssOp,
     DcastDocument, DcastEvent, DcastMeta, DomNode, EventPayload, FLAG_HAS_AUDIO, FLAG_HAS_TRACE,
     FLAG_SANITIZED, FORMAT_VERSION, FrameSnapshot, InpEvent, InputState, KfEvent, Locator, LogEvent,
     LogLevel, MAGIC, MarkEvent, MarkerEntry, MutAdd, MutEvent, Namespace, NavEvent, NavKind,

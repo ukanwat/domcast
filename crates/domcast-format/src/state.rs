@@ -399,6 +399,8 @@ impl VirtualDom {
                 self.canvas_assets
                     .insert(can.id, (can.asset.clone(), can.w, can.h));
             }
+            // Media playback state does not change the DOM.
+            EventPayload::Media(_) => {}
             EventPayload::Nav(nav) => {
                 self.url = nav.url.clone();
                 self.title = nav.title.clone();
