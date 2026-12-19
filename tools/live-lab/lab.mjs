@@ -22,7 +22,7 @@ const J = (f, o) => appendFileSync(`${out}/${f}`, JSON.stringify(o) + "\n");
 const port = 9500 + (live ? 1 : 2) + Math.floor(Math.random() * 40) * 2;
 const prof = `/tmp/dc-lab-${port}`;
 // NO SOUND on the Mac: --mute-audio always.
-const chrome = spawn("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", ["--headless=new", "--no-sandbox", "--hide-scrollbars", "--mute-audio", "--disable-background-timer-throttling", `--remote-debugging-port=${port}`, `--user-data-dir=${prof}`, `--window-size=${W},${H}`, "about:blank"], { stdio: "ignore" });
+const chrome = spawn("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", ["--headless=new", "--disable-features=OptimizationGuideModelDownloading,OptimizationHintsFetching,OptimizationTargetPrediction,OptimizationHints", "--no-sandbox", "--hide-scrollbars", "--mute-audio", "--disable-background-timer-throttling", `--remote-debugging-port=${port}`, `--user-data-dir=${prof}`, `--window-size=${W},${H}`, "about:blank"], { stdio: "ignore" });
 const kill = () => { try { chrome.kill("SIGKILL"); } catch {} rmSync(prof, { recursive: true, force: true }); };
 process.on("exit", kill);
 process.on("SIGINT", () => process.exit(1));

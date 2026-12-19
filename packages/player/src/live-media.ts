@@ -325,7 +325,7 @@ export function createLiveMedia(host: LiveMediaHost) {
     } else {
       // A while with room to spare in every run: give back the spare (lower delay).
       room = Math.min(room, spare);
-      if (c.currentTime - roomSince > 5) {
+      if (c.currentTime - roomSince > 2.5) {
         if (room > 0.06 && room !== Infinity) {
           const back = room - 0.04;
           anchor -= back;

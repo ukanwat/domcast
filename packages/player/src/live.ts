@@ -27,6 +27,8 @@ const INPUT_TIMING = 0x26;
 const ACK = 0x27;
 const NAV_RESULT = 0x28;
 const DIALOG = 0x29;
+/** One real-time media event (`tile`, `aud`), outside the state's sequence. */
+const MEDIA = 0x0b;
 const WANT = 0x12;
 const GOT = 0x13;
 const MISSING = 0x14;
@@ -640,6 +642,19 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     return /^(text|search|email|url|tel|password|)$/.test(i.type) && !i.readOnly && !i.disabled;
   };
 
+  /** Media (tile frames, sound) is its own track, in capture order, for the media module: never
+   *  in the state timeline, and never behind a state frame on its way or held for its closure. */
+  const onMedia = (data: ArrayBuffer): void => {
+    const now = wallNow();
+    for (const e of JSON.parse(new TextDecoder().decode(new Uint8Array(data, 5))) as DcastEvent[]) {
+      mediaTrack.push(e);
+      if (t0 !== null) latencies.push(now + offset - (t0 + e[0]));
+    }
+    traffic.push([now, data.byteLength, 1]);
+    startMedia();
+    player?.renderer.media?.pump?.();
+  };
+
   const append = (got: DcastEvent[], seq: number, bytes: number, measure: boolean): void => {
     const now = wallNow();
     // A keyframe of the document shown patches the replica in place (see LiveState); the
@@ -652,11 +667,9 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       return d;
     });
     for (const e of evs) {
-      // Media (tile frames, sound) is its own track, in capture order: it goes to the media
-      // module, never into the state timeline (whose times never go back).
-      if (e[1] === "tile" || e[1] === "aud") {
+      // (A DRM placeholder: a tile without pixels, so without an asset.)
+      if (e[1] === "tile") {
         mediaTrack.push(e);
-        if (measure && t0 !== null) latencies.push(now + offset - (t0 + e[0]));
         continue;
       }
       if (!patched.has(e)) state.apply(e);
@@ -684,13 +697,6 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     doc.meta.durationMs = Math.max(doc.meta.durationMs, head());
     if (!player) return;
     if (evs.some(needsMedia)) startMedia();
-    if (evs.every((e) => e[1] === "tile" || e[1] === "aud")) {
-      // Media only (a playing video sends 30-60 of these a second): the page's state did not
-      // change, so nothing about it is redone (the replica, the first-paint gate's font sampling,
-      // asset wants); the media module plays what landed.
-      player.renderer.media?.pump?.();
-      return;
-    }
     player.renderer.reindex();
     if (live) void player.seek(head());
     if (gated()) styleGate();
@@ -956,6 +962,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         chain = chain.then(() => onFrame(whole, arrived)).catch(() => {});
         return;
       }
+      if (b[0] === MEDIA) return onMedia(data);
       // Assets (and MISSING) never wait behind a frame held for its closure.
       if (b[0] === ASSET) {
         const n = b[5] | (b[6] << 8) | (b[7] << 16) | (b[8] << 24);
@@ -1002,7 +1009,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   // real-time tracks instead.
   renderer.media?.destroy();
   renderer.media = null;
-  if (doc.events.some(needsMedia)) startMedia();
+  if (mediaTrack.length || doc.events.some(needsMedia)) startMedia();
   if (doc.events.length) await base.seek(head());
   styleGate();
   askWant();

@@ -31,6 +31,11 @@ pub const FRAME_PART: u8 = 0x09;
 /// draw the characters `lacks`, which the viewer's subset of font `hash` does not have; version
 /// `sub`, on its way, does.
 pub const FONT: u8 = 0x0A;
+/// S->C `[event]` (JSON, never gzipped): one real-time media event (a `tile` frame or an `aud`
+/// run), its asset right behind it. Not part of the state's sequence (its seq is the state
+/// frame published last, for information): it overtakes state frames, so a page's keyframe on
+/// its way never holds sound or pictures.
+pub const MEDIA: u8 = 0x0B;
 // Client -> server.
 pub const RESUME: u8 = 0x10;
 pub const HAVE: u8 = 0x11;

@@ -32,6 +32,18 @@
 //!   queued a whole round trip; a cap with BBR's ack-aggregation term measured about one BDP
 //!   of it on the Daytona preview path and queued as much: 220 KB ahead of new keyframes).
 
+//! - **A standing queue** ends the maximum: when every write acknowledged over a round trip took
+//!   more than twice the bare round trip, the link carries less than the estimate (the cap alone
+//!   queues a quarter of one), and what it delivers now is its rate, whoever limits the sender.
+//!   The estimate becomes that at once. Waiting for the window (ten loaded round trips) left
+//!   160 KB in flight on a link that had dropped to 40 KB/s: 4 s of queue ahead of live sound.
+//!   Silence says the same sooner: while no acknowledgement at all has come for a round trip
+//!   after one was due, only `MIN_CAP` of bulk may be in flight (a cap measured before a stall
+//!   would fill it with a round trip or more of what then arrives late).
+//!   After a deep cut the link is searched for again as in startup, from the first round
+//!   without a queue, up to the rate it had. A search that finds nothing is tried again
+//!   later, each time after twice as long.
+
 use std::collections::VecDeque;
 
 /// Smallest cap on bulk bytes in flight.
@@ -49,6 +61,15 @@ const STARTUP_GAIN: f64 = 2.885;
 /// (BBR waits three; each extra round adds most of a round trip of queue to drain).
 const FULL_BW_ROUNDS: u32 = 2;
 const FULL_BW_GROWTH: f64 = 1.25;
+/// A write that took this many bare round trips waited in a queue (startup's own gain queues up
+/// to three), plus the viewer's ack batching and timer slack.
+const QUEUED_RTTS: f64 = 2.0;
+const QUEUED_RTTS_STARTUP: f64 = 4.0;
+const ACK_SLACK_MS: f64 = 40.0;
+/// A cut below this fraction of the estimate is a slowed link: its old rate is searched for.
+const DEEP_CUT: f64 = 0.5;
+/// The first wait between two searches for it.
+const SEARCH_WAIT_MS: f64 = 1000.0;
 
 #[derive(Debug, Clone, Copy)]
 struct Write {
@@ -106,6 +127,13 @@ pub struct Pacer {
     /// The estimate at the last growth of at least `FULL_BW_GROWTH`, and rounds since.
     full_bw: f64,
     full_bw_rounds: u32,
+    /// Since when every acknowledged write waited in a queue.
+    queued_since: Option<f64>,
+    /// The estimate before a deep cut, until it is found again (0: none).
+    lost_bw: f64,
+    /// When it may next be searched for, and the wait after a search that finds nothing.
+    search_at: f64,
+    search_wait: f64,
     /// The latest time seen.
     now: f64,
 }
@@ -130,6 +158,10 @@ impl Default for Pacer {
             round_end: 0,
             full_bw: 0.0,
             full_bw_rounds: 0,
+            queued_since: None,
+            lost_bw: 0.0,
+            search_at: 0.0,
+            search_wait: SEARCH_WAIT_MS,
             now: 0.0,
         }
     }
@@ -152,6 +184,14 @@ impl Pacer {
         self.sent += bytes as u64;
         if ahead == 0 && self.app_limited_until.is_some() {
             self.restart = Some(self.sent);
+            // After idle nothing is known of the spell: search at once, as a new connection.
+            if self.lost_bw > 0.0 {
+                self.startup = true;
+                self.full_bw = 0.0;
+                self.full_bw_rounds = 0;
+                self.round_end = self.sent;
+                self.search_wait = SEARCH_WAIT_MS;
+            }
         }
         let w = Write {
             end: self.sent,
@@ -210,6 +250,18 @@ impl Pacer {
         }
     }
 
+    /// The time now: a silence since the last write or acknowledgement counts.
+    pub fn at(&mut self, now: f64) {
+        self.now = self.now.max(now);
+    }
+
+    /// An acknowledgement was due a round trip ago, and none has come. (A queue draining is not
+    /// silence: its acknowledgements come at the link's pace.)
+    fn silent(&self) -> bool {
+        let bare = self.min_rtt();
+        bare.is_finite() && self.writes.front().is_some_and(|w| self.now - self.delivered_at.max(w.at + bare) > bare + ACK_SLACK_MS)
+    }
+
     /// The viewer has received `n` bytes in total.
     pub fn on_got(&mut self, n: u64, now: f64) {
         self.active = true;
@@ -262,18 +314,48 @@ impl Pacer {
                     self.bw.push_back((self.busy, sample));
                     expire(&mut self.bw, self.busy, window);
                 }
+                self.on_queue(w, sample, now);
             }
             self.first_sent_at = w.at;
             if !w.app_limited {
-                self.on_round();
+                self.on_round(now);
             }
         }
         self.delivered_at = now;
     }
 
+    /// A standing queue (see the module docs): `sample`, taken over the loaded round trip of
+    /// `w`, replaces the estimate. One late batch of acks (a busy viewer) is not a queue: it
+    /// must last a round trip. Under `MIN_CAP` in flight the queue is not this sender's.
+    fn on_queue(&mut self, w: Write, sample: f64, now: f64) {
+        let bare = self.min_rtt();
+        if !bare.is_finite() {
+            return;
+        }
+        // Startup queues by filling the cap; a sender with less to send than that does not.
+        let limit = if self.startup && !w.app_limited { QUEUED_RTTS_STARTUP } else { QUEUED_RTTS };
+        if now - w.at <= limit * bare + ACK_SLACK_MS || w.ahead < MIN_CAP {
+            self.queued_since = None;
+            return;
+        }
+        if now - *self.queued_since.get_or_insert(now) < bare {
+            return;
+        }
+        let old = self.btl_bw();
+        if sample < old {
+            if sample < DEEP_CUT * old {
+                self.lost_bw = self.lost_bw.max(old);
+            }
+            self.startup = false;
+            self.full_bw = sample;
+            self.bw.clear();
+            self.bw.push_back((self.busy, sample));
+        }
+    }
+
     /// Startup's end, checked once per round on acknowledgements taken while the sender was
     /// not application-limited.
-    fn on_round(&mut self) {
+    fn on_round(&mut self, now: f64) {
         if self.got >= self.round_end {
             self.round_end = self.sent;
             let bw = self.btl_bw();
@@ -283,8 +365,20 @@ impl Pacer {
             } else {
                 self.full_bw_rounds += 1;
                 if self.full_bw_rounds >= FULL_BW_ROUNDS {
+                    if self.startup && self.lost_bw > 0.0 {
+                        self.search_at = now + self.search_wait;
+                        self.search_wait *= 2.0;
+                    }
                     self.startup = false;
                 }
+            }
+            if bw >= 0.9 * self.lost_bw {
+                self.lost_bw = 0.0;
+                self.search_wait = SEARCH_WAIT_MS;
+            } else if !self.startup && self.queued_since.is_none() && now >= self.search_at {
+                self.startup = true;
+                self.full_bw = bw;
+                self.full_bw_rounds = 0;
             }
         }
     }
@@ -374,7 +468,7 @@ impl Pacer {
         if !self.active {
             return true;
         }
-        !self.probing() && self.in_flight() < self.cap()
+        !self.probing() && self.in_flight() < if self.silent() { MIN_CAP } else { self.cap() }
     }
 
     /// Still in startup (for the trace log).
@@ -747,9 +841,81 @@ mod tests {
                     let climb = (bdp / cap as f64).log2().max(0.0).ceil();
                     assert!(took <= 1.2 * link + (climb + 2.0) * rtt_ms, "{kbps} KB/s: 730 KB took {took:.0} ms (link {link:.0} ms, cap {} KB)", cap / 1024);
                 }
-                if i == bursts.len() - 1 {
-                    // Seconds after the last slow spell, past idle gaps and small bursts: near the BDP.
-                    assert!(cap as f64 >= 0.75 * bdp, "{kbps} KB/s: cap {} KB at the last page (BDP {} KB)", cap / 1024, bdp as u64 / 1024);
+            }
+            // The last bulk before the last page went in a slow spell: the page starts from that
+            // rate (its time is checked above) and leaves the cap near the BDP.
+            assert!(cap as f64 >= 0.75 * bdp, "{kbps} KB/s: cap {} KB after the last page (BDP {} KB)", cap / 1024, bdp as u64 / 1024);
+        }
+    }
+
+    /// Commons, India <-> Frankfurt, 23 Dec: a page's images showed 856 KB/s, then the path fell
+    /// to about 40 KB/s for seconds. The estimate held the old maximum for 4 s and 160 KB stayed
+    /// in flight, with live sound behind it. The cap follows the link within about a round trip
+    /// of the queue showing, and the link's rate is found again soon after the spell.
+    #[test]
+    fn a_collapsed_link_is_seen_from_its_queue_and_found_again_after() {
+        let owd = 75.0;
+        let rate = |t: f64| if (6000.0..12_000.0).contains(&t) { 40.0 * 1.024 } else { 800.0 * 1.024 };
+        let sim = Sim { rate: Box::new(rate), batched: true, ..Sim::link(0.0, owd) };
+        let full = sim.run(5900.0, 0.0).p.state().2;
+        let cut = sim.run(7000.0, 0.0).p.state();
+        eprintln!("cap {} KB before, {} KB 1 s into the spell (rate {:.0} KB/s)", full / 1024, cut.2 / 1024, cut.0 / 1024.0);
+        assert!(cut.2 < full / 4, "cap {} KB 1 s into the spell, {} KB before", cut.2 / 1024, full / 1024);
+        let r = sim.run(16_000.0, 0.0);
+        let after = 13_500 / 100..15_500 / 100;
+        let mean = r.delivered[after.clone()].iter().sum::<u64>() as f64 / (after.len() as f64 * 800.0 * 102.4);
+        eprintln!("1.5-3.5 s after the spell: {:.0}% of the link", mean * 100.0);
+        assert!(mean > 0.8, "{:.0}% of the link 1.5 s after the spell", mean * 100.0);
+    }
+
+    /// Live video at 125 KB/s on a link last seen at 1 MB/s, and the path goes silent for 3 s
+    /// as it starts (Commons, 23 Dec: 134 KB went in flight in the first second, sound behind
+    /// it). What is written into the silence stays at what a few round trips carry.
+    #[test]
+    fn a_silent_path_is_not_filled_up_to_an_old_cap() {
+        let mut p = Pacer::default();
+        let (rtt, mut now) = (150.0, 0.0);
+        let mut acks: VecDeque<(f64, u64)> = VecDeque::new();
+        let (mut most, mut known) = (0, 0);
+        while now < 8000.0 {
+            p.at(now);
+            while acks.front().is_some_and(|&(t, _)| t <= now) {
+                let (t, n) = acks.pop_front().unwrap();
+                p.on_got(n, t);
+            }
+            let bytes = if now < 3000.0 { 10 * 1024 } else { 1250 }; // 1 MB/s of bulk, then video
+            if p.bulk_open() {
+                p.on_write(bytes, now);
+                let t = now + rtt;
+                acks.push_back((if (4000.0..7000.0).contains(&t) { 7000.0 } else { t }, p.sent));
+            }
+            if now == 3000.0 {
+                known = p.cap();
+            }
+            if now > 4000.0 {
+                most = most.max(p.in_flight());
+            }
+            now += 10.0;
+        }
+        assert!(known > 100 * 1024, "the link was known to carry more: cap {known}");
+        assert!(most < 80 * 1024, "{} KB in flight into the silence", most / 1024);
+    }
+
+    /// A connection whose first seconds crawl (Commons run, 23 Dec: 3.6 KB/s, round trips of
+    /// 320-630 ms from the first message) or go silent, on a link that is then good: what was
+    /// measured in them never keeps the connection slow.
+    #[test]
+    fn a_crawling_start_never_keeps_the_connection_slow() {
+        for (kbps, owd) in [(800.0, 75.0), (4000.0, 75.0)] {
+            for (name, crawl, stall) in [("crawl", 3.6, None), ("silence", kbps, Some((0.0, 4500.0))), ("silence after 200 ms", kbps, Some((200.0, 4500.0)))] {
+                for batched in [false, true] {
+                    let rate = move |t: f64| if t < 5000.0 { crawl * 1.024 } else { kbps * 1.024 };
+                    // The bytes written into the crawl take their time at its rate.
+                    let r = Sim { rate: Box::new(rate), batched, stall, ..Sim::link(0.0, owd) }.run(30_000.0, 0.0);
+                    let at = |s: usize| r.delivered[s * 10..(s + 1) * 10].iter().sum::<u64>() as f64 / (kbps * 1024.0);
+                    let good = (0..29).find(|&s| at(s) > 0.8);
+                    eprintln!("{kbps} KB/s, {name}, batched {batched}: at 80% of the link from second {good:?}; last second {:.0}%", at(28) * 100.0);
+                    assert!(good.is_some_and(|s| s <= 20) && at(28) > 0.8, "{kbps} KB/s, {name}: stays slow");
                 }
             }
         }
