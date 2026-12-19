@@ -368,7 +368,7 @@ fn asset_bytes_only_redacted_nodes_used_are_not_in_the_output_file() {
     );
     for (hash, bytes) in [("1111111111111111", &secret_bytes), ("2222222222222222", &public_bytes), ("3333333333333333", &secret_bytes)] {
         a.assets.insert(hash.into(), bytes.clone());
-        a.doc.assets.insert(hash.into(), domcast_format::AssetEntry { off: 0, len: 0, mime: "image/png".into(), orig_url: None });
+        a.doc.assets.insert(hash.into(), domcast_format::AssetEntry { off: 0, len: 0, mime: "image/png".into(), orig_url: None, enc: None });
     }
     a.rebuild_asset_offsets().unwrap();
     patch(&mut a, &redact(".secret"), &PatchOpts::default()).unwrap();
@@ -415,33 +415,37 @@ fn unsupported_selector_features_are_errors_not_silent_misses() {
 #[test]
 fn redaction_drops_tile_tracks_and_media_state_and_prunes_their_bytes() {
     use domcast_format::EventPayload;
+    // Assets are content-addressed: each fake hash stands for the hash of its bytes.
+    let h = |n: char| DcastArchive::asset_hash(format!("BYTES-{n}").as_bytes());
+    let (h1, h2, h3, h4) = (h('1'), h('2'), h('3'), h('4'));
     let mut a = doc(
         json!([
             [10, "div", {"class": "secret"}, [
                 [11, "canvas", {"width": "10", "height": "10"}, []],
-                [12, "video", {"src": "dcast://a/4444444444444444"}, []]
+                [12, "video", {"src": format!("dcast://a/{h4}")}, []]
             ]],
             [20, "canvas", {"width": "10", "height": "10"}, []]
         ]),
         json!([
-            [100, "tile", {"epoch": 0, "id": 11, "w": 10, "h": 10, "box": [10.0, 10.0], "a": "1111111111111111", "key": true, "codec": "vp09.00.10.08.01.06.06.06.00"}],
-            [100, "tile", {"epoch": 0, "id": 20, "w": 10, "h": 10, "box": [10.0, 10.0], "a": "2222222222222222", "key": true, "codec": "vp09.00.10.08.01.06.06.06.00"}],
+            [100, "tile", {"epoch": 0, "id": 11, "w": 10, "h": 10, "box": [10.0, 10.0], "a": h1, "key": true, "codec": "vp09.00.10.08.01.06.06.06.00"}],
+            [100, "tile", {"epoch": 0, "id": 20, "w": 10, "h": 10, "box": [10.0, 10.0], "a": h2, "key": true, "codec": "vp09.00.10.08.01.06.06.06.00"}],
             [150, "media", {"epoch": 0, "id": 12, "k": "play", "ct": 0.0, "p": false}],
-            [200, "tile", {"epoch": 0, "id": 11, "w": 10, "h": 10, "a": "3333333333333333"}]
+            [200, "tile", {"epoch": 0, "id": 11, "w": 10, "h": 10, "a": h3}]
         ]),
     );
-    for (hash, mime) in [("1111111111111111", "video/x-dcast-tile"), ("2222222222222222", "video/x-dcast-tile"), ("3333333333333333", "video/x-dcast-tile"), ("4444444444444444", "video/mp4")] {
-        a.assets.insert(hash.into(), format!("BYTES-{hash}").into_bytes());
-        a.doc.assets.insert(hash.into(), domcast_format::AssetEntry { off: 0, len: 0, mime: mime.into(), orig_url: None });
+    for (n, mime) in [('1', "video/x-dcast-tile"), ('2', "video/x-dcast-tile"), ('3', "video/x-dcast-tile"), ('4', "video/mp4")] {
+        let hash = h(n);
+        a.assets.insert(hash.clone(), format!("BYTES-{n}").into_bytes());
+        a.doc.assets.insert(hash, domcast_format::AssetEntry { off: 0, len: 0, mime: mime.into(), orig_url: None, enc: None });
     }
     a.rebuild_asset_offsets().unwrap();
-    assert!(domcast_format::verify_invariants(&a).is_empty());
+    assert!(domcast_format::verify_invariants(&a).is_empty(), "{:?}", domcast_format::verify_invariants(&a));
     patch(&mut a, &redact(".secret"), &PatchOpts::default()).unwrap();
     let back = DcastArchive::decode(&a.encode().unwrap()).unwrap();
     let tiles: Vec<u32> = back.doc.events.iter().filter_map(|e| match &e.payload { EventPayload::Tile(t) => Some(t.id), _ => None }).collect();
     assert_eq!(tiles, [20], "only the unredacted canvas keeps its track");
     assert!(!back.doc.events.iter().any(|e| matches!(e.payload, EventPayload::Media(_))));
-    assert_eq!(back.doc.assets.keys().collect::<Vec<_>>(), ["2222222222222222"]);
+    assert_eq!(back.doc.assets.keys().collect::<Vec<_>>(), [&h2]);
     assert!(domcast_format::verify_invariants(&back).is_empty(), "{:?}", domcast_format::verify_invariants(&back));
 }
 

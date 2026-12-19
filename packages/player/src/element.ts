@@ -25,6 +25,9 @@ button:focus-visible,input:focus-visible{outline:2px solid #60a5fa;outline-offse
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 `;
 
+/** A player that brings its own control (live streams: a "Live" button), shown in the bar. */
+type WithControl = DomcastPlayer & { control?: () => Element };
+
 function fmtTime(ms: number): string {
   const s = Math.max(0, Math.floor(ms / 1000));
   const m = Math.floor(s / 60);
@@ -42,6 +45,7 @@ export class DomcastPlayerElement extends HTMLElement {
   private _scrub: HTMLInputElement;
   private _timeEl: HTMLSpanElement;
   private _speedBtn: HTMLButtonElement;
+  private _extra: Element | undefined;
   private _copyBtn: HTMLButtonElement;
   private _searchBtn: HTMLButtonElement;
   private _sbar: HTMLDivElement;
@@ -67,7 +71,8 @@ export class DomcastPlayerElement extends HTMLElement {
       `<button type="button" aria-label="Next match">↓</button><button type="button" aria-label="Close search">×</button></div>` +
       `<div class="bar" hidden><button type="button" aria-label="Play">${ICON_PLAY}</button>` +
       `<input type="range" class="scrub" min="0" max="0" value="0" step="10" aria-label="Seek timeline">` +
-      `<span class="time">0:00 / 0:00</span><button type="button" aria-label="Playback speed">1×</button>` +
+      `<span class="time">0:00 / 0:00</span>` +
+      `<button type="button" aria-label="Playback speed">1×</button>` +
       `<button type="button" aria-label="Toggle text copy mode" aria-pressed="false">${ICON_COPY}</button>` +
       `<button type="button" aria-label="Search timeline" aria-expanded="false">${ICON_SEARCH}</button></div>`;
     const q = <T extends Element>(sel: string) => root.querySelector(sel) as T;
@@ -218,6 +223,8 @@ export class DomcastPlayerElement extends HTMLElement {
     this._timeEl.textContent = `0:00 / ${fmtTime(meta.durationMs)}`;
     this._copyMode = this.hasAttribute("copy-mode");
     this._copyBtn.setAttribute("aria-pressed", String(this._copyMode));
+    this._extra = (player as WithControl).control?.();
+    if (this._extra) this._speedBtn.before(this._extra);
 
     this._unsubs.push(
       player.on("time", ({ ms, durationMs }) => {
@@ -277,6 +284,7 @@ export class DomcastPlayerElement extends HTMLElement {
     this._unsubs.length = 0;
     this._player?.destroy();
     this._player = null;
+    this._extra?.remove();
     this._playing = false;
     this._playBtn.innerHTML = ICON_PLAY;
     this._playBtn.setAttribute("aria-label", "Play");

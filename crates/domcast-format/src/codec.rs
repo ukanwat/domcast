@@ -1,12 +1,13 @@
 use crate::schema::{
-    ASSET_URL_PREFIX, AssetEntry, DcastDocument, FLAG_HAS_AUDIO, FLAG_HAS_TRACE, FLAG_SANITIZED,
+    ASSET_URL_PREFIX, AssetEntry, ENC_GZIP, compressible_mime, DcastDocument, FLAG_HAS_AUDIO, FLAG_HAS_TRACE, FLAG_SANITIZED,
     FORMAT_VERSION, MAGIC,
 };
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use crate::sheet_text::{CSS_MIME, externalize, for_each_sheet_text, sheet_text_ref};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -28,6 +29,8 @@ pub enum DcastError {
     UnsupportedVersion(u32),
     #[error("truncated metadata section: header claims {meta_len} bytes, only {available} available")]
     TruncatedMeta { meta_len: usize, available: usize },
+    #[error("asset '{key}' has an unknown content encoding '{enc}'")]
+    UnknownEncoding { key: String, enc: String },
     #[error("asset '{key}' referenced in document is missing from archive bytes")]
     MissingAsset { key: String },
     #[error("asset '{key}' offset/length out of bounds (off={off}, len={len}, pack_len={pack_len})")]
@@ -52,6 +55,9 @@ pub enum DcastError {
 pub type Result<T> = std::result::Result<T, DcastError>;
 
 /// In-memory representation of a decoded `.dcast` v1 archive.
+///
+/// Stylesheet text is inline here; in the encoded bytes it is `text/css` assets referenced by
+/// hash ([`crate::sheet_text`]): `encode` makes the references, `decode` resolves them.
 #[derive(Debug, Clone)]
 pub struct DcastArchive {
     pub doc: DcastDocument,
@@ -125,6 +131,7 @@ impl DcastArchive {
                         len,
                         mime,
                         orig_url,
+                        enc: None,
                     },
                 );
             }
@@ -155,28 +162,45 @@ impl DcastArchive {
                 .ok_or_else(|| DcastError::MissingAsset { key: key.clone() })?;
             entry.off = offset;
             entry.len = data.len() as u64;
+            entry.enc = None;
             offset = offset.saturating_add(entry.len);
         }
         Ok(table)
     }
 
     fn pack_assets_internal(&self) -> Result<(Vec<u8>, std::collections::BTreeMap<String, AssetEntry>)> {
-        let mut table = self.doc.assets.clone();
+        Self::pack(self.doc.assets.clone(), &self.assets, &BTreeMap::new())
+    }
+
+    /// Packs the assets of `table` from `assets` (or `extra`) in table order.
+    fn pack(
+        mut table: BTreeMap<String, AssetEntry>,
+        assets: &HashMap<String, Vec<u8>>,
+        extra: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<(Vec<u8>, BTreeMap<String, AssetEntry>)> {
+        let get = |key: &String| {
+            assets
+                .get(key)
+                .or_else(|| extra.get(key))
+                .ok_or_else(|| DcastError::MissingAsset { key: key.clone() })
+        };
         let mut total_len = 0usize;
         for key in table.keys() {
-            let data = self
-                .assets
-                .get(key)
-                .ok_or_else(|| DcastError::MissingAsset { key: key.clone() })?;
-            total_len = total_len.saturating_add(data.len());
+            total_len = total_len.saturating_add(get(key)?.len());
         }
         let mut pack = Vec::with_capacity(total_len);
         let mut offset: u64 = 0;
         for (key, entry) in table.iter_mut() {
-            let data = self
-                .assets
-                .get(key)
-                .ok_or_else(|| DcastError::MissingAsset { key: key.clone() })?;
+            let raw = get(key)?;
+            let gz;
+            let data: &[u8] = if compressible_mime(&entry.mime) {
+                gz = gzip(raw)?;
+                entry.enc = Some(ENC_GZIP.into());
+                &gz
+            } else {
+                entry.enc = None;
+                raw
+            };
             entry.off = offset;
             entry.len = data.len() as u64;
             pack.extend_from_slice(data);
@@ -187,8 +211,27 @@ impl DcastArchive {
 
     /// Encodes the archive into the exact `.dcast` v1 2-section binary container.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let (pack, table) = self.pack_assets_internal()?;
         let mut doc_clone = self.doc.clone();
+        let mut css = BTreeMap::new();
+        for_each_sheet_text(&mut doc_clone, |v| {
+            externalize(v, &mut |text| {
+                let hash = Self::asset_hash(text.as_bytes());
+                css.entry(hash.clone()).or_insert_with(|| text.as_bytes().to_vec());
+                hash
+            })
+        });
+        // A stylesheet text asset is made from the text, whatever loaded the same bytes: the
+        // same entry every time, so encoding what was decoded writes the same file.
+        for (hash, bytes) in &css {
+            doc_clone.assets.insert(hash.clone(), AssetEntry {
+                off: 0,
+                len: bytes.len() as u64,
+                mime: CSS_MIME.into(),
+                orig_url: None,
+                enc: None,
+            });
+        }
+        let (pack, table) = Self::pack(std::mem::take(&mut doc_clone.assets), &self.assets, &css)?;
         doc_clone.v = FORMAT_VERSION;
         // `meta.markers` is an index of the `mark` events, rebuilt on every write.
         doc_clone.meta.markers = doc_clone.markers();
@@ -306,8 +349,19 @@ impl DcastArchive {
                     pack_len: asset_pack.len(),
                 });
             }
-            assets.insert(key.clone(), asset_pack[start_usize..end_usize].to_vec());
+            let stored = &asset_pack[start_usize..end_usize];
+            let raw = match entry.enc.as_deref() {
+                None => stored.to_vec(),
+                Some(ENC_GZIP) => {
+                    let mut out = Vec::new();
+                    GzDecoder::new(stored).read_to_end(&mut out)?;
+                    out
+                }
+                Some(other) => return Err(DcastError::UnknownEncoding { key: key.clone(), enc: other.into() }),
+            };
+            assets.insert(key.clone(), raw);
         }
+        inline_sheet_texts(&mut doc, &mut assets, &json_bytes);
 
         Ok(Self { doc, assets, flags })
     }
@@ -339,4 +393,45 @@ impl DcastArchive {
     pub fn total_asset_bytes(&self) -> usize {
         self.assets.values().map(|v| v.len()).sum()
     }
+}
+
+/// Resolves stylesheet text references to their text. The assets used only that way leave the
+/// archive (`encode` makes them again from the text, which edits may have changed); a missing
+/// or non-UTF-8 asset leaves its reference in place (`verify` reports it).
+fn inline_sheet_texts(doc: &mut DcastDocument, assets: &mut HashMap<String, Vec<u8>>, json: &[u8]) {
+    let mut uses: HashMap<String, usize> = HashMap::new();
+    for_each_sheet_text(doc, |v| {
+        let Some(hash) = sheet_text_ref(v).map(str::to_owned) else { return };
+        if let Some(text) = assets.get(&hash).and_then(|b| std::str::from_utf8(b).ok()) {
+            *v = text.to_owned();
+            *uses.entry(hash).or_default() += 1;
+        }
+    });
+    if uses.is_empty() {
+        return;
+    }
+    // Every `dcast://a/<hash>` in the document as read: an asset referenced only as stylesheet
+    // text has as many of them as it had uses above.
+    let prefix = ASSET_URL_PREFIX.as_bytes();
+    let mut refs: HashMap<&[u8], usize> = HashMap::new();
+    let mut i = 0;
+    while let Some(at) = json[i..].windows(prefix.len()).position(|w| w == prefix) {
+        let start = i + at + prefix.len();
+        let end = start + json[start..].iter().take_while(|b| b.is_ascii_hexdigit()).count();
+        *refs.entry(&json[start..end]).or_default() += 1;
+        i = end;
+    }
+    for (hash, n) in uses {
+        if refs.get(hash.as_bytes()).copied().unwrap_or(0) == n {
+            assets.remove(&hash);
+            doc.assets.remove(&hash);
+        }
+    }
+}
+
+/// Deterministic gzip (no timestamp or name in the header): the same bytes encode the same.
+fn gzip(raw: &[u8]) -> Result<Vec<u8>> {
+    let mut gz = GzEncoder::new(Vec::with_capacity(raw.len() / 4 + 64), Compression::default());
+    gz.write_all(raw)?;
+    Ok(gz.finish()?)
 }

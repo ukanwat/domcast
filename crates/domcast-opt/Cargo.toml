@@ -16,3 +16,6 @@ image.workspace = true
 subsetter.workspace = true
 wuff = "0.2.10"
 ttf-parser.workspace = true
+
+[dev-dependencies]
+flate2.workspace = true

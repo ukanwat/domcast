@@ -12,6 +12,9 @@ pub fn player_with_media() -> String {
     format!("{MEDIA_MIN_JS}\n{PLAYER_MIN_JS}")
 }
 
+/// `player.min.js` plus live mode (`@domcast/player/standalone-live`), for `play ws://...`.
+pub const PLAYER_LIVE_MIN_JS: &str = include_str!("../assets/player-live.min.js");
+
 /// Embedded broad agent skill (`skills/domcast/SKILL.md` and `references/*.md`).
 pub const SKILL_MD: &str = include_str!("../../../skills/domcast/SKILL.md");
 

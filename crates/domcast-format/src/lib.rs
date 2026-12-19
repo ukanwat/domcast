@@ -11,6 +11,7 @@ pub mod sanitize;
 pub mod schema;
 pub mod selector;
 pub mod semdiff;
+pub mod sheet_text;
 pub mod state;
 pub mod urls;
 
@@ -28,7 +29,7 @@ pub use sanitize::{
 };
 pub use schema::{
     ANNOTATION_KINDS, ASSET_URL_PREFIX, Annotation, AnnotationTarget, AssetEntry, AudioKind, AudioTrack, CanEvent,
-    ColorScheme, CssEvent, CssOp,
+    ColorScheme, CssEvent, CssOp, ENC_GZIP, ScrollbarKind, Scrollbars, compressible_mime,
     DcastDocument, DcastEvent, DcastMeta, DomNode, EventPayload, FLAG_HAS_AUDIO, FLAG_HAS_TRACE,
     FLAG_SANITIZED, FORMAT_VERSION, FrameSnapshot, InpEvent, InputState, KfEvent, Locator, LogEvent,
     LogLevel, MAGIC, MarkEvent, MarkerEntry, MediaEvent, MediaKind, MutAdd, MutEvent, Namespace, NavEvent, NavKind,
@@ -39,6 +40,7 @@ pub use semdiff::{
     AssetDiff, AssetRef, ChangeOp, DiffSide, DiffSummary, DomChange, SemanticDiff, SheetRef,
     StyleDiff, format_semantic_diff, semantic_diff, truncate_changes,
 };
+pub use sheet_text::{CSS_MIME, SheetTexts, for_each_sheet_text, sheet_text_ref};
 pub use selector::{MatchDependency, AttrMatcher, AttrOp, Combinator, ComplexSelector, CompoundSelector, ElementView, SelectorList};
 pub use state::{
     ClickSummary, ConsoleErrorSummary, CursorState, FailedNetSummary, InputDiff, InspectAtOpts,

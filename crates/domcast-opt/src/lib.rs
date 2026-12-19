@@ -17,6 +17,6 @@ pub use optimize::{
     OptimizeOpts, OptimizeStats, collect_referenced_assets, optimize, rebalance_keyframes,
 };
 pub use patch::{
-    PII_PRESET, PatchOp, PatchOpts, PatchReport, PatchSpec, PiiFinding, PiiKind, patch, redact_pii,
-    pattern_matches, verify_no_pii, verify_patterns,
+    LivePatch, PII_PRESET, PatchOp, PatchOpts, PatchReport, PatchSpec, PiiFinding, PiiKind, patch,
+    redact_pii, pattern_matches, verify_no_pii, verify_patterns,
 };

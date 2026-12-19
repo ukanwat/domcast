@@ -69,6 +69,7 @@ export interface AssetEntry {
   len: number;                 // byte length inside raw binary asset pack
   mime: string;                // e.g. "image/webp", "font/woff2", "audio/ogg; codecs=opus", "image/svg+xml"
   origUrl?: string;            // optional provenance (stripped if --strip-provenance)
+  enc?: "gzip";                // content encoding of the stored bytes (absent = identity); off/len are of the stored bytes
 }
 
 export interface AudioTrack {
@@ -114,6 +115,13 @@ export interface Locator {
 }
 ```
 
+### Asset encoding
+- An asset's key is the hash of its **raw** bytes; dedup, `HAVE` and redaction work on raw bytes.
+- Writers store text-like assets gzip-encoded (`enc: "gzip"`): every mime `text/*`, `*+xml` (e.g. `image/svg+xml`), `*+json`, `application/json`, `application/javascript`, `application/xml`, `application/wasm`. The mime decides, with no size threshold. Already-compressed formats (WebP, PNG, JPEG, WOFF2, video, audio) stay identity.
+- Readers decode by `enc` (unknown encoding = error). Files without `enc` are identity, so older files stay valid.
+- Streams send the same encoded bytes in `ASSET` frames with `enc` in the chunk header.
+- `verify` checks that each asset's decoded bytes hash to its key (`ASSET_HASH_MISMATCH`).
+
 ### Asset URL Protocol
 - Every external asset reference inside serialized DOM attributes (`src`, `poster`, `href` on SVG `<use>`/`<image>`) and CSS (`url(...)`) MUST be rewritten to:
   `dcast://a/<asset_hash>`
@@ -134,7 +142,7 @@ export type DomNode =
 
 export interface StyleSheetRecord {
   id: number;                  // unique sheet ID within epoch
-  css: string;                 // the page's CSS text, with dcast://a/<hash> URLs (interaction pseudo-classes stay as written; the player maps them, see §5)
+  css: string;                 // the page's CSS text, with dcast://a/<hash> URLs (interaction pseudo-classes stay as written; the player maps them, see §5); stored as a text/css asset reference, §3.1
   media?: string;
   disabled?: boolean;
   adopted?: boolean;           // true if constructable adoptedStyleSheet
@@ -165,6 +173,7 @@ export interface FrameSnapshot {
   inputs?: InputState[];
   topLayer?: TopLayerState[];
   scrollbar?: number;          // vertical scrollbar gutter (CSS px) this document's recorded layout reserved; 0 = none (overlay/hidden); absent in a nested #f = browser default
+  scrollbars?: "hidden" | "overlay" | { gutter: number }; // the recorded browser's scrollbars, for EVERY scroller (§3.2)
   opaque?: number[];           // node ids whose content is pixels, not DOM (canvas, video without a fetchable src)
   // Layout and timing state the DOM doesn't carry, read from the engine. A replay applies it as state at t, so
   // playback and seek agree and neither depends on what the replay itself rendered or animated before:
@@ -184,6 +193,29 @@ export interface Transition {  // a CSS transition as the engine ran it
   from: string; to: string;    // computed values
 }
 ```
+
+### 3.1 Stylesheet text is a `text/css` asset
+
+Every stylesheet text value is stored as an asset with mime `text/css` (its UTF-8 bytes, keyed by hash like any asset), and the value is exactly `dcast://a/<hash>`. One rule, no size threshold, in files and streams alike. The values are:
+
+- a sheet record's `css` (§3);
+- a `css` event's `css` (§4);
+- the text of a `<style>` element: its `#t` children in a keyframe tree and in `mut` adds, and `mut` `txt` updates of those text nodes.
+
+A `css` event's `rule` (one rule inserted into a sheet) is an edit of a sheet, not a sheet's text, and stays inline. An empty text stays `""`. A value that is not exactly `dcast://a/<hash>` is literal CSS text (files written before this rule stay valid).
+
+Readers resolve a reference to the asset's text before applying it. Writers store the text, so the same stylesheet costs its bytes once per file (and once per viewer cache for streams, which already skip assets a viewer has). The Rust codec does both: `DcastArchive::encode` stores the text as assets and `decode` resolves it, so in memory (`domcast-opt`, `verify`, `patch`) stylesheet text is inline and every tool sees and rewrites it as text. Assets referenced only as stylesheet text leave the in-memory archive and are re-made on encode, so an edited or redacted text never leaves its old bytes in the file.
+
+`verify` reports a reference whose asset is missing or not UTF-8 (`DANGLING_STYLESHEET_TEXT`).
+
+### 3.2 Scrollbars
+
+A scrollbar narrows its scroller's content, so text rewraps and everything inside moves. A replay must draw scrollbars as the recorded browser did, on every scroller, or positions (and clicks) differ. The recorder states the cause, not just a width:
+- `"hidden"`: the browser drew none whatever the page's scrollbar styles (headless Chrome with `--hide-scrollbars`, which the recorder knows when it launched the browser). Replays hide every scrollbar, overriding the page's scrollbar styles, in shadow trees too.
+- `"overlay"`: scrollers take no room unless the page styles their scrollbars. Replays use zero-width scrollbars at the lowest priority (`:where(*)`), so the page's own scrollbar styles still apply.
+- `{gutter: N}`: classic scrollbars of N px, again at the lowest priority. Chromium and WebKit only; Firefox cannot set a pixel width.
+
+`scrollbar` (the root's gutter width) stays for older readers. A recording with only `scrollbar: 0` replays as `"hidden"` (the earlier behaviour).
 
 ---
 

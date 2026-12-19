@@ -20,7 +20,7 @@
 //! ancestors; a differential test checks it against full evaluation (`tests` below).
 
 use domcast_format::{
-    DcastDocument, DomNode, ElementView, EventPayload, FrameSnapshot, InputState, MatchDependency,
+    DcastDocument, DcastEvent, DomNode, ElementView, EventPayload, FrameSnapshot, InputState, MatchDependency,
     PtrEvent, SelectorList, VNode, VirtualDom,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -67,57 +67,16 @@ impl Scope {
     /// time). Any other dependency, a keyframe, or an epoch change re-evaluates the whole page.
     /// Events other than keyframes and mutations do not change elements or attributes.
     pub(crate) fn of_selector_with(doc: &DcastDocument, sel: SelectorList, range: Option<[u64; 2]>, eval: Eval) -> Self {
-        let mut matched = HashSet::new();
-        let mut inside = HashSet::new();
-        let incremental = eval == Eval::Incremental && sel.dependency() == MatchDependency::SelfAndAncestors;
-        let mut dom: Option<VirtualDom> = None;
-        let mut entered = false;
-        let mut evaluated_epoch: Option<u32> = None;
+        let mut walk = ScopeWalk::new(sel, range, eval);
         for ev in &doc.events {
             if let Some([_, t2]) = range
                 && ev.t > t2
             {
                 break;
             }
-            if !entered && in_range(ev.t, range) {
-                entered = true;
-                // The state at the start of the range (before this event).
-                if let Some(d) = &dom {
-                    collect_state(d, &sel, &mut matched, &mut inside);
-                    evaluated_epoch = Some(d.epoch);
-                }
-            }
-            match &ev.payload {
-                EventPayload::Kf(kf) => dom = Some(VirtualDom::from_frame(kf.epoch, &kf.frame)),
-                _ => {
-                    if let Some(d) = dom.as_mut() {
-                        // A tree belongs to the epoch of its keyframe: a navigation only takes
-                        // effect with the keyframe that follows it (`SCHEMA.md` §4), so the old
-                        // page is never relabelled with the new epoch's ids.
-                        let epoch = d.epoch;
-                        d.apply_event(ev);
-                        d.epoch = epoch;
-                    }
-                }
-            }
-            if !in_range(ev.t, range) {
-                continue;
-            }
-            let Some(d) = &dom else { continue };
-            let full = !incremental || matches!(ev.payload, EventPayload::Kf(_)) || evaluated_epoch != Some(d.epoch);
-            if full {
-                collect_state(d, &sel, &mut matched, &mut inside);
-                evaluated_epoch = Some(d.epoch);
-            } else if let EventPayload::Mut(m) = &ev.payload
-                && m.epoch == d.epoch
-            {
-                let roots = m.add.iter().map(|a| a.n.id()).chain(m.attr.iter().map(|(id, _, _)| *id));
-                for root in roots {
-                    collect_subtree(d, root, &sel, &mut matched, &mut inside);
-                }
-            }
+            walk.observe(ev);
         }
-        Scope::Selector { sel, matched, inside }
+        walk.scope
     }
 
     pub(crate) fn matched(&self, key: Key) -> bool {
@@ -151,6 +110,79 @@ impl Scope {
                 let mut inside = HashSet::new();
                 collect_tree(&frame.tree, sel, &mut Vec::new(), false, &mut matched, &mut inside);
                 Scope::Selector { sel: sel.clone(), matched, inside }
+            }
+        }
+    }
+}
+
+/// Pass 1 one event at a time: the state so far and the scope it has grown (a union over time,
+/// so it only grows). [`Scope::of_selector`] runs it over a whole file; a live patch runs it on
+/// each event as it is produced, before the event is rewritten.
+pub(crate) struct ScopeWalk {
+    pub(crate) scope: Scope,
+    /// The state after the last event observed (the op's input, before this op rewrites it).
+    pub(crate) dom: Option<VirtualDom>,
+    range: Option<[u64; 2]>,
+    incremental: bool,
+    entered: bool,
+    evaluated_epoch: Option<u32>,
+}
+
+impl ScopeWalk {
+    pub(crate) fn new(sel: SelectorList, range: Option<[u64; 2]>, eval: Eval) -> Self {
+        let incremental = eval == Eval::Incremental && sel.dependency() == MatchDependency::SelfAndAncestors;
+        Self {
+            scope: Scope::Selector { sel, matched: HashSet::new(), inside: HashSet::new() },
+            dom: None,
+            range,
+            incremental,
+            entered: false,
+            evaluated_epoch: None,
+        }
+    }
+
+    /// Applies `ev` to the state and adds what matches after it (when `ev` is in the range).
+    pub(crate) fn observe(&mut self, ev: &DcastEvent) {
+        let Scope::Selector { sel, matched, inside } = &mut self.scope else { return };
+        let range = self.range;
+        if !self.entered && in_range(ev.t, range) {
+            self.entered = true;
+            // The state at the start of the range (before this event).
+            if let Some(d) = &self.dom {
+                collect_state(d, sel, matched, inside);
+                self.evaluated_epoch = Some(d.epoch);
+            }
+        }
+        match &ev.payload {
+            EventPayload::Kf(kf) => self.dom = Some(VirtualDom::from_frame(kf.epoch, &kf.frame)),
+            _ => {
+                if let Some(d) = self.dom.as_mut() {
+                    // A tree belongs to the epoch of its keyframe: a navigation only takes
+                    // effect with the keyframe that follows it (`SCHEMA.md` §4), so the old
+                    // page is never relabelled with the new epoch's ids.
+                    let epoch = d.epoch;
+                    d.apply_event(ev);
+                    d.epoch = epoch;
+                    // Only elements and attributes matter here.
+                    d.logs.clear();
+                    d.net.clear();
+                }
+            }
+        }
+        if !in_range(ev.t, range) {
+            return;
+        }
+        let Some(d) = &self.dom else { return };
+        let full = !self.incremental || matches!(ev.payload, EventPayload::Kf(_)) || self.evaluated_epoch != Some(d.epoch);
+        if full {
+            collect_state(d, sel, matched, inside);
+            self.evaluated_epoch = Some(d.epoch);
+        } else if let EventPayload::Mut(m) = &ev.payload
+            && m.epoch == d.epoch
+        {
+            let roots = m.add.iter().map(|a| a.n.id()).chain(m.attr.iter().map(|(id, _, _)| *id));
+            for root in roots {
+                collect_subtree(d, root, sel, matched, inside);
             }
         }
     }
@@ -315,11 +347,9 @@ pub(crate) fn rewrite_timeline(
     range: Option<[u64; 2]>,
     all_time: bool,
 ) {
-    // Nodes dropped from the patched stream (removed elements and everything under them).
-    let mut gone: HashSet<Key> = HashSet::new();
+    let mut walk = RewriteWalk::default();
     let mut orig: Option<VirtualDom> = None;
-    // Tile frames and media states of dropped nodes (they carry no content to blank).
-    let mut drop = vec![false; doc.events.len()];
+    let mut keep = vec![true; doc.events.len()];
     for (i, ev) in doc.events.iter_mut().enumerate() {
         // The original state after this event (anchors for re-linking `prev` siblings).
         match &ev.payload {
@@ -333,12 +363,40 @@ pub(crate) fn rewrite_timeline(
         if !all_time && !in_range(ev.t, range) {
             continue;
         }
+        keep[i] = walk.event(ev, scope, rw, orig.as_ref());
+    }
+    let mut keep = keep.into_iter();
+    doc.events.retain(|ev| keep.next().unwrap_or(true) && !is_empty(ev));
+}
+
+/// An event a rewrite left with nothing to say.
+fn is_empty(ev: &DcastEvent) -> bool {
+    match &ev.payload {
+        EventPayload::Mut(m) => m.is_empty(),
+        EventPayload::Inp(inp) => inp.val.is_none() && inp.chk.is_none() && inp.sel.is_none(),
+        EventPayload::Can(can) => can.asset.is_empty(),
+        _ => false,
+    }
+}
+
+/// Pass 2 one event at a time: what the rewritten stream dropped so far.
+#[derive(Default)]
+pub(crate) struct RewriteWalk {
+    /// Nodes dropped from the patched stream (removed elements and everything under them).
+    gone: HashSet<Key>,
+}
+
+impl RewriteWalk {
+    /// Rewrites `ev` in place; false if it is to be dropped (a tile frame or media state of a
+    /// dropped node, or an event left empty). `orig` is the op's input state after `ev`.
+    pub(crate) fn event(&mut self, ev: &mut DcastEvent, scope: &Scope, rw: &mut dyn Rewriter, orig: Option<&VirtualDom>) -> bool {
+        let gone = &mut self.gone;
         match &mut ev.payload {
             EventPayload::Kf(kf) => {
                 let e = kf.epoch;
                 gone.retain(|k| k.0 != e);
-                rewrite_tree(&mut kf.frame.tree, e, scope, rw, &mut gone);
-                rewrite_inputs(&mut kf.frame.inputs, e, scope, rw, &gone);
+                rewrite_tree(&mut kf.frame.tree, e, scope, rw, gone);
+                rewrite_inputs(&mut kf.frame.inputs, e, scope, rw, gone);
                 kf.frame.top_layer.retain(|t| !gone.contains(&(e, t.id)));
             }
             EventPayload::Mut(m) => {
@@ -349,16 +407,16 @@ pub(crate) fn rewrite_timeline(
                 let adds = std::mem::take(&mut m.add);
                 for (i, mut add) in adds.into_iter().enumerate() {
                     if gone.contains(&(e, add.p)) {
-                        mark_gone(&add.n, e, &mut gone);
+                        mark_gone(&add.n, e, gone);
                         continue;
                     }
-                    if !rewrite_tree(&mut add.n, e, scope, rw, &mut gone) {
+                    if !rewrite_tree(&mut add.n, e, scope, rw, gone) {
                         continue;
                     }
                     if let Some(prev) = add.prev
                         && gone.contains(&(e, prev))
                     {
-                        add.prev = relink_prev(orig.as_ref(), e, add.p, add.n.id(), i, &batch, &gone);
+                        add.prev = relink_prev(orig, e, add.p, add.n.id(), i, &batch, gone);
                     }
                     m.add.push(add);
                 }
@@ -397,11 +455,11 @@ pub(crate) fn rewrite_timeline(
             }
             EventPayload::Tile(tile) => {
                 let k = (tile.epoch, tile.id);
-                drop[i] = gone.contains(&k) || !rw.canvas(hit(scope, k));
+                return !gone.contains(&k) && rw.canvas(hit(scope, k));
             }
             EventPayload::Media(media) => {
                 let k = (media.epoch, media.id);
-                drop[i] = gone.contains(&k) || !rw.canvas(hit(scope, k));
+                return !gone.contains(&k) && rw.canvas(hit(scope, k));
             }
             EventPayload::Ptr(ptr) => {
                 if let Some(id) = ptr.id
@@ -412,14 +470,8 @@ pub(crate) fn rewrite_timeline(
             }
             _ => {}
         }
+        !is_empty(ev)
     }
-    let mut drop = drop.into_iter();
-    doc.events.retain(|ev| !drop.next().unwrap_or(false) && match &ev.payload {
-        EventPayload::Mut(m) => !m.is_empty(),
-        EventPayload::Inp(inp) => inp.val.is_some() || inp.chk.is_some() || inp.sel.is_some(),
-        EventPayload::Can(can) => !can.asset.is_empty(),
-        _ => true,
-    });
 }
 
 fn hit(scope: &Scope, key: Key) -> Hit {

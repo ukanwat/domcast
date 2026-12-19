@@ -10,7 +10,7 @@ use base64::Engine;
 use domcast_format::{
     ColorScheme, CssEvent, CssOp, DcastEvent, DcastMeta, DomNode, EventPayload, FrameSnapshot,
     InpEvent, InputState, KfEvent, Locator, LogEvent, MediaEvent, MediaKind, LogLevel, MarkEvent, MarkerEntry, MutEvent, Namespace, NavEvent,
-    NavKind, NetEvent, PageEntry, PtrEvent, PtrKind, ScrEvent, SelEvent, StyleSheetRecord,
+    NavKind, NetEvent, PageEntry, PtrEvent, PtrKind, ScrEvent, ScrollbarKind, Scrollbars, SelEvent, StyleSheetRecord,
     TileEvent, TopLayerKind, TopLayerState, Transition, Viewport, VpEvent,
 };
 use domcast_tiles::{Target, TileCapture, TileCmd, TileFollowup};
@@ -24,6 +24,30 @@ const TILE_MIME: &str = "video/x-dcast-tile";
 /// Synthetic event a transport emits when it dropped CDP events (e.g. a lagging channel).
 /// With state-based capture it is just another "something changed" trigger.
 pub const RESYNC_EVENT: &str = "Domcast.resync";
+
+/// How soon a change is read after Chrome reports it: reads start at the host's
+/// [`RecorderEngine::tick`] when something is dirty, so the tick interval bounds the wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadPacing {
+    /// How often the native host calls [`RecorderEngine::tick`].
+    pub tick_ms: u64,
+}
+
+impl ReadPacing {
+    /// Recordings.
+    pub const RELAXED: Self = Self { tick_ms: 50 };
+    /// Someone is watching the result of their own input: a change waits at most a few ms.
+    pub const INTERACTIVE: Self = Self { tick_ms: 4 };
+}
+
+impl Default for ReadPacing {
+    fn default() -> Self {
+        Self::RELAXED
+    }
+}
+
+/// Longest reads stay paused without being resumed (see `set_reads_paused`).
+const PAUSE_LEASE_MS: u64 = 1000;
 
 /// Before a document's first keyframe, a full read repeats at least this often (readiness).
 /// After it, the heartbeat is a round-robin of bounded chunks: it catches what no event reports (values set by
@@ -74,6 +98,10 @@ pub struct RecordOpts {
     /// Record the browser's error page when the main-frame navigation fails (otherwise the
     /// failure ends the recording; see [`RecorderEngine::navigation_error`]).
     pub allow_error_pages: bool,
+    pub read_pacing: ReadPacing,
+    /// Animate wheel scrolling in a launched browser (Chrome's default). Off makes each wheel
+    /// input land at its final offset at once, so a state read never sees a scroll mid-way.
+    pub smooth_scroll: bool,
 }
 
 impl Default for RecordOpts {
@@ -94,6 +122,8 @@ impl Default for RecordOpts {
             tiles: true,
             headless: true,
             allow_error_pages: false,
+            read_pacing: ReadPacing::RELAXED,
+            smooth_scroll: true,
         }
     }
 }
@@ -271,6 +301,8 @@ impl CdpCommand {
 /// `DOMSnapshot` + `getDocument`; subtree reads re-read only what DOM events marked dirty.
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct ReadStats {
+    /// State reads begun, full and subtree (each read's index is this count when it began).
+    pub started: u64,
     pub reads: u64,
     pub full_reads: u64,
     pub subtree_reads: u64,
@@ -423,6 +455,8 @@ impl Dirty {
 /// A subtree read in flight: re-reads the dirty subtrees and nodes, then the live values of
 /// value-bearing nodes among them. Stamped at its start, the earliest moment its state holds.
 struct SubtreeRead {
+    /// The read's index (`ReadStats::started` when it began).
+    index: u64,
     started: u64,
     roots: Vec<u32>,
     parts: Vec<(u32, Mirror)>,
@@ -439,6 +473,8 @@ struct SubtreeRead {
 }
 
 struct ReadInFlight {
+    /// The read's index (`ReadStats::started` when it began).
+    index: u64,
     /// The main-frame document generation when it began.
     doc_gen: u64,
     started: u64,
@@ -515,6 +551,11 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     doc_gen: u64,
     /// The generation of the full read being accepted.
     accepting_gen: u64,
+    /// Read pauses held (see `set_reads_paused`) and when the oldest began: a lease.
+    pauses: u32,
+    pause_since: u64,
+    /// The host asked for a read although nothing is marked dirty.
+    read_requested: bool,
     /// A structure being completed chunk by chunk: slot, partial state, chunks in flight.
     building: Option<(Slot, Mirror, usize)>,
     /// Heartbeat units still to verify in this cycle (popped from the end).
@@ -554,6 +595,9 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     top_frame_id: Option<String>,
     iso_ctx: Option<i64>,
     nav_url: String,
+    /// The top document's URL after a same-document navigation (pushState, fragment); `None`
+    /// from its load on.
+    same_doc_url: Option<String>,
     focus: Option<u32>,
     focus_visible: Option<bool>,
     last_ptr: (f64, f64),
@@ -653,6 +697,7 @@ impl<S: EventSink> RecorderEngine<S> {
         Self {
             sink,
             nav_url: opts.url.clone().unwrap_or_default(),
+            same_doc_url: None,
             opts,
             created_at: created_at.into(),
             epoch: 0,
@@ -688,6 +733,9 @@ impl<S: EventSink> RecorderEngine<S> {
             subtree: None,
             doc_gen: 0,
             accepting_gen: 0,
+            pauses: 0,
+            pause_since: 0,
+            read_requested: false,
             building: None,
             hb_queue: Vec::new(),
             hb_next: 0,
@@ -1262,7 +1310,8 @@ impl<S: EventSink> RecorderEngine<S> {
                 .cloned()
                 .collect(),
             vstyle: self.vstyle.iter().filter(|(id, _)| self.mirror.nodes.contains_key(id)).map(|(id, c)| (*id, c.clone())).collect(),
-            url: self.mirror.document_url(),
+            // A re-read gives the URL the document was loaded with; a pushState since is the URL.
+            url: self.same_doc_url.clone().unwrap_or_else(|| self.mirror.document_url()),
             title: self.mirror.title(),
             vp: self.vp(),
             color_scheme: Some(self.opts.color_scheme),
@@ -1273,6 +1322,13 @@ impl<S: EventSink> RecorderEngine<S> {
             inputs: self.values.inputs.values().cloned().collect(),
             top_layer: self.top_layer.clone(),
             scrollbar: self.scrollbar_w,
+            // A browser we launched headless draws no scrollbars at all (`--hide-scrollbars`),
+            // whatever the page's scrollbar styles; otherwise the measured gutter tells.
+            scrollbars: if self.opts.headless && self.opts.cdp_endpoint.is_none() {
+                Some(Scrollbars::Kind(ScrollbarKind::Hidden))
+            } else {
+                self.scrollbar_w.map(|w| if w == 0 { Scrollbars::Kind(ScrollbarKind::Overlay) } else { Scrollbars::Gutter { gutter: w } })
+            },
             opaque: self.opaque_ids(),
         })
     }
@@ -1479,6 +1535,7 @@ impl<S: EventSink> RecorderEngine<S> {
                     self.doc_gen += 1;
                     self.top_frame_id = Some(str_at(p, "/frame/id"));
                     self.nav_url = str_at(p, "/frame/url");
+                    self.same_doc_url = None;
                     // The browser's own error page stands in for a document that failed to load.
                     let unreachable = str_at(p, "/frame/unreachableUrl");
                     if !unreachable.is_empty() || self.nav_url.starts_with("chrome-error://") {
@@ -1517,6 +1574,7 @@ impl<S: EventSink> RecorderEngine<S> {
                 if self.top_frame_id.as_deref() == Some(str_at(p, "/frameId").as_str()) && self.shown.is_some() {
                     let url = str_at(p, "/url");
                     self.nav_url = url.clone();
+                    self.same_doc_url = Some(url.clone());
                     let t = self.stamp(now_ms);
                     let title = self.mirror.title();
                     let epoch = self.epoch;
@@ -1860,6 +1918,20 @@ impl<S: EventSink> RecorderEngine<S> {
         t.saturating_sub(self.origin_t.unwrap_or(0))
     }
 
+    /// Resizes the emulated viewport (e.g. a live viewer taking control). Returns the command
+    /// to send; the next state read records the new size as a `vp` event.
+    pub fn set_viewport(&mut self, w: u32, h: u32, now_ms: u64) -> CdpCommand {
+        self.opts.emulate = true;
+        self.opts.viewport_w = w;
+        self.opts.viewport_h = h;
+        self.trigger(now_ms);
+        CdpCommand::new(
+            "Emulation.setDeviceMetricsOverride",
+            json!({ "width": w, "height": h, "deviceScaleFactor": self.opts.dpr, "mobile": false }),
+            Followup::Ignore,
+        )
+    }
+
     /// Records a marker. With a selector, returns a command resolving it to a node id first.
     pub fn mark(
         &mut self,
@@ -1975,7 +2047,9 @@ impl<S: EventSink> RecorderEngine<S> {
         self.ready_kick = false;
         self.read_scroll_t = self.scroll_t.take();
         self.building = None;
+        self.stats.started += 1;
         self.read = Some(ReadInFlight {
+            index: self.stats.started,
             doc_gen: self.doc_gen,
             started: now_ms,
             values: None,
@@ -2131,7 +2205,9 @@ impl<S: EventSink> RecorderEngine<S> {
         let boxes: Vec<u32> = self.values.sizes.keys().copied().filter(|id| self.mirror.nodes.contains_key(id)).collect();
         cmds.extend(boxes.into_iter().map(|id| CdpCommand::new("DOM.getBoxModel", json!({ "backendNodeId": id }), Followup::BoxSize { id })));
         cmds.push(CdpCommand::new("Page.getLayoutMetrics", json!({}), Followup::SubtreeStructureDone));
+        self.stats.started += 1;
         self.subtree = Some(SubtreeRead {
+            index: self.stats.started,
             started: now_ms,
             roots,
             parts: Vec::new(),
@@ -2234,7 +2310,18 @@ impl<S: EventSink> RecorderEngine<S> {
     }
 
     /// Subtree read complete: emit the diff of the re-read subtrees, stamped at the read's start.
+    /// Brackets a subtree read's events for the sink (`on_read_result`).
     fn finish_subtree(&mut self, now_ms: u64) -> Vec<CdpCommand> {
+        let Some(index) = self.subtree.as_ref().map(|r| r.index) else {
+            return Vec::new();
+        };
+        self.sink.on_read_result(index, false);
+        let cmds = self.finish_subtree_inner(now_ms);
+        self.sink.on_read_result(index, true);
+        cmds
+    }
+
+    fn finish_subtree_inner(&mut self, now_ms: u64) -> Vec<CdpCommand> {
         let Some(read) = self.subtree.take() else {
             return Vec::new();
         };
@@ -2632,7 +2719,9 @@ impl<S: EventSink> RecorderEngine<S> {
         let Some(root) = self.mirror.root else {
             return cmds;
         };
-        if self.mirror.document_url() == "about:blank" && self.opts.url.is_some() && self.kf_count == 0 {
+        // The tab's initial empty document stands in until the requested page commits; unless
+        // the requested page is that document (then it is the page, ready as it is).
+        if self.mirror.document_url() == "about:blank" && self.opts.url.as_deref().is_some_and(|u| u != "about:blank") && self.kf_count == 0 {
             return cmds;
         }
         let doc_gen = self.accepting_gen;
@@ -2975,6 +3064,56 @@ impl<S: EventSink> RecorderEngine<S> {
 
     /// Periodic work: state reads (triggered, coalesced, adaptive; plus a heartbeat), font
     /// readiness, canvas frames. Call every ~50-100 ms from the host.
+    /// While paused no state read starts (changes are still marked and read on resume). A
+    /// host that acts on the page (e.g. dispatches input) can pause, wait until
+    /// [`read_in_flight`](Self::read_in_flight) is false, act, and resume: every read is then
+    /// wholly before or wholly after its action.
+    pub fn set_reads_paused(&mut self, paused: bool, now_ms: u64) {
+        if paused {
+            if !self.reads_paused(now_ms) {
+                self.pauses = 0;
+                self.pause_since = now_ms;
+            }
+            self.pauses += 1;
+        } else {
+            self.pauses = self.pauses.saturating_sub(1);
+        }
+    }
+
+    /// Pauses are counted (several hosts may pause at once) and are a lease: one never
+    /// released (its holder went away) expires after `PAUSE_LEASE_MS`, so reads cannot stay
+    /// paused for good.
+    fn reads_paused(&self, now_ms: u64) -> bool {
+        self.pauses > 0 && now_ms < self.pause_since + PAUSE_LEASE_MS
+    }
+
+    /// Where the read in flight stands, for diagnostics.
+    pub fn read_debug(&self, now_ms: u64) -> Value {
+        json!({
+            "full": self.read.as_ref().map(|r| json!({ "index": r.index, "ageMs": now_ms.saturating_sub(r.started),
+                "accepted": r.accepted.is_some(), "values": r.values.is_some(), "childQueue": r.child_queue.len(), "children": r.children.len() })),
+            "subtree": self.subtree.as_ref().map(|r| json!({ "index": r.index, "ageMs": now_ms.saturating_sub(r.started), "childQueue": r.child_queue.len() })),
+            "building": self.building.as_ref().map(|(slot, _, pending)| json!({ "slot": format!("{slot:?}"), "pending": pending })),
+            "paused": self.reads_paused(now_ms), "pauses": self.pauses, "dirtyFull": self.dirty.full, "awaitingReady": self.awaiting_ready,
+            "loaded": self.loaded, "fontsOk": self.fonts_ok, "sheetsReading": self.sheets_reading.len(),
+            "started": self.stats.started, "reads": self.stats.reads, "childSessions": self.child_sessions.len(),
+        })
+    }
+
+    /// The read in flight, for diagnostics: kind, index and start time (engine ms).
+    pub fn read_in_flight_info(&self) -> Option<(&'static str, u64, u64)> {
+        if let Some(r) = &self.read {
+            return Some(("full", r.index, r.started));
+        }
+        self.subtree.as_ref().map(|r| ("subtree", r.index, r.started))
+    }
+
+    /// The host knows the page may have changed (e.g. it dispatched input): the next tick
+    /// reads, even if no event marked anything dirty (then the read is nearly empty).
+    pub fn request_read(&mut self) {
+        self.read_requested = true;
+    }
+
     pub fn tick(&mut self, now_ms: u64) -> Vec<CdpCommand> {
         let mut cmds = Vec::new();
         if self.loaded && !self.fonts_ok && !self.fonts_polling {
@@ -2985,7 +3124,7 @@ impl<S: EventSink> RecorderEngine<S> {
             }
             cmds.push(CdpCommand::new("Runtime.evaluate", p, Followup::Fonts));
         }
-        if self.read.is_none() && self.subtree.is_none() {
+        if self.read.is_none() && self.subtree.is_none() && !self.reads_paused(now_ms) {
             if self.awaiting_ready && now_ms >= self.doc_started + READY_TIMEOUT_MS {
                 self.ready_kick = true;
             }
@@ -2997,21 +3136,23 @@ impl<S: EventSink> RecorderEngine<S> {
             }
             if self.dirty.full || (!self.shown_current() && (self.ready_kick || now_ms >= self.last_full_end + HEARTBEAT_MS)) {
                 cmds.extend(self.begin_read(now_ms));
-            } else if self.shown_current() && !self.dirty.is_empty() {
+            } else if self.shown_current() && (!self.dirty.is_empty() || self.read_requested) {
                 cmds.extend(self.begin_subtree(now_ms));
             } else if self.shown_current() {
                 // The heartbeat: one bounded chunk per idle tick, never a whole-page read, so a
                 // subtree read waits behind at most one chunk whatever the page size.
                 cmds.extend(self.begin_heartbeat_chunk(now_ms));
             }
+            self.read_requested = false;
             // No read in flight: nothing will emit what is held, so it goes out now. Nothing ever
             // waits longer than the next read.
             if self.read.is_none() && self.subtree.is_none() {
                 self.flush_held();
             }
         }
-        // Sheets that changed while they were read (or that the heartbeat re-reads): once per
-        // tick each, queued after this tick's state read so they never hold it up.
+        // Sheets that changed while they were read (or that the heartbeat re-reads): a few per
+        // tick, queued after this tick's state read, so a page with hundreds of sheets (or one
+        // that edits them continuously) never keeps the state reads from starting.
         if !self.sheets_dirty.is_empty() && self.sheets_reading.len() < SHEET_READS_PER_TICK {
             let mut sids: Vec<String> = self.sheets_dirty.iter().filter(|s| !self.sheets_reading.contains(*s)).cloned().collect();
             sids.sort();
@@ -3988,10 +4129,12 @@ impl<S: EventSink> RecorderEngine<S> {
             }
             self.child_frames.insert(frame, m);
         }
+        self.sink.on_read_result(read.index, false);
         self.flush_held_until(read.started.min(self.read_scroll_t.unwrap_or(u64::MAX)));
         self.accepting_gen = read.doc_gen;
         let cmds = self.accept_state(mirror, read.values, child_values, read.started);
         self.flush_held();
+        self.sink.on_read_result(read.index, true);
         cmds
     }
 

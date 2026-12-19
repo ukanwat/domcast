@@ -562,6 +562,7 @@ impl Mirror {
                                 inputs: Vec::new(),
                                 top_layer: Vec::new(),
                                 scrollbar: None,
+                                scrollbars: None,
                                 opaque: Vec::new(),
                             }),
                         });
@@ -589,6 +590,7 @@ impl Mirror {
                             inputs: Vec::new(),
                             top_layer: Vec::new(),
                             scrollbar: None,
+                            scrollbars: None,
                             opaque: Vec::new(),
                         }),
                     });

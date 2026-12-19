@@ -8,26 +8,17 @@ import { build } from "esbuild";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, "..");
 const distDir = path.join(root, "dist");
-const MAX_GZIP_BYTES = 15 * 1024; // 15,360 bytes strict gate
+// 16,384 B strict gate: the v1 format includes stylesheet assets, `enc`, scrollbars and the first-paint gate.
+const MAX_GZIP_BYTES = 16 * 1024;
 
 rmSync(distDir, { recursive: true, force: true });
 
 // Private members keep their full names through minification (TypeScript `private` is invisible
-// to esbuild), which costs ~500 B gzip. Rename them: `_`-prefixed element fields and the
-// renderer/element private members below. A name is only listed if every property access to it
-// in src/ is `this.<name>` (checked below), so no DOM, public-API or recorded-data property
-// (e.g. `muted`, `load`, `viewport`, `colorScheme`, `copyMode`, `assetUrls`) can be renamed.
-const PRIVATE = (
-  "touched nowMs frozen applyAdoptedSheets applyCss applyDoctype applyEvent applyInputState applyKeyframe " +
-  "applyMut applyPtr applyState applySelection applyTopLayer audioEntries audioInitialized " +
-  "baseStyleEl buildNode chain createSheetStyleEl " +
-  "currentEventIdx currentKfIdx currentMs cursorState dcast docUrl ensureSafeHead frameDocs initAudio " +
-  "injectedCss injectedSeq injectedStyleEls jumpMatch kfIndices mountInjectedStyle nodeMap nodeToId " +
-  "onClick populateHtmlNode registerNode renderFrameIntoDocument resetEpochState " +
-  "resolveUrl rootGutter runSearch scrubAnimations setActive setState setViewport sheetCssText " +
-  "scrollState sizeState sheetMap stateEls syncAttributes syncAudio teardown toggleSearch topLayerIds unregisterSubtree " +
-  "updateBaseStyle syncTracks detachExisting vpChanged emitEvent linkClicked"
-).split(" ");
+// to esbuild), which costs ~500 B gzip. The renderer's are `#private` (esbuild shortens those);
+// the element's are renamed here: `_`-prefixed fields and the private methods below. A name is
+// only listed if every property access to it in src/ is `this.<name>` (checked below), so no
+// DOM, public-API or recorded-data property can be renamed.
+const PRIVATE = "jumpMatch runSearch syncAttributes teardown toggleSearch".split(" ");
 // Renderer methods only player.ts calls (DcastRenderer is not exported, and none of these names is
 // part of the public API or the format): `this.` or `renderer.` accesses only.
 const RENDERER = "getDoc getViewport getCursor getCurrentMs syncPlaybackState".split(" ");
@@ -39,7 +30,7 @@ const RENDERER = "getDoc getViewport getCursor getCurrentMs syncPlaybackState".s
     const code = readFileSync(path.join(srcDir, f), "utf8")
       .replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "")
       .replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/g, '""');
-    for (const n of [...PRIVATE, ...RENDERER, "_\\w+"]) {
+    for (const n of [...PRIVATE, ...RENDERER, "_[a-zA-Z]\\w*"]) {
       for (const m of code.matchAll(new RegExp(`([\\w$\\])?]+)\\s*\\??\\.\\s*(${n})\\b`, "g"))) {
         if (m[1] !== "this" && !(m[1] === "renderer" && RENDERER.includes(n))) bad.push(`${f}: ${m[0]}`);
       }
@@ -102,6 +93,20 @@ await Promise.all([
     outfile: path.join(distDir, "media.min.js"),
     format: "iife",
   }),
+  // Live mode (ws:// streams): separate entries, so the core stays small.
+  build({
+    ...common,
+    entryPoints: [path.join(root, "src/live.ts")],
+    outfile: path.join(distDir, "live.js"),
+    format: "esm",
+  }),
+  build({
+    ...common,
+    entryPoints: [path.join(root, "src/standalone-live.ts")],
+    outfile: path.join(distDir, "player-live.min.js"),
+    format: "iife",
+    globalName: "__domcast__",
+  }),
 ]);
 
 // Emit TypeScript declarations
@@ -113,7 +118,7 @@ execFileSync(tscBin, ["-p", path.join(root, "tsconfig.json")], {
 const targets = ["index.js", "element.js", "player.min.js", "extras.js", "media.min.js", "studio.min.js"];
 let failed = false;
 
-console.log("\n@domcast/player bundle sizes (gate: <= 15,360 B gzipped):");
+console.log("\n@domcast/player bundle sizes (gate: <= 16,384 B gzipped):");
 for (const file of targets) {
   const buf = readFileSync(path.join(distDir, file));
   const gz = gzipSync(buf, { level: 9 });
@@ -121,6 +126,15 @@ for (const file of targets) {
   if (!ok) failed = true;
   console.log(
     `  ${file.padEnd(16)} raw: ${String(buf.byteLength).padStart(6)} B | gzip: ${String(gz.byteLength).padStart(6)} B (${(gz.byteLength / 1024).toFixed(2)} KB) ${ok ? "PASS" : "FAIL"}`,
+  );
+}
+
+console.log("live mode (separate entries, not gated; each includes the core):");
+for (const file of ["live.js", "player-live.min.js"]) {
+  const buf = readFileSync(path.join(distDir, file));
+  const gz = gzipSync(buf, { level: 9 });
+  console.log(
+    `  ${file.padEnd(19)} raw: ${String(buf.byteLength).padStart(6)} B | gzip: ${String(gz.byteLength).padStart(6)} B (${(gz.byteLength / 1024).toFixed(2)} KB)`,
   );
 }
 
@@ -136,3 +150,4 @@ for (const crate of ["domcast-cli", "domcast-viewer"]) {
     copyFileSync(path.join(distDir, file), path.resolve(root, "../../crates", crate, "assets", file));
   }
 }
+copyFileSync(path.join(distDir, "player-live.min.js"), path.resolve(root, "../../crates/domcast-cli/assets/player-live.min.js"));

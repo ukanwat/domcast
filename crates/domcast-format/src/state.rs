@@ -123,6 +123,9 @@ pub struct VirtualDom {
     pub title: String,
     pub vp: Viewport,
     pub color_scheme: ColorScheme,
+    /// The recorded scrollbars (see [`FrameSnapshot::scrollbars`]).
+    pub scrollbar: Option<u32>,
+    pub scrollbars: Option<crate::schema::Scrollbars>,
     pub scroll: [f64; 2],
     pub scroll_map: BTreeMap<u32, (f64, f64)>,
     /// Box sizes of `content-visibility: auto` elements (`FrameSnapshot::sizes`).
@@ -168,6 +171,8 @@ impl VirtualDom {
             title: frame.title.clone(),
             vp: frame.vp,
             color_scheme: frame.color_scheme.unwrap_or_default(),
+            scrollbar: frame.scrollbar,
+            scrollbars: frame.scrollbars,
             scroll: frame.scroll,
             scroll_map,
             sizes: frame.sizes.iter().map(|(id, w, h)| (*id, (*w, *h))).collect(),
@@ -514,7 +519,8 @@ impl VirtualDom {
             tree,
             inputs,
             top_layer: self.top_layer.clone(),
-            scrollbar: None,
+            scrollbar: self.scrollbar,
+            scrollbars: self.scrollbars,
             opaque: Vec::new(),
             sizes: self.sizes.iter().filter(|(id, _)| self.nodes.contains_key(id)).map(|(id, (w, h))| (*id, *w, *h)).collect(),
             anims: self.anims.iter().filter(|((id, _), _)| self.nodes.contains_key(id)).map(|((id, n), (t, r))| (*id, n.clone(), *t, *r)).collect(),
@@ -1945,7 +1951,20 @@ pub fn verify_invariants(archive: &DcastArchive) -> Vec<InvariantViolation> {
                 ));
             }
             Some(bytes) => {
-                if entry.len != bytes.len() as u64 {
+                // Assets are keyed by the hash of their raw bytes (16 hex chars; 64 also valid).
+                let hex = |k: &str| (k.len() == 16 || k.len() == 64) && k.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+                if hex(key) {
+                    let full = crate::codec::DcastArchive::asset_hash(bytes);
+                    let ok = if key.len() == 16 { full == *key } else { hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes)) == *key };
+                    if !ok {
+                        violations.push(InvariantViolation::new(
+                            "ASSET_HASH_MISMATCH",
+                            format!("asset '{key}': its (decoded) bytes hash to {full}"),
+                        ));
+                    }
+                }
+                // `len` is of the stored bytes; those of an encoded asset are not these.
+                if entry.enc.is_none() && entry.len != bytes.len() as u64 {
                     violations.push(InvariantViolation::new(
                         "ASSET_LEN_MISMATCH",
                         format!(
@@ -1986,6 +2005,21 @@ pub fn verify_invariants(archive: &DcastArchive) -> Vec<InvariantViolation> {
     }
 
     violations.extend(verify_mutation_consistency(&archive.doc));
+
+    // Stylesheet text is resolved when the archive is decoded: a reference left is one whose
+    // `text/css` asset is missing or not UTF-8.
+    let mut dangling = Vec::new();
+    crate::sheet_text::for_each_sheet_text(&mut doc.clone(), |v| {
+        if let Some(h) = crate::sheet_text::sheet_text_ref(v) {
+            dangling.push(h.to_owned());
+        }
+    });
+    for h in dangling {
+        violations.push(InvariantViolation::new(
+            "DANGLING_STYLESHEET_TEXT",
+            format!("stylesheet text references asset '{h}', which is missing or not UTF-8 text"),
+        ));
+    }
 
     // Walk events for security & offline subresource invariants.
     let mut elements = crate::urls::ElementIndex::default();

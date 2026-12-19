@@ -49,7 +49,7 @@ compositor. Video and audio with a real file play the file in sync.
     the file's event sequence sent as it's produced, so you can watch a session live and take over the browser.
 -->
 
-The player, [`@domcast/player`](site/src/content/docs/docs/player.mdx), is under 15 KB gzipped and has no dependencies. Drop in the element:
+The player, [`@domcast/player`](site/src/content/docs/docs/player.mdx), is under 16 KB gzipped and has no dependencies. Drop in the element:
 
 ```html
 <script src="player.min.js"></script>

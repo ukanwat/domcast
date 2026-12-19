@@ -99,7 +99,7 @@ fn lis(seq: &[usize]) -> HashSet<usize> {
 }
 
 /// Computes the `mut` that turns `prev` into `next` (both rooted at the same document id).
-pub(crate) fn diff_trees(prev: &DomNode, next: &DomNode, epoch: u32) -> MutEvent {
+pub fn diff_trees(prev: &DomNode, next: &DomNode, epoch: u32) -> MutEvent {
     let mut p = HashMap::new();
     let mut n = HashMap::new();
     flatten(prev, None, 0, &mut p);
@@ -293,6 +293,7 @@ mod tests {
             inputs: Vec::new(),
             top_layer: Vec::new(),
             scrollbar: None,
+            scrollbars: None,
             opaque: Vec::new(),
         }
     }

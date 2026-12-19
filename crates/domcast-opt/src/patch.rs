@@ -1,9 +1,9 @@
 use crate::optimize::collect_referenced_assets;
 use crate::normalize;
-use crate::rewrite::{Hit, Key, Rewriter, Scope, in_range, rewrite_timeline};
+use crate::rewrite::{Eval, Hit, Key, RewriteWalk, Rewriter, Scope, ScopeWalk, in_range, rewrite_timeline};
 use domcast_format::{
-    DcastArchive, DcastDocument, DcastError, DomNode, EventPayload, PtrEvent, Result,
-    SelectorList,
+    DcastArchive, DcastDocument, DcastError, DcastEvent, DcastMeta, DomNode, EventPayload, PtrEvent,
+    Result, SelectorList,
 };
 use regex::{Captures, NoExpand, Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -324,44 +324,8 @@ fn replace_text(
 
 fn replace_outside_dom(doc: &mut DcastDocument, rw: &mut ReplaceRw, range: Option<[u64; 2]>) {
     for ev in &mut doc.events {
-        if !in_range(ev.t, range) {
-            continue;
-        }
-        match &mut ev.payload {
-            EventPayload::Kf(kf) => {
-                for s in &mut kf.frame.sheets {
-                    rw.apply(&mut s.css);
-                }
-                rw.apply(&mut kf.frame.title);
-            }
-            EventPayload::Css(c) => {
-                if let Some(css) = c.css.as_mut() {
-                    rw.apply(css);
-                }
-                if let Some(rule) = c.rule.as_mut() {
-                    rw.apply(rule);
-                }
-            }
-            EventPayload::Log(log) => rw.apply(&mut log.text),
-            EventPayload::Net(net) => {
-                rw.apply(&mut net.url);
-                if let Some(b) = net.req_body.as_mut() {
-                    rw.apply(b);
-                }
-                if let Some(b) = net.res_body.as_mut() {
-                    rw.apply(b);
-                }
-            }
-            EventPayload::Mark(mark) => {
-                if let Some(l) = mark.label.as_mut() {
-                    rw.apply(l);
-                }
-            }
-            EventPayload::Nav(nav) => {
-                rw.apply(&mut nav.url);
-                rw.apply(&mut nav.title);
-            }
-            _ => {}
+        if in_range(ev.t, range) {
+            replace_outside_event(ev, rw);
         }
     }
     for a in &mut doc.annotations {
@@ -370,18 +334,63 @@ fn replace_outside_dom(doc: &mut DcastDocument, rw: &mut ReplaceRw, range: Optio
         }
     }
     if range.is_none() {
-        for p in &mut doc.meta.pages {
-            rw.apply(&mut p.url);
-            rw.apply(&mut p.title);
+        replace_in_meta(&mut doc.meta, rw);
+    }
+}
+
+/// The text of one event that is not a DOM field.
+fn replace_outside_event(ev: &mut DcastEvent, rw: &mut ReplaceRw) {
+    match &mut ev.payload {
+        EventPayload::Kf(kf) => {
+            for s in &mut kf.frame.sheets {
+                rw.apply(&mut s.css);
+            }
+            rw.apply(&mut kf.frame.title);
         }
-        for m in &mut doc.meta.markers {
-            if let Some(l) = m.label.as_mut() {
+        EventPayload::Css(c) => {
+            if let Some(css) = c.css.as_mut() {
+                rw.apply(css);
+            }
+            if let Some(rule) = c.rule.as_mut() {
+                rw.apply(rule);
+            }
+        }
+        EventPayload::Log(log) => rw.apply(&mut log.text),
+        EventPayload::Net(net) => {
+            rw.apply(&mut net.url);
+            if let Some(b) = net.req_body.as_mut() {
+                rw.apply(b);
+            }
+            if let Some(b) = net.res_body.as_mut() {
+                rw.apply(b);
+            }
+        }
+        EventPayload::Mark(mark) => {
+            if let Some(l) = mark.label.as_mut() {
                 rw.apply(l);
             }
         }
-        rw.apply(&mut doc.meta.url);
-        rw.apply(&mut doc.meta.title);
+        EventPayload::Nav(nav) => {
+            rw.apply(&mut nav.url);
+            rw.apply(&mut nav.title);
+        }
+        _ => {}
     }
+}
+
+/// The recording's pages, markers, URL and title.
+fn replace_in_meta(meta: &mut DcastMeta, rw: &mut ReplaceRw) {
+    for p in &mut meta.pages {
+        rw.apply(&mut p.url);
+        rw.apply(&mut p.title);
+    }
+    for m in &mut meta.markers {
+        if let Some(l) = m.label.as_mut() {
+            rw.apply(l);
+        }
+    }
+    rw.apply(&mut meta.url);
+    rw.apply(&mut meta.title);
 }
 
 /// Attributes a redacted element keeps: the ones that only shape its box. A redacted element
@@ -666,6 +675,159 @@ impl Rewriter for SetRw<'_> {
             *val = self.value.map(str::to_string);
         }
         true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LivePatch: the same ops, one event at a time (live streams)
+// ---------------------------------------------------------------------------
+
+/// What one op does to nodes in its scope (the file path builds the same rewriters).
+enum LiveKind {
+    Redact { placeholder: String, blur_class: Option<String> },
+    Text { matcher: TextMatcher, with: String, fields: HashSet<(Key, Field)> },
+    Remove,
+    Set { attr: String, value: Option<String> },
+}
+
+struct LiveOp {
+    kind: LiveKind,
+    /// The selector's scope, grown event by event; `None`: every node (text ops without one).
+    walk: Option<ScopeWalk>,
+    all: Scope,
+    rewrite: RewriteWalk,
+    range: Option<[u64; 2]>,
+    /// The op rewrites events outside its range too (redaction is permanent).
+    all_time: bool,
+    /// Text outside the DOM is rewritten too (text ops without a selector).
+    outside_dom: bool,
+}
+
+/// A [`PatchSpec`] applied to events as they are produced (a live stream, before anything
+/// leaves the machine). It is [`patch`]'s own code, fed one event at a time: each op's
+/// [`Scope`] grows with the events seen so far, and the event is rewritten by the same
+/// [`Rewriter`]s. So each event comes out exactly as the file of the recording so far would
+/// have it. What a stream cannot do is reach back: a node that only starts to match after it
+/// was sent (an attribute change, a move into a matched element) is covered from then on.
+pub struct LivePatch {
+    ops: Vec<LiveOp>,
+}
+
+impl LivePatch {
+    pub fn new(spec: &PatchSpec) -> Result<Self> {
+        let mut ops = Vec::new();
+        let selector_op = |kind, selector: &str, range: Option<[u64; 2]>, all_time| -> Result<LiveOp> {
+            Ok(LiveOp {
+                kind,
+                walk: Some(ScopeWalk::new(SelectorList::parse(selector)?, range, Eval::Incremental)),
+                all: Scope::All,
+                rewrite: RewriteWalk::default(),
+                range,
+                all_time,
+                outside_dom: false,
+            })
+        };
+        let text_op = |pattern: &str, with: &str, selector: Option<&str>, range| -> Result<LiveOp> {
+            let kind = LiveKind::Text { matcher: TextMatcher::compile(pattern)?, with: with.to_string(), fields: HashSet::new() };
+            match selector {
+                Some(sel) => selector_op(kind, sel, range, false),
+                None => Ok(LiveOp {
+                    kind,
+                    walk: None,
+                    all: Scope::All,
+                    rewrite: RewriteWalk::default(),
+                    range,
+                    all_time: false,
+                    outside_dom: true,
+                }),
+            }
+        };
+        for op in &spec.ops {
+            match op {
+                PatchOp::Replace { pattern, with, selector, range } => {
+                    ops.push(text_op(pattern, with, selector.as_deref(), *range)?);
+                }
+                PatchOp::Redact { selector, pattern, placeholder, blur_class, range } => {
+                    if let Some(sel) = selector {
+                        let kind = LiveKind::Redact {
+                            placeholder: placeholder.clone().unwrap_or_else(|| "••••-••••".into()),
+                            blur_class: blur_class.clone(),
+                        };
+                        ops.push(selector_op(kind, sel, *range, true)?);
+                    }
+                    if let Some(pat) = pattern {
+                        ops.push(text_op(pat, placeholder.as_deref().unwrap_or("[REDACTED]"), None, *range)?);
+                    }
+                }
+                PatchOp::Remove { selector, range } => ops.push(selector_op(LiveKind::Remove, selector, *range, false)?),
+                PatchOp::Set { selector, attr, value, range } => ops.push(selector_op(
+                    LiveKind::Set { attr: attr.clone(), value: value.clone() },
+                    selector,
+                    *range,
+                    false,
+                )?),
+            }
+        }
+        Ok(Self { ops })
+    }
+
+    /// Applies every op to `ev`, in order. Returns false if the event is to be dropped (left
+    /// empty, or the pixels/playback of a removed or redacted node).
+    pub fn apply(&mut self, ev: &mut DcastEvent) -> bool {
+        self.ops.iter_mut().all(|op| op.apply(ev))
+    }
+
+    /// Applies the text ops without a selector or range to the recording's metadata (page
+    /// URLs and titles, markers), as [`patch`] does.
+    pub fn apply_meta(&mut self, meta: &mut DcastMeta) {
+        for op in &mut self.ops {
+            if let (LiveKind::Text { matcher, with, fields }, true, None) = (&mut op.kind, op.outside_dom, op.range) {
+                let mut rw = ReplaceRw { matcher, with, fields: std::mem::take(fields), count: 0 };
+                replace_in_meta(meta, &mut rw);
+                *fields = rw.fields;
+            }
+        }
+    }
+}
+
+impl LiveOp {
+    fn apply(&mut self, ev: &mut DcastEvent) -> bool {
+        // Pass 1: the scope after this event (the state it leads to, with every ancestor).
+        if let Some(w) = self.walk.as_mut() {
+            w.observe(ev);
+        }
+        if !self.all_time && !in_range(ev.t, self.range) {
+            return true;
+        }
+        let (scope, orig) = match &self.walk {
+            Some(w) => (&w.scope, w.dom.as_ref()),
+            None => (&self.all, None),
+        };
+        // Pass 2: the event, rewritten.
+        match &mut self.kind {
+            LiveKind::Redact { placeholder, blur_class } => {
+                let mut rw = RedactRw { placeholder, blur_class: blur_class.as_deref() };
+                self.rewrite.event(ev, scope, &mut rw, orig)
+            }
+            LiveKind::Remove => self.rewrite.event(ev, scope, &mut RemoveRw, orig),
+            LiveKind::Set { attr, value } => {
+                let mut rw = SetRw { attr, value: value.as_deref() };
+                self.rewrite.event(ev, scope, &mut rw, orig)
+            }
+            LiveKind::Text { matcher, with, fields } => {
+                // Pass A on this event adds the fields it shows matching; pass B rewrites
+                // every field that matched so far.
+                let mut scan = ScanRw { matcher, fields: std::mem::take(fields) };
+                RewriteWalk::default().event(&mut ev.clone(), scope, &mut scan, orig);
+                let mut rw = ReplaceRw { matcher, with, fields: scan.fields, count: 0 };
+                let keep = self.rewrite.event(ev, scope, &mut rw, orig);
+                if self.outside_dom {
+                    replace_outside_event(ev, &mut rw);
+                }
+                *fields = rw.fields;
+                keep
+            }
+        }
     }
 }
 

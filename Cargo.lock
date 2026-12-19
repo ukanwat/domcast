@@ -861,6 +861,7 @@ dependencies = [
  "futures-util",
  "hex",
  "image",
+ "libc",
  "regex",
  "reqwest",
  "serde",
@@ -904,6 +905,7 @@ dependencies = [
  "domcast-cdp",
  "domcast-format",
  "domcast-opt",
+ "domcast-stream",
  "domcast-viewer",
  "futures-util",
  "regex",
@@ -934,6 +936,7 @@ name = "domcast-opt"
 version = "1.0.0"
 dependencies = [
  "domcast-format",
+ "flate2",
  "hex",
  "image",
  "regex",
@@ -944,6 +947,26 @@ dependencies = [
  "thiserror 2.0.21",
  "ttf-parser",
  "wuff",
+]
+
+[[package]]
+name = "domcast-stream"
+version = "1.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "domcast-cdp",
+ "domcast-format",
+ "domcast-opt",
+ "flate2",
+ "futures-util",
+ "image",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]

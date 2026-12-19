@@ -15,7 +15,7 @@ One-line Web Component for docs, READMEs, and blog posts:
 
 ## 2. Standalone Offline `.html` Bundles
 
-Pack a `.dcast` recording and the minified ≤15 KB player into a single self-contained `.html` file you can drop on GitHub Pages, S3, email, or a static site:
+Pack a `.dcast` recording and the minified ≤16 KB player into a single self-contained `.html` file you can drop on GitHub Pages, S3, email, or a static site:
 
 ```bash
 # Default player skin

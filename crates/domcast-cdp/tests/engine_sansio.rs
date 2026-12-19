@@ -103,6 +103,7 @@ fn answer(engine: &mut RecorderEngine<Collect>, page: &mut Page, cmds: Vec<CdpCo
             Followup::SubtreeDone | Followup::Scrollbar => Some(json!({ "result": { "value": 0 } })),
             Followup::ReadyState => Some(json!({ "result": { "value": "complete" } })),
             Followup::Fonts => Some(json!({ "result": { "value": "loaded" } })),
+            Followup::FrameTree => Some(json!({ "frameTree": { "frame": { "id": "top" } } })),
             Followup::ResponseBody { .. } => Some(json!({ "body": "iVBORw0KGgo=", "base64Encoded": true })),
             _ => None,
         };
@@ -544,9 +545,45 @@ fn the_heartbeat_reads_bounded_chunks_on_large_pages() {
     assert!(![1, 2, 6].contains(&root), "a unit below the 6000-node body, not the document/html/body: {root}");
 }
 
+/// A read pause is a lease: pauses are counted, and one never released (its holder went
+/// away mid-pause) expires, so reads cannot stay paused for good.
+#[test]
+fn a_read_pause_that_is_never_released_expires() {
+    let mut page = Page { body: vec![(10, "p", "a".into())], input_value: String::new() };
+    let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    let setup = engine.setup_commands();
+    answer(&mut engine, &mut page, setup, 0);
+    tick(&mut engine, &mut page, 10);
+    tick(&mut engine, &mut page, 60);
+    assert!(engine.has_keyframe());
+    let changed = |engine: &mut RecorderEngine<Collect>, now: u64| {
+        engine.handle_event("DOM.characterDataModified", &json!({ "nodeId": 1010 }), now);
+    };
+    let reads_at = |engine: &mut RecorderEngine<Collect>, page: &mut Page, now: u64| {
+        let before = engine.read_stats().reads;
+        tick(engine, page, now);
+        engine.read_stats().reads - before
+    };
+    // Two holders pause; one resumes: still paused (the heartbeat too).
+    engine.set_reads_paused(true, 100);
+    engine.set_reads_paused(true, 110);
+    engine.set_reads_paused(false, 120);
+    changed(&mut engine, 130);
+    assert_eq!(reads_at(&mut engine, &mut page, 140), 0, "still paused by the other holder");
+    // The other holder never resumes (it went away): the lease (1 s) runs out.
+    assert_eq!(reads_at(&mut engine, &mut page, 900), 0, "within the lease");
+    assert!(reads_at(&mut engine, &mut page, 1150) >= 1, "lease expired: reads run again");
+    // A new pause after an expired one works normally.
+    engine.set_reads_paused(true, 1300);
+    changed(&mut engine, 1310);
+    assert_eq!(reads_at(&mut engine, &mut page, 1320), 0, "paused again");
+    engine.set_reads_paused(false, 1330);
+    assert_eq!(reads_at(&mut engine, &mut page, 1340), 1, "resumed");
+}
+
 /// A sheet whose source cannot be read and whose CSSOM is hidden (a cross-origin sheet
 /// without its text) ends its read: source and CSSOM are each tried once, never in a loop.
-/// (stream-feel 184f1b5)
 #[test]
 fn an_unreadable_sheet_does_not_loop() {
     let mut page = Page { body: vec![(10, "p", "a".into())], input_value: String::new() };
@@ -584,7 +621,7 @@ fn an_unreadable_sheet_does_not_loop() {
 
 /// A cross-site navigation swaps renderer processes, whose backend node ids start over: the
 /// new document can have the same root id as the old one. It is still a new document (a new
-/// epoch, a nav event, a keyframe), not a diff. (stream-feel 184f1b5)
+/// epoch, a nav event, a keyframe), not a diff.
 #[test]
 fn a_new_document_with_the_same_root_id_is_a_new_document() {
     let mut page = Page { body: vec![(10, "p", "first site".into())], input_value: String::new() };
@@ -845,4 +882,87 @@ fn a_window_scroll_is_stamped_at_its_report() {
     let log = logged(&engine, "after scroll").expect("log emitted");
     // Reported at 200, logged at 240, read at 260: stamped at its report, 40 ms before the log.
     assert_eq!(log - scr, 40, "scroll at {scr}, log at {log}");
+}
+
+/// The per-tick cap on dirty sheet re-reads defers, never drops: ten changed sheets are all
+/// read again over the next ticks.
+#[test]
+fn the_sheet_reread_cap_defers_and_never_drops() {
+    let mut page = Page { body: vec![(10, "p", "a".into())], input_value: String::new() };
+    let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    let setup = engine.setup_commands();
+    answer(&mut engine, &mut page, setup, 0);
+    tick(&mut engine, &mut page, 10);
+    tick(&mut engine, &mut page, 60);
+    let ids: Vec<String> = (0..10).map(|i| format!("S{i}")).collect();
+    let text_for = |sid: &str, v: u32| format!(".{sid}{{color:#{v:06x}}}");
+    // Answers sheet reads with the sheet's current text; records which sheets were read.
+    let run = |engine: &mut RecorderEngine<Collect>, cmds: Vec<CdpCommand>, v: u32, now: u64| -> Vec<String> {
+        let mut q = cmds;
+        let mut read = Vec::new();
+        while !q.is_empty() {
+            let cmd = q.remove(0);
+            let more = match &cmd.followup {
+                Followup::SheetSource { sheet } => {
+                    read.push(sheet.clone());
+                    engine.handle_response(cmd.followup.clone(), Ok(&json!({ "text": text_for(sheet, v) })), now)
+                }
+                _ => engine.handle_response(cmd.followup, Err(()), now),
+            };
+            for (i, c) in more.into_iter().enumerate() {
+                q.insert(i, c);
+            }
+        }
+        read
+    };
+    for (i, sid) in ids.iter().enumerate() {
+        let added = json!({ "header": { "styleSheetId": sid, "origin": "regular", "ownerNode": 4, "sourceURL": "", "isConstructed": false, "disabled": false } });
+        let cmds = engine.handle_event("CSS.styleSheetAdded", &added, 100 + i as u64);
+        run(&mut engine, cmds, 1, 100);
+    }
+    // The heartbeat marks all ten dirty; each tick re-reads at most a few, the rest wait.
+    let mut reread = std::collections::BTreeSet::new();
+    for k in 0..10u64 {
+        let cmds = engine.tick(2000 + k * 10);
+        let read = run(&mut engine, cmds, 2, 2000 + k * 10);
+        assert!(read.iter().filter(|s| s.starts_with('S')).count() <= 4, "at most 4 per tick: {read:?}");
+        reread.extend(read);
+    }
+    for sid in &ids {
+        assert!(reread.contains(sid), "{sid} was deferred and then read: {reread:?}");
+    }
+}
+
+#[test]
+fn a_same_document_navigation_is_the_url_of_later_keyframes() {
+    // pushState: a `nav` event, and every later keyframe of the document (a periodic refresh, a
+    // joiner's) carries the new URL, never the one the document was read with.
+    let mut page = Page { body: vec![(10, "p", "home".into())], input_value: String::new() };
+    let opts = RecordOpts { url: None, canvas_fps: 0, keyframe_interval_ms: 500, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    let setup = engine.setup_commands();
+    answer(&mut engine, &mut page, setup, 0);
+    tick(&mut engine, &mut page, 10);
+    tick(&mut engine, &mut page, 100);
+    assert!(engine.has_keyframe());
+    engine.handle_event("Page.navigatedWithinDocument", &json!({ "frameId": "top", "url": "https://app.test/results?q=x" }), 200);
+    page.body[0].2 = "results".into();
+    engine.handle_event("DOM.characterDataModified", &json!({ "nodeId": 1010 }), 300);
+    tick(&mut engine, &mut page, 2000); // past the keyframe interval: a refresh keyframe
+    let sink = engine.sink();
+    let urls: Vec<(&str, String)> = sink
+        .events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::Kf(k) => Some(("kf", k.frame.url.clone())),
+            EventPayload::Nav(n) => Some(("nav", n.url.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(urls.first(), Some(&("kf", "https://app.test/".to_string())), "{urls:?}");
+    assert!(urls.len() >= 3, "a nav and a later keyframe: {urls:?}");
+    for (what, url) in &urls[1..] {
+        assert_eq!(url, "https://app.test/results?q=x", "{what} after the pushState: {urls:?}");
+    }
 }

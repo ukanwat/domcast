@@ -1,0 +1,1224 @@
+import { decodeAssetBytes } from "./decode";
+import { LateAssets } from "./live-assets";
+import { type LiveHooks, createPlayer, mountPlayer } from "./player";
+import type { DcastDocument, DcastEvent, DecodedDcast, DomcastPlayer, PlayerOptions } from "./types";
+
+// Frame types (crates/domcast-stream/src/frame.rs).
+const HELLO = 0x01;
+const KF = 0x02;
+const EVENTS = 0x03;
+const ASSET = 0x04;
+const PING = 0x05;
+const PONG = 0x06;
+const END = 0x07;
+const RESUME = 0x10;
+const INPUT = 0x20;
+const CONTROL_REQUEST = 0x21;
+const CONTROL_GRANT = 0x22;
+const CONTROL_RELEASE = 0x23;
+const NAV = 0x24;
+const VIEWPORT = 0x25;
+const INPUT_TIMING = 0x26;
+const ACK = 0x27;
+const NAV_RESULT = 0x28;
+const WANT = 0x12;
+const GOT = 0x13;
+const MISSING = 0x14;
+const FRAME_PART = 0x09;
+/** The same page address (a trailing slash on an empty path, a fragment aside). */
+const sameUrl = (a: string, b: string): boolean => {
+  const norm = (u: string): string => u.replace(/#.*$/, "").replace(/^([a-z]+:\/\/[^/?]+)\/?(?=$|\?)/i, "$1/");
+  return norm(a) === norm(b);
+};
+
+/** One input for the recorded page, in its CSS pixels (see `domcast_stream::Input`). */
+export type LiveInput =
+  | { k: "mouse"; t: "mousePressed" | "mouseReleased" | "mouseMoved"; x: number; y: number; button?: string; buttons?: number; clicks?: number; mods?: number; id?: number; fx?: number; fy?: number }
+  | { k: "wheel"; x: number; y: number; dx: number; dy: number; mods?: number }
+  | { k: "key"; t: "keyDown" | "keyUp" | "rawKeyDown" | "char"; key?: string; code?: string; text?: string; vk?: number; mods?: number; location?: number; commands?: string[] }
+  | { k: "text"; text: string };
+
+export interface LiveOptions extends Omit<PlayerOptions, "src"> {
+  /** `ws://host:port/?t=TOKEN` */
+  src: string;
+  /** Token sent as a WebSocket subprotocol instead of in the URL. */
+  token?: string;
+  /** Keep assets by hash in IndexedDB and announce them on join (default true). */
+  cache?: boolean;
+  /** Forward pointer/keyboard input to the page while this viewer holds control (default true). */
+  captureInput?: boolean;
+}
+
+export interface LiveStats {
+  /** Capture (engine timestamp) to applied in this viewer, corrected by the PING clock offset. */
+  latencyMs: { p50: number; p95: number; n: number };
+  bytesPerSec: number;
+  eventsPerSec: number;
+  /** Timeline range held in memory (scrubbable). */
+  buffered: { fromMs: number; toMs: number; events: number };
+  rttMs: number;
+  clockOffsetMs: number;
+  lastSeq: number;
+  live: boolean;
+  connected: boolean;
+  ended: boolean;
+}
+
+/** Per-stage timing, all in this viewer's wall clock (server times corrected by the offset). */
+export interface LiveTrace {
+  /** Inputs: sent here, received and dispatched (CDP acked) by the server. */
+  inputs: Array<{ s: number; sent: number; recv: number; disp: number }>;
+  /** State frames: engine emit (read done), arrived here, applied to the replica, painted. */
+  frames: Array<{ seq: number; emit: number; arrived: number; applied: number; painted: number; bytes: number }>;
+  /** Assets: first and last chunk arrival; `bytes` as sent (`enc`), and its type. */
+  assets: Array<{ hash: string; bytes: number; first: number; done: number; mime: string; enc?: string }>;
+}
+
+export interface PredictionStats {
+  edits: { made: number; checked: number; corrected: number };
+  /** The latest corrections: what this viewer showed, and the page's acked value. */
+  recent: Array<{ shown: string; page: string | undefined }>;
+  scrolls: { made: number; checked: number; corrected: number };
+  pending: number;
+}
+
+export interface LivePlayer extends DomcastPlayer {
+  /** Recent per-stage timings (measurement). */
+  trace(): LiveTrace;
+  /** Local predictions made and how many the page's acked state corrected. */
+  predictionStats(): PredictionStats;
+  liveStats(): LiveStats;
+  isLive(): boolean;
+  /** Jump to the newest state and follow it. */
+  goLive(): void;
+  /** The "Live" button `<domcast-player>` shows in its bar. */
+  control(): Element;
+  lastSeq(): number;
+  ended(): boolean;
+  canControl(): boolean;
+  hasControl(): boolean;
+  requestControl(): void;
+  releaseControl(): void;
+  /** Sends input to the page; false unless this viewer holds control. */
+  sendInput(input: LiveInput | LiveInput[]): boolean;
+  onControl(fn: (s: { holder: number | null; you: boolean }) => void): () => void;
+  /** Controller only: open a URL (`example.com` means https), or go back/forward/reload. */
+  navigate(url: string): boolean;
+  back(): boolean;
+  forward(): boolean;
+  reload(): boolean;
+  /** Controller only: set the page's viewport (CSS px). Done automatically to fit this viewer. */
+  setViewport(w: number, h: number): boolean;
+  /** The address bar's URL: a navigation this viewer started shows its URL until it commits
+   *  (or fails or is stopped), like a browser's address bar. */
+  url(): string;
+  /** A navigation this viewer started has not committed yet. */
+  loading(): boolean;
+  /** Diagnostics: the pending navigation and the current document epoch. */
+  debugNav(): unknown;
+  /** Diagnostics: assets the shown state waits for (stylesheet texts first). */
+  debugAssets(): unknown;
+  /** Stops the page's loading (the browser's stop button). */
+  stop(): boolean;
+  /** Why the last navigation failed, if it did. */
+  navError(): string | null;
+}
+
+const wallNow = (): number => performance.timeOrigin + performance.now();
+
+const enc = (type: number, json: unknown): Uint8Array => {
+  const body = new TextEncoder().encode(JSON.stringify(json));
+  const out = new Uint8Array(5 + body.length);
+  out[0] = type;
+  out.set(body, 5);
+  return out;
+};
+
+async function jsonOf(p: Uint8Array): Promise<string> {
+  if (p[0] !== 0x1f || p[1] !== 0x8b) return new TextDecoder().decode(p);
+  const s = new Blob([p as BlobPart]).stream().pipeThrough(new DecompressionStream("gzip"));
+  return new Response(s).text();
+}
+
+const percentile = (xs: number[], q: number): number => {
+  if (!xs.length) return 0;
+  const s = [...xs].sort((a, b) => a - b);
+  return s[Math.min(s.length - 1, Math.floor(q * s.length))];
+};
+
+// ---- content-addressed asset cache (IndexedDB) -------------------------------------------
+
+type Db = IDBDatabase | null;
+const req = <T>(r: IDBRequest<T>): Promise<T> =>
+  new Promise((ok, err) => {
+    r.onsuccess = () => ok(r.result);
+    r.onerror = () => err(r.error);
+  });
+
+async function openCache(): Promise<Db> {
+  try {
+    const r = indexedDB.open("domcast-assets", 1);
+    r.onupgradeneeded = () => r.result.createObjectStore("a");
+    return await req(r);
+  } catch {
+    return null;
+  }
+}
+const store = (db: IDBDatabase, mode: IDBTransactionMode) => db.transaction("a", mode).objectStore("a");
+
+const REF = /dcast:\/\/a\/([0-9a-f]{16})/g;
+
+/**
+ * Live player for a `domcast rec --stream` WebSocket. Same API as `createPlayer`, plus live
+ * stats, rejoin, and takeover. Importing this module also makes `createPlayer(el, { src:
+ * "ws://..." })` and `<domcast-player src="ws://...">` use it.
+ */
+export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions): Promise<LivePlayer> {
+  const doc: DcastDocument = {
+    v: 1,
+    meta: { createdAt: "", generator: "domcast-stream", title: "", url: "", viewport: { w: 1280, h: 800, dpr: 1 }, colorScheme: "light", durationMs: 0, pages: [] },
+    assets: {},
+    events: [],
+  };
+  const assetUrls = new Map<string, string>();
+  const cssTexts = new Map<string, string>();
+  const assets = new LateAssets(assetUrls);
+  const decoded: DecodedDcast = {
+    doc,
+    flags: 0,
+    assetUrls,
+    cssTexts,
+    dispose: () => {
+      for (const u of assetUrls.values()) URL.revokeObjectURL(u);
+    },
+  };
+  const db: Db = opts.cache === false || typeof indexedDB === "undefined" ? null : await openCache();
+  const cached = new Set<string>(db ? ((await req(store(db, "readonly").getAllKeys()).catch(() => [])) as string[]) : []);
+
+  let ws: WebSocket | null = null;
+  let destroyed = false;
+  let ended = false;
+  let connected = false;
+  let live = true;
+  let lastSeq = -1;
+  let joinSeq = 0;
+  let t0: number | null = null;
+  let offset = 0; // server wall clock - client wall clock
+  let bestRtt = Infinity;
+  let rtt = 0;
+  let canControl = false;
+  let pageUrl = "";
+  let hasControl = false;
+  // This viewer asked for control: ask again after a reconnect, unless someone else took it.
+  let wantControl = false;
+  // The address bar's intent: navigation `s` (typed `url`) shows, loading, until its commit:
+  // published after the server ran it (seq > `from`, from NAV_RESULT) and of its kind: a new
+  // document; or a same-document URL change (pushState, fragment) when the navigation is not a
+  // new document or lands on its target (an SPA history entry). The old page changing its URL
+  // meanwhile does not end it. Commits that arrive before NAV_RESULT are kept and judged when it
+  // lands: an older state never overwrites a newer intent.
+  type Commit = { seq: number; doc: boolean; url: string };
+  let pendingNav: { s: number; url: string | null; at: number; to: { from: number; newDoc: boolean; url: string | null } | null; commits: Commit[] } | null = null;
+  const commits = (to: { from: number; newDoc: boolean; url: string | null }, c: Commit): boolean =>
+    c.seq > to.from && (c.doc || !to.newDoc || (to.url !== null && sameUrl(c.url, to.url)));
+  let navError: string | null = null;
+  let retry = 0;
+  const latencies: number[] = [];
+  const trace: LiveTrace = { inputs: [], frames: [], assets: [] };
+  const assetFirst = new Map<string, number>();
+  /** Assets with pieces received and not yet handled (queued, decoding): count by hash. */
+  const arriving = new Map<string, number>();
+  let receivedBytes = 0;
+  let ackedBytes = 0;
+  let gotTimer = 0;
+  const parts = new Map<number, { buf: Uint8Array; got: number }>();
+  const sendGot = (): void => {
+    clearTimeout(gotTimer);
+    gotTimer = 0;
+    ackedBytes = receivedBytes;
+    send(enc(GOT, { n: receivedBytes }));
+  };
+  const sentAtRef: { m: Map<number, number> | null } = { m: null };
+  const traffic: Array<[number, number, number]> = []; // [wall ms, bytes, events]
+  const partial = new Map<string, { mime: string; buf: Uint8Array; got: number }>();
+  const controlFns = new Set<(s: { holder: number | null; you: boolean }) => void>();
+  let chain: Promise<void> = Promise.resolve();
+  let player: (DomcastPlayer & LiveHooks) | null = null;
+  let afterApply: () => void = () => {};
+  let firstState: () => void = () => {};
+  const gotState = new Promise<void>((ok) => (firstState = ok));
+
+  const send = (b: Uint8Array): void => {
+    if (ws && ws.readyState === 1) ws.send(b);
+  };
+  const head = (): number => (doc.events.length ? doc.events[doc.events.length - 1][0] : 0);
+
+  // Frames never wait for their assets. A write that uses an asset still on the way is done
+  // again when it lands (the renderer indexes those writes by hash). A stylesheet's text is a
+  // `text/css` asset like any other.
+  const arrivedLog: string[] = [];
+  const addAsset = async (hash: string, blob: Blob, bytes?: Uint8Array): Promise<void> => {
+    arrivedLog.push(`${hash}:${blob.type}:${assetUrls.has(hash) ? "dup" : "new"}`);
+    if (assetUrls.has(hash)) {
+      // Sent again because we asked (WANT): whatever waits for it is redone.
+      assets.arrived(hash);
+      if (gated()) requestAnimationFrame(() => requestAnimationFrame(styleGate));
+      return;
+    }
+    assetUrls.set(hash, URL.createObjectURL(blob));
+    if (blob.type.startsWith("text/css")) cssTexts.set(hash, bytes ? new TextDecoder().decode(bytes) : await blob.text());
+    assets.arrived(hash);
+    landed();
+    if (gated()) requestAnimationFrame(() => requestAnimationFrame(styleGate));
+  };
+
+  // Tells the server which missing assets the shown state uses, stylesheet texts first, then
+  // in document order. Once per animation frame, only when the list changed.
+  let wantRaf = 0;
+  let asked = "";
+  const askWant = (): void => {
+    wantRaf = 0;
+    // (One whose pieces are here, not yet handled or decoded, is not asked for again.)
+    const want = assets.missing().filter((h) => !arriving.has(h)).slice(0, 512);
+    const key = want.join();
+    // `n`: what this viewer has received, so the server can tell an asset on its way from a
+    // lost one.
+    if (want.length && key !== asked) send(enc(WANT, { want, n: receivedBytes }));
+    asked = key;
+  };
+
+  // A new document is shown once its layout is the page's (stylesheets, fonts in use): the
+  // renderer's gate, the same as for files. It is checked again as assets land.
+  const gated = (): boolean => !!player?.renderer.gated;
+  const styleGate = (): void => {
+    player?.renderer.gate();
+    // Whatever the gate waits on is asked for (the server may not have sent it with the frame).
+    if (gated() && !wantRaf) wantRaf = requestAnimationFrame(askWant);
+  };
+
+  // A frame is applied together with its render-blocking closure: the stylesheet texts it
+  // sets and the fonts they use. Until those are here (or MISSING) it is held, and the frames
+  // after it with it, in order: the replica never shows a state the page never showed. The
+  // current state stays as it is meanwhile (local echo keeps working); assets come on their
+  // own chain.
+  let assetChain: Promise<void> = Promise.resolve();
+  const arrivals: Array<() => void> = [];
+  const landed = (): void => {
+    for (const w of arrivals.splice(0)) w();
+  };
+  const newKf = (seq: number): void => {
+    if (seq > latestKf) {
+      latestKf = seq;
+      landed();
+    }
+  };
+  const SHEET_REF = /"(?:css"\s*:\s*|#t",)"dcast:\/\/a\/([0-9a-f]{16,64})"/g;
+  const FONT_FACE = /@font-face\s*\{[^}]*\}/g;
+  // The newest keyframe received: a frame before it is superseded (the keyframe is the whole
+  // state), so a frame held for its closure stops waiting when one arrives, as a browser
+  // abandons the old page's loads on a navigation.
+  let latestKf = -1;
+  const closure = async (text: string, superseded: () => boolean): Promise<void> => {
+    const sheets = [...new Set([...text.matchAll(SHEET_REF)].map((m) => m[1]))];
+    if (!sheets.length) return;
+    for (;;) {
+      if (superseded()) return;
+      const lacking: string[] = [];
+      for (const h of sheets) {
+        if (assets.isGone(h)) continue;
+        const css = cssTexts.get(h);
+        if (css === undefined) {
+          lacking.push(h);
+          continue;
+        }
+        for (const face of css.matchAll(FONT_FACE)) for (const m of face[0].matchAll(REF_ANY)) if (!assetUrls.has(m[1]) && !assets.isGone(m[1])) lacking.push(m[1]);
+      }
+      if (!lacking.length) return;
+      assets.need(lacking);
+      if (!wantRaf) wantRaf = requestAnimationFrame(askWant);
+      await new Promise<void>((r) => arrivals.push(r));
+    }
+  };
+  const REF_ANY = /dcast:\/\/a\/([0-9a-f]{16,64})/g;
+
+  // Assets the server skipped because we announced them: load from the cache before applying.
+  const ensureAssets = async (text: string, evs: DcastEvent[]): Promise<void> => {
+    if (!db) return;
+    const want = new Set<string>();
+    for (const m of text.matchAll(REF)) want.add(m[1]);
+    for (const e of evs) if (e[1] === "can") want.add(e[2].asset);
+    await Promise.all(
+      [...want]
+        .filter((h) => !assetUrls.has(h) && cached.has(h))
+        .map(async (h) => {
+          const v = (await req(store(db, "readonly").get(h)).catch(() => undefined)) as Blob | undefined;
+          if (v) await addAsset(h, v);
+        }),
+    );
+  };
+
+  // ---- Local prediction (STREAM.md "Local-first replica") ---------------------------------
+  // The replica shows typing and wheel scrolling at once. Each prediction is an op tagged
+  // with the seq of the input that causes it on the page. On every state frame the predicted
+  // properties are set from the page's own values, then the ops the page has not acked yet
+  // are re-applied in seq order. Ops never build on earlier predictions, only on remote state,
+  // so once input stops the replica equals the page.
+  /** `pv`: the value this viewer showed right after the op (what the page should ack). */
+  /** An edit is anchored to the text after it (`tail` chars), so typing at the end stays at
+   *  the end whatever the page's value is when it is re-applied. */
+  type EditOp = { k: "edit"; s: number; id: number; tail: number; del: number; ins: string; base: string; pv: string };
+  type ScrollOp = { k: "scroll"; s: number; id: number; dx: number; dy: number; base: [number, number] };
+  type Op = EditOp | ScrollOp;
+  const UNSENT = Number.POSITIVE_INFINITY;
+  let ops: Op[] = [];
+  let epoch = -1;
+  const remoteVal = new Map<number, string>();
+  const remoteScroll = new Map<number, [number, number]>();
+  const predicted = new Map<string, string>();
+  let remoteFocus: number | null = null;
+  let composingId: number | null = null;
+  let ackNext: { s: number; seq: number } | null = null;
+  const pstats: PredictionStats = { recent: [], edits: { made: 0, checked: 0, corrected: 0 }, scrolls: { made: 0, checked: 0, corrected: 0 }, pending: 0 };
+
+  const track = (e: DcastEvent): void => {
+    if (e[1] === "kf") {
+      const f = e[2].frame;
+      if (e[2].epoch !== epoch) {
+        // A new document: ops target the old one's nodes and are dropped.
+        epoch = e[2].epoch;
+        ops = [];
+        predicted.clear();
+        remoteFocus = null;
+        followedFocus = null;
+      }
+      remoteVal.clear();
+      remoteScroll.clear();
+      for (const i of f.inputs || []) if (i.val != null) remoteVal.set(i.id, i.val);
+      remoteScroll.set(0, [f.scroll[0], f.scroll[1]]);
+    } else if (e[1] === "inp" && e[2].val != null) remoteVal.set(e[2].id, e[2].val);
+    else if (e[1] === "scr") remoteScroll.set(e[2].id, [e[2].x, e[2].y]);
+    else if (e[1] === "ptr" && e[2].focus !== undefined) remoteFocus = e[2].focus ?? null;
+  };
+
+  const rnode = (id: number): Node | null => (player ? (player as unknown as { node(i: number): Node | null }).node(id) : null);
+  const rid = (n: Node): number | null => (player ? (player as unknown as { nodeId(x: Node): number | null }).nodeId(n) : null);
+  const scrollerOf = (id: number): Element | null => {
+    if (id === 0) return (mountEl.querySelector("iframe")?.contentDocument?.scrollingElement as Element | null) ?? null;
+    return rnode(id) as Element | null;
+  };
+
+  const ackUpTo = (s: number): void => {
+    const acked = ops.filter((o) => o.s <= s);
+    ops = ops.filter((o) => o.s > s);
+    // Corrections: the page's acked value differs from what this viewer predicted.
+    // Edits: at each ack, the value predicted after the last acked op vs the page's value.
+    const lastEdit = new Map<number, EditOp>();
+    for (const o of acked) if (o.k === "edit") lastEdit.set(o.id, o);
+    for (const [id, o] of lastEdit) {
+      pstats.edits.checked++;
+      if (remoteVal.get(id) !== o.pv) {
+        pstats.edits.corrected++;
+        pstats.recent.push({ shown: o.pv, page: remoteVal.get(id) });
+        if (pstats.recent.length > 20) pstats.recent.shift();
+      }
+    }
+    // Scrolls: once a scroller has nothing pending, its predicted offset vs the page's.
+    const seen = new Set<string>();
+    for (const o of acked) {
+      const key = `${o.k}:${o.id}`;
+      if (o.k !== "scroll" || seen.has(key) || ops.some((x) => x.k === o.k && x.id === o.id)) continue;
+      seen.add(key);
+      const want = predicted.get(key);
+      if (want === undefined) continue;
+      pstats.scrolls.checked++;
+      if (JSON.stringify((remoteScroll.get(o.id) ?? [0, 0]).map(Math.round)) !== want) pstats.scrolls.corrected++;
+      predicted.delete(key);
+    }
+    followFocus();
+  };
+
+  // Editing focus is page state: once nothing is pending, the replica's editing focus is the
+  // page's focused element if typing there is predicted, otherwise the offscreen keyboard.
+  let followedFocus: number | null = null;
+  let keyboard: HTMLElement | null = null;
+  const followFocus = (): void => {
+    if (ops.length || composingId !== null || remoteFocus === followedFocus || !hasControl) return;
+    const rd = mountEl.querySelector("iframe")?.contentDocument;
+    if (!rd) return;
+    const want = remoteFocus === null ? null : (rnode(remoteFocus) as HTMLElement | null);
+    // The focused element may land in a later frame than the focus change: retry until then.
+    if (remoteFocus !== null && !want) return;
+    followedFocus = remoteFocus;
+    const active = deepActive(rd);
+    if (want && predictable(want)) {
+      if (active !== want) want.focus({ preventScroll: true });
+    } else if (predictable(active)) keyboard?.focus({ preventScroll: true });
+  };
+
+  /** Sets every predicted property to the page's value plus the ops not acked yet. */
+  const reconcile = (touched: Iterable<string> = []): void => {
+    const keys = new Set<string>(touched);
+    for (const o of ops) keys.add(`${o.k}:${o.id}`);
+    for (const key of keys) {
+      const [k, idStr] = key.split(":");
+      const id = +idStr;
+      const mine = ops.filter((o) => o.k === k && o.id === id);
+      if (k === "edit") {
+        const el = rnode(id) as HTMLInputElement | HTMLTextAreaElement | null;
+        if (!el || id === composingId || typeof el.value !== "string") continue;
+        let v = remoteVal.get(id) ?? (mine[0] as EditOp | undefined)?.base ?? el.value;
+        let caret = -1;
+        for (const o of mine as EditOp[]) {
+          const at = Math.max(0, v.length - o.tail - o.del);
+          v = v.slice(0, at) + o.ins + v.slice(Math.min(v.length, at + o.del));
+          caret = at + o.ins.length;
+        }
+        if (el.value !== v) {
+          const root = el.getRootNode() as Document | ShadowRoot;
+          const focused = root.activeElement === el;
+          const [a, b] = [el.selectionStart ?? v.length, el.selectionEnd ?? v.length];
+          el.value = v;
+          if (focused) {
+            const c = caret >= 0 ? caret : Math.min(a, v.length);
+            el.setSelectionRange(c, caret >= 0 ? c : Math.min(b, v.length));
+          }
+        }
+        if (mine.length) predicted.set(key, v);
+      } else {
+        const el = scrollerOf(id);
+        if (!el) continue;
+        const base = remoteScroll.get(id) ?? (mine[0] as ScrollOp | undefined)?.base ?? [el.scrollLeft, el.scrollTop];
+        let [x, y] = base;
+        for (const o of mine as ScrollOp[]) {
+          x += o.dx;
+          y += o.dy;
+        }
+        if (Math.round(el.scrollLeft) !== Math.round(x) || Math.round(el.scrollTop) !== Math.round(y)) el.scrollTo({ left: x, top: y, behavior: "instant" as ScrollBehavior });
+        if (mine.length) predicted.set(key, JSON.stringify([Math.round(el.scrollLeft), Math.round(el.scrollTop)]));
+      }
+    }
+    pstats.pending = ops.length;
+  };
+
+  // Shadow DOM: the focused element is the deepest active one (a document's activeElement
+  // stops at the shadow host), and an event's own target is the first of its composed path
+  // (listeners on the document see it retargeted to the host).
+  const deepActive = (d: Document): Element | null => {
+    let a = d.activeElement;
+    while (a?.shadowRoot?.activeElement) a = a.shadowRoot.activeElement;
+    return a;
+  };
+  const origin = (e: Event): Element => ((e.composedPath?.()[0] as Element | undefined) ?? (e.target as Element));
+
+  const predictable = (el: Element | null): el is HTMLInputElement | HTMLTextAreaElement => {
+    if (!el) return false;
+    const t = el.tagName;
+    if (t === "TEXTAREA") return !(el as HTMLTextAreaElement).readOnly && !(el as HTMLTextAreaElement).disabled;
+    if (t !== "INPUT") return false;
+    const i = el as HTMLInputElement;
+    return /^(text|search|email|url|tel|password|)$/.test(i.type) && !i.readOnly && !i.disabled;
+  };
+
+  const append = (evs: DcastEvent[], seq: number, bytes: number, measure: boolean): void => {
+    const now = wallNow();
+    for (const e of evs) {
+      // A new document commits when its keyframe is applied (with its render-blocking closure):
+      // the `nav` that heralds it comes first, in its own frame, and the bar and the page change
+      // together. A same-document navigation commits with its `nav`.
+      const spa = e[1] === "nav" && e[2].kind === "spa";
+      if (pendingNav && (spa || (e[1] === "kf" && e[2].epoch !== epoch))) {
+        const c = { seq, doc: e[1] === "kf", url: e[1] === "kf" ? e[2].frame.url : e[2].url };
+        if (!pendingNav.to) pendingNav.commits.push(c);
+        else if (commits(pendingNav.to, c)) pendingNav = null;
+      }
+      if (e[1] === "kf") {
+        doc.meta.viewport = { ...e[2].frame.vp };
+        pageUrl = e[2].frame.url;
+      } else if (spa) pageUrl = e[2].url;
+      else if (e[1] === "vp") doc.meta.viewport = { w: e[2].w, h: e[2].h, dpr: e[2].dpr };
+      track(e);
+      doc.events.push(e);
+      if (measure && t0 !== null) latencies.push(now + offset - (t0 + e[0]));
+    }
+    if (latencies.length > 2000) latencies.splice(0, latencies.length - 2000);
+    traffic.push([now, bytes, evs.length]);
+    lastSeq = Math.max(lastSeq, seq);
+    doc.meta.durationMs = Math.max(doc.meta.durationMs, head());
+    if (!player) return;
+    player.renderer.reindex();
+    if (live) void player.seek(head());
+    if (gated()) styleGate();
+    if (!wantRaf) wantRaf = requestAnimationFrame(askWant);
+    afterApply();
+    // The page's values just landed: apply an ack that names this frame, then re-apply the
+    // ops still pending on top of them (atomically, before the next paint).
+    const touched = new Set(ops.map((o) => `${o.k}:${o.id}`));
+    if (ackNext && seq >= ackNext.seq) {
+      ackUpTo(ackNext.s);
+      ackNext = null;
+    }
+    if (touched.size || ops.length) reconcile(touched);
+    followFocus();
+  };
+
+  const onFrame = async (data: ArrayBuffer, arrived: number): Promise<void> => {
+    const b = new Uint8Array(data);
+    if (b.length < 5) return;
+    const type = b[0];
+    const seq = b[1] | (b[2] << 8) | (b[3] << 16) | (b[4] << 24);
+    const p = b.subarray(5);
+    traffic.push([wallNow(), b.length, 0]);
+    if (type === ASSET) {
+      const n = p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24);
+      const h = JSON.parse(new TextDecoder().decode(p.subarray(4, 4 + n))) as { hash: string; mime: string; off: number; total: number; enc?: string };
+      const data = p.subarray(4 + n);
+      if (!assetFirst.has(h.hash)) assetFirst.set(h.hash, arrived);
+      // Pieces of different assets may interleave (a stylesheet goes ahead of a part-sent
+      // image); an asset restarted from 0 (a new connection) starts over.
+      let a = partial.get(h.hash);
+      if (a && h.off === 0) a = undefined;
+      if (!a) partial.set(h.hash, (a = { mime: h.mime, buf: new Uint8Array(h.total), got: 0 }));
+      a.buf.set(data, h.off);
+      a.got += data.length;
+      if (a.got >= h.total) {
+        partial.delete(h.hash);
+        trace.assets.push({ hash: h.hash, bytes: h.total, first: assetFirst.get(h.hash) ?? arrived, done: arrived, mime: h.mime, enc: h.enc });
+        if (trace.assets.length > 300) trace.assets.shift();
+        let bytes: Uint8Array;
+        try {
+          bytes = await decodeAssetBytes(a.buf, h.enc);
+        } catch (e) {
+          // Bytes that cannot be decoded are missing, said so, never a silent drop.
+          console.warn(`domcast: asset ${h.hash} (${h.mime}) unusable: ${e}`);
+          assets.unavailable(h.hash);
+          if (gated()) styleGate();
+          return;
+        }
+        const blob = new Blob([bytes as BlobPart], { type: a.mime });
+        await addAsset(h.hash, blob, bytes);
+        if (db && !cached.has(h.hash)) {
+          cached.add(h.hash);
+          try {
+            store(db, "readwrite").put(blob, h.hash);
+          } catch {
+            /* quota or closed: the cache is best-effort */
+          }
+        }
+      }
+      return;
+    }
+    const text = await jsonOf(p);
+    const v = JSON.parse(text);
+    switch (type) {
+      case HELLO: {
+        offset = v.serverTime - wallNow();
+        t0 = v.t0 ?? t0;
+        joinSeq = v.seqHead;
+        canControl = !!v.canControl;
+        if (v.meta) {
+          doc.meta.url = v.meta.url;
+          doc.meta.title = v.meta.title;
+          doc.meta.viewport = v.meta.viewport;
+          doc.meta.colorScheme = v.meta.colorScheme;
+        }
+        break;
+      }
+      case KF:
+      case EVENTS: {
+        const evs: DcastEvent[] = type === KF ? [v] : v;
+        await ensureAssets(text, evs);
+        const superseded = (): boolean => seq < latestKf;
+        await closure(text, superseded);
+        if (superseded()) break;
+        if (t0 === null && type === KF) t0 = wallNow() + offset - evs[0][0];
+        append(evs, seq, b.length, type === EVENTS && seq > joinSeq);
+        if (t0 !== null) {
+          const f = { seq, emit: t0 + Math.max(...evs.map((e) => e[0])) - offset, arrived, applied: wallNow(), painted: 0, bytes: b.length };
+          trace.frames.push(f);
+          if (trace.frames.length > 200) trace.frames.shift();
+          requestAnimationFrame(() => (f.painted = wallNow()));
+        }
+        if (evs.some((e) => e[1] === "kf")) firstState();
+        break;
+      }
+      case PING:
+        if (v.t0 != null) t0 = v.t0;
+        send(enc(PONG, { serverTime: v.serverTime, clientTime: wallNow() }));
+        break;
+      case PONG: {
+        const now = wallNow();
+        rtt = now - v.clientTime;
+        // Keep the offset from the fastest round trip (least queueing error).
+        if (rtt <= bestRtt * 1.5) {
+          bestRtt = Math.min(bestRtt, rtt);
+          offset = v.serverTime - (v.clientTime + now) / 2;
+        }
+        break;
+      }
+      case END:
+        ended = true;
+        doc.meta.durationMs = Math.max(head(), v.durationMs || 0);
+        player?.renderer.reindex();
+        firstState();
+        break;
+      case INPUT_TIMING: {
+        const sent = sentAtRef.m?.get(v.s);
+        if (sent !== undefined) {
+          trace.inputs.push({ s: v.s, sent, recv: v.recv - offset, disp: v.disp - offset });
+          if (trace.inputs.length > 200) trace.inputs.shift();
+        }
+        break;
+      }
+      case ACK: {
+        if (v.seq == null || v.seq <= lastSeq) {
+          const touched = new Set(ops.map((o) => `${o.k}:${o.id}`));
+          ackUpTo(v.s);
+          reconcile(touched);
+        } else ackNext = { s: v.s, seq: v.seq };
+        break;
+      }
+      case MISSING:
+        for (const h of v.missing ?? []) assets.unavailable(h);
+        landed();
+        if (gated()) styleGate();
+        break;
+      case NAV_RESULT:
+        if (pendingNav && v.s === pendingNav.s) {
+          if (!v.ok) navError = v.error || "navigation failed";
+          const to = { from: v.from ?? -1, newDoc: !!v.newDoc, url: v.url ?? null };
+          if (!v.ok || pendingNav.commits.some((c) => commits(to, c))) pendingNav = null;
+          else {
+            pendingNav.to = to;
+            pendingNav.commits = [];
+          }
+        }
+        break;
+      case CONTROL_GRANT:
+        hasControl = !!v.you;
+        if (!v.you && v.holder != null) wantControl = false;
+        for (const fn of controlFns) fn({ holder: v.holder ?? null, you: hasControl });
+        break;
+    }
+  };
+
+  let pinger = 0;
+  const connect = (): void => {
+    if (destroyed || ended) return;
+    const s = opts.token ? new WebSocket(opts.src, ["domcast", opts.token]) : new WebSocket(opts.src);
+    s.binaryType = "arraybuffer";
+    ws = s;
+    s.onopen = () => {
+      connected = true;
+      retry = 0;
+      // Opening frame: what we have, so the server sends only what is missing.
+      const have = [...new Set([...cached, ...assetUrls.keys()])].slice(-4096);
+      s.send(enc(RESUME, { lastSeq: lastSeq >= 0 ? lastSeq : null, have }));
+      if (wantControl) s.send(enc(CONTROL_REQUEST, {}));
+      receivedBytes = 0;
+      ackedBytes = 0;
+      parts.clear();
+      send(enc(GOT, { n: 0 }));
+      send(enc(PING, { clientTime: wallNow() }));
+    };
+    s.onmessage = (m) => {
+      const arrived = wallNow();
+      const data = m.data as ArrayBuffer;
+      // Pacing: acknowledge every byte as it arrives (batched to ~20 ms or 16 KB), so the
+      // server keeps about one round trip of bulk in flight. Not part of the frame queue.
+      receivedBytes += data.byteLength;
+      if (receivedBytes - ackedBytes >= 16 * 1024) sendGot();
+      else if (!gotTimer) gotTimer = window.setTimeout(sendGot, 20);
+      const b = new Uint8Array(data);
+      if (b[0] === FRAME_PART) {
+        // A piece of a large frame: reassemble, then handle the whole frame in order.
+        const seq = b[1] | (b[2] << 8) | (b[3] << 16) | (b[4] << 24);
+        const dv = new DataView(data, 5, 8);
+        const off = dv.getUint32(0, true);
+        const total = dv.getUint32(4, true);
+        let p = parts.get(seq);
+        if (!p) parts.set(seq, (p = { buf: new Uint8Array(total), got: 0 }));
+        p.buf.set(b.subarray(13), off);
+        p.got += b.length - 13;
+        if (p.got < total) return;
+        parts.delete(seq);
+        const whole = p.buf.buffer as ArrayBuffer;
+        if (p.buf[0] === KF) newKf(seq);
+        chain = chain.then(() => onFrame(whole, arrived)).catch(() => {});
+        return;
+      }
+      // Assets (and MISSING) never wait behind a frame held for its closure.
+      if (b[0] === ASSET) {
+        const n = b[5] | (b[6] << 8) | (b[7] << 16) | (b[8] << 24);
+        const hash = (JSON.parse(new TextDecoder().decode(b.subarray(9, 9 + n))) as { hash: string }).hash;
+        arriving.set(hash, (arriving.get(hash) ?? 0) + 1);
+        const done = (): void => {
+          const left = (arriving.get(hash) ?? 1) - 1;
+          if (left > 0) arriving.set(hash, left);
+          else arriving.delete(hash);
+        };
+        assetChain = assetChain.then(() => onFrame(data, arrived)).then(done, done);
+      } else if (b[0] === MISSING) assetChain = assetChain.then(() => onFrame(data, arrived)).catch(() => {});
+      else {
+        if (b[0] === KF) newKf(b[1] | (b[2] << 8) | (b[3] << 16) | (b[4] << 24));
+        chain = chain.then(() => onFrame(data, arrived)).catch(() => {});
+      }
+    };
+    s.onclose = () => {
+      connected = false;
+      hasControl = false;
+      // Seqs belong to a connection: what happened to unacked input is unknown, the resumed
+      // state is the truth.
+      const touched = ops.map((o) => `${o.k}:${o.id}`);
+      ops = [];
+      ackNext = null;
+      reconcile(touched);
+      if (!destroyed && !ended) setTimeout(connect, Math.min(5000, 250 * 2 ** retry++));
+    };
+  };
+  connect();
+  pinger = window.setInterval(() => send(enc(PING, { clientTime: wallNow() })), 2000);
+
+  // Mount once the first state (or the end) arrived, so the iframe gets the right viewport.
+  await Promise.race([gotState, new Promise((ok) => setTimeout(ok, 5000))]);
+  // Not shown before the stylesheet gate has looked at the first state.
+  const shown = mountEl.style.visibility;
+  mountEl.style.visibility = "hidden";
+  const base = await mountPlayer(mountEl, { ...opts, src: doc, localPointer: true, tracker: assets }, decoded);
+  player = base;
+  if (doc.events.length) await base.seek(head());
+  styleGate();
+  askWant();
+  mountEl.style.visibility = shown;
+
+  // Takeover. The replica takes the viewer's real pointer, so the OS cursor (with the shape the
+  // page's CSS gives it), `:hover`/`:active` and the selection highlight are native and local.
+  // They change no page state. Everything that does (clicks, keys, wheel) is cancelled in the
+  // replica and sent to the page, which is the truth. Pointer moves and wheel deltas are
+  // coalesced to one per animation frame; presses, keys and text are never dropped or reordered
+  // (pending moves and wheel deltas are flushed before them). Keys go through an offscreen
+  // textarea so IME composition and paste work like in a real page.
+  const mods = (e: MouseEvent | KeyboardEvent): number => (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
+  const buttons = ["left", "middle", "right"];
+  let inputSeq = 0;
+  let editSeq = 0;
+  const sentAt = new Map<number, number>();
+  sentAtRef.m = sentAt;
+  const sendInput = (input: LiveInput | LiveInput[]): boolean => {
+    if (!hasControl) return false;
+    const s = ++inputSeq;
+    sentAt.set(s, wallNow());
+    if (sentAt.size > 256) sentAt.delete(s - 256);
+    send(enc(INPUT, { s, in: Array.isArray(input) ? input : [input] }));
+    return true;
+  };
+  // Keys whose keyDown carries text (Enter submits forms only with "\r").
+  const KEY_TEXT: Record<string, string> = { Enter: "\r", Tab: "" };
+  const SHORTCUTS: Record<string, string> = { a: "selectAll", c: "copy", x: "cut", z: "undo", y: "redo" };
+  const listeners: Array<[EventTarget, string, EventListener]> = [];
+  const on = <E extends Event>(t: EventTarget, type: string, fn: (e: E) => void, opt?: AddEventListenerOptions): void => {
+    listeners.push([t, type, fn as EventListener]);
+    t.addEventListener(type, fn as EventListener, opt);
+  };
+  const sizeToViewer = (): void => {
+    if (!hasControl) return;
+    const r = mountEl.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) send(enc(VIEWPORT, { w: r.width, h: r.height }));
+  };
+  let resizeTimer = 0;
+  let resizeObs: ResizeObserver | null = null;
+  let bindReplica = (): void => {};
+  let unbindReplica = (): void => {};
+  if (opts.captureInput !== false) {
+    const kb = document.createElement("textarea");
+    kb.setAttribute("aria-label", "Keyboard input for the remote page");
+    kb.setAttribute("autocapitalize", "off");
+    kb.setAttribute("autocomplete", "off");
+    kb.spellcheck = false;
+    Object.assign(kb.style, { position: "absolute", left: "0", top: "0", width: "1px", height: "1px", opacity: "0", border: "0", padding: "0", resize: "none", pointerEvents: "none" });
+    mountEl.appendChild(kb);
+    keyboard = kb;
+
+    // Replica events are in the replica's CSS px, which are the page's (same viewport).
+    let move: { x: number; y: number; buttons: number; mods: number } | null = null;
+    let wheel: { x: number; y: number; dx: number; dy: number; mods: number } | null = null;
+    let raf = 0;
+    let timer = 0;
+    const flush = (): void => {
+      if (raf) cancelAnimationFrame(raf);
+      clearTimeout(timer);
+      raf = 0;
+      timer = 0;
+      const batch: LiveInput[] = [];
+      if (move) batch.push({ k: "mouse", t: "mouseMoved", x: move.x, y: move.y, button: move.buttons & 1 ? "left" : "none", buttons: move.buttons, mods: move.mods });
+      if (wheel) batch.push({ k: "wheel", x: wheel.x, y: wheel.y, dx: wheel.dx, dy: wheel.dy, mods: wheel.mods });
+      move = null;
+      wheel = null;
+      if (batch.length && sendInput(batch)) for (const o of ops) if (o.s === UNSENT) o.s = inputSeq;
+    };
+    // One send per animation frame; the timer covers a tab whose frames are throttled, so input
+    // never waits on rendering.
+    const later = (): void => {
+      if (!raf) raf = requestAnimationFrame(flush);
+      if (!timer) timer = window.setTimeout(flush, 20);
+    };
+    const now = (input: LiveInput): void => {
+      flush();
+      sendInput(input);
+    };
+    const editable = (t: EventTarget | null): boolean => {
+      const el = t as HTMLElement | null;
+      if (!el || el.nodeType !== 1) return false;
+      return el.isContentEditable || /^(INPUT|TEXTAREA|SELECT|OPTION)$/.test(el.tagName);
+    };
+    let down = false;
+    // A press says what it was aimed at: the node under the pointer and where in its box, so
+    // the page can be hit there even if its layout differs from the replica's (it is loading).
+    const press = (t: "mousePressed" | "mouseReleased", e: MouseEvent): void => {
+      let el: Element | null = origin(e);
+      let id: number | null = null;
+      while (el && (id = rid(el)) === null) el = el.parentElement ?? ((el.getRootNode() as ShadowRoot).host || null);
+      const b = el?.getBoundingClientRect();
+      const at = b && b.width > 0 && b.height > 0 && id !== null ? { id, fx: (e.clientX - b.left) / b.width, fy: (e.clientY - b.top) / b.height } : {};
+      now({ k: "mouse", t, x: e.clientX, y: e.clientY, button: buttons[e.button] || "left", buttons: e.buttons, clicks: e.detail || 1, mods: mods(e), ...at });
+    };
+    const key = (t: "keyDown" | "keyUp", keepDefault = false) => (e: KeyboardEvent) => {
+      if (!hasControl || e.isComposing || e.keyCode === 229) return;
+      const shortcut = (e.metaKey || e.ctrlKey) && !e.altKey ? SHORTCUTS[e.key.toLowerCase()] : undefined;
+      // Paste comes from the viewer's clipboard through the `paste` event.
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "v") return;
+      if (!keepDefault) e.preventDefault();
+      const printable = e.key.length === 1 && !e.ctrlKey && !e.metaKey;
+      const text = t === "keyDown" ? (printable ? e.key : KEY_TEXT[e.key]) : undefined;
+      now({
+        k: "key",
+        t: t === "keyUp" ? "keyUp" : text ? "keyDown" : "rawKeyDown",
+        key: e.key,
+        code: e.code,
+        text: text || undefined,
+        vk: e.keyCode,
+        mods: mods(e),
+        location: e.location || undefined,
+        commands: t === "keyDown" && shortcut ? [shortcut] : undefined,
+      });
+    };
+    on(kb, "keydown", key("keyDown"));
+    on(kb, "keyup", key("keyUp"));
+    on(kb, "compositionend", (e: CompositionEvent) => {
+      if (e.data) now({ k: "text", text: e.data });
+      kb.value = "";
+    });
+    on(kb, "paste", (e: ClipboardEvent) => {
+      const text = e.clipboardData?.getData("text/plain");
+      e.preventDefault();
+      if (text) now({ k: "text", text });
+    });
+    // A release outside the replica still ends a drag.
+    on(window, "mouseup", (e: MouseEvent) => {
+      if (!down) return;
+      down = false;
+      if (hasControl) press("mouseReleased", e as MouseEvent);
+    });
+
+    // The replica document is replaced on navigation (and `document.open` drops listeners), so
+    // its listeners are (re)bound whenever its root element changes.
+    let bound: Element | null = null;
+    let ac: AbortController | null = null;
+    unbindReplica = (): void => {
+      ac?.abort();
+      ac = null;
+      bound = null;
+    };
+    bindReplica = (): void => {
+      const rd = mountEl.querySelector("iframe")?.contentDocument;
+      const root = rd?.documentElement ?? null;
+      if (!rd || !root || root === bound) return;
+      unbindReplica();
+      bound = root;
+      ac = new AbortController();
+      const o = { capture: true, signal: ac.signal };
+      const w = rd.defaultView ?? rd;
+      const r = (type: string, fn: (e: never) => void, passive = true): void => w.addEventListener(type, fn as EventListener, { ...o, passive });
+      r("mousemove", (e: MouseEvent) => {
+        if (!hasControl) return;
+        move = { x: e.clientX, y: e.clientY, buttons: e.buttons, mods: mods(e) };
+        later();
+      });
+      r(
+        "mousedown",
+        (e: MouseEvent) => {
+          if (!hasControl) return;
+          down = true;
+          // Native selection and :active stay local. Editing focus only where typing is
+          // predicted (text inputs, textareas); other widgets are the page's alone.
+          if (editable(origin(e)) && !predictable(origin(e))) e.preventDefault();
+          press("mousePressed", e);
+        },
+        false,
+      );
+      r(
+        "mouseup",
+        (e: MouseEvent) => {
+          if (!hasControl || !down) return;
+          down = false;
+          press("mouseReleased", e);
+          if (!predictable(deepActive(rd))) kb.focus({ preventScroll: true });
+        },
+        false,
+      );
+      // Default actions that would change the replica's state: the page decides those.
+      for (const t of ["click", "auxclick", "dblclick", "contextmenu", "dragstart", "drop", "submit"])
+        r(t, (e: Event) => hasControl && e.preventDefault(), false);
+      r(
+        "wheel",
+        (e: WheelEvent) => {
+          if (!hasControl) return;
+          e.preventDefault();
+          const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? rd.documentElement.clientHeight : 1;
+          const dx = e.deltaX * unit;
+          const dy = e.deltaY * unit;
+          wheel = { x: e.clientX, y: e.clientY, dx: (wheel?.dx ?? 0) + dx, dy: (wheel?.dy ?? 0) + dy, mods: mods(e) };
+          later();
+          // Predict: the scroller the engine picks is the nearest one that can move this way.
+          if (e.ctrlKey) return;
+          const root = rd.scrollingElement;
+          let el: Element | null = origin(e);
+          for (; el && el !== root; el = el.parentElement) {
+            const cs = el.ownerDocument.defaultView?.getComputedStyle(el);
+            const sy = /(auto|scroll|overlay)/.test(cs?.overflowY ?? "") && (dy > 0 ? el.scrollTop < el.scrollHeight - el.clientHeight - 0.5 : dy < 0 && el.scrollTop > 0);
+            const sx = /(auto|scroll|overlay)/.test(cs?.overflowX ?? "") && (dx > 0 ? el.scrollLeft < el.scrollWidth - el.clientWidth - 0.5 : dx < 0 && el.scrollLeft > 0);
+            if (sy || sx) break;
+          }
+          const target = el && el !== root ? el : root;
+          const id = !target ? null : target === root ? 0 : rid(target);
+          if (id === null || !target) return;
+          let op = ops.find((o): o is ScrollOp => o.k === "scroll" && o.id === id && o.s === UNSENT);
+          if (!op) {
+            op = { k: "scroll", s: UNSENT, id, dx: 0, dy: 0, base: remoteScroll.get(id) ?? [target.scrollLeft, target.scrollTop] };
+            ops.push(op);
+            pstats.scrolls.made++;
+          }
+          op.dx += dx;
+          op.dy += dy;
+          reconcile();
+        },
+        false,
+      );
+      // Typing into a focused text input or textarea is predicted: the replica's own editing
+      // runs natively (caret, selection, IME) and becomes an op tagged with the input's seq.
+      const before = new Map<Element, { v: string; s: number }>();
+      const snap = (el: HTMLInputElement | HTMLTextAreaElement): void => {
+        if (!before.has(el)) before.set(el, { v: el.value, s: inputSeq });
+      };
+      const record = (el: HTMLInputElement | HTMLTextAreaElement, s: number, from: string): void => {
+        const id = rid(el);
+        const to = el.value;
+        if (id === null || from === to) return;
+        let p = 0;
+        while (p < from.length && p < to.length && from[p] === to[p]) p++;
+        let q = 0;
+        while (q < from.length - p && q < to.length - p && from[from.length - 1 - q] === to[to.length - 1 - q]) q++;
+        ops.push({ k: "edit", s, id, tail: q, del: from.length - p - q, ins: to.slice(p, to.length - q), base: remoteVal.get(id) ?? from, pv: to });
+        pstats.edits.made++;
+        reconcile();
+      };
+      const PREDICTED_INPUT = /^(insertText|insertReplacementText|insertFromPaste|insertCompositionText|deleteContentBackward|deleteContentForward)$/;
+      r(
+        "beforeinput",
+        (e: InputEvent) => {
+          if (!hasControl) return;
+          const t = origin(e);
+          if (!predictable(t) || !PREDICTED_INPUT.test(e.inputType)) return e.preventDefault();
+          snap(t);
+        },
+        false,
+      );
+      r("input", (e: Event) => {
+        const t = origin(e);
+        if (!hasControl || !predictable(t) || (e as InputEvent).isComposing || composingId !== null) return;
+        const b = before.get(t);
+        before.delete(t);
+        if (b) record(t, editSeq, b.v);
+      });
+      let compFrom = "";
+      r("compositionstart", (e: CompositionEvent) => {
+        const t = origin(e);
+        if (!hasControl || !predictable(t)) return;
+        composingId = rid(t);
+        compFrom = before.get(t)?.v ?? t.value;
+      });
+      r("compositionend", (e: CompositionEvent) => {
+        const t = origin(e);
+        if (!hasControl || !predictable(t)) return;
+        composingId = null;
+        before.delete(t);
+        if (e.data) now({ k: "text", text: e.data });
+        record(t, inputSeq, compFrom);
+      });
+      r(
+        "paste",
+        (e: ClipboardEvent) => {
+          const t = origin(e);
+          if (!hasControl || !predictable(t)) return;
+          const text = e.clipboardData?.getData("text/plain");
+          if (text) now({ k: "text", text });
+          editSeq = inputSeq;
+        },
+        false,
+      );
+      r(
+        "keydown",
+        (e: KeyboardEvent) => {
+          const t = origin(e);
+          if (!predictable(t) || !hasControl || e.isComposing || e.keyCode === 229) return key("keyDown")(e);
+          const k = e.key.toLowerCase();
+          const cmd = e.metaKey || e.ctrlKey;
+          // Text, deletion and caret movement run natively (predicted / local); the rest is
+          // the page's (Enter, Tab, cut, undo...).
+          const native = cmd ? k === "a" || k === "c" : e.key.length === 1 || /^(Backspace|Delete|Arrow\w+|Home|End|PageUp|PageDown)$/.test(e.key);
+          if (cmd && k === "v") return; // the paste event sends it
+          key("keyDown", native)(e);
+          editSeq = inputSeq;
+        },
+        false,
+      );
+      r("keyup", key("keyUp") as (e: never) => void, false);
+    };
+    // Size the remote viewport to this viewer while it holds control.
+    if (typeof ResizeObserver !== "undefined") {
+      resizeObs = new ResizeObserver(() => {
+        clearTimeout(resizeTimer);
+        resizeTimer = window.setTimeout(sizeToViewer, 200);
+      });
+      resizeObs.observe(mountEl);
+    }
+    controlFns.add(({ you }) => {
+      if (you) sizeToViewer();
+    });
+    bindReplica();
+    afterApply = bindReplica;
+  }
+
+  // A navigation is a prediction like typing: the address bar shows it at once and adopts
+  // the page's URL only when the new document arrives (or the navigation fails or stops).
+  const nav = (op: string, url?: string): boolean => {
+    if (!hasControl) return false;
+    const s = ++inputSeq;
+    send(enc(NAV, { op, url, s }));
+    navError = null;
+    if (op === "stop") pendingNav = null;
+    else {
+      const shown = op === "navigate" && url ? (/^[a-z][a-z0-9+.-]*:/i.test(url) ? url : `https://${url}`) : null;
+      pendingNav = { s, url: shown, at: wallNow(), to: null, commits: [] };
+    }
+    return true;
+  };
+
+  const goLive = (): void => {
+    live = true;
+    base.pause();
+    void base.seek(head());
+  };
+  const lp: LivePlayer = {
+    ...base,
+    seek: (ms: number) => {
+      live = ms >= head();
+      return base.seek(ms);
+    },
+    play: () => {
+      if (!live) base.play();
+    },
+    pause: () => {
+      live = false;
+      base.pause();
+    },
+    trace: () => ({ inputs: [...trace.inputs], frames: [...trace.frames], assets: [...trace.assets] }),
+    predictionStats: () => JSON.parse(JSON.stringify(pstats)),
+    liveStats: (): LiveStats => {
+      const now = wallNow();
+      while (traffic.length && now - traffic[0][0] > 5000) traffic.shift();
+      const span = traffic.length ? Math.max(1000, now - traffic[0][0]) / 1000 : 1;
+      const first = doc.events.find((e) => e[1] === "kf");
+      return {
+        latencyMs: { p50: percentile(latencies, 0.5), p95: percentile(latencies, 0.95), n: latencies.length },
+        bytesPerSec: traffic.reduce((a, x) => a + x[1], 0) / span,
+        eventsPerSec: traffic.reduce((a, x) => a + x[2], 0) / span,
+        buffered: { fromMs: first ? first[0] : 0, toMs: head(), events: doc.events.length },
+        rttMs: rtt,
+        clockOffsetMs: offset,
+        lastSeq,
+        live,
+        connected,
+        ended,
+      };
+    },
+    isLive: () => live,
+    goLive,
+    // The <domcast-player> bar shows this next to the speed button: rejoin the head.
+    control: () => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "live";
+      b.textContent = "● Live";
+      b.onclick = goLive;
+      const show = (): void => {
+        b.setAttribute("aria-pressed", String(live));
+        b.style.color = live ? "#f87171" : "";
+      };
+      show();
+      base.on("time", show);
+      return b;
+    },
+    lastSeq: () => lastSeq,
+    ended: () => ended,
+    canControl: () => canControl,
+    hasControl: () => hasControl,
+    requestControl: () => {
+      wantControl = true;
+      send(enc(CONTROL_REQUEST, {}));
+    },
+    releaseControl: () => {
+      wantControl = false;
+      send(enc(CONTROL_RELEASE, {}));
+    },
+    sendInput,
+    navigate: (url: string) => nav("navigate", url),
+    back: () => nav("back"),
+    forward: () => nav("forward"),
+    reload: () => nav("reload"),
+    setViewport: (w: number, h: number) => hasControl && (send(enc(VIEWPORT, { w, h })), true),
+    url: () => {
+      // A navigation that never produces a document (e.g. a download) stops showing after 60 s.
+      if (pendingNav && wallNow() - pendingNav.at > 60_000) pendingNav = null;
+      return pendingNav?.url ?? pageUrl;
+    },
+    loading: () => !!pendingNav,
+    debugNav: () => ({ pendingNav, epoch }),
+    debugAssets: () => ({ missing: assets.missing().map((h) => `${h}:${assetUrls.has(h) ? "have" : "no"}:${assets.isWaited(h) ? "waited" : "unwaited"}`), pendingTexts: assets.pendingTexts(), have: assetUrls.size, gated: gated(), arrivedLog: arrivedLog.slice(-12) }),
+    stop: () => nav("stop"),
+    navError: () => navError,
+    onControl: (fn) => {
+      controlFns.add(fn);
+      return () => controlFns.delete(fn);
+    },
+    destroy: () => {
+      destroyed = true;
+      clearInterval(pinger);
+      for (const [t, type, fn] of listeners) t.removeEventListener(type, fn);
+      unbindReplica();
+      resizeObs?.disconnect();
+      clearTimeout(resizeTimer);
+      ws?.close();
+      base.destroy();
+    },
+  };
+  // Playing back from history reaches the head: follow it again.
+  base.on("time", ({ ms }) => {
+    bindReplica();
+    if (!live && ms >= head() && head() > 0) live = true;
+  });
+  return lp;
+}
+
+(globalThis as { __domcastLive?: unknown }).__domcastLive = createLivePlayer;
+
+export { createPlayer };

@@ -372,18 +372,27 @@ async fn reads_complete_across_50_navigations_on_animated_stylesheets() {
         viewport_w: 800,
         viewport_h: 600,
         canvas_fps: 0,
+        read_pacing: domcast_cdp::ReadPacing::INTERACTIVE,
         ..Default::default()
     })
     .await
     .expect("start");
     let session = recorder.session();
     let t = session.transport();
+    // The page's path (retried: an evaluate can fail while a navigation commits).
     let path = || async {
-        t.send(None, "Runtime.evaluate", serde_json::json!({ "expression": "location.pathname", "returnByValue": true }))
-            .await
-            .ok()
-            .and_then(|r| r["result"]["value"].as_str().map(String::from))
-            .unwrap_or_default()
+        for _ in 0..40 {
+            let p = t
+                .send(None, "Runtime.evaluate", serde_json::json!({ "expression": "location.pathname", "returnByValue": true }))
+                .await
+                .ok()
+                .and_then(|r| r["result"]["value"].as_str().map(String::from));
+            if let Some(p) = p.filter(|p| !p.is_empty()) {
+                return p;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        String::new()
     };
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let mut navigations: usize = 0;
@@ -399,7 +408,7 @@ async fn reads_complete_across_50_navigations_on_animated_stylesheets() {
         while path().await == before && std::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_ne!(path().await, before, "the click navigated");
+        assert_ne!(path().await, before, "click {} navigated; engine {} stats {:?}", navigations + 1, session.read_debug().await, session.read_stats().await);
         navigations += 1;
         let kf0 = session.read_stats().await.keyframes;
         let t_nav = std::time::Instant::now();

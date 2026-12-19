@@ -8,8 +8,10 @@ import {
   resolveAssetUrl,
   sanitizeAttrValue,
   sanitizeCss,
+  sheetTextRef,
 } from "./sanitize";
 import type {
+  AssetTracker,
   AudioTrack,
   CssPayload,
   DcastDocument,
@@ -45,12 +47,19 @@ export interface InternalCursor {
 export interface RendererOptions {
   doc: DcastDocument;
   assetUrls: Map<string, string>;
+  /** Text of the `text/css` assets, by hash (stylesheet text is stored as assets). */
+  cssTexts?: Map<string, string>;
+  /** Records writes that use assets not here yet (a live stream's arrive later). */
+  tracker?: AssetTracker;
   copyMode: boolean;
   syncAnimations: boolean;
   muted?: boolean;
   onViewportChange?: (vp: DcastViewport) => void;
   onEmitEvent?: (ev: DcastEvent) => void;
   onLink?: (href: string, nodeId: number | undefined, ms: number) => void;
+  /** The viewer's own pointer drives `:hover`/`:active`, the cursor shape and selection in the
+   *  replica (live control). Recorded hover/active sets and selections are then not applied. */
+  localPointer?: boolean;
 }
 
 interface PendingFrame {
@@ -70,12 +79,28 @@ function sheetCtor(doc: Document): typeof CSSStyleSheet | undefined {
   return C && typeof C.prototype.replaceSync === "function" ? C : undefined;
 }
 
-/** Player base style of one replayed document: copy-mode selection, canvas layout, and that
+/** Scrollbars as the recorded browser drew them, on every scroller (a scrollbar narrows its
+ *  scroller's content and moves everything in it, so clicks would land elsewhere). */
+type Bars = FrameSnapshot["scrollbars"];
+const HIDDEN_BARS = `*,*::before,*::after{scrollbar-width:none!important;}::-webkit-scrollbar{display:none!important;}`;
+
+function barsCss(bars: Bars): string {
+  // Hidden by the browser (headless Chrome): none, whatever the page's scrollbar styles.
+  // (Not recorded: the browser default. `scrollbar` is the document's gutter only.)
+  if (bars === "hidden") return HIDDEN_BARS;
+  // Overlay: no room taken unless the page styles them (its rules win over these). A classic
+  // gutter: N px likewise. (Chromium and WebKit; Firefox cannot set a pixel width.)
+  const w = bars === "overlay" ? 0 : bars?.gutter;
+  return w === undefined ? "" : `:where(*)::-webkit-scrollbar{width:${w}px;height:${w}px;}`;
+}
+
+/** Player base style of one replayed document: copy-mode selection, canvas layout, that
  *  document's recorded scrollbar gutter (`gutter` px; 0 = the recording had none, so no replay
- *  scrollbars either; undefined = not recorded, so the browser default). The recorded color
- *  scheme is not set here: it is the page's preference, applied once on the replay <iframe>
- *  element, from which every document and nested frame inherits it exactly as live. */
-function baseCss(select: string, gutter: number | undefined): string {
+ *  scrollbars either; undefined = not recorded, so the browser default) and the browser's
+ *  scrollbars (`bars`, see `barsCss`). The recorded color scheme is not set here: it is the
+ *  page's preference, applied once on the replay <iframe> element, from which every document
+ *  and nested frame inherits it exactly as live. */
+function baseCss(select: string, gutter: number | undefined, bars: string): string {
   return (
     // Scroll offsets are recorded state (`scroll`, `scr`): the replay never moves them by itself,
     // so no scroll anchoring (the live page's anchoring is already in the recorded offsets).
@@ -90,7 +115,8 @@ function baseCss(select: string, gutter: number | undefined): string {
     "canvas{display:inline-block;contain:size;contain-intrinsic-size:attr(width px,300px) attr(height px,150px);aspect-ratio:attr(width type(<number>),300)/attr(height type(<number>),150);width:fit-content;min-width:0;min-height:0;overflow:hidden;white-space:nowrap;text-indent:-99in}canvas>*{display:none!important}" +
     // The recorded gutter is the document scroller's only: inner scrollers keep their own (a
     // global ::-webkit-scrollbar rule also removed theirs, e.g. a `scrollbar-gutter: stable` box).
-    (gutter === undefined ? "" : gutter ? ":root{scrollbar-gutter:stable}" : "html{scrollbar-width:none}")
+    (gutter === undefined ? "" : gutter ? ":root{scrollbar-gutter:stable}" : "html{scrollbar-width:none}") +
+    bars
   );
 }
 
@@ -174,59 +200,71 @@ function setElementAttr(
 }
 
 export class DcastRenderer {
-  private rootGutter: number | undefined;
+  #rootGutter: number | undefined;
+  #bars = "";
   readonly iframe: HTMLIFrameElement;
-  private readonly dcast: DcastDocument;
-  private readonly assetUrls: Map<string, string>;
-  private readonly resolveUrl: (u: string) => string;
-  private readonly kfIndices: number[] = [];
-  private readonly vpChanged?: (vp: DcastViewport) => void;
-  private readonly emitEvent?: (ev: DcastEvent) => void;
+  readonly #dcast: DcastDocument;
+  readonly #assetUrls: Map<string, string>;
+  readonly #resolveUrl: (u: string) => string;
+  readonly #kfIndices: number[] = [];
+  #indexed = 0;
+  readonly #vpChanged?: (vp: DcastViewport) => void;
+  readonly #emitEvent?: (ev: DcastEvent) => void;
 
-  private copyMode: boolean;
-  private syncAnimations: boolean;
-  private muted: boolean;
-  private playing = false;
-  private rate = 1;
+  #copyMode: boolean;
+  #localPointer: boolean;
+  #syncAnimations: boolean;
+  #muted: boolean;
+  #playing = false;
+  #rate = 1;
 
-  private nodeMap = new Map<number, Node>();
-  private nodeToId = new WeakMap<Node, number>();
-  private frameDocs = new Map<number, Document>();
-  private sheetMap = new Map<number, CSSStyleSheet | HTMLStyleElement>();
-  private sheetCssText = new Map<number, string>();
-  private topLayerIds = new Set<number>();
+  #nodeMap = new Map<number, Node>();
+  #nodeToId = new WeakMap<Node, number>();
+  #frameDocs = new Map<number, Document>();
+  #sheetMap = new Map<number, CSSStyleSheet | HTMLStyleElement>();
+  #sheetCssText = new Map<number, string>();
+  /** `<style>` elements: their text children's ids and recorded values, in order. */
+  #styleTexts = new Map<Element, Array<[number, string]>>();
+  #styleOfText = new Map<number, Element>();
+  readonly #cssTexts: Map<string, string>;
+  #barSheets = new WeakMap<Document, CSSStyleSheet>();
+  #gateFor?: Document;
+  #gateLoad?: Promise<unknown>;
+  gated = false;
+  readonly #tracker?: AssetTracker;
+  #topLayerIds = new Set<number>();
 
   /** Elements currently carrying each recorded-state class (`dc-hover`, `dc-focus`, ...). */
-  private stateEls = new Map<string, Element[]>();
+  #stateEls = new Map<string, Element[]>();
   /** Recorded scroll offset of each scroller (0 = the top document) at the current time. */
-  private scrollState = new Map<number, [number, number]>();
+  #scrollState = new Map<number, [number, number]>();
   /** Recorded box size of each `content-visibility: auto` element (its skipped size is engine state). */
-  private sizeState = new Map<number, number[] | null>();
-  private docUrl = new WeakMap<Document, string>();
-  private readonly linkClicked?: RendererOptions["onLink"];
+  #sizeState = new Map<number, number[] | null>();
+  #docUrl = new WeakMap<Document, string>();
+  readonly #linkClicked?: RendererOptions["onLink"];
 
-  private injectedSeq = 0;
-  private injectedCss = new Map<number, string>();
-  private injectedStyleEls = new Map<number, HTMLStyleElement>();
+  #injectedSeq = 0;
+  #injectedCss = new Map<number, string>();
+  #injectedStyleEls = new Map<number, HTMLStyleElement>();
 
   /** When each node last changed on the timeline (built, or its attributes), and the time of what is being applied. */
-  private touched = new WeakMap<Node, number>();
-  private nowMs = 0;
+  #touched = new WeakMap<Node, number>();
+  #nowMs = 0;
   /** Animations the player paused (not the page). */
-  private frozen = new WeakSet<Animation>();
-  private audioEntries: AudioEntry[] = [];
+  #frozen = new WeakSet<Animation>();
+  #audioEntries: AudioEntry[] = [];
   /** Pixel tiles + synced media (`media.min.js`), set once loaded. */
   media: MediaExt | null = null;
-  private audioInitialized = false;
+  #audioInitialized = false;
 
-  private currentKfIdx = -1;
-  private currentEventIdx = 0;
-  private currentMs = -1;
-  private viewport: DcastViewport;
-  private colorScheme: "light" | "dark";
-  private baseStyleEl: HTMLStyleElement | null = null;
+  #currentKfIdx = -1;
+  #currentEventIdx = 0;
+  #currentMs = -1;
+  #viewport: DcastViewport;
+  #colorScheme: "light" | "dark";
+  #baseStyleEl: HTMLStyleElement | null = null;
 
-  private cursorState: InternalCursor = {
+  #cursorState: InternalCursor = {
     x: 0,
     y: 0,
     down: false,
@@ -234,26 +272,34 @@ export class DcastRenderer {
   };
 
   constructor(stageEl: HTMLElement, opts: RendererOptions) {
-    this.dcast = opts.doc;
-    this.assetUrls = opts.assetUrls;
-    this.copyMode = opts.copyMode;
-    this.syncAnimations = opts.syncAnimations;
-    this.muted = opts.muted ?? false;
-    this.vpChanged = opts.onViewportChange;
-    this.emitEvent = opts.onEmitEvent;
-    this.linkClicked = opts.onLink;
-    this.resolveUrl = (u: string) => resolveAssetUrl(u, this.assetUrls);
+    this.#dcast = opts.doc;
+    this.#assetUrls = opts.assetUrls;
+    this.#copyMode = opts.copyMode;
+    this.#localPointer = opts.localPointer ?? false;
+    this.#syncAnimations = opts.syncAnimations;
+    this.#muted = opts.muted ?? false;
+    this.#vpChanged = opts.onViewportChange;
+    this.#emitEvent = opts.onEmitEvent;
+    this.#linkClicked = opts.onLink;
+    this.#cssTexts = opts.cssTexts ?? new Map();
+    this.#tracker = opts.tracker;
+    this.#resolveUrl = (u: string) => {
+      const url = resolveAssetUrl(u, this.#assetUrls);
+      const t = u.trim();
+      // An asset not here yet (a live stream's bytes may land after the state using them).
+      if (url === t && t.startsWith("dcast://a/")) this.#tracker?.miss(t.slice(10));
+      return url;
+    };
 
-    this.viewport = { ...opts.doc.meta.viewport };
-    this.colorScheme = opts.doc.meta.colorScheme || "light";
+    this.#viewport = { ...opts.doc.meta.viewport };
+    this.#colorScheme = opts.doc.meta.colorScheme || "light";
 
-    for (let i = 0; i < opts.doc.events.length; i++) {
-      if (opts.doc.events[i][1] === "kf") this.kfIndices.push(i);
-    }
+    this.reindex();
+
     // Hard sandbox: NEVER allow-scripts, allow-forms, allow-popups, allow-top-navigation
     const iframe = document.createElement("iframe");
     iframe.setAttribute("sandbox", SANDBOX_ATTR);
-    iframe.setAttribute("tabindex", this.copyMode ? "0" : "-1");
+    iframe.setAttribute("tabindex", this.#copyMode ? "0" : "-1");
     iframe.setAttribute("aria-label", opts.doc.meta.title || "DOM recording replay");
     const s = iframe.style;
     s.border = "0";
@@ -264,13 +310,21 @@ export class DcastRenderer {
     s.margin = "0";
     s.padding = "0";
     s.transformOrigin = "0 0";
-    s.width = `${this.viewport.w}px`;
-    s.height = `${this.viewport.h}px`;
-    s.background = this.colorScheme === "dark" ? "#0d1117" : "#fff";
-    s.pointerEvents = this.copyMode ? "auto" : "none";
+    s.width = `${this.#viewport.w}px`;
+    s.height = `${this.#viewport.h}px`;
+    s.background = this.#colorScheme === "dark" ? "#0d1117" : "#fff";
+    s.pointerEvents = this.#copyMode || this.#localPointer ? "auto" : "none";
 
     stageEl.appendChild(iframe);
     this.iframe = iframe;
+  }
+
+  /** Index keyframes appended to `doc.events` since the last call (live streams). */
+  reindex(): void {
+    const events = this.#dcast.events;
+    for (; this.#indexed < events.length; this.#indexed++) {
+      if (events[this.#indexed][1] === "kf") this.#kfIndices.push(this.#indexed);
+    }
   }
 
   getDoc(): Document | null {
@@ -278,19 +332,23 @@ export class DcastRenderer {
   }
 
   getViewport(): DcastViewport {
-    return this.viewport;
+    return this.#viewport;
   }
 
   getCursor(): InternalCursor {
-    return { ...this.cursorState };
+    return { ...this.#cursorState };
   }
 
   getCurrentMs(): number {
-    return Math.max(0, this.currentMs);
+    return Math.max(0, this.#currentMs);
   }
 
   byId(id: number): Node | null {
-    return this.nodeMap.get(id) ?? null;
+    return this.#nodeMap.get(id) ?? null;
+  }
+
+  idOf(node: Node): number | null {
+    return this.#nodeToId.get(node) ?? null;
   }
 
   query(selector: string): Element | null {
@@ -327,30 +385,23 @@ export class DcastRenderer {
   }
 
   setCopyMode(enabled: boolean): void {
-    this.copyMode = enabled;
-    this.iframe.style.pointerEvents = enabled ? "auto" : "none";
+    this.#copyMode = enabled;
+    this.iframe.style.pointerEvents = enabled || this.#localPointer ? "auto" : "none";
     this.iframe.setAttribute("tabindex", enabled ? "0" : "-1");
-    this.updateBaseStyle();
-  }
-
-  setMuted(muted: boolean): void {
-    this.muted = muted;
-    for (const entry of this.audioEntries) {
-      entry.el.muted = muted;
-    }
+    this.#updateBaseStyle();
   }
 
   injectCSS(css: string): () => void {
-    const id = ++this.injectedSeq;
-    const clean = sanitizeCss(css, this.resolveUrl);
-    this.injectedCss.set(id, clean);
-    this.mountInjectedStyle(id, clean);
+    const id = ++this.#injectedSeq;
+    const clean = sanitizeCss(css, this.#resolveUrl);
+    this.#injectedCss.set(id, clean);
+    this.#mountInjectedStyle(id, clean);
     return () => {
-      this.injectedCss.delete(id);
-      const el = this.injectedStyleEls.get(id);
+      this.#injectedCss.delete(id);
+      const el = this.#injectedStyleEls.get(id);
       if (el) {
         el.remove();
-        this.injectedStyleEls.delete(id);
+        this.#injectedStyleEls.delete(id);
       }
     };
   }
@@ -361,54 +412,54 @@ export class DcastRenderer {
    * applies only incremental deltas when moving forward within the same keyframe epoch.
    */
   seek(targetMs: number, emit = false): void {
-    const duration = this.dcast.meta.durationMs;
+    const duration = this.#dcast.meta.durationMs;
     const ms = Math.max(0, Math.min(targetMs, duration > 0 ? duration : targetMs));
-    const events = this.dcast.events;
-    const kfIdx = findKeyframeIndex(this.kfIndices, events, ms);
+    const events = this.#dcast.events;
+    const kfIdx = findKeyframeIndex(this.#kfIndices, events, ms);
 
     if (kfIdx === -1) {
       // No keyframe at or before ms — ensure empty sandboxed CSP document exists
-      if (this.currentKfIdx !== -2) {
+      if (this.#currentKfIdx !== -2) {
         const doc = this.getDoc();
-        if (doc) this.ensureSafeHead(doc);
-        this.currentKfIdx = -2;
+        if (doc) this.#ensureSafeHead(doc);
+        this.#currentKfIdx = -2;
       }
-      this.currentMs = ms;
-      this.syncAudio(ms);
+      this.#currentMs = ms;
+      this.#syncAudio(ms);
       return;
     }
 
     const mustRebuild =
-      this.currentMs < 0 ||
-      ms < this.currentMs ||
-      kfIdx !== this.currentKfIdx;
+      this.#currentMs < 0 ||
+      ms < this.#currentMs ||
+      kfIdx !== this.#currentKfIdx;
 
     if (mustRebuild) {
       const kfEvent = events[kfIdx];
       if (kfEvent[1] === "kf") {
-        this.nowMs = kfEvent[0];
-        this.applyKeyframe(kfEvent[2].frame);
-        this.restoreFocus(kfIdx);
+        this.#nowMs = kfEvent[0];
+        this.#applyKeyframe(kfEvent[2].frame);
+        this.#restoreFocus(kfIdx);
       }
-      this.currentKfIdx = kfIdx;
-      this.currentEventIdx = kfIdx + 1;
+      this.#currentKfIdx = kfIdx;
+      this.#currentEventIdx = kfIdx + 1;
     }
 
     while (
-      this.currentEventIdx < events.length &&
-      events[this.currentEventIdx][0] <= ms
+      this.#currentEventIdx < events.length &&
+      events[this.#currentEventIdx][0] <= ms
     ) {
-      const ev = events[this.currentEventIdx++];
-      this.applyEvent(ev, emit);
+      const ev = events[this.#currentEventIdx++];
+      this.#applyEvent(ev, emit);
     }
-    this.applyState();
+    this.#applyState();
 
-    this.currentMs = ms;
+    this.#currentMs = ms;
 
-    if (this.syncAnimations) {
-      this.scrubAnimations(ms);
+    if (this.#syncAnimations) {
+      this.#scrubAnimations(ms);
     }
-    this.syncAudio(ms);
+    this.#syncAudio(ms);
   }
 
   /**
@@ -421,7 +472,7 @@ export class DcastRenderer {
     const waits: Promise<unknown>[] = [];
     if (doc) {
       void doc.body?.offsetWidth; // style + layout, so the fonts the frame uses start loading
-      for (const n of this.nodeMap.values()) {
+      for (const n of this.#nodeMap.values()) {
         const img = n as HTMLImageElement;
         if (n.nodeName === "IMG" && !img.complete && img.decode) waits.push(img.decode().catch(() => {}));
       }
@@ -429,23 +480,23 @@ export class DcastRenderer {
     }
     await Promise.all(waits);
     // Fonts and images change layout: offsets a shorter layout clamped now fit.
-    this.applyState();
+    this.#applyState();
   }
 
-  private syncAudio(ms: number): void {
-    this.syncTracks(ms);
-    this.media?.sync(ms, this.playing, this.rate, this.muted);
+  #syncAudio(ms: number): void {
+    this.#syncTracks(ms);
+    this.media?.sync(ms, this.#playing, this.#rate, this.#muted);
   }
 
   syncPlaybackState(playing: boolean, rate: number, ms: number): void {
-    this.playing = playing;
-    this.rate = rate;
-    if (this.syncAnimations) this.scrubAnimations(ms);
-    this.syncAudio(ms);
+    this.#playing = playing;
+    this.#rate = rate;
+    if (this.#syncAnimations) this.#scrubAnimations(ms);
+    this.#syncAudio(ms);
   }
 
   destroy(): void {
-    for (const entry of this.audioEntries) {
+    for (const entry of this.#audioEntries) {
       try {
         entry.el.pause();
         entry.el.removeAttribute("src");
@@ -454,18 +505,18 @@ export class DcastRenderer {
         // Ignore teardown errors
       }
     }
-    this.audioEntries.length = 0;
+    this.#audioEntries.length = 0;
     this.media?.destroy();
-    this.nodeMap.clear();
-    this.frameDocs.clear();
-    this.sheetMap.clear();
-    this.sheetCssText.clear();
-    this.injectedStyleEls.clear();
-    this.injectedCss.clear();
+    this.#nodeMap.clear();
+    this.#frameDocs.clear();
+    this.#sheetMap.clear();
+    this.#sheetCssText.clear();
+    this.#injectedStyleEls.clear();
+    this.#injectedCss.clear();
     this.iframe.remove();
   }
 
-  private ensureSafeHead(doc: Document): HTMLHeadElement {
+  #ensureSafeHead(doc: Document): HTMLHeadElement {
     let html = doc.documentElement;
     if (!html) {
       html = doc.createElement("html");
@@ -486,56 +537,63 @@ export class DcastRenderer {
     return head;
   }
 
-  private updateBaseStyle(): void {
-    if (!this.baseStyleEl) return;
-    const select = this.copyMode ? "text" : "none";
-    this.baseStyleEl.textContent = baseCss(select, this.rootGutter);
+  #updateBaseStyle(): void {
+    if (!this.#baseStyleEl) return;
+    const select = this.#copyMode ? "text" : this.#localPointer ? "auto" : "none";
+    this.#baseStyleEl.textContent = baseCss(select, this.#rootGutter, this.#bars);
   }
 
-  private mountInjectedStyle(id: number, css: string): void {
+  #mountInjectedStyle(id: number, css: string): void {
     const doc = this.getDoc();
     if (!doc || !doc.head) return;
-    let el = this.injectedStyleEls.get(id);
+    let el = this.#injectedStyleEls.get(id);
     if (!el) {
       el = doc.createElement("style");
       el.setAttribute("data-dc-inject", String(id));
-      this.injectedStyleEls.set(id, el);
+      this.#injectedStyleEls.set(id, el);
     }
     el.textContent = css;
     doc.head.appendChild(el);
   }
 
-  private resetEpochState(): void {
-    this.nodeMap.clear();
-    this.frameDocs.clear();
-    this.sheetMap.clear();
-    this.sheetCssText.clear();
-    this.topLayerIds.clear();
-    this.stateEls.clear();
-    this.scrollState.clear();
-    this.sizeState.clear();
-    this.injectedStyleEls.clear();
+  #resetEpochState(): void {
+    this.#nodeMap.clear();
+    this.#frameDocs.clear();
+    this.#sheetMap.clear();
+    this.#sheetCssText.clear();
+    this.#barSheets = new WeakMap();
+    this.#styleTexts.clear();
+    this.#styleOfText.clear();
+    this.#tracker?.reset();
+    this.#topLayerIds.clear();
+    this.#stateEls.clear();
+    this.#scrollState.clear();
+    this.#sizeState.clear();
+    this.#injectedStyleEls.clear();
   }
 
-  private applyKeyframe(frame: FrameSnapshot): void {
+  #applyKeyframe(frame: FrameSnapshot): void {
     const doc = this.getDoc();
     if (!doc) return;
-    this.renderFrameIntoDocument(doc, frame, true);
+    this.#renderFrameIntoDocument(doc, frame, true);
+    // A new document: its first paint waits at the gate.
+    this.#gateFor = this.#gateLoad = undefined;
+    this.gate();
   }
 
-  private renderFrameIntoDocument(
+  #renderFrameIntoDocument(
     doc: Document,
     frame: FrameSnapshot,
     isRoot: boolean,
   ): void {
     if (isRoot) {
-      this.resetEpochState();
-      this.setViewport(frame.vp);
-      this.colorScheme = frame.colorScheme || this.dcast.meta.colorScheme || "light";
-      this.iframe.style.background = this.colorScheme === "dark" ? "#0d1117" : "#fff";
+      this.#resetEpochState();
+      this.#setViewport(frame.vp);
+      this.#colorScheme = frame.colorScheme || this.#dcast.meta.colorScheme || "light";
+      this.iframe.style.background = this.#colorScheme === "dark" ? "#0d1117" : "#fff";
       // A frame's `prefers-color-scheme` follows its iframe element's used color-scheme, so the
       // recorded scheme applies whatever the host page's or viewer's preference is.
-      this.iframe.style.colorScheme = this.colorScheme;
+      this.iframe.style.colorScheme = this.#colorScheme;
     }
 
     // The document mode comes only from parsing: a doctype inserted later never leaves quirks
@@ -555,11 +613,11 @@ export class DcastRenderer {
 
     // A replay is a closed document: clicks never navigate it or change its recorded state (links
     // are reported via onLink). document.open() drops listeners, so (re)add them on every render.
-    doc.addEventListener("click", this.onClick, true);
-    doc.addEventListener("auxclick", this.onClick, true);
-    this.docUrl.set(doc, frame.url);
+    doc.addEventListener("click", this.#onClick, true);
+    doc.addEventListener("auxclick", this.#onClick, true);
+    this.#docUrl.set(doc, frame.url);
 
-    const head = this.ensureSafeHead(doc);
+    const head = this.#ensureSafeHead(doc);
     let body = doc.body;
     if (!body) {
       body = doc.createElement("body");
@@ -589,12 +647,17 @@ export class DcastRenderer {
     // older files: keep a stable gutter there) and copy-mode user-select
     const baseStyle = doc.createElement("style");
     baseStyle.setAttribute("data-dc-base", "");
-    const select = isRoot && this.copyMode ? "text" : "none";
+    const select = isRoot && this.#copyMode ? "text" : isRoot && this.#localPointer ? "auto" : "none";
     const gutter = isRoot ? frame.scrollbar ?? 1 : frame.scrollbar;
-    if (isRoot) this.rootGutter = gutter;
-    baseStyle.textContent = baseCss(select, gutter);
+    // The browser's scrollbars are the same in every document it shows.
+    const bars = isRoot ? barsCss(frame.scrollbars) : this.#bars;
+    if (isRoot) {
+      this.#rootGutter = gutter;
+      this.#bars = bars;
+    }
+    baseStyle.textContent = baseCss(select, gutter, bars);
     head.appendChild(baseStyle);
-    if (isRoot) this.baseStyleEl = baseStyle;
+    if (isRoot) this.#baseStyleEl = baseStyle;
 
     // Reset adoptedStyleSheets
     if (supportsAdoptedSheets(doc)) {
@@ -614,12 +677,12 @@ export class DcastRenderer {
       if (sheet.adopted) {
         adoptedMap.set(sheet.id, sheet);
       } else {
-        const styleEl = this.createSheetStyleEl(doc, sheet);
+        const styleEl = this.#createSheetStyleEl(doc, sheet);
         head.appendChild(styleEl);
         localSheets.set(sheet.id, styleEl);
         if (isRoot) {
-          this.sheetMap.set(sheet.id, styleEl);
-          this.sheetCssText.set(sheet.id, styleEl.textContent || "");
+          this.#sheetMap.set(sheet.id, styleEl);
+          this.#sheetCssText.set(sheet.id, styleEl.textContent || "");
         }
       }
     }
@@ -627,45 +690,44 @@ export class DcastRenderer {
     // Build DOM tree
     const rootTree = frame.tree;
     if (rootTree && rootTree[1] === "#doc") {
-      this.registerNode(rootTree[0], doc);
+      this.#registerNode(rootTree[0], doc);
       const children = (rootTree[3] as DomNode[] | undefined) || [];
       for (const child of children) {
         if (child[1] === "#d") {
-          this.applyDoctype(doc, child[2] as string);
-          this.registerNode(child[0], doc.doctype || doc);
+          this.#applyDoctype(doc, child[2] as string);
+          this.#registerNode(child[0], doc.doctype || doc);
         } else if (child[1].toLowerCase() === "html") {
-          this.populateHtmlNode(doc, head, body, child, isRoot, pendingFrames, adoptedMap);
+          this.#populateHtmlNode(doc, head, body, child, isRoot, pendingFrames, adoptedMap);
         } else {
-          const built = this.buildNode(doc, child, undefined, isRoot, pendingFrames, adoptedMap);
+          const built = this.#buildNode(doc, child, undefined, isRoot, pendingFrames, adoptedMap);
           if (built) body.appendChild(built);
         }
       }
     } else if (rootTree) {
-      const built = this.buildNode(doc, rootTree, undefined, isRoot, pendingFrames, adoptedMap);
+      const built = this.#buildNode(doc, rootTree, undefined, isRoot, pendingFrames, adoptedMap);
       if (built) body.appendChild(built);
     }
 
     // Apply document-level adoptedStyleSheets in exact order
     // Absent = the document adopts nothing (shadow roots list their own adopted sheets).
     const docAdoptedIds = frame.adoptedSheets || [];
-    this.applyAdoptedSheets(doc, head, docAdoptedIds, adoptedMap, isRoot);
+    this.#applyAdoptedSheets(doc, head, docAdoptedIds, adoptedMap, isRoot);
 
     // Also store adopted sheets that weren't referenced yet into sheetMap
     if (isRoot) {
       for (const [sid, rec] of adoptedMap) {
-        if (!this.sheetMap.has(sid)) {
-          const clean = sanitizeCss(rec.css, this.resolveUrl);
+        if (!this.#sheetMap.has(sid)) {
           if (supportsAdoptedSheets(doc)) {
             const sheet = new (sheetCtor(doc)!)();
-            sheet.replaceSync(clean);
-            this.sheetMap.set(sid, sheet);
-            this.sheetCssText.set(sid, clean);
+            const clean = this.#setSheetText(sheet, rec.css);
+            this.#sheetMap.set(sid, sheet);
+            this.#sheetCssText.set(sid, clean);
           } else {
             const el = doc.createElement("style");
             el.setAttribute("data-dc-adopted", String(sid));
-            el.textContent = clean;
-            this.sheetMap.set(sid, el);
-            this.sheetCssText.set(sid, clean);
+            const clean = this.#setSheetText(el, rec.css);
+            this.#sheetMap.set(sid, el);
+            this.#sheetCssText.set(sid, clean);
           }
         }
       }
@@ -676,8 +738,8 @@ export class DcastRenderer {
       try {
         const subDoc = pf.iframe.contentDocument;
         if (subDoc) {
-          this.frameDocs.set(pf.id, subDoc);
-          this.renderFrameIntoDocument(subDoc, pf.frame, false);
+          this.#frameDocs.set(pf.id, subDoc);
+          this.#renderFrameIntoDocument(subDoc, pf.frame, false);
         }
       } catch {
         // Ignore inaccessible iframe
@@ -687,28 +749,28 @@ export class DcastRenderer {
     // Restore live form input states
     if (frame.inputs) {
       for (const inp of frame.inputs) {
-        this.applyInputState(inp);
+        this.#applyInputState(inp);
       }
     }
 
     // Restore top-layer dialogs/popovers
     if (isRoot && frame.topLayer) {
-      this.applyTopLayer(frame.topLayer);
+      this.#applyTopLayer(frame.topLayer);
     }
 
     // Scroll position: state, applied once the whole frame (and every event up to t) is in place
-    if (frame.scroll && tree) this.scrollState.set(isRoot ? 0 : tree[0], frame.scroll);
-    for (const [id, w, h] of frame.sizes || []) this.sizeState.set(id, [w, h]);
+    if (frame.scroll && tree) this.#scrollState.set(isRoot ? 0 : tree[0], frame.scroll);
+    for (const [id, w, h] of frame.sizes || []) this.#sizeState.set(id, [w, h]);
 
     // Re-attach user injected CSS at end of <head> so it always wins cascade
     if (isRoot) {
-      for (const [id, css] of this.injectedCss) {
-        this.mountInjectedStyle(id, css);
+      for (const [id, css] of this.#injectedCss) {
+        this.#mountInjectedStyle(id, css);
       }
     }
   }
 
-  private applyDoctype(doc: Document, name: string): void {
+  #applyDoctype(doc: Document, name: string): void {
     const safeName = (name || "html").replace(/[^a-zA-Z0-9_-]/g, "") || "html";
     try {
       if (doc.doctype) {
@@ -724,7 +786,7 @@ export class DcastRenderer {
     }
   }
 
-  private populateHtmlNode(
+  #populateHtmlNode(
     doc: Document,
     head: HTMLHeadElement,
     body: HTMLElement,
@@ -739,10 +801,10 @@ export class DcastRenderer {
       Record<string, string>?,
       DomNode[]?,
     ];
-    this.registerNode(id, doc.documentElement);
+    this.#registerNode(id, doc.documentElement);
     if (rawAttrs) {
       for (const [k, v] of Object.entries(rawAttrs)) {
-        setElementAttr(doc.documentElement, "html", k, v, this.resolveUrl);
+        this.#setAttr(doc.documentElement, "html", k, v);
       }
     }
     if (!rawChildren) return;
@@ -755,15 +817,15 @@ export class DcastRenderer {
           Record<string, string>?,
           DomNode[]?,
         ];
-        this.registerNode(hid, head);
+        this.#registerNode(hid, head);
         if (hAttrs) {
           for (const [k, v] of Object.entries(hAttrs)) {
-            setElementAttr(head, "head", k, v, this.resolveUrl);
+            this.#setAttr(head, "head", k, v);
           }
         }
         if (hChildren) {
           for (const hc of hChildren) {
-            const built = this.buildNode(doc, hc, undefined, isRoot, pendingFrames, adoptedMap);
+            const built = this.#buildNode(doc, hc, undefined, isRoot, pendingFrames, adoptedMap);
             if (built) head.appendChild(built);
           }
         }
@@ -774,26 +836,26 @@ export class DcastRenderer {
           Record<string, string>?,
           DomNode[]?,
         ];
-        this.registerNode(bid, body);
+        this.#registerNode(bid, body);
         if (bAttrs) {
           for (const [k, v] of Object.entries(bAttrs)) {
-            setElementAttr(body, "body", k, v, this.resolveUrl);
+            this.#setAttr(body, "body", k, v);
           }
         }
         if (bChildren) {
           for (const bc of bChildren) {
-            const built = this.buildNode(doc, bc, undefined, isRoot, pendingFrames, adoptedMap);
+            const built = this.#buildNode(doc, bc, undefined, isRoot, pendingFrames, adoptedMap);
             if (built) body.appendChild(built);
           }
         }
       } else {
-        const built = this.buildNode(doc, child, undefined, isRoot, pendingFrames, adoptedMap);
+        const built = this.#buildNode(doc, child, undefined, isRoot, pendingFrames, adoptedMap);
         if (built) doc.documentElement.appendChild(built);
       }
     }
   }
 
-  private buildNode(
+  #buildNode(
     doc: Document,
     node: DomNode,
     parentNs: "svg" | "math" | undefined,
@@ -808,13 +870,13 @@ export class DcastRenderer {
 
     if (node[1] === "#t") {
       const txt = doc.createTextNode(node[2] as string);
-      this.registerNode(id, txt);
+      this.#registerNode(id, txt);
       return txt;
     }
 
     if (node[1] === "#c") {
       const cmt = doc.createComment(node[2] as string);
-      this.registerNode(id, cmt);
+      this.#registerNode(id, cmt);
       return cmt;
     }
 
@@ -860,13 +922,13 @@ export class DcastRenderer {
       return null;
     }
 
-    this.registerNode(id, el);
+    this.#registerNode(id, el);
 
     // Apply sanitized attributes
     if (attrs) {
       for (const [k, v] of Object.entries(attrs)) {
         if (isForbiddenAttr(k)) continue;
-        setElementAttr(el, tag, k, v, this.resolveUrl);
+        this.#setAttr(el, tag, k, v);
       }
     }
 
@@ -877,20 +939,13 @@ export class DcastRenderer {
 
     // Reconstruct <style> contents with CSS sanitizer
     if (lowerTag === "style") {
-      let cssText = "";
-      const textIds: number[] = [];
-      if (children) {
-        for (const ch of children) {
-          if (ch[1] === "#t") {
-            cssText += ch[2];
-            textIds.push(ch[0] as number);
-          }
-        }
-      }
-      el.textContent = sanitizeCss(cssText, this.resolveUrl);
-      // The style's text node keeps its recorded id, so later `txt` updates of the sheet text
+      const texts: Array<[number, string]> = [];
+      for (const ch of children ?? []) if (ch[1] === "#t") texts.push([ch[0], ch[2] as string]);
+      // The text children keep their recorded ids, so later `txt`/`add`/`rem` of the sheet text
       // (rules inserted at runtime, e.g. CSS-in-JS) apply at once, not at the next keyframe.
-      if (textIds.length === 1 && el.firstChild) this.registerNode(textIds[0], el.firstChild);
+      this.#styleTexts.set(el, texts);
+      for (const [tid] of texts) this.#styleOfText.set(tid, el);
+      this.#setStyleText(el, texts);
       return el;
     }
 
@@ -915,18 +970,19 @@ export class DcastRenderer {
               target = el;
             }
           }
-          this.registerNode(sId, target);
+          if (isShadowRoot(target)) this.#barsInto(target);
+          this.#registerNode(sId, target);
           if (sChildren) {
             for (const sc of sChildren) {
-              const built = this.buildNode(doc, sc, undefined, isRoot, pendingFrames, adoptedMap);
+              const built = this.#buildNode(doc, sc, undefined, isRoot, pendingFrames, adoptedMap);
               if (built) target.appendChild(built);
             }
           }
           if (sheetIds && sheetIds.length > 0) {
             if (isShadowRoot(target)) {
-              this.applyAdoptedSheets(target, target, sheetIds, adoptedMap, isRoot);
+              this.#applyAdoptedSheets(target, target, sheetIds, adoptedMap, isRoot);
             } else {
-              this.applyAdoptedSheets(doc, target, sheetIds, adoptedMap, isRoot);
+              this.#applyAdoptedSheets(doc, target, sheetIds, adoptedMap, isRoot);
             }
           }
         } else if (child[1] === "#f" && lowerTag === "iframe") {
@@ -936,7 +992,7 @@ export class DcastRenderer {
             frame: child[2] as FrameSnapshot,
           });
         } else {
-          const built = this.buildNode(doc, child, childParentNs, isRoot, pendingFrames, adoptedMap);
+          const built = this.#buildNode(doc, child, childParentNs, isRoot, pendingFrames, adoptedMap);
           if (built) el.appendChild(built);
         }
       }
@@ -945,11 +1001,11 @@ export class DcastRenderer {
     return el;
   }
 
-  private createSheetStyleEl(doc: Document, sheet: StyleSheetRecord): HTMLStyleElement {
+  #createSheetStyleEl(doc: Document, sheet: StyleSheetRecord): HTMLStyleElement {
     const el = doc.createElement("style");
     el.setAttribute("data-dc-sheet", String(sheet.id));
     if (sheet.media) el.setAttribute("media", sheet.media);
-    el.textContent = sanitizeCss(sheet.css, this.resolveUrl);
+    this.#setSheetText(el, sheet.css);
     if (sheet.disabled) {
       el.setAttribute("data-dc-disabled", "1");
       if (el.sheet) el.sheet.disabled = true;
@@ -957,7 +1013,7 @@ export class DcastRenderer {
     return el;
   }
 
-  private applyAdoptedSheets(
+  #applyAdoptedSheets(
     owner: Document | ShadowRoot,
     fallbackParent: Element | Document | ShadowRoot,
     sheetIds: number[],
@@ -968,82 +1024,82 @@ export class DcastRenderer {
     if (supportsAdoptedSheets(owner)) {
       const sheets: CSSStyleSheet[] = [];
       for (const sid of sheetIds) {
-        const existing = this.sheetMap.get(sid);
+        const existing = this.#sheetMap.get(sid);
         if (isConstructedSheet(existing)) {
           sheets.push(existing);
           continue;
         }
         const rec = adoptedMap.get(sid);
         if (!rec) continue;
-        const clean = sanitizeCss(rec.css, this.resolveUrl);
         const sheet = new (sheetCtor(doc)!)();
-        sheet.replaceSync(clean);
+        const clean = this.#setSheetText(sheet, rec.css);
         if (isRoot) {
-          this.sheetMap.set(sid, sheet);
-          this.sheetCssText.set(sid, clean);
+          this.#sheetMap.set(sid, sheet);
+          this.#sheetCssText.set(sid, clean);
         }
         sheets.push(sheet);
       }
       owner.adoptedStyleSheets = sheets;
+      if (isShadowRoot(owner)) this.#barsInto(owner);
       return;
     }
 
     // Fallback for environments without constructable stylesheets (e.g., jsdom)
     for (const sid of sheetIds) {
       const rec = adoptedMap.get(sid);
-      const css = rec ? sanitizeCss(rec.css, this.resolveUrl) : this.sheetCssText.get(sid);
+      const css = rec ? rec.css : this.#sheetCssText.get(sid);
       if (css === undefined) continue;
       const el = doc.createElement("style");
       el.setAttribute("data-dc-adopted", String(sid));
-      el.textContent = css;
+      const clean = this.#setSheetText(el, css);
       if (fallbackParent !== doc) {
         fallbackParent.appendChild(el);
       } else if (doc.head) {
         doc.head.appendChild(el);
       }
       if (isRoot) {
-        this.sheetMap.set(sid, el);
-        this.sheetCssText.set(sid, css);
+        this.#sheetMap.set(sid, el);
+        this.#sheetCssText.set(sid, clean);
       }
     }
   }
 
-  private applyEvent(ev: DcastEvent, emit: boolean): void {
+  #applyEvent(ev: DcastEvent, emit: boolean): void {
     const [ms, code, payload] = ev;
     switch (code) {
       case "mut":
-        this.nowMs = ms;
-        this.applyMut(payload as MutPayload);
+        this.#nowMs = ms;
+        this.#applyMut(payload as MutPayload);
         break;
       case "css":
-        this.applyCss(payload as CssPayload);
+        this.#applyCss(payload as CssPayload);
         break;
       case "inp":
-        this.applyInputState(payload as InpPayload);
+        this.#applyInputState(payload as InpPayload);
         break;
       case "scr": {
         const s = payload as ScrPayload;
         // Re-inserted, so offsets apply in recorded order: when two ids are one scroller (the
         // window and its scrolling <html>), the latest recorded offset wins.
-        this.scrollState.delete(s.id);
-        this.scrollState.set(s.id, [s.x, s.y]);
+        this.#scrollState.delete(s.id);
+        this.#scrollState.set(s.id, [s.x, s.y]);
         break;
       }
       case "ptr":
-        this.applyPtr(payload as PtrPayload, ms, emit);
+        this.#applyPtr(payload as PtrPayload, ms, emit);
         break;
       case "sel":
-        this.applySelection(payload as SelPayload);
+        this.#applySelection(payload as SelPayload);
         break;
       case "vp":
-        this.setViewport(payload as DcastViewport);
+        this.#setViewport(payload as DcastViewport);
         break;
       // `can` and `tile` frames: media.min.js shows them (sync).
       case "nav":
       case "log":
       case "net":
       case "mark":
-        if (emit && this.emitEvent) this.emitEvent(ev);
+        if (emit && this.#emitEvent) this.#emitEvent(ev);
         break;
       case "kf":
         // Keyframes handled by seek() rebuild path
@@ -1051,15 +1107,23 @@ export class DcastRenderer {
     }
   }
 
-  private applyMut(m: MutPayload): void {
+  #applyMut(m: MutPayload): void {
     const doc = this.getDoc();
     if (!doc) return;
 
     if (m.rem) {
       for (const id of m.rem) {
-        const node = this.nodeMap.get(id);
+        const style = this.#styleOfText.get(id);
+        if (style) {
+          const texts = this.#styleTexts.get(style)!.filter((t) => t[0] !== id);
+          this.#styleTexts.set(style, texts);
+          this.#styleOfText.delete(id);
+          this.#setStyleText(style, texts);
+          continue;
+        }
+        const node = this.#nodeMap.get(id);
         if (node) {
-          this.unregisterSubtree(node);
+          this.#unregisterSubtree(node);
           node.parentNode?.removeChild(node);
         }
       }
@@ -1069,7 +1133,7 @@ export class DcastRenderer {
       const pendingFrames: PendingFrame[] = [];
       const emptyAdopted = new Map<number, StyleSheetRecord>();
       for (const entry of m.add) {
-        const parent = this.nodeMap.get(entry.p);
+        const parent = this.#nodeMap.get(entry.p);
         if (!parent) continue;
         const n = entry.n;
 
@@ -1086,15 +1150,16 @@ export class DcastRenderer {
             typeof el.attachShadow === "function"
               ? el.shadowRoot || el.attachShadow({ mode: "open" })
               : el;
-          this.registerNode(sId, target);
+          if (isShadowRoot(target)) this.#barsInto(target);
+          this.#registerNode(sId, target);
           if (sChildren) {
             for (const sc of sChildren) {
-              const built = this.buildNode(doc, sc, undefined, true, pendingFrames, emptyAdopted);
+              const built = this.#buildNode(doc, sc, undefined, true, pendingFrames, emptyAdopted);
               if (built) target.appendChild(built);
             }
           }
           if (sheetIds && sheetIds.length > 0 && isShadowRoot(target)) {
-            this.applyAdoptedSheets(target, target, sheetIds, emptyAdopted, true);
+            this.#applyAdoptedSheets(target, target, sheetIds, emptyAdopted, true);
           }
           continue;
         }
@@ -1110,14 +1175,25 @@ export class DcastRenderer {
 
         // An add of a node id that already exists is a move: the live node (and any live
         // node of the added subtree) leaves its old place first, so nothing is ever duplicated.
-        this.detachExisting(n);
+        this.#detachExisting(n);
+
+        const styleTexts = this.#styleTexts.get(parent as Element);
+        if (styleTexts && n[1] === "#t") {
+          // Text of a <style>: the element's text is the concatenation of its text children.
+          const at = entry.prev == null ? 0 : styleTexts.findIndex((t) => t[0] === entry.prev) + 1;
+          styleTexts.splice(at > 0 ? at : entry.prev == null ? 0 : styleTexts.length, 0, [n[0], n[2] as string]);
+          this.#styleOfText.set(n[0], parent as Element);
+          this.#setStyleText(parent as Element, styleTexts);
+          continue;
+        }
+
         const parentEl = parent.nodeType === 1 ? (parent as Element) : null;
         const pNs = parentEl?.namespaceURI === SVG_NS && parentEl.tagName.toLowerCase() !== "foreignobject"
           ? "svg"
           : parentEl?.namespaceURI === MATH_NS
             ? "math"
             : undefined;
-        const built = this.buildNode(parent.ownerDocument || doc, n, pNs, true, pendingFrames, emptyAdopted);
+        const built = this.#buildNode(parent.ownerDocument || doc, n, pNs, true, pendingFrames, emptyAdopted);
         if (!built) continue;
 
         // Protect CSP meta: never let mutations insert before it in <head>
@@ -1128,7 +1204,7 @@ export class DcastRenderer {
               : parent.firstChild;
           parent.insertBefore(built, ref);
         } else if (typeof entry.prev === "number") {
-          const prevNode = this.nodeMap.get(entry.prev);
+          const prevNode = this.#nodeMap.get(entry.prev);
           if (prevNode && prevNode.parentNode === parent) {
             parent.insertBefore(built, prevNode.nextSibling);
           } else {
@@ -1143,8 +1219,8 @@ export class DcastRenderer {
         try {
           const subDoc = pf.iframe.contentDocument;
           if (subDoc) {
-            this.frameDocs.set(pf.id, subDoc);
-            this.renderFrameIntoDocument(subDoc, pf.frame, false);
+            this.#frameDocs.set(pf.id, subDoc);
+            this.#renderFrameIntoDocument(subDoc, pf.frame, false);
           }
         } catch {
           // Ignore
@@ -1154,100 +1230,99 @@ export class DcastRenderer {
 
     if (m.txt) {
       for (const [id, text] of m.txt) {
-        const node = this.nodeMap.get(id);
-        if (!node) continue;
-        const parentTag = node.parentNode && node.parentNode.nodeType === 1
-          ? (node.parentNode as Element).tagName.toLowerCase()
-          : "";
-        node.nodeValue = parentTag === "style"
-          ? sanitizeCss(text, this.resolveUrl)
-          : text;
+        const style = this.#styleOfText.get(id);
+        if (style) {
+          const texts = this.#styleTexts.get(style)!;
+          for (const t of texts) if (t[0] === id) t[1] = text;
+          this.#setStyleText(style, texts);
+          continue;
+        }
+        // (`<style>` text is handled above.)
+        const node = this.#nodeMap.get(id);
+        if (node) node.nodeValue = text;
       }
     }
 
     if (m.attr) {
       for (const [id, name, val] of m.attr) {
-        const node = this.nodeMap.get(id);
+        const node = this.#nodeMap.get(id);
         if (!node || node.nodeType !== 1) continue;
-        this.touched.set(node, this.nowMs);
+        this.#touched.set(node, this.#nowMs);
         const el = node as Element;
         const tag = el.tagName.toLowerCase();
         const lowerName = name.toLowerCase();
 
         if (val === null) {
           if (tag === "iframe" && lowerName === "sandbox") continue;
+          if (this.#tracker) this.#tracker.track(this.#tracker.key(el, name), () => {});
           el.removeAttribute(name);
           continue;
         }
 
         if (isForbiddenTag(tag) || isForbiddenAttr(lowerName)) continue;
         if (tag === "meta" && isForbiddenMeta({ [name]: val })) {
-          this.unregisterSubtree(el);
+          this.#unregisterSubtree(el);
           el.remove();
           continue;
         }
-        setElementAttr(el, tag, name, val, this.resolveUrl);
+        this.#setAttr(el, tag, name, val);
       }
     }
 
     if (m.top) {
-      this.applyTopLayer(m.top);
+      this.#applyTopLayer(m.top);
     }
 
-    for (const [id, wh] of m.size || []) this.sizeState.set(id, wh);
+    for (const [id, wh] of m.size || []) this.#sizeState.set(id, wh);
   }
 
-  private applyCss(c: CssPayload): void {
+  #applyCss(c: CssPayload): void {
     const doc = this.getDoc();
     if (!doc) return;
 
     if (c.op === "add" && c.sheetId !== undefined) {
-      const clean = sanitizeCss(c.css || "", this.resolveUrl);
       const el = doc.createElement("style");
       el.setAttribute("data-dc-sheet", String(c.sheetId));
-      el.textContent = clean;
+      const clean = this.#setSheetText(el, c.css || "");
       doc.head?.appendChild(el);
-      this.sheetMap.set(c.sheetId, el);
-      this.sheetCssText.set(c.sheetId, clean);
+      this.#sheetMap.set(c.sheetId, el);
+      this.#sheetCssText.set(c.sheetId, clean);
       // Keep injected CSS last
-      for (const inj of this.injectedStyleEls.values()) doc.head?.appendChild(inj);
+      for (const inj of this.#injectedStyleEls.values()) doc.head?.appendChild(inj);
       return;
     }
 
     if (c.op === "replace" && c.sheetId !== undefined) {
-      const clean = sanitizeCss(c.css || "", this.resolveUrl);
-      this.sheetCssText.set(c.sheetId, clean);
-      const target = this.sheetMap.get(c.sheetId);
-      if (isConstructedSheet(target)) {
-        target.replaceSync(clean);
-      } else if (target) {
-        target.textContent = clean;
-      }
+      const target = this.#sheetMap.get(c.sheetId);
+      this.#sheetCssText.set(c.sheetId, target ? this.#setSheetText(target, c.css || "") : "");
       return;
     }
 
     if (c.op === "insert" && c.sheetId !== undefined && c.rule) {
-      const cleanRule = sanitizeCss(c.rule, this.resolveUrl);
-      const target = this.sheetMap.get(c.sheetId);
+      const target = this.#sheetMap.get(c.sheetId);
+      const cleanRule = target ? this.#ruleCss(target, c.rule) : "";
       const live = liveSheet(target);
       if (live) {
+        if (target) this.#tracker?.edited(target);
         try {
           live.insertRule(cleanRule, c.idx ?? live.cssRules.length);
         } catch {
           // Ignore invalid rule
         }
       } else if (target) {
-        const prev = this.sheetCssText.get(c.sheetId) || "";
+        const prev = this.#sheetCssText.get(c.sheetId) || "";
         const next = prev ? `${prev}\n${cleanRule}` : cleanRule;
-        this.sheetCssText.set(c.sheetId, next);
+        this.#sheetCssText.set(c.sheetId, next);
         (target as HTMLStyleElement).textContent = next;
       }
       return;
     }
 
     if (c.op === "delete" && c.sheetId !== undefined && c.idx !== undefined) {
-      const live = liveSheet(this.sheetMap.get(c.sheetId));
+      const target = this.#sheetMap.get(c.sheetId);
+      const live = liveSheet(target);
       if (live) {
+        if (target) this.#tracker?.edited(target);
         try {
           live.deleteRule(c.idx);
         } catch {
@@ -1258,16 +1333,16 @@ export class DcastRenderer {
     }
 
     if (c.op === "adopted" && c.sheetIds) {
-      const ownerNode = c.ownerId ? this.nodeMap.get(c.ownerId) : doc;
+      const ownerNode = c.ownerId ? this.#nodeMap.get(c.ownerId) : doc;
       if (ownerNode === doc || isShadowRoot(ownerNode)) {
         const target = ownerNode as Document | ShadowRoot;
-        this.applyAdoptedSheets(target, target, c.sheetIds, new Map(), true);
+        this.#applyAdoptedSheets(target, target, c.sheetIds, new Map(), true);
       }
     }
   }
 
-  private applyInputState(inp: InputState | InpPayload): void {
-    const node = this.nodeMap.get(inp.id);
+  #applyInputState(inp: InputState | InpPayload): void {
+    const node = this.#nodeMap.get(inp.id);
     if (!node || node.nodeType !== 1) return;
     const el = node as HTMLInputElement & HTMLSelectElement & HTMLTextAreaElement;
     if (inp.val !== undefined) el.value = inp.val;
@@ -1275,11 +1350,11 @@ export class DcastRenderer {
     if (inp.sel !== undefined) el.selectedIndex = inp.sel;
   }
 
-  private applyTopLayer(next: TopLayerState[]): void {
+  #applyTopLayer(next: TopLayerState[]): void {
     const nextIds = new Set(next.map((t) => t.id));
-    for (const oldId of this.topLayerIds) {
+    for (const oldId of this.#topLayerIds) {
       if (!nextIds.has(oldId)) {
-        const el = this.nodeMap.get(oldId) as (HTMLDialogElement & { hidePopover?: () => void }) | undefined;
+        const el = this.#nodeMap.get(oldId) as (HTMLDialogElement & { hidePopover?: () => void }) | undefined;
         if (!el) continue;
         // Leave the top layer, then keep the recorded `open` attribute (a non-modal show()).
         // close() needs `open`, and removing the attribute alone leaves a modal in the top layer.
@@ -1302,7 +1377,7 @@ export class DcastRenderer {
       }
     }
     for (const item of next) {
-      const el = this.nodeMap.get(item.id) as (HTMLDialogElement & { showPopover?: () => void }) | undefined;
+      const el = this.#nodeMap.get(item.id) as (HTMLDialogElement & { showPopover?: () => void }) | undefined;
       if (!el) continue;
       if (item.kind === "dialog-modal") {
         try {
@@ -1324,7 +1399,7 @@ export class DcastRenderer {
         }
       }
     }
-    this.topLayerIds = nextIds;
+    this.#topLayerIds = nextIds;
   }
 
   /**
@@ -1333,13 +1408,13 @@ export class DcastRenderer {
    * the wrong content) and instantly (author `scroll-behavior: smooth` would lag behind the
    * recording). Playback and seek reach the same offsets at the same t.
    */
-  private applyState(): void {
+  #applyState(): void {
     // A `content-visibility: auto` element has its recorded box (border box, from the engine).
     // Live, its size depends on whether it was rendered, and on what it last rendered at: state
     // the replay neither shares (a seek never rendered it) nor should depend on (whether the
     // replay is on screen decides what renders). So the box is set, not left to rendering.
-    for (const [id, wh] of this.sizeState) {
-      const el = this.nodeMap.get(id) as HTMLElement | undefined;
+    for (const [id, wh] of this.#sizeState) {
+      const el = this.#nodeMap.get(id) as HTMLElement | undefined;
       const cs = el?.style && el.ownerDocument.defaultView?.getComputedStyle(el);
       if (!cs) continue;
       for (const [i, d, a, b] of [[0, "width", "left", "right"], [1, "height", "top", "bottom"]] as const) {
@@ -1349,69 +1424,69 @@ export class DcastRenderer {
         if (el.style.getPropertyValue(d) !== v) el.style.setProperty(d, v, "important");
       }
     }
-    for (const [id, [x, y]] of this.scrollState) {
-      const n = id === 0 ? this.getDoc() : this.nodeMap.get(id);
+    for (const [id, [x, y]] of this.#scrollState) {
+      const n = id === 0 ? this.getDoc() : this.#nodeMap.get(id);
       const el = (n?.nodeType === 9 ? (n as Document).scrollingElement : n) as Element | null | undefined;
       // Setting the offset it already has is a no-op. (No layout, no scrollTo: jsdom.)
       el?.scrollTo?.({ left: x, top: y, behavior: "instant" });
     }
   }
 
-  private applyPtr(p: PtrPayload, _ms: number, emit: boolean): void {
-    this.cursorState.x = p.x;
-    this.cursorState.y = p.y;
-    if (p.id !== undefined) this.cursorState.targetId = p.id;
-    if (p.sel !== undefined) this.cursorState.selector = p.sel;
-    if (p.label !== undefined) this.cursorState.label = p.label;
+  #applyPtr(p: PtrPayload, _ms: number, emit: boolean): void {
+    this.#cursorState.x = p.x;
+    this.#cursorState.y = p.y;
+    if (p.id !== undefined) this.#cursorState.targetId = p.id;
+    if (p.sel !== undefined) this.#cursorState.selector = p.sel;
+    if (p.label !== undefined) this.#cursorState.label = p.label;
 
     if (p.k === "d") {
-      this.cursorState.down = true;
-      this.cursorState.clicking = false;
-      this.setActive(p.id ?? null);
+      this.#cursorState.down = true;
+      this.#cursorState.clicking = false;
+      if (!this.#localPointer) this.#setActive(p.id ?? null);
     } else if (p.k === "u") {
-      this.cursorState.down = false;
-      this.cursorState.clicking = false;
-      this.setActive(null);
+      this.#cursorState.down = false;
+      this.#cursorState.clicking = false;
+      if (!this.#localPointer) this.#setActive(null);
     } else if (p.k === "c") {
-      this.cursorState.clicking = true;
-      if (emit && this.emitEvent) {
-        this.emitEvent([_ms, "ptr", p]);
+      this.#cursorState.clicking = true;
+      if (emit && this.#emitEvent) {
+        this.#emitEvent([_ms, "ptr", p]);
       }
     } else {
-      this.cursorState.clicking = false;
+      this.#cursorState.clicking = false;
     }
 
-    if (p.hover !== undefined) {
-      this.setState("dc-hover", p.hover.map((id) => this.nodeMap.get(id) as Element).filter((n) => n?.nodeType === 1));
+    if (p.hover !== undefined && !this.#localPointer) {
+      this.#setState("dc-hover", p.hover.map((id) => this.#nodeMap.get(id) as Element).filter((n) => n?.nodeType === 1));
     }
-    if (p.focus !== undefined) this.setFocus(p);
+    if (p.focus !== undefined) this.#setFocus(p);
   }
 
   /** Focus is state: `focus` names the focused element (0 = the document: none); a ptr without it
    *  leaves the focus as it is. */
-  private setFocus(p: PtrPayload): void {
-    const chain = this.chain(p.focus);
-    this.setState("dc-focus", chain.slice(0, 1));
-    this.setState("dc-focus-visible", p.fv ? chain.slice(0, 1) : []);
-    this.setState("dc-focus-within", chain);
+  #setFocus(p: PtrPayload): void {
+    const chain = this.#chain(p.focus);
+    this.#setState("dc-focus", chain.slice(0, 1));
+    this.#setState("dc-focus-visible", p.fv ? chain.slice(0, 1) : []);
+    this.#setState("dc-focus-within", chain);
   }
 
   /** After a rebuild from keyframe `kfIdx`, the focus as of it: the last focus or blur before it
    *  in its document (as playback has it), whether or not the recording re-states it there. */
-  private restoreFocus(kfIdx: number): void {
-    const events = this.dcast.events;
+  #restoreFocus(kfIdx: number): void {
+    const events = this.#dcast.events;
     const epoch = (events[kfIdx][2] as { epoch: number }).epoch;
     for (let i = kfIdx; i--; ) {
       const [, code, p] = events[i] as [number, string, PtrPayload];
       if (p.epoch !== epoch && code === "kf") return;
-      if (p.epoch === epoch && code === "ptr" && p.focus !== undefined) return this.setFocus(p);
+      if (p.epoch === epoch && code === "ptr" && p.focus !== undefined) return this.#setFocus(p);
     }
   }
 
   /** The element and its flat-tree ancestors (`:active` and `:focus-within` match the whole chain). */
-  private chain(id: number | null | undefined): Element[] {
+  #chain(id: number | null | undefined): Element[] {
     const out: Element[] = [];
-    let n: Node | undefined | null = id == null ? null : this.nodeMap.get(id);
+    let n: Node | undefined | null = id == null ? null : this.#nodeMap.get(id);
     while (n) {
       if (n.nodeType === 1) out.push(n as Element);
       n = n.parentNode || (n as ShadowRoot).host;
@@ -1420,21 +1495,23 @@ export class DcastRenderer {
   }
 
   /** Recorded interaction state as classes; the player maps `:hover` etc. onto them (sanitize.ts). */
-  private setState(cls: string, els: Element[]): void {
-    for (const el of this.stateEls.get(cls) || []) el.classList.remove(cls);
+  #setState(cls: string, els: Element[]): void {
+    for (const el of this.#stateEls.get(cls) || []) el.classList.remove(cls);
     for (const el of els) el.classList.add(cls);
-    this.stateEls.set(cls, els);
+    this.#stateEls.set(cls, els);
   }
 
-  private setActive(id: number | null): void {
-    this.setState("dc-active", this.chain(id));
+  #setActive(id: number | null): void {
+    this.#setState("dc-active", this.#chain(id));
   }
 
-  private applySelection(sel: SelPayload): void {
+  #applySelection(sel: SelPayload): void {
+    // The viewer's own selection is shown in live control; the recorded one would steal it.
+    if (this.#localPointer) return;
     const doc = this.getDoc();
     if (!doc) return;
-    const anchor = this.nodeMap.get(sel.aId);
-    const focus = this.nodeMap.get(sel.fId);
+    const anchor = this.#nodeMap.get(sel.aId);
+    const focus = this.#nodeMap.get(sel.fId);
     if (!anchor || !focus) return;
     try {
       const selection = doc.getSelection();
@@ -1454,7 +1531,7 @@ export class DcastRenderer {
   }
 
   /** Capture-phase guard on every replay document (see renderFrameIntoDocument). */
-  private onClick = (e: Event): void => {
+  #onClick = (e: Event): void => {
     e.preventDefault();
     for (const t of e.composedPath()) {
       const a = t as Element;
@@ -1463,24 +1540,24 @@ export class DcastRenderer {
         : null;
       if (href !== null) {
         try {
-          href = new URL(href, this.docUrl.get(a.ownerDocument) || undefined).href;
+          href = new URL(href, this.#docUrl.get(a.ownerDocument) || undefined).href;
         } catch {
           // Keep the recorded value
         }
-        this.linkClicked?.(href, this.nodeToId.get(a), this.getCurrentMs());
+        this.#linkClicked?.(href, this.#nodeToId.get(a), this.getCurrentMs());
         return;
       }
     }
   };
 
-  private setViewport(vp: DcastViewport): void {
-    this.viewport = { ...vp };
+  #setViewport(vp: DcastViewport): void {
+    this.#viewport = { ...vp };
     this.iframe.style.width = `${vp.w}px`;
     this.iframe.style.height = `${vp.h}px`;
-    this.vpChanged?.(this.viewport);
+    this.#vpChanged?.(this.#viewport);
   }
 
-  private scrubAnimations(ms: number): void {
+  #scrubAnimations(ms: number): void {
     const doc = this.getDoc();
     if (!doc || typeof doc.getAnimations !== "function") return;
     let anims: Animation[];
@@ -1498,13 +1575,13 @@ export class DcastRenderer {
       // zero rate is not current, so getAnimations() would drop it and no later seek could time it.
       // Only an animation on the document timeline has a time: a scroll- or view-driven one
       // (`animation-timeline: scroll()/view()`) follows the scroll state, so it is left alone.
-      if (anim.timeline !== doc.timeline || (anim.playState === "paused" && !this.frozen.has(anim))) continue;
+      if (anim.timeline !== doc.timeline || (anim.playState === "paused" && !this.#frozen.has(anim))) continue;
       let start = 0;
-      for (let n: Node | null = (anim.effect as KeyframeEffect | null)?.target || null; n; n = n.parentNode || (n as ShadowRoot).host) start = Math.max(start, this.touched.get(n) ?? 0);
+      for (let n: Node | null = (anim.effect as KeyframeEffect | null)?.target || null; n; n = n.parentNode || (n as ShadowRoot).host) start = Math.max(start, this.#touched.get(n) ?? 0);
       try {
-        this.frozen.add(anim);
-        if (this.playing) {
-          anim.playbackRate = this.rate;
+        this.#frozen.add(anim);
+        if (this.#playing) {
+          anim.playbackRate = this.#rate;
           anim.play();
         } else anim.pause();
         anim.currentTime = Math.max(0, ms - start);
@@ -1514,34 +1591,34 @@ export class DcastRenderer {
     }
   }
 
-  private initAudio(): void {
-    if (this.audioInitialized) return;
-    this.audioInitialized = true;
-    const tracks = this.dcast.audio;
+  #initAudio(): void {
+    if (this.#audioInitialized) return;
+    this.#audioInitialized = true;
+    const tracks = this.#dcast.audio;
     if (!tracks || tracks.length === 0 || typeof Audio === "undefined") return;
     for (const track of tracks) {
-      const url = this.assetUrls.get(track.asset);
+      const url = this.#assetUrls.get(track.asset);
       if (!url) continue;
       try {
         const el = new Audio(url);
         el.preload = "auto";
         el.volume = Math.max(0, Math.min(1, track.gain ?? 1));
-        el.muted = this.muted;
-        this.audioEntries.push({ el, track });
+        el.muted = this.#muted;
+        this.#audioEntries.push({ el, track });
       } catch {
         // Ignore unsupported audio environment
       }
     }
   }
 
-  private syncTracks(ms: number): void {
-    if (!this.dcast.audio || this.dcast.audio.length === 0) return;
-    this.initAudio();
-    for (const { el, track } of this.audioEntries) {
+  #syncTracks(ms: number): void {
+    if (!this.#dcast.audio || this.#dcast.audio.length === 0) return;
+    this.#initAudio();
+    for (const { el, track } of this.#audioEntries) {
       const trackLocalSec = (ms - track.startMs + (track.offsetMs ?? 0)) / 1000;
       const inRange = ms >= track.startMs;
       try {
-        el.playbackRate = this.rate;
+        el.playbackRate = this.#rate;
         if (!inRange) {
           if (!el.paused) el.pause();
           el.currentTime = Math.max(0, (track.offsetMs ?? 0) / 1000);
@@ -1550,7 +1627,7 @@ export class DcastRenderer {
         if (Math.abs(el.currentTime - trackLocalSec) > 0.15) {
           el.currentTime = Math.max(0, trackLocalSec);
         }
-        if (this.playing && !this.muted) {
+        if (this.#playing && !this.#muted) {
           if (el.paused) {
             el.play()?.catch(() => {
               // Ignore autoplay restriction rejections
@@ -1565,19 +1642,104 @@ export class DcastRenderer {
     }
   }
 
-  private registerNode(id: number, node: Node): void {
-    this.touched.set(node, this.nowMs);
-    this.nodeMap.set(id, node);
-    this.nodeToId.set(node, id);
+  /** A document is shown once its layout is the page's, as in a browser: its stylesheets are
+   *  here (render-blocking) and its fonts loaded (text in a fallback font reflows, and clicks
+   *  land elsewhere). Every face is loaded explicitly (a hidden document lays out nothing);
+   *  the recording only has bytes for the faces in use, others fail at once. The gate ends
+   *  when every load settles; bytes still on the way (a live stream) hold it. Files have
+   *  every byte: the loads settle at once. */
+  gate(): void {
+    const d = this.getDoc();
+    let hold = !!d && !!this.#tracker?.holds(d);
+    if (!hold && d?.fonts && this.#gateFor !== d) {
+      hold = true;
+      const load = (this.#gateLoad ??= Promise.allSettled([...d.fonts].map((f) => f.load())).then(() => {
+        if (this.#gateLoad === load) {
+          this.#gateLoad = undefined;
+          this.#gateFor = d;
+          this.gate();
+        }
+      }));
+    }
+    this.gated = hold;
+    this.iframe.style.visibility = hold ? "hidden" : "";
   }
 
-  private detachExisting(n: DomNode): void {
+  /** The scrollbar rules reach into shadow trees too (a document's rules do not). */
+  #barsInto(root: ShadowRoot): void {
+    const doc = root.ownerDocument;
+    const C = this.#bars && sheetCtor(doc);
+    if (!C) return;
+    let s = this.#barSheets.get(doc);
+    if (!s) this.#barSheets.set(doc, (s = new C()));
+    if (s.cssRules.length === 0) s.replaceSync(this.#bars);
+    if (!root.adoptedStyleSheets.includes(s)) root.adoptedStyleSheets = [...root.adoptedStyleSheets, s];
+  }
+
+  // ---- Writes that use assets ------------------------------------------------------------
+  // A file has every asset up front. A live stream's may land after the state that uses them:
+  // its `tracker` records such writes and does them again on arrival (see live-assets.ts).
+
+  #track(target: object, write: () => void, again?: () => void, sheet?: object): void {
+    if (this.#tracker) this.#tracker.track(target, write, again, sheet);
+    else write();
+  }
+
+  /** A rule inserted into `sheet` (its late urls are swapped in place when they land). */
+  #ruleCss(sheet: object, rule: string): string {
+    let out = "";
+    this.#track({}, () => (out = sanitizeCss(rule, this.#resolveUrl)), undefined, sheet);
+    return out;
+  }
+
+  /** The text of a recorded stylesheet value, sanitized: inline text, or a `text/css` asset's. */
+  #cssOf(v: string): string {
+    const h = sheetTextRef(v);
+    if (h === null) return sanitizeCss(v, this.#resolveUrl);
+    const text = this.#cssTexts.get(h);
+    if (text !== undefined) return sanitizeCss(text, this.#resolveUrl);
+    this.#tracker?.miss(h, true);
+    return "";
+  }
+
+  /** Sets a stylesheet's text from its recorded value; returns the CSS applied. */
+  #setSheetText(target: HTMLStyleElement | CSSStyleSheet, v: string): string {
+    let out = "";
+    this.#track(target, () => {
+      out = this.#cssOf(v);
+      if (isConstructedSheet(target)) target.replaceSync(out);
+      else target.textContent = out;
+    }, () => this.#setSheetText(target, v), target);
+    return out;
+  }
+
+  /** A `<style>` element's text: its text children's values (inline or `text/css` assets). */
+  #setStyleText(el: Element, texts: Array<[number, string]>): void {
+    const vals = texts.map((t) => t[1]);
+    this.#track(el, () => {
+      el.textContent = vals.map((v) => this.#cssOf(v)).join("");
+    });
+  }
+
+  #setAttr(el: Element, tag: string, name: string, v: string): void {
+    const write = (): void => setElementAttr(el, tag, name, v, this.#resolveUrl);
+    if (this.#tracker && v.includes("dcast://a/")) this.#track(this.#tracker.key(el, name), write);
+    else write();
+  }
+
+  #registerNode(id: number, node: Node): void {
+    this.#touched.set(node, this.#nowMs);
+    this.#nodeMap.set(id, node);
+    this.#nodeToId.set(node, id);
+  }
+
+  #detachExisting(n: DomNode): void {
     const stack: DomNode[] = [n];
     while (stack.length > 0) {
       const cur = stack.pop()!;
-      const live = this.nodeMap.get(cur[0]);
+      const live = this.#nodeMap.get(cur[0]);
       if (live && live.nodeType !== 11) {
-        this.unregisterSubtree(live);
+        this.#unregisterSubtree(live);
         live.parentNode?.removeChild(live);
       }
       if (cur[1] === "#s") {
@@ -1590,20 +1752,20 @@ export class DcastRenderer {
     }
   }
 
-  private unregisterSubtree(node: Node): void {
-    const id = this.nodeToId.get(node);
+  #unregisterSubtree(node: Node): void {
+    const id = this.#nodeToId.get(node);
     if (id !== undefined) {
-      this.nodeMap.delete(id);
-      this.topLayerIds.delete(id);
+      this.#nodeMap.delete(id);
+      this.#topLayerIds.delete(id);
     }
     if (node.nodeType === 1) {
       const sr = (node as HTMLElement).shadowRoot;
-      if (sr) this.unregisterSubtree(sr);
+      if (sr) this.#unregisterSubtree(sr);
     }
     let ch = node.firstChild;
     while (ch) {
       const next = ch.nextSibling;
-      this.unregisterSubtree(ch);
+      this.#unregisterSubtree(ch);
       ch = next;
     }
   }

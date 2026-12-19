@@ -276,7 +276,7 @@ For 1-line embeds in docs, blogs, and READMEs:
 <domcast-player src="demo.dcast" controls copy-mode search></domcast-player>
 ```
 
-### 3.2 Layer 2 — Headless Core (`@domcast/player`, ≤15 KB gzip, 0 deps)
+### 3.2 Layer 2 — Headless Core (`@domcast/player`, ≤16 KB gzip, 0 deps)
 Full programmatic control with zero visual opinion:
 ```ts
 import { createPlayer } from "@domcast/player";

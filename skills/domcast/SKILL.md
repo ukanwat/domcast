@@ -5,7 +5,7 @@ description: Record, sanitize, inspect, edit, and export self-contained .dcast w
 
 # domcast
 
-`domcast` produces open, self-contained, script-free `.dcast` web recordings (DOM, Shadow DOM, `adoptedStyleSheets`, CSS, subsetted fonts, WebP images, canvas snapshots, optional Opus audio) with a native Rust CLI, a ≤15 KB zero-dep headless player (`@domcast/player`), and a 1-line Web Component (`<domcast-player>`).
+`domcast` produces open, self-contained, script-free `.dcast` web recordings (DOM, Shadow DOM, `adoptedStyleSheets`, CSS, subsetted fonts, WebP images, canvas snapshots, optional Opus audio) with a native Rust CLI, a ≤16 KB zero-dep headless player (`@domcast/player`), and a 1-line Web Component (`<domcast-player>`).
 
 ## Quick Decision Tree
 

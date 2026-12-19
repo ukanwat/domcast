@@ -11,10 +11,12 @@ path = "src/main.rs"
 [features]
 # `domcast play` opens a native window on the OS webview (crates/domcast-viewer). Without it,
 # `play` serves the recording to the browser.
-default = ["viewer", "tiles"]
+default = ["viewer", "tiles", "stream"]
 viewer = ["dep:domcast-viewer"]
 # Pixel tiles (vendored libvpx; see CONTRIBUTING.md). Without it canvases are `can` bitmaps.
 tiles = ["domcast-cdp/tiles"]
+# `rec --stream` and `domcast live`: the same events streamed live (crate domcast-stream).
+stream = ["dep:domcast-stream"]
 
 [dependencies]
 domcast-viewer = { path = "../domcast-viewer", optional = true }
@@ -22,6 +24,7 @@ regex.workspace = true
 domcast-format = { path = "../domcast-format" }
 domcast-opt = { path = "../domcast-opt" }
 domcast-cdp = { path = "../domcast-cdp", default-features = false, features = ["native"] }
+domcast-stream = { path = "../domcast-stream", optional = true }
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

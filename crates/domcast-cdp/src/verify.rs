@@ -266,7 +266,7 @@ const TILE_RECT_JS: &str = r#"async (id, t) => {
 
 /// Replays a `.dcast` archive in headless Chrome via `player.min.js` and verifies:
 /// - 0 broken `<img>` (`naturalWidth === 0`)
-/// - 0 failed web fonts (`document.fonts`)
+/// - 0 failed web fonts (`document.fonts` faces whose recorded bytes do not load)
 /// - 0 console/CSP/page errors
 /// - backward `seek()` latency (ms)
 /// - pixel tiles: each sampled tile region of the replay matches the recorded pixels
@@ -464,8 +464,24 @@ html, body {{ margin: 0; padding: 0; width: {w}px; height: {h}px; overflow: hidd
                 }}
                 if (doc.fonts) {{
                     await doc.fonts.ready;
+                    // A face fails when its recorded bytes do not load. Faces the page declares
+                    // but the recording has no bytes for (unused faces, local() system fonts)
+                    // fail as they would on a browser without them: not a replay error.
+                    const key = (fam, w, st) => fam.replace(/["']/g, '') + '|' + w + '|' + st;
+                    const packed = new Set();
+                    const scan = (rules) => {{
+                        for (const r of rules) {{
+                            if (r.cssRules) scan(r.cssRules);
+                            if (r.type === 5 && /blob:/.test(r.style.getPropertyValue('src'))) {{
+                                packed.add(key(r.style.getPropertyValue('font-family'), r.style.getPropertyValue('font-weight') || 'normal', r.style.getPropertyValue('font-style') || 'normal'));
+                            }}
+                        }}
+                    }};
+                    for (const sh of [...doc.styleSheets, ...(doc.adoptedStyleSheets || [])]) {{
+                        try {{ scan(sh.cssRules); }} catch (e) {{}}
+                    }}
                     for (const f of doc.fonts) {{
-                        if (f.status === 'error') {{
+                        if (f.status === 'error' && packed.has(key(f.family, f.weight, f.style))) {{
                             failedFonts.push(f.family);
                         }}
                     }}

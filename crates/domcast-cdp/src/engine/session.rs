@@ -28,6 +28,9 @@ pub struct RecordingSession<T: CdpTransport, S: EventSink = ArchiveSink> {
     /// delay a state read. Sheets go first: readiness waits on them, never on asset bytes.
     sheets: Mutex<std::collections::VecDeque<CdpCommand>>,
     background: Mutex<std::collections::VecDeque<CdpCommand>>,
+    /// CDP commands sent and not answered yet: (method, sent at), by send order.
+    in_flight: Mutex<std::collections::BTreeMap<u64, (String, u64)>>,
+    sends: std::sync::atomic::AtomicU64,
 }
 
 impl<T: CdpTransport> RecordingSession<T, ArchiveSink> {
@@ -54,6 +57,8 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
             clock: Box::new(clock),
             sheets: Mutex::new(std::collections::VecDeque::new()),
             background: Mutex::new(std::collections::VecDeque::new()),
+            in_flight: Mutex::new(Default::default()),
+            sends: Default::default(),
         }
     }
 
@@ -144,6 +149,38 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
         let _ = self.run_cmds(cmds, true, true).await;
     }
 
+    /// See [`RecorderEngine::set_reads_paused`]. Resuming also asks for a read.
+    pub async fn set_reads_paused(&self, paused: bool) {
+        let now = self.now_ms();
+        self.engine().set_reads_paused(paused, now);
+        if !paused {
+            self.request_read().await;
+        }
+    }
+
+    /// The oldest CDP command still waiting for its answer, and for how long (ms).
+    pub fn oldest_cdp_command(&self) -> Option<(String, u64)> {
+        let now = self.now_ms();
+        self.in_flight.lock().unwrap_or_else(|e| e.into_inner()).values().next().map(|(m, at)| (m.clone(), now.saturating_sub(*at)))
+    }
+
+    /// Where the reads stand, for diagnostics.
+    pub async fn read_debug(&self) -> Value {
+        let now = self.now_ms();
+        self.engine().read_debug(now)
+    }
+
+    /// The read in flight (kind, index, age in ms), for diagnostics.
+    pub async fn read_in_flight_info(&self) -> Option<(&'static str, u64, u64)> {
+        let now = self.now_ms();
+        self.engine().read_in_flight_info().map(|(k, i, s)| (k, i, now.saturating_sub(s)))
+    }
+
+    /// Asks for a state read at the next tick (see [`RecorderEngine::request_read`]).
+    pub async fn request_read(&self) {
+        self.engine().request_read();
+    }
+
     pub async fn read_stats(&self) -> super::core::ReadStats {
         self.engine().read_stats().clone()
     }
@@ -167,6 +204,13 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
 
     pub async fn has_keyframe(&self) -> bool {
         self.engine().has_keyframe()
+    }
+
+    /// Resizes the page's emulated viewport and records it (`vp` event).
+    pub async fn set_viewport(&self, w: u32, h: u32) {
+        let now = self.now_ms();
+        let cmd = self.engine().set_viewport(w, h, now);
+        let _ = self.execute_with(vec![cmd], true).await;
     }
 
     /// Adds a marker; returns its timeline timestamp (ms since the first keyframe).
@@ -205,11 +249,23 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
         let cmds = if defer { cmds.into_iter().filter_map(|c| self.defer(c)).collect() } else { cmds };
         let mut queue: std::collections::VecDeque<CdpCommand> = cmds.into();
         while let Some(cmd) = queue.pop_front() {
+            let sent_at = self.now_ms();
+            let n = self.sends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.in_flight.lock().unwrap_or_else(|e| e.into_inner()).insert(n, (cmd.method.clone(), sent_at));
             let res = if ordered {
                 self.transport.send_ordered(cmd.session.as_deref(), &cmd.method, cmd.params).await
             } else {
                 self.transport.send(cmd.session.as_deref(), &cmd.method, cmd.params).await
             };
+            self.in_flight.lock().unwrap_or_else(|e| e.into_inner()).remove(&n);
+            let took = self.now_ms().saturating_sub(sent_at);
+            if took > 1000 && std::env::var_os("DOMCAST_ENGINE_TRACE").is_some() {
+                // Diagnostics: a CDP command that held this command queue for over a second.
+                eprintln!(
+                    "{}",
+                    serde_json::json!({ "ev": "slow_cdp", "method": cmd.method, "session": cmd.session, "ms": took, "ok": res.is_ok() })
+                );
+            }
             if cmd.required
                 && let Err(e) = &res
             {

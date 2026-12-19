@@ -1,0 +1,256 @@
+# domcast live streaming — v1 design (draft, 21 Dec)
+
+Goal: watch a browser that runs anywhere (local, CI, a remote sandbox) live in the domcast player, at low latency and low bandwidth, over long distances, with no hosted relay. Same events as a `.dcast` file, so a saved stream is a normal recording.
+
+## Transport
+- WebSocket (RFC 6455), binary frames. Works through proxies and preview URLs, and from browsers, Node and Rust.
+- Server side: the recorder hosts it (`domcast rec <url> --stream [addr:port] [--token T]`), via an `EventSink` impl. `--stream` can be combined with `-o file.dcast` (tee).
+- Client side: `domcast play ws://host:port/?t=T` (native viewer), `<domcast-player src="ws://...">`, and `createPlayer(el, { src: "ws://..." })`.
+- Auth: a bearer token in the query string or `Sec-WebSocket-Protocol`. Without `--token`, bind to localhost only.
+
+## Framing
+Every frame is `[u8 type][u32 seq LE][payload]`. Payload is gzip JSON (events/meta) or raw bytes (assets).
+- `0x01 HELLO` (server→client): `{v:1, meta, serverTime, seqHead}`.
+- `0x02 KF`: a keyframe event (same JSON as in `.dcast`).
+- `0x03 EVENTS`: a batch `[[t, code, payload], ...]`, coalesced per frame (≤16–50 ms, adaptive).
+- `0x04 ASSET`: `{hash, mime}` + bytes. Always sent before the first event that references `dcast://a/<hash>`. Deduped per connection.
+- `0x05 PING` / `0x06 PONG`: `{serverTime}` / `{serverTime, clientTime}`, for clock offset + RTT.
+- `0x07 END`: the recording stopped (`durationMs`).
+- `0x10 RESUME` (client→server): `{lastSeq}`.
+
+## Late join and resume
+- On connect the server sends HELLO, then the latest KF, every asset the KF references, then the live tail.
+- Server ring buffer: the last N seconds of frames (default 60 s), plus the latest KF.
+- On reconnect: RESUME{lastSeq}. If the frames are still buffered, the server replays the gap. Otherwise it sends a fresh KF.
+- The engine emits periodic keyframes (state capture already has a heartbeat), so join cost is bounded.
+
+## Backpressure
+- A per-client send queue. If it exceeds its threshold (bytes or age > 2 s), drop queued EVENTS and send a fresh KF instead. State capture makes this exact. Viewers never fall behind unboundedly.
+- Large assets are chunked (≤256 KB per frame), so they don't block the event frames.
+
+## Player live mode
+- Append events as they arrive and follow the head. The user can scrub back within the buffered history, with a "Live" button to rejoin the head.
+- Measure latency with `capture t → apply time`, adjusted by the PING clock offset. Expose it as `player.liveStats()` → `{latencyMs p50/p95, bytesPerSec, eventsPerSec, buffered}`.
+
+## Test plan (long distance)
+- Daytona sandbox (free credit only; delete immediately) in far regions (US/EU) runs Chrome + `domcast rec --stream`; the Mac viewer connects via the sandbox's exposed port.
+- Pages: HN scroll, GitHub, MDN, a React SPA with typing, a heavy animated page.
+- Report per page: p50/p95 glass-to-glass latency, bytes/s, events/s, join time, behaviour on packet loss (`tc`/throttled link if available), and visual parity of the live view vs the recorded file.
+- Baseline: CDP `Page.startScreencast` JPEG stream over the same link (bytes/s + latency).
+
+## Revisions after his 23:18 brief ("most performant thing possible ... agents in sandboxes ... multiplayer")
+- **ONE path, no fast/slow split (his 23:22 'no random logic ... simple and solid'):** a stream is exactly the file's event sequence, sent as it's produced. Latency comes from making state reads cheap, not from a second mechanism: DOM events only mark DIRTY subtrees (*where*), and the engine re-reads just those subtrees from the engine (*what*) and diffs them. Full reads happen only for keyframes/heartbeat. Rule: events say where, reads say what.
+- **Content-addressed asset cache:** the viewer keeps assets by hash (IndexedDB/OPFS in the browser, a disk cache in the native viewer). On join, the client sends `HAVE` with known hashes (or a bloom filter), so the server skips them. Rejoins and same-site pages are near-instant.
+- **Live redaction:** password inputs are masked by default, and `--redact rules.json` (same rules as `patch`) applies in the sink BEFORE frames leave the machine.
+- **Takeover (v1):** an authenticated controller role (token scope `control`) sends `0x20 INPUT` frames (pointer/key/wheel/text) that the server replays with CDP `Input.dispatch*`. There's a single controller with explicit `0x21 CONTROL_REQUEST/GRANT/RELEASE`, and the agent is paused/notified while a human holds control. Viewers are unlimited.
+- **Video/canvas (v1, his 23:20 'tiles fine if no other way, best way possible, default works great'):** automatic per-element ladder, no flags needed. (1) `<video>`/`<audio>` with a fetchable src → pack the real media bytes + media state events, so the original plays in sync. (2) Only when pixels are the sole source of truth (canvas 2D/WebGL, MSE/blob video; NOT cross-origin iframes, which the engine captures as real DOM via Target.setAutoAttach flatten) → hardware-encoded video tile of that element's rect from the engine screencast, composited by node id. Tiles are applies to live streams and files alike. DRM → placeholder. Never record canvas draw calls via page JS (violates engine-first).
+- **Scope note:** browser only. Terminal/IDE streams are a separate asciinema-style text stream (out of scope).
+
+## Implementation notes (v1, `crates/domcast-stream`, 21 Dec): where the code differs and why
+- **Late join sends the current state, not "latest KF + tail".** The hub keeps the stream's state (`VirtualDom`) and sends a keyframe of it at the head seq, plus `scr`/`can`/`ptr` events for what a keyframe can't hold. Join cost doesn't depend on how long ago the last engine keyframe was, and the result is exact: the e2e checks DOM equality.
+- **Opening frame.** The client's first frame is `RESUME {lastSeq, have}`, which also carries `HAVE`. The server waits up to 1 s for it. `HAVE` (`0x11`) can also be sent later. A hash list is capped at 4096 entries in the player; there's no bloom filter yet.
+- **gzip only when it pays.** JSON payloads of 512 B or more are gzipped; smaller ones are sent raw. Readers detect gzip by its `1f 8b` magic, so the frame header is unchanged.
+- **No coalescing timer.** An `EVENTS` frame carries one engine emission. The engine already coalesces a state read into one `mut`, so a timer would only add latency.
+- **Backpressure drops the backlog first.** A viewer over 4 MB queued, or whose oldest sendable frame is more than 2 s old, drops its backlog. Once its socket drains, it gets one keyframe of the then-current state, so it never gets a keyframe per frame while it's slow. Assets travel in their own lane, in chunks of 256 KB or less, and frames that don't need them can pass.
+- **Late assets.** Bytes often arrive after the event that references them, for example an `<img>` inserted and then loaded. Such references are pending until the bytes arrive; then a fix-up `mut`/`css` event points them at `dcast://a/<hash>`. The file is built from the same published events (the `Tap` seam on `ArchiveSink`), so the tee equals the stream. This is checked event by event in the e2e.
+- **Redaction uses the same rules as `patch`, applied per event.** `domcast_opt::LivePatch` remembers selector matches across events, the way `patch` pre-collects them over a file.
+- **Sensitive inputs are masked by principle.** That means any `<input>` with `type=password`, or an `autocomplete` of `cc-*`, `current-password`, `new-password` or `one-time-code`. Both the `value` attribute and the live value are masked, in the stream and the tee. This is defence in depth on top of the engine's own masking.
+- **Control frames.** `0x21 CONTROL_REQUEST`, `0x22 CONTROL_GRANT {holder, you}` (sent to everyone on change) and `0x23 CONTROL_RELEASE`. Controller changes are recorded as `mark` events named `control`. The "agent is paused" part isn't done: the CLI only prints the change to stderr.
+- **Clock.** `t0` is the server wall time at timeline `t = 0`. It's taken as the earliest emit observed and sent in HELLO and every PING. `liveStats().latencyMs` is engine timestamp → applied in the viewer: the stream's own share. Glass-to-glass latency (page JS change → viewer DOM, same machine clock) is measured in the e2e. On localhost it was p50 59–66 ms and p95 77–82 ms. Through a 50 ms each-way delay proxy it was p50 109–120 ms and p95 126–133 ms. The stream's share was about 1–3 ms (about 52 ms with the delay), so most of the localhost figure is the engine's read cadence, not the stream.
+- **Not done yet:** trimming the player's buffer (it keeps everything since it joined), a native viewer (`domcast play ws://` serves a local page with the live player instead), and long-distance tests (Daytona, which comes last).
+- **Navigation, viewport and `domcast live`.** `0x24 NAV` and `0x25 VIEWPORT` come from the controller. The engine's new `set_viewport` applies the viewer's size and records a `vp` event. `domcast live` runs a headless browser that you drive from a tab.
+- **First long-distance run (Daytona eu-central-fra-1 → Mac in India, RTT 155–178 ms, 22 Dec).**
+  - **Steady state.** On a clock page, `liveStats` latency was p50 74 ms and p95 86 ms, about one-way network time.
+  - **Navigating to image-heavy pages.** Wikipedia articles showed about 3.1 s while the new keyframe waited for its assets at about 125 KB/s. That comes from the "ASSET before the first event that references it" rule.
+  - **Next fix.** Send frames without waiting for assets, re-resolve `dcast://a/` references when the bytes land, and order assets by what's in the viewport.
+
+## Local-first replica: rules and invariants (22 Dec)
+
+The viewer holds a real DOM replica of the page. The remote page is the only source of truth for page state. The replica may show two things the remote has not confirmed yet: effects that change no page state (Tier A), and predictions of state under one reconciliation rule (Tier B). Both are built.
+
+### Tier A: local effects that change no page state
+These need no reconciliation, because the remote page never has to agree with them:
+- **The OS cursor.** In live mode the replica takes the viewer's real pointer (renderer option `localPointer`, which only the live module sets; files replay the recorded hover/active states as before). The cursor is the viewer's own, always visible. Its shape comes from the replica's computed `cursor` style, because the browser engine applies the page's CSS natively.
+- **`:hover` and `:active`.** These come natively from the local pointer. In `localPointer` mode the renderer doesn't apply the recorded hover/active sets. Live streams never rewrite pseudo-classes. `:focus` stays the remote's: page JS moves focus, so focus is page state.
+- **The selection highlight.** Drag-selecting in the replica is native. The same press, moves and release also go to the page, which keeps its own selection.
+- **Everything else is the page's.** Each default action that would change the replica's state is cancelled there and sent to the page instead: click/auxclick/dblclick/contextmenu activation, focus on editable elements, drag and drop, form submit, beforeinput, keys and wheel. Only the page's state stream changes the replica.
+
+**Never queue stale work.**
+- *Client.* Pointer moves and wheel deltas are coalesced to one input per animation frame: the latest position, and the summed delta (scroll distance is never lost). Presses, keys and text are never dropped or reordered, and pending moves and wheel are flushed before them.
+- *Engine (general option `RecordOpts.read_pacing`).* Since the dirty-subtree reads from feat/rust-cdp-cli, a read starts at the host's tick whenever something is dirty. Reads are cheap subtree reads; full reads are spaced to 20× their cost. `ReadPacing::INTERACTIVE` (used by `domcast live` and by `rec --stream --control-token`) ticks every 4 ms; files keep `RELAXED` (50 ms). An input that arrives during a read is read right after it, and intermediate states are skipped, which state capture makes exact.
+- *Stream.* A slow viewer gets one fresh keyframe instead of its backlog. That's unchanged.
+
+**Pages appear at once.**
+- Frames never wait for assets. A write that uses an asset still on the way (an attribute, a stylesheet's `url()`, a stylesheet's text) is indexed by the asset's hash in the renderer and done again when the asset lands, before the next paint. It's the same content-addressed ref, so there are no wire events and no fix-ups, and the cost is proportional to the writes waiting, not to the document.
+- After each frame that references missing assets, the viewer sends `0x12 WANT {want}` in this order: fonts first (they reflow text), then assets of elements in its viewport from top to bottom, then other stylesheet assets. The server moves those to the front of that viewer's asset lane. Frames and asset chunks alternate on the socket, so neither starves the other.
+
+**Refresh keyframes arrive as diffs.** The engine's periodic keyframe of the document viewers already show reaches them as the events that turn the current state into it. The hub checks that those events reproduce the keyframe exactly; if they don't, it sends the keyframe. So the replica is updated in place, and local hover, selection and scroll survive. Joining viewers still get a keyframe, and the file keeps the engine's keyframes.
+
+### Tier B: local prediction of state
+
+**1. What is predicted, and why each is safe.** Only what the browser engine decides on its own, without page JS, plus typing, which is predicted but always reconciled:
+| Interaction | Predicted effect | Why it is safe |
+|---|---|---|
+| Wheel/scroll keys | the scroll offset of the scroller the engine would pick (nearest ancestor that can scroll in that direction), clamped to its range | scrolling is the compositor's job; page JS can only react to it after the fact or set it (the remote then wins) |
+| Typing a printable char / committed IME text / paste | `value' = value[..selStart] + text + value[selEnd..]`, caret after it, in the focused `<input>`/`<textarea>` | the engine's default action; page JS can veto it (`preventDefault`, masks), and the next acked frame then shows the remote value |
+| Backspace / Delete (no modifiers) | delete the selection or one grapheme before/after the caret | same as typing |
+| Not predicted | clicks, Enter, Tab, shortcuts, `<select>`, checkboxes, `contenteditable`, drag | their effect depends on page JS or on layout the engine computes differently per page; they stay remote (≈ RTT + read) |
+Tier A's local effects stay as they are.
+
+**2. The reconciliation rule (mosh/SSP).**
+- *Seq.* Every input frame carries a monotonic seq per connection (already on the wire in Tier A: `INPUT {s, in}`).
+- *Ack.* Every state read sits wholly before or wholly after each input:
+  - The server dispatches input with reads paused (`set_reads_paused`, after any in-flight read finishes). Everything queued is dispatched as one batch.
+  - For input whose effect is predicted (keys that type or delete, text, wheel), the server then waits for the page to react: its next frame, the tasks it queued (frameworks schedule re-renders as tasks), and the frame that paints them. That's about 33 ms, capped at 150 ms.
+  - Then it resumes reads. The batch's last seq is acked by the first read that begins afterwards (`ReadStats::started` names reads, and `on_read_result` brackets each read's events).
+  - That read's events go out as one `EVENTS` frame, preceded by `ACK {s, seq}` naming it, so the viewer applies the state and the ack together. A read that changed nothing gets `ACK {s, seq: null}`, applied at once.
+  - Inputs that are rejected (from a viewer that doesn't hold control) are acked too.
+- *Ops.* A prediction is `(seq, op)`, where `op` is a pure, total function on page state. It names its target by `(epoch, node id)` and is a no-op when the target is missing or isn't editable or scrollable.
+  - An edit is the splice between the value before and after the replica's own native edit. It is anchored by the number of characters after it, so typing at the end stays at the end whatever the base value is.
+  - A scroll is a delta on the scroller the engine would pick.
+- *Rule.* On every state frame F with ack A, the pending list drops every prediction with seq ≤ A, and the replica is set to `F.state ⊕ op_{s1} ⊕ op_{s2} ⊕ …` for the remaining seqs in order. Predicted properties are always recomputed from the remote value, never from the previous replica. The live module keeps the last remote value of every predicted property (input value and selection, scroll offsets) from the events it applies, so "set to remote, then re-apply" touches only those properties.
+- *Convergence.* When input stops at seq N, the server processes N within one dispatch. The next read starts after that and carries ack ≥ N, and a read happens at least once per heartbeat (1 s), even on a static page. Then the pending list is empty and replica = F.state exactly. Between inputs the replica is always "remote state plus my unconfirmed inputs". There's no accumulated drift, because predictions never compound on earlier predictions, only on remote state. Each property is either the remote value or a pure function of it.
+
+**Why reads pause.** Without the pause, a read can run between an input's dispatch and its ack. That read already shows the typed character while the op is still pending, so re-applying the op shows it twice. We measured exactly this on Wikipedia and on the test page ("aa1b", "loccal") before the pause existed. With the pause, the remote base for any pending op never already contains that op's effect.
+
+**Editing focus follows the page.** Focus is page state. Once nothing is pending and the page's focused element changed, the replica focuses the same element if typing there is predicted; otherwise it moves focus to the offscreen keyboard. If that element hasn't arrived yet in the replica, it retries on the next frame. This covers pages that swap in a new input on focus (Wikipedia's search, GitHub's search dialog).
+
+**3. Edge cases, all covered by the same rule:**
+- **Page JS cancels a key or rewrites typed text** (masks, maxlength in JS, uppercase). The prediction shows the default effect until its ack. The acked frame carries the page's value, and since the op is dropped, the replica shows the remote value. The cost is at most one RTT of a wrong character, never a permanent one.
+- **Scroll anchoring and smooth scroll.** The remote applies anchoring and layout shifts, and the acked frame's offset wins. Wheel on the remote must be instant, so the live browser runs with smooth scrolling off; otherwise an ack could arrive mid-animation, and the replica would show the partial offset until the next frame. Programmatic `scroll-behavior: smooth` is page state and streams as it happens.
+- **Remote navigation mid-prediction.** The new document arrives as a keyframe with a new epoch. Every pending op targets the old epoch, so it's a no-op and is dropped at the next ack.
+- **Two viewers.** Only the controller sends input, so only the controller predicts. The others render remote state, plus their own Tier A local effects.
+- **Takeover handoff.** The server acks every received seq, applied or rejected. When control moves, the old controller's late inputs are rejected and acked, so its predictions drop. The new controller starts with an empty pending list.
+- **Packet loss and reconnect.** TCP turns loss into delay, and pending ops just wait for their ack. Seqs belong to a connection. On reconnect the pending list is cleared, because inputs on the dead connection may or may not have run, and the resumed state is the truth.
+- **IME composition.** The composition string is shown in the viewer's own input overlay at the caret; it isn't page state. Only the committed text (`compositionend`) becomes an input and a typing prediction.
+- **Selection across nodes.** This is local and native (Tier A), and not predicted page state. When remote diffs remove selected nodes, the browser adjusts the replica's selection natively. Copy uses the replica's selection (the same text), which is a clipboard parity item.
+- **Hover on elements that JS hides or moves.** This is native in the replica. When the remote moves or hides the element, the replica's DOM changes with it, and the engine recomputes `:hover` for the stationary pointer, exactly as in a local page.
+
+**4. Tests (one per invariant and edge case; jsdom plus real Chrome):**
+- *Convergence (property test).* Random op sequences, with random remote veto, random ack timing and random frame interleaving: once input stops, the replica's predicted properties equal remote state.
+- *No compounding.* Two pending inserts, then a frame that acks the first: the replica equals remote plus the second only.
+- *Veto.* The page `preventDefault`s every keydown: the predicted char shows, then disappears at ack.
+- *Mask.* The page uppercases input: the replica ends uppercase.
+- *Anchoring.* Content is inserted above the viewport during a wheel: the final offset equals the remote's.
+- *Nav mid-prediction.* Type, navigate, then ack: no op touches the new document.
+- *Two viewers.* The viewer without control never predicts.
+- *Handoff.* Inputs that land after the release are acked as rejected, and the predictions drop.
+- *Reconnect.* The pending list is empty after resume, and the replica equals the resumed state.
+- *IME.* Composition doesn't change the replica's value; the committed text is predicted once.
+- *Selection.* Selected nodes are removed by a remote diff, with no exception and a native selection fallback.
+- *Hover.* An element under the stationary pointer is moved away remotely, and `:hover` is cleared in the replica.
+
+### Measured on the real link (Daytona eu-central-fra-1 → headless Chrome on a Mac in India, RTT ≈ 155 ms, 22 Dec)
+
+Harness: a headless Chrome on the Mac drives the viewer tab with CDP `Input.*` (no synthetic OS input). The time is from the input to the effect being visible in the replica, checked every animation frame.
+- **Before** = feat/stream merged with feat/rust-cdp-cli.
+- **A** = Tier A only.
+- **A+B** = final build.
+
+Hover, menu, typing, backspace and scroll use 15 reps; navigation uses 8, with 12 fresh 145 KB images per page.
+
+| ms, p50 / p95 | before | A | A+B |
+|---|---|---|---|
+| CSS `:hover` | never shown (15/15 fail) | 9.8 / 15 | 0.3 / 15.9 |
+| JS menu (mouseenter) | 231 / 250 | 169 / 196 | 181 / 797 |
+| typing echo | 217 / 249 | 164 / 169 | 0.5 / 13.9 |
+| Backspace in a search box | 216 / 248 | 166 / 367 | 0.6 / 15.9 |
+| wheel scroll (document) | 237 / 294 | 187 / 486 | 3.0 / 34 |
+| wheel scroll (nested scroller) | – | – | 2.6 / 15 |
+| click → new page, first paint | 1579 / 2575 | 1714 / 4156 | 391 / 1259 |
+| click → new page, all visible images | 1579 / 2575 | 7785 / 16189 | 3145 / 14197 |
+
+**After the merge with dirty-subtree reads** (same harness, 15 reps):
+- hover 0.3 / 4.7 ms;
+- menu 172 / 366 ms (read stage 4.6 ms);
+- typing echo 7.6 / 17 ms (min 0.4; the p50 is the harness's frame polling);
+- Backspace 13.9 / 17 ms (min 0.5);
+- scroll 2.9 / 35 ms; nested scroller 3.8 / 18 ms;
+- first paint 559 / 1705 ms (8 reps);
+- visible images 6.7 / 14.5 s (8 reps);
+- corrections: 12 of 47 edits (all on the mask, veto and phone inputs), 0 of 30 scrolls.
+
+**Stages for the A+B build** (p50, ms):
+- *JS menu:* input up 77, CDP dispatch 2.3, read 7.6, frame down 80, apply 0.1, paint 8.
+- *Typing:* the remote confirmation arrives in about 2×one-way + 36 ms (read stage 36 ms, including the 33 ms reaction wait). The echo itself is local.
+
+**How Tier A got to "RTT + read"** (measured before the engine got dirty-subtree reads):
+- *Engine read cadence.* The read stage was 55–240 ms on a debug build and about 80 ms on a release build with `RELAXED` pacing (30 ms coalesce, 50 ms minimum gap, 50 ms host tick). It's 7–10 ms with `INTERACTIVE`. A state read of the test page costs 5–15 ms, so a gap of 1× the last read's cost keeps reads under half the page's time.
+
+**Prediction corrections** (an ack whose page value differs from what the viewer showed; every final value equals the page's):
+| page | edits | checked | corrected | why |
+|---|---|---|---|---|
+| Wikipedia search (Main Page) | 20 | 8 | 0 | – |
+| GitHub search | 12 | 12 | 6 | the page dropped the keys typed while its search dialog was opening; the prediction was rolled back to the page's value |
+| React controlled input with a phone formatter | 10 | 10 | 6 | every digit that reformats |
+| uppercase mask (`input` handler) | 11 | 11 | 11 | every lowercase key, visible for about one RTT |
+| digit veto (`keydown` preventDefault) | 6 | 6 | 5 | the vetoed digits and the keys typed on top of them before their ack |
+| wheel scroll (test page) | 30 | 30 | 0 | – |
+
+**Open:**
+- Visible images after navigation have a long tail: the first reps took 5–12 s, the later ones 1.4–2.9 s. Asset bursts themselves arrive at about 1.2 MB/s, with 384 KB in flight. The tail isn't root-caused yet.
+- The menu's p95 (797 ms) comes from sporadic frame delays on the link ("down" p95 708).
+
+### Pacing and visible-first pages (22 Dec, second pass)
+
+**Pacing.** Run B's "slow everything" came from a slow stretch of the link (50–120 KB/s) and a fixed 384 KB asset window. Up to ~220 KB of image bytes sat in flight ahead of every frame and ack.
+- **The rule now.** The viewer acknowledges every byte it receives (`GOT {n}`), and the server paces bulk bytes (asset pieces and pieces of large frames) to at most `max(16 KB, 2 × delivery rate × base RTT)` in flight.
+- **The estimates.**
+  - The *delivery rate* is measured from the acks over at least one round trip. It rises at once, falls halfway on each lower sample while bulk is waiting, and is never lowered by an idle viewer.
+  - The *base RTT* comes only from writes that had nothing in flight ahead of them. Anything else includes the queue the pacer allowed, which inflates the cap and the queue further.
+  - Bulk pieces are about 20 ms of link (4–64 KB).
+- **What it never holds.** Control messages and frames of 16 KB or less are never held. Larger frames go in `FRAME_PART` pieces and are reassembled by seq. State order is unchanged.
+- **Simulated** (`pace` unit tests, 160 ms RTT): a small frame waits at most 240 ms at 100 KB/s, 181 ms at 1 MB/s and 166 ms at 10 MB/s, and the rate estimate converges to the link.
+- **Measured** through a local link model (token bucket plus 80 ms each way), with 40 fresh images streaming while a JS menu is hovered 12 times. Menu reaction in ms, before → after:
+  - 100 KB/s: 11 of 12 lost (>15 s) → p50 449, max 555, 0 lost; all images in 58.6 s, which is the link's full rate.
+  - 1 MB/s: 12 of 12 lost → p50 193, max 437; all images in 19.4 s.
+  - 10 MB/s: p50 184 with 1 lost → p50 244, max 303, 0 lost.
+
+**Visible first.** A new document's keyframe over 64 KB of tree is sent as a small keyframe followed by `mut` add events. The small keyframe holds the document skeleton, `<head>` (every stylesheet), and the body's content in document order up to 64 KB. The adds carry the rest in document order, in frames of 64 KB or less. Live values of deferred inputs and the window scroll follow the adds.
+- **Invariant:** after the batch, the stream's state equals the file's (the engine's keyframe).
+- **Tested:**
+  - `split` unit tests (tree, inputs and scroll equal after the batch).
+  - `real_big_pages_end_equal_after_the_batch` on YouTube, GitHub and Wikipedia (`DOMCAST_REAL_SITES=1`).
+- The file keeps the engine's keyframe. Joining viewers get the current state the same way.
+- Assets referenced by the first frame are queued first, and the viewer's `WANT` still puts visible ones ahead.
+
+### Stylesheet text as assets (22 Dec, third pass)
+
+The first frame of a page was mostly CSS: YouTube 836 of 890 KB gzip, GitHub 546 of 610 KB, Wikipedia 102 of 184 KB. Stylesheet text is now a `text/css` asset referenced by hash (SCHEMA.md §3.1), in files and streams alike.
+- **The hub** sends events with their stylesheet text as references (the same hashes a file of the session has) and keeps its state inline. Viewers cache assets by hash and announce them with `HAVE`, so CSS already seen costs nothing on later pages and sessions.
+- **Stylesheets are render-blocking, as in a browser.** A stylesheet text goes first among a viewer's bulk bytes, after earlier stylesheets. A part-sent image or font is set aside and resumes where it stopped. The viewer shows a new document once the stylesheet texts it uses are here, and until then the replica stays hidden. There is no time limit: on one ordered socket they always arrive, and after a reconnect `HAVE`/`WANT` asks again. `WANT` lists stylesheet texts first, then the other missing assets in document order.
+- **Tested:**
+  - `stylesheet_text_is_sent_as_an_asset_ahead_of_images` (hub).
+  - The player's `live-style-gate` test: 400 KB of CSS at 100 KB/s takes 4.3 s, and no animation frame shows the page unstyled.
+  - `sheet-text` tests: a file replays identically whether its text is inline or assets; a late text is applied when it lands; a newer write cancels the wait for an older one.
+
+### Encoded assets, pacing from the first byte, and missing assets (22 Dec, fourth pass)
+
+- **Text-like assets are gzip-encoded** on the wire and in files (SCHEMA.md "Asset encoding"), at the default level. YouTube's stylesheet text, about 3.8 MB raw, travels as 401 KB (668 KB at the fast level). The tap encodes it before taking the hub's lock, so a large stylesheet never stalls the viewers' frames.
+- **An asset is sent once.** `WANT {want, n}` carries `n`, the bytes the viewer had received on the connection. The hub does not resend an asset whose last piece was written past `n`: it is on its way, not lost. One written before `n` that the viewer still asks for is sent again, since a WANT is authoritative. The viewer does not ask for an asset whose pieces are here and not yet handled (queued behind a decode). Before this, YouTube's first navigation was 2.19 MB on the wire, 970 KB of it repeats; now it is 908 KB (CSS 492 KB, fonts 292 KB, keyframe 100 KB).
+- **The address bar shows the user's intent until it commits.** `NAV_RESULT {s, ok, newDoc, from, url}`: `from` is the seq published before the navigation ran. The typed URL stays, loading, until a commit after `from`. For a document navigation that commit is a new document. For a same-document navigation, or an SPA history entry, it is the `nav` event that reaches its URL. The old page's own pushStates meanwhile, and commits published before the navigation ran, never end it. Keyframes after a pushState carry its URL (the engine holds it until the next document), so a refresh keyframe never takes the bar back.
+- **Pacing never waits for a measurement.**
+  - The cap starts at 16 KB and grows by every byte acknowledged while bulk was held (it doubles per round trip). Slow start ends when a write's round trip shows a queue building, or when the delivery rate stops following the cap. Then the cap holds at `2 × rate × RTT`.
+  - The round trip comes from writes with nothing in flight ahead of them. When there is none, or the last is over 10 s old, bulk waits once for the bytes in flight to drain (as BBR's ProbeRTT). PING/PONG samples count too.
+  - Before this, a viewer that joined into continuous bulk never got an RTT sample and stayed at 16 KB per round trip (about 94 KB/s), whatever the link.
+  - Simulated, joining mid-burst: ≥80% of the link within log2(BDP / 16 KB) + 3 round trips (10 MB/s: 700 ms at 90 ms RTT, 1.4 s at 160 ms). Small frames wait at most 1.5 RTT plus one piece.
+- **A ref the server cannot back is never waited for.** The hub sends `0x14 MISSING {missing}` right after the frame that references it, and for a `WANT` of it. The viewer stops waiting at once, as a browser does on a load error, so a stylesheet whose text is missing is an absent sheet. Tested on both ends (`a_ref_without_its_asset_is_sent_as_missing`, and the player's `live-style-gate`).
+
+
+### Player: file-format support (core) and live-only parts
+
+For the core/optional split at merge. `player.min.js` here is 14,967 B gzip after the renderer's private members became ES `#private` fields, which esbuild minifies.
+
+**Core** (`renderer.ts`, `decode.ts`, `sanitize.ts`; every file needs these):
+- Stylesheet text as `text/css` assets: `cssOf`, `setSheetText`, and `<style>` text children (`styleTexts`, `styleOfText`, mut add/txt/rem).
+- Per-asset `enc` decoding (`decodeAssetBytes`).
+- Scrollbars as recorded on every scroller (`barsCss`, `barsInto` for shadow trees).
+- The first-paint gate (`gate()`): explicit font loads, then wait for them to settle. Files settle at once.
+
+**Live-only** (`live.ts`, `live-assets.ts`, in `player-live.min.js`):
+- `LateAssets`: indexing writes that use assets still on the way, swapping rules when they land, `holds()` for pending stylesheet texts and fonts, and `MISSING`.
+- Prediction, `WANT`, pacing acks.
+
+The renderer reaches these through one optional hook, `AssetTracker`: `track`, `miss`, `edited`, `key`, `reset` and `holds`. Without a tracker each write runs once.
+- What is left in the renderer for it is the call sites: `track()`, `ruleCss()`, and the attribute-key branch in `setAttr`, about 0.3 KB raw.
+- These could move behind the hook entirely if the split needs the bytes.

@@ -413,7 +413,7 @@ pub fn rewrite_archive_assets(
 }
 
 /// Ids of text nodes whose parent is a `<style>` element (their text is CSS).
-fn collect_style_text_ids(node: &DomNode, in_style: bool, out: &mut HashSet<u32>) {
+pub fn collect_style_text_ids(node: &DomNode, in_style: bool, out: &mut HashSet<u32>) {
     match node {
         DomNode::Text { id, .. } if in_style => {
             out.insert(*id);
@@ -434,7 +434,7 @@ fn collect_style_text_ids(node: &DomNode, in_style: bool, out: &mut HashSet<u32>
     }
 }
 
-fn rewrite_frame(
+pub fn rewrite_frame(
     frame: &mut FrameSnapshot,
     base: &str,
     url_to_hash: &HashMap<String, String>,
@@ -448,7 +448,7 @@ fn rewrite_frame(
     rewrite_node(&mut frame.tree, base, url_to_hash, css_texts_by_url, visited_imports);
 }
 
-fn rewrite_node(
+pub fn rewrite_node(
     node: &mut DomNode,
     base: &str,
     url_to_hash: &HashMap<String, String>,
@@ -525,7 +525,7 @@ fn packed_url(raw: &str, base: &str, url_to_hash: &HashMap<String, String>) -> O
 }
 
 /// The value an attribute keeps under the URL rule; `None` = remove the attribute.
-fn rewrite_url_attr(kind: UrlAttr, v: &str, base: &str, url_to_hash: &HashMap<String, String>) -> Option<String> {
+pub fn rewrite_url_attr(kind: UrlAttr, v: &str, base: &str, url_to_hash: &HashMap<String, String>) -> Option<String> {
     match kind {
         UrlAttr::None => Some(v.to_string()),
         UrlAttr::Single => packed_url(v, base, url_to_hash),

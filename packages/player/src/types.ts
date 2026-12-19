@@ -41,6 +41,8 @@ export interface AssetEntry {
   len: number;
   mime: string;
   origUrl?: string;
+  /** Content encoding of the stored bytes (absent: identity). */
+  enc?: "gzip";
 }
 
 export interface AudioTrack {
@@ -107,6 +109,8 @@ export interface FrameSnapshot {
   trans?: Transition[];
   /** Computed box styles of each `<video>`: `[id, "prop:value;..."]`. */
   vstyle?: [number, string][];
+  /** The recorded browser's scrollbars, for every scroller (SCHEMA.md). */
+  scrollbars?: "hidden" | "overlay" | { gutter: number };
 }
 
 export interface KfPayload {
@@ -295,6 +299,8 @@ export interface DecodedDcast {
   doc: DcastDocument;
   flags: number;
   assetUrls: Map<string, string>;
+  /** Text of the `text/css` assets (stylesheet text), by hash. */
+  cssTexts?: Map<string, string>;
   dispose: () => void;
 }
 
@@ -324,6 +330,32 @@ export interface PlayerOptions {
   transform?: (doc: DcastDocument) => DcastDocument;
   /** URL of `media.min.js` (pixel tiles + synced media), loaded only for recordings that need it. Default: next to the player script. */
   mediaModule?: string;
+  /** Live control: the viewer's own pointer drives hover/active, cursor shape and selection in
+   *  the replica, and recorded hover/active/selection are not applied (set by
+   *  `@domcast/player/live`; files replay the recorded states). */
+  localPointer?: boolean;
+  /** Records writes that use assets not here yet (`@domcast/player/live`: a stream's assets
+   *  may land after the state that uses them). */
+  tracker?: AssetTracker;
+}
+
+/** Writes that use assets not here yet are recorded and done again when the assets land. */
+export interface AssetTracker {
+  /** Runs `write` (which applies `target`'s recorded value). If it used assets not here yet,
+   *  `again` runs when they land (for a stylesheet `sheet` with rules edited since, or no
+   *  `again`: its rules that use them are swapped in place). A target waits for its latest
+   *  write only. */
+  track(target: object, write: () => void, again?: () => void, sheet?: object): void;
+  /** The running write uses an asset that is not here (`text`: a stylesheet's text). */
+  miss(hash: string, text?: boolean): void;
+  /** Rules of `sheet` were inserted or deleted. */
+  edited(sheet: object): void;
+  /** A stable target for an element's attribute. */
+  key(el: Element, name: string): object;
+  /** A new document: forget every write. */
+  reset(): void;
+  /** The document's layout waits for bytes still on the way (stylesheet texts, fonts). */
+  holds(doc: Document): boolean;
 }
 
 export interface ScreenBox {
@@ -472,6 +504,9 @@ export interface DomcastPlayer {
   setRate(rate: number): void;
   rect(selOrNodeId: string | number): RectResult | null;
   cursor(): CursorState;
+  /** The replica node for a recorded node id, and back (current frame). */
+  node(id: number): Node | null;
+  nodeId(node: Node): number | null;
   injectCSS(css: string): () => void;
   onFrame(fn: (ms: number, ctx: FrameContext) => void): () => void;
   setCopyMode(enabled: boolean): void;

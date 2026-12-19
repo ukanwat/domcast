@@ -18,6 +18,7 @@ export function encodeDcast(
       off,
       len: bytes.byteLength,
       mime: existing?.mime || "application/octet-stream",
+      ...(existing?.enc ? { enc: existing.enc } : {}),
     };
     chunks.push(bytes);
     off += bytes.byteLength;

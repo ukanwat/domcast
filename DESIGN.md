@@ -99,7 +99,7 @@ Single native ~3–5 MB Rust binary (`rustc` 1.96+ verified locally, zero Node/P
 
 ---
 
-## 5. Headless Player API (`packages/player`, Target ≤15 KB Gzipped, Zero Deps)
+## 5. Headless Player API (`packages/player`, Target ≤16 KB Gzipped, Zero Deps)
 
 ```ts
 const player = await createDomcastPlayer(container, {
@@ -179,7 +179,7 @@ projects/domcast/
 ├── packages/
 │   ├── engine/               # @domcast/engine: the CDP recording engine (WASM) for JS hosts
 │   ├── playwright/           # attachDomcast(page): the engine over a Playwright CDPSession
-│   ├── player/               # Zero-dep TS headless player (`createDomcastPlayer`, ≤15 KB gzip) + tiny `<domcast-player>` wrapper
+│   ├── player/               # Zero-dep TS headless player (`createDomcastPlayer`, ≤16 KB gzip) + tiny `<domcast-player>` wrapper
 │   ├── editor/               # Standalone static .dcast editor (trim/redact/export)
 │   └── extension/            # Chrome MV3 extension: the engine over chrome.debugger; Stop opens the editor
 ├── examples/

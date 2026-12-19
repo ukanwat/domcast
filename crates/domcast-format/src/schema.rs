@@ -256,6 +256,37 @@ pub struct AssetEntry {
     pub mime: String,
     #[serde(rename = "origUrl", default, skip_serializing_if = "Option::is_none")]
     pub orig_url: Option<String>,
+    /// Content encoding of the stored bytes (`off`/`len` are of the stored bytes): absent =
+    /// identity, `"gzip"` = gzip. The asset's hash is always of the raw (decoded) bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enc: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Scrollbars {
+    Kind(ScrollbarKind),
+    Gutter { gutter: u32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScrollbarKind {
+    Hidden,
+    Overlay,
+}
+
+/// The one content encoding besides identity.
+pub const ENC_GZIP: &str = "gzip";
+
+/// Assets stored and sent gzip-encoded: text-like ones, by mime (already-compressed formats,
+/// images, fonts, media, stay identity).
+pub fn compressible_mime(mime: &str) -> bool {
+    let m = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    m.starts_with("text/")
+        || m.ends_with("+xml")
+        || m.ends_with("+json")
+        || matches!(m.as_str(), "application/json" | "application/javascript" | "application/xml" | "application/wasm")
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -632,6 +663,12 @@ pub struct FrameSnapshot {
     /// e.g. overlay or hidden scrollbars). Replays reproduce it so the layout width matches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scrollbar: Option<u32>,
+    /// The recorded browser's scrollbars, for every scroller (a scrollbar narrows its
+    /// scroller's content): `"hidden"` (the browser drew none whatever the page's scrollbar
+    /// styles, e.g. headless Chrome), `"overlay"` (none in the layout unless the page styles
+    /// them), or `{gutter: N}` (classic, N px).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrollbars: Option<Scrollbars>,
     /// Elements whose content is pixels, not DOM (canvas, video without a fetchable source):
     /// targets for pixel-region capture.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -127,7 +127,12 @@ describe("decode / encode", () => {
       const { doc, flags, assets } = await core.decode(bytes);
       const metaLen = bytes.readUInt32LE(8);
       assert.equal(flags, bytes.readUInt32LE(12));
-      assert.deepEqual(doc, JSON.parse(gunzipSync(bytes.subarray(16, 16 + metaLen))));
+      // In memory, stylesheet text is inline (SCHEMA.md §3.1): the file's JSON holds it as
+      // `text/css` assets, so meta and the event sequence match, and the bytes below prove
+      // nothing else changed.
+      const file = JSON.parse(gunzipSync(bytes.subarray(16, 16 + metaLen)));
+      assert.deepEqual(doc.meta, file.meta);
+      assert.deepEqual(doc.events.map((e) => [e[0], e[1]]), file.events.map((e) => [e[0], e[1]]));
       assert.equal(assets.size, Object.keys(doc.assets).length);
       sameBytes(await core.encode(doc, assets, { flags }), bytes, "encode(decode(x))");
       // The CLI re-encodes what wasm wrote without changes (verify sees a valid archive).

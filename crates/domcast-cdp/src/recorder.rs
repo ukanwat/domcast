@@ -32,6 +32,10 @@ pub enum RecorderError {
     NoKeyframe,
     #[error("navigation failed: {0}")]
     NavigationFailed(String),
+    /// The page's first state was not captured in time: something the engine waits for never
+    /// answered (named in the message).
+    #[error("no page state after {secs} s: {detail}")]
+    KeyframeTimeout { secs: u64, detail: String },
     #[error("recorder error: {0}")]
     Other(String),
 }
@@ -187,6 +191,12 @@ impl CdpRecorder {
     /// Launches Chrome (or attaches to `opts.cdp_endpoint` / `opts.target` without opening a
     /// tab) and starts recording.
     pub async fn start(opts: RecordOpts) -> Result<Self, RecorderError> {
+        Self::start_with_tap(opts, None).await
+    }
+
+    /// Like [`start`](Self::start), with a live [`Tap`](crate::engine::Tap) (e.g. a stream) in
+    /// front of the archive.
+    pub async fn start_with_tap(opts: RecordOpts, tap: Option<Box<dyn crate::engine::Tap>>) -> Result<Self, RecorderError> {
         let (chrome, resolved) = match opts.cdp_endpoint {
             Some(ref ep) => (None, resolve_cdp_endpoint(ep, opts.target.as_deref()).await?),
             None => {
@@ -195,6 +205,7 @@ impl CdpRecorder {
                     viewport_w: opts.viewport_w,
                     viewport_h: opts.viewport_h,
                     initial_url: Some("about:blank".into()),
+                    extra_args: if opts.smooth_scroll { Vec::new() } else { vec!["--disable-smooth-scrolling".into()] },
                     ..Default::default()
                 })
                 .await?;
@@ -227,11 +238,13 @@ impl CdpRecorder {
         };
 
         let started = Instant::now();
-        let session = Arc::new(RecordingSession::new(
+        let sink = tap.map(crate::engine::ArchiveSink::with_tap).unwrap_or_default();
+        let session = Arc::new(RecordingSession::with_sink(
             WsTransport::new(client, session_id),
             opts.clone(),
             Utc::now().to_rfc3339(),
             move || started.elapsed().as_millis() as u64,
+            sink,
         ));
         session.setup().await?;
 
@@ -246,8 +259,9 @@ impl CdpRecorder {
             }
         });
         let ticker = session.clone();
+        let tick_ms = opts.read_pacing.tick_ms.max(1);
         let tick_task = tokio::spawn(async move {
-            let mut every = tokio::time::interval(Duration::from_millis(50));
+            let mut every = tokio::time::interval(Duration::from_millis(tick_ms));
             loop {
                 every.tick().await;
                 ticker.tick().await;
@@ -268,10 +282,22 @@ impl CdpRecorder {
             recorder.abandon().await;
             return Err(RecorderError::NavigationFailed(err));
         }
+        // Readiness comes from the page's state (with its own bound, READY_TIMEOUT_MS): the
+        // first keyframe is due well before this. Not getting one is an error, named, never a
+        // silently empty recording or stream.
         let wait = if opts.url.is_some() { 15 } else { 5 };
         let deadline = Instant::now() + Duration::from_secs(wait);
         while Instant::now() < deadline && !recorder.session.has_keyframe().await {
             tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if !recorder.session.has_keyframe().await {
+            let stuck = match recorder.session.oldest_cdp_command() {
+                Some((method, ms)) => format!("CDP {method} unanswered for {ms} ms"),
+                None => "no CDP command outstanding".into(),
+            };
+            let detail = format!("{stuck}; read: {}", recorder.session.read_debug().await);
+            recorder.abandon().await;
+            return Err(RecorderError::KeyframeTimeout { secs: wait, detail });
         }
         Ok(recorder)
     }
@@ -281,9 +307,9 @@ impl CdpRecorder {
         self.session.has_keyframe().await
     }
 
-    /// The recording session (engine + transport), e.g. to inspect read progress.
-    pub fn session(&self) -> &Arc<RecordingSession<WsTransport>> {
-        &self.session
+    /// The recording session (e.g. to inspect read progress or dispatch input to the page).
+    pub fn session(&self) -> Arc<RecordingSession<WsTransport>> {
+        self.session.clone()
     }
 
     pub fn cdp_ws_url(&self) -> &str {
