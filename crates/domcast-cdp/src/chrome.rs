@@ -1,0 +1,590 @@
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use thiserror::Error;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
+use url::Url;
+
+#[derive(Debug, Error)]
+pub enum ChromeError {
+    #[error("Chrome/Chromium binary not found. Set CHROME_PATH or install Google Chrome.")]
+    NotFound,
+    #[error("failed to launch Chrome at {path}: {source}")]
+    Launch {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("timed out waiting for Chrome DevTools endpoint after {0:?}")]
+    StartupTimeout(Duration),
+    #[error("failed to create temp user data dir: {0}")]
+    TempDir(#[from] std::io::Error),
+    #[error("failed to connect to CDP endpoint '{endpoint}': {message}")]
+    Endpoint { endpoint: String, message: String },
+    #[error("HTTP error querying CDP endpoint '{url}': {source}")]
+    Http {
+        url: String,
+        #[source]
+        source: reqwest::Error,
+    },
+    #[error("no attachable page target found at '{0}'")]
+    NoPageTarget(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct ChromeLaunchOpts {
+    pub headless: bool,
+    pub viewport_w: u32,
+    pub viewport_h: u32,
+    pub initial_url: Option<String>,
+    pub extra_args: Vec<String>,
+    pub startup_timeout: Duration,
+}
+
+impl Default for ChromeLaunchOpts {
+    fn default() -> Self {
+        Self {
+            headless: true,
+            viewport_w: 1280,
+            viewport_h: 800,
+            initial_url: None,
+            extra_args: Vec::new(),
+            startup_timeout: Duration::from_secs(20),
+        }
+    }
+}
+
+/// Owned Chrome/Chromium child process with automatic temp profile cleanup on drop.
+pub struct ChromeProcess {
+    child: Child,
+    user_data_dir: Option<tempfile::TempDir>,
+    pub debug_port: u16,
+    pub browser_ws_url: String,
+}
+
+impl ChromeProcess {
+    pub fn http_base_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.debug_port)
+    }
+
+    pub async fn page_targets(&self) -> Result<Vec<TargetInfo>, ChromeError> {
+        fetch_json_list(&self.http_base_url()).await
+    }
+
+    pub async fn new_page(&self, url: &str) -> Result<TargetInfo, ChromeError> {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|e| ChromeError::Http {
+                url: self.http_base_url(),
+                source: e,
+            })?;
+        let encoded = urlencoding_component(url);
+        let endpoint = format!("{}/json/new?{encoded}", self.http_base_url());
+        let resp = client
+            .put(&endpoint)
+            .send()
+            .await
+            .map_err(|e| ChromeError::Http {
+                url: endpoint.clone(),
+                source: e,
+            })?;
+        if resp.status().is_success() {
+            return resp
+                .json::<TargetInfo>()
+                .await
+                .map_err(|e| ChromeError::Http {
+                    url: endpoint,
+                    source: e,
+                });
+        }
+        // Fallback to GET for older Chromium builds
+        let resp = client
+            .get(&endpoint)
+            .send()
+            .await
+            .map_err(|e| ChromeError::Http {
+                url: endpoint.clone(),
+                source: e,
+            })?;
+        resp.json::<TargetInfo>()
+            .await
+            .map_err(|e| ChromeError::Http {
+                url: endpoint,
+                source: e,
+            })
+    }
+
+    pub async fn shutdown(mut self) {
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+        let _ = self.user_data_dir.take();
+    }
+}
+
+impl Drop for ChromeProcess {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+    }
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetInfo {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub target_type: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub web_socket_debugger_url: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VersionInfo {
+    #[serde(default)]
+    pub browser: String,
+    #[serde(default)]
+    pub web_socket_debugger_url: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ResolvedCdp {
+    /// Direct page WebSocket URL ready to attach.
+    PageWs {
+        ws_url: String,
+        target_id: Option<String>,
+        url: Option<String>,
+        http_base: Option<String>,
+    },
+    /// Browser-level WebSocket URL (attach to a page target via `Target.*`).
+    BrowserWs {
+        ws_url: String,
+        http_base: Option<String>,
+    },
+}
+
+/// Discovers a local Chrome/Chromium executable.
+pub fn find_chrome_binary() -> Result<PathBuf, ChromeError> {
+    if let Ok(explicit) = std::env::var("CHROME_PATH") {
+        let p = PathBuf::from(explicit.trim());
+        if !p.as_os_str().is_empty() && p.is_file() {
+            return Ok(p);
+        }
+    }
+
+    let fixed_candidates = [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+    ];
+    for c in fixed_candidates {
+        let p = Path::new(c);
+        if p.is_file() {
+            return Ok(p.to_path_buf());
+        }
+    }
+
+    let path_names = [
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium",
+        "chromium-browser",
+    ];
+    if let Ok(path_env) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            for name in path_names {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+
+    Err(ChromeError::NotFound)
+}
+
+/// Launches Chrome/Chromium with an ephemeral debugging port and clean temp profile.
+pub async fn launch_chrome(opts: &ChromeLaunchOpts) -> Result<ChromeProcess, ChromeError> {
+    let chrome_path = find_chrome_binary()?;
+    let user_data_dir = tempfile::Builder::new()
+        .prefix("domcast-chrome-")
+        .tempdir()?;
+
+    let mut cmd = Command::new(&chrome_path);
+    cmd.arg("--remote-debugging-port=0")
+        .arg(format!("--user-data-dir={}", user_data_dir.path().display()))
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .arg("--disable-background-networking")
+        .arg("--disable-background-timer-throttling")
+        .arg("--disable-backgrounding-occluded-windows")
+        .arg("--disable-client-side-phishing-detection")
+        .arg("--disable-component-update")
+        .arg("--disable-default-apps")
+        .arg("--disable-dev-shm-usage")
+        .arg("--disable-extensions")
+        .arg("--disable-features=Translate,MediaRouter")
+        .arg("--disable-hang-monitor")
+        .arg("--disable-popup-blocking")
+        .arg("--disable-prompt-on-repost")
+        .arg("--disable-renderer-backgrounding")
+        .arg("--disable-sync")
+        .arg("--metrics-recording-only")
+        .arg("--mute-audio")
+        .arg("--password-store=basic")
+        .arg("--use-mock-keychain")
+        .arg(format!("--window-size={},{}", opts.viewport_w, opts.viewport_h));
+
+    if opts.headless {
+        cmd.arg("--headless=new")
+            .arg("--hide-scrollbars");
+    }
+
+    if std::env::var("CHROME_NO_SANDBOX")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        cmd.arg("--no-sandbox").arg("--disable-setuid-sandbox");
+    }
+    if let Ok(extra_env) = std::env::var("CHROME_ARGS") {
+        for arg in extra_env.split_whitespace() {
+            cmd.arg(arg);
+        }
+    }
+
+    for arg in &opts.extra_args {
+        cmd.arg(arg);
+    }
+
+    cmd.arg(opts.initial_url.as_deref().unwrap_or("about:blank"));
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn().map_err(|source| ChromeError::Launch {
+        path: chrome_path.clone(),
+        source,
+    })?;
+
+    let stderr = child.stderr.take().expect("stderr piped");
+    let ws_url = wait_for_devtools_ws(stderr, user_data_dir.path(), opts.startup_timeout).await;
+    let ws_url = match ws_url {
+        Ok(url) => url,
+        Err(e) => {
+            let _ = child.kill().await;
+            return Err(e);
+        }
+    };
+
+    let parsed = Url::parse(&ws_url).map_err(|e| ChromeError::Endpoint {
+        endpoint: ws_url.clone(),
+        message: e.to_string(),
+    })?;
+    let debug_port = parsed.port().ok_or_else(|| ChromeError::Endpoint {
+        endpoint: ws_url.clone(),
+        message: "missing port in DevTools WebSocket URL".into(),
+    })?;
+
+    Ok(ChromeProcess {
+        child,
+        user_data_dir: Some(user_data_dir),
+        debug_port,
+        browser_ws_url: ws_url,
+    })
+}
+
+async fn wait_for_devtools_ws(
+    stderr: tokio::process::ChildStderr,
+    user_data_dir: &Path,
+    timeout: Duration,
+) -> Result<String, ChromeError> {
+    let active_port_path = user_data_dir.join("DevToolsActivePort");
+    let mut lines = BufReader::new(stderr).lines();
+
+    let wait_fut = async {
+        let mut poll = tokio::time::interval(Duration::from_millis(50));
+        loop {
+            tokio::select! {
+                line_res = lines.next_line() => {
+                    match line_res {
+                        Ok(Some(line)) => {
+                            if let Some(idx) = line.find("DevTools listening on ") {
+                                let ws = line[idx + "DevTools listening on ".len()..].trim();
+                                if ws.starts_with("ws://") || ws.starts_with("wss://") {
+                                    // Keep draining stderr in the background so Chrome never blocks on pipe fill.
+                                    tokio::spawn(async move {
+                                        while let Ok(Some(l)) = lines.next_line().await {
+                                            if std::env::var_os("DOMCAST_CDP_DEBUG").is_some() {
+                                                eprintln!("[chrome] {l}");
+                                            }
+                                        }
+                                    });
+                                    return Ok(ws.to_string());
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            // Stderr closed; try DevToolsActivePort once before failing.
+                            if let Some(ws) = read_active_port(&active_port_path) {
+                                return Ok(ws);
+                            }
+                            return Err(ChromeError::Endpoint {
+                                endpoint: "local chrome".into(),
+                                message: "Chrome exited before reporting DevTools endpoint".into(),
+                            });
+                        }
+                        Err(e) => {
+                            return Err(ChromeError::Endpoint {
+                                endpoint: "local chrome".into(),
+                                message: format!("error reading Chrome stderr: {e}"),
+                            });
+                        }
+                    }
+                }
+                _ = poll.tick() => {
+                    if let Some(ws) = read_active_port(&active_port_path) {
+                        tokio::spawn(async move {
+                            while let Ok(Some(l)) = lines.next_line().await {
+                                            if std::env::var_os("DOMCAST_CDP_DEBUG").is_some() {
+                                                eprintln!("[chrome] {l}");
+                                            }
+                                        }
+                        });
+                        return Ok(ws);
+                    }
+                }
+            }
+        }
+    };
+
+    tokio::time::timeout(timeout, wait_fut)
+        .await
+        .map_err(|_| ChromeError::StartupTimeout(timeout))?
+}
+
+fn read_active_port(path: &Path) -> Option<String> {
+    let content = std::fs::read_to_string(path).ok()?;
+    let mut parts = content.lines();
+    let port = parts.next()?.trim().parse::<u16>().ok()?;
+    let ws_path = parts.next()?.trim();
+    if ws_path.is_empty() {
+        return None;
+    }
+    Some(format!("ws://127.0.0.1:{port}{ws_path}"))
+}
+
+/// Resolves `--cdp <port|http://...|ws://...>` into a concrete page or browser WebSocket URL.
+pub async fn resolve_cdp_endpoint(endpoint: &str) -> Result<ResolvedCdp, ChromeError> {
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty() {
+        return Err(ChromeError::Endpoint {
+            endpoint: endpoint.into(),
+            message: "empty CDP endpoint".into(),
+        });
+    }
+
+    if trimmed.chars().all(|c| c.is_ascii_digit()) {
+        let port: u16 = trimmed.parse().map_err(|_| ChromeError::Endpoint {
+            endpoint: endpoint.into(),
+            message: "invalid port number".into(),
+        })?;
+        let base = format!("http://127.0.0.1:{port}");
+        return resolve_from_http(&base).await;
+    }
+
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let base = trimmed.trim_end_matches('/');
+        return resolve_from_http(base).await;
+    }
+
+    if trimmed.starts_with("ws://") || trimmed.starts_with("wss://") {
+        let http_base = ws_to_http_base(trimmed);
+        if trimmed.contains("/devtools/page/") {
+            return Ok(ResolvedCdp::PageWs {
+                ws_url: trimmed.to_string(),
+                target_id: None,
+                url: None,
+                http_base,
+            });
+        }
+        return Ok(ResolvedCdp::BrowserWs {
+            ws_url: trimmed.to_string(),
+            http_base,
+        });
+    }
+
+    // Try treating host:port as HTTP base URL.
+    if trimmed.contains(':') && !trimmed.contains('/') {
+        let base = format!("http://{trimmed}");
+        return resolve_from_http(&base).await;
+    }
+
+    Err(ChromeError::Endpoint {
+        endpoint: endpoint.into(),
+        message: "expected a port (9222), http:// host, or ws:// URL".into(),
+    })
+}
+
+async fn resolve_from_http(base: &str) -> Result<ResolvedCdp, ChromeError> {
+    if let Ok(targets) = fetch_json_list(base).await
+        && let Some(page) = pick_best_page_target(&targets)
+        && let Some(ws) = page.web_socket_debugger_url.clone()
+    {
+        return Ok(ResolvedCdp::PageWs {
+            ws_url: ws,
+            target_id: Some(page.id.clone()),
+            url: Some(page.url.clone()),
+            http_base: Some(base.to_string()),
+        });
+    }
+
+    let version = fetch_json_version(base).await?;
+    let ws_url = version
+        .web_socket_debugger_url
+        .ok_or_else(|| ChromeError::NoPageTarget(base.to_string()))?;
+    Ok(ResolvedCdp::BrowserWs {
+        ws_url,
+        http_base: Some(base.to_string()),
+    })
+}
+
+pub fn pick_best_page_target(targets: &[TargetInfo]) -> Option<&TargetInfo> {
+    let pages: Vec<&TargetInfo> = targets
+        .iter()
+        .filter(|t| t.target_type == "page" && t.web_socket_debugger_url.is_some())
+        .collect();
+    if pages.is_empty() {
+        return None;
+    }
+    // Prefer a real http/https/file page over blank/chrome internal pages.
+    if let Some(p) = pages.iter().find(|t| {
+        t.url.starts_with("http://")
+            || t.url.starts_with("https://")
+            || t.url.starts_with("file://")
+    }) {
+        return Some(*p);
+    }
+    if let Some(p) = pages
+        .iter()
+        .find(|t| !t.url.starts_with("chrome://") && !t.url.starts_with("devtools://"))
+    {
+        return Some(*p);
+    }
+    Some(pages[0])
+}
+
+pub async fn fetch_json_version(http_base: &str) -> Result<VersionInfo, ChromeError> {
+    let url = format!("{}/json/version", http_base.trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|e| ChromeError::Http {
+            url: url.clone(),
+            source: e,
+        })?;
+    let resp = client.get(&url).send().await.map_err(|e| ChromeError::Http {
+        url: url.clone(),
+        source: e,
+    })?;
+    resp.json::<VersionInfo>().await.map_err(|e| ChromeError::Http {
+        url,
+        source: e,
+    })
+}
+
+pub async fn fetch_json_list(http_base: &str) -> Result<Vec<TargetInfo>, ChromeError> {
+    let url = format!("{}/json/list", http_base.trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|e| ChromeError::Http {
+            url: url.clone(),
+            source: e,
+        })?;
+    let resp = client.get(&url).send().await.map_err(|e| ChromeError::Http {
+        url: url.clone(),
+        source: e,
+    })?;
+    resp.json::<Vec<TargetInfo>>()
+        .await
+        .map_err(|e| ChromeError::Http { url, source: e })
+}
+
+fn ws_to_http_base(ws_url: &str) -> Option<String> {
+    let parsed = Url::parse(ws_url).ok()?;
+    let scheme = if parsed.scheme() == "wss" {
+        "https"
+    } else {
+        "http"
+    };
+    let host = parsed.host_str()?;
+    match parsed.port() {
+        Some(port) => Some(format!("{scheme}://{host}:{port}")),
+        None => Some(format!("{scheme}://{host}")),
+    }
+}
+
+fn urlencoding_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picks_real_http_page_over_internal() {
+        let targets = vec![
+            TargetInfo {
+                id: "1".into(),
+                target_type: "page".into(),
+                title: "DevTools".into(),
+                url: "devtools://devtools/bundled/inspector.html".into(),
+                web_socket_debugger_url: Some("ws://127.0.0.1:9222/devtools/page/1".into()),
+            },
+            TargetInfo {
+                id: "2".into(),
+                target_type: "page".into(),
+                title: "My App".into(),
+                url: "http://localhost:3000/dashboard".into(),
+                web_socket_debugger_url: Some("ws://127.0.0.1:9222/devtools/page/2".into()),
+            },
+            TargetInfo {
+                id: "3".into(),
+                target_type: "service_worker".into(),
+                title: "SW".into(),
+                url: "http://localhost:3000/sw.js".into(),
+                web_socket_debugger_url: Some("ws://127.0.0.1:9222/devtools/page/3".into()),
+            },
+        ];
+        let picked = pick_best_page_target(&targets).unwrap();
+        assert_eq!(picked.id, "2");
+    }
+
+    #[test]
+    fn ws_to_http_base_parses_port() {
+        assert_eq!(
+            ws_to_http_base("ws://127.0.0.1:9222/devtools/browser/abc"),
+            Some("http://127.0.0.1:9222".to_string())
+        );
+    }
+}

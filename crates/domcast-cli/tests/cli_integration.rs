@@ -1,0 +1,594 @@
+use domcast_format::{
+    ColorScheme, DcastArchive, DcastDocument, DcastEvent, DcastMeta, DomNode, EventPayload,
+    FLAG_SANITIZED, FrameSnapshot, InputState, KfEvent, LogEvent, LogLevel, MutEvent, NetEvent,
+    PageEntry, PtrEvent, PtrKind, StyleSheetRecord, Viewport,
+};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::{Command, Output};
+use tempfile::TempDir;
+
+fn domcast_bin() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_domcast"))
+}
+
+fn run(args: &[&str]) -> Output {
+    domcast_bin().args(args).output().expect("spawn domcast")
+}
+
+fn make_sample_archive(with_pii: bool) -> DcastArchive {
+    let mut email_div = BTreeMap::new();
+    email_div.insert("class".into(), "user-email".into());
+
+    let mut secret_div = BTreeMap::new();
+    secret_div.insert("class".into(), "api-key".into());
+
+    let mut card_div = BTreeMap::new();
+    card_div.insert("class".into(), "plan-card".into());
+    card_div.insert("id".into(), "pro".into());
+
+    let mut banner_div = BTreeMap::new();
+    banner_div.insert("class".into(), "cookie-banner".into());
+
+    let email_text = if with_pii {
+        "alice@secretcorp.com"
+    } else {
+        "alex@demo.local"
+    };
+    let secret_text = if with_pii {
+        "sk-1234567890abcdefghijklmnop"
+    } else {
+        "demo-token"
+    };
+
+    let tree = DomNode::Element {
+        id: 0,
+        tag: "#doc".into(),
+        attrs: BTreeMap::new(),
+        children: vec![DomNode::Element {
+            id: 1,
+            tag: "html".into(),
+            attrs: BTreeMap::new(),
+            children: vec![
+                DomNode::Element {
+                    id: 2,
+                    tag: "head".into(),
+                    attrs: BTreeMap::new(),
+                    children: vec![],
+                    ns: None,
+                },
+                DomNode::Element {
+                    id: 3,
+                    tag: "body".into(),
+                    attrs: BTreeMap::new(),
+                    children: vec![
+                        DomNode::Element {
+                            id: 4,
+                            tag: "h1".into(),
+                            attrs: {
+                                let mut m = BTreeMap::new();
+                                m.insert("id".into(), "heading".into());
+                                m
+                            },
+                            children: vec![DomNode::text(5, "Dashboard")],
+                            ns: None,
+                        },
+                        DomNode::Element {
+                            id: 6,
+                            tag: "div".into(),
+                            attrs: email_div,
+                            children: vec![DomNode::text(7, email_text)],
+                            ns: None,
+                        },
+                        DomNode::Element {
+                            id: 8,
+                            tag: "div".into(),
+                            attrs: secret_div,
+                            children: vec![DomNode::text(9, secret_text)],
+                            ns: None,
+                        },
+                        DomNode::Element {
+                            id: 10,
+                            tag: "div".into(),
+                            attrs: card_div,
+                            children: vec![DomNode::Element {
+                                id: 11,
+                                tag: "button".into(),
+                                attrs: {
+                                    let mut m = BTreeMap::new();
+                                    m.insert("id".into(), "upgrade".into());
+                                    m
+                                },
+                                children: vec![DomNode::text(12, "Upgrade")],
+                                ns: None,
+                            }],
+                            ns: None,
+                        },
+                        DomNode::Element {
+                            id: 13,
+                            tag: "div".into(),
+                            attrs: banner_div,
+                            children: vec![DomNode::text(14, "Accept cookies")],
+                            ns: None,
+                        },
+                    ],
+                    ns: None,
+                },
+            ],
+            ns: None,
+        }],
+        ns: None,
+    };
+
+    let frame = FrameSnapshot {
+        url: "http://example.local/dashboard".into(),
+        title: "Dashboard".into(),
+        vp: Viewport {
+            w: 1280,
+            h: 800,
+            dpr: 1.0,
+        },
+        color_scheme: Some(ColorScheme::Light),
+        scroll: [0.0, 0.0],
+        sheets: vec![StyleSheetRecord {
+            id: 1,
+            css: "body { font-family: system-ui; margin: 0; } .dc-blur { filter: blur(8px); }".into(),
+            media: None,
+            disabled: None,
+            adopted: None,
+        }],
+        adopted_sheets: vec![],
+        tree,
+        inputs: vec![InputState {
+            id: 20,
+            val: Some("initial".into()),
+            chk: None,
+            sel: None,
+        }],
+        top_layer: vec![],
+    };
+
+    let mut archive = DcastArchive::new(DcastDocument {
+        v: 1,
+        meta: DcastMeta {
+            created_at: "2026-12-21T00:00:00Z".into(),
+            generator: "domcast/1.0.0".into(),
+            title: "Dashboard".into(),
+            url: "http://example.local/dashboard".into(),
+            viewport: Viewport {
+                w: 1280,
+                h: 800,
+                dpr: 1.0,
+            },
+            color_scheme: ColorScheme::Light,
+            duration_ms: 6000,
+            pages: vec![PageEntry {
+                t: 0,
+                url: "http://example.local/dashboard".into(),
+                title: "Dashboard".into(),
+                epoch: 0,
+            }],
+            markers: vec![],
+        },
+        assets: BTreeMap::new(),
+        audio: vec![],
+        events: vec![
+            DcastEvent::new(0, EventPayload::Kf(KfEvent { epoch: 0, frame })),
+            DcastEvent::new(
+                1000,
+                EventPayload::Mut(MutEvent {
+                    epoch: 0,
+                    txt: vec![(5, "Billing".into())],
+                    ..Default::default()
+                }),
+            ),
+            DcastEvent::new(
+                1500,
+                EventPayload::Ptr(PtrEvent {
+                    epoch: 0,
+                    k: PtrKind::Click,
+                    x: 120.0,
+                    y: 220.0,
+                    id: Some(11),
+                    sel: Some("#upgrade".into()),
+                    label: Some("Upgrade".into()),
+                    hover: None,
+                    focus: None,
+                }),
+            ),
+            DcastEvent::new(
+                2000,
+                EventPayload::Log(LogEvent {
+                    lvl: LogLevel::Error,
+                    text: "Sample error log".into(),
+                }),
+            ),
+            DcastEvent::new(
+                2500,
+                EventPayload::Net(NetEvent {
+                    method: "POST".into(),
+                    url: "http://example.local/api/upgrade".into(),
+                    status: 500,
+                    dur_ms: 85,
+                    req_bytes: Some(42),
+                    res_bytes: Some(18),
+                    req_body: None,
+                    res_body: None,
+                }),
+            ),
+            DcastEvent::new(
+                6000,
+                EventPayload::Mut(MutEvent {
+                    epoch: 0,
+                    txt: vec![(5, "Done".into())],
+                    ..Default::default()
+                }),
+            ),
+        ],
+    });
+    archive.add_asset(
+        b"<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'></svg>".to_vec(),
+        "image/svg+xml",
+        Some("http://example.local/icon.svg".into()),
+    );
+    archive.sanitize();
+    archive.flags |= FLAG_SANITIZED;
+    archive.rebuild_asset_offsets().unwrap();
+    archive
+}
+
+fn write_sample(path: &Path, with_pii: bool) {
+    let arch = make_sample_archive(with_pii);
+    arch.write_file(path).unwrap();
+}
+
+#[test]
+fn exit_codes_and_json_errors() {
+    let tmp = TempDir::new().unwrap();
+    let sample = tmp.path().join("sample.dcast");
+    let missing = tmp.path().join("nope.dcast");
+    write_sample(&sample, false);
+
+    // Exit 3: missing input file
+    let out = run(&["inspect", missing.to_str().unwrap(), "--json"]);
+    assert_eq!(out.status.code(), Some(3));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["error"]["code"], "FILE_NOT_FOUND");
+    assert!(v["error"]["hint"].is_string());
+
+    // Exit 2: invalid range argument
+    let out = run(&["edit", sample.to_str().unwrap(), "--trim", "9s..1s", "--json"]);
+    assert_eq!(out.status.code(), Some(2));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["error"]["code"], "INVALID_RANGE");
+
+    // Exit 4: output already exists without --force
+    let out = run(&[
+        "opt",
+        sample.to_str().unwrap(),
+        "-o",
+        sample.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(4));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["error"]["code"], "OUTPUT_EXISTS");
+
+    // Exit 5: browser/CDP failure
+    let out = run(&[
+        "rec",
+        "-o",
+        tmp.path().join("bad.dcast").to_str().unwrap(),
+        "--cdp",
+        "1",
+        "--duration",
+        "100ms",
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(5));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["error"]["retryable"], true);
+}
+
+#[test]
+fn opt_patch_pii_gate_edit_concat_inspect_export_verify_skill() {
+    let tmp = TempDir::new().unwrap();
+    let raw = tmp.path().join("raw.dcast");
+    let opt_out = tmp.path().join("opt.dcast");
+    let clean = tmp.path().join("clean.dcast");
+    let edited = tmp.path().join("edited.dcast");
+    let merged = tmp.path().join("merged.dcast");
+    let html_out = tmp.path().join("demo.html");
+    let skill_dir = tmp.path().join("skill");
+    write_sample(&raw, true);
+
+    // 1. patch --verify-no-pii MUST fail with exit code 6 on raw PII archive
+    let out = run(&[
+        "patch",
+        raw.to_str().unwrap(),
+        "-o",
+        clean.to_str().unwrap(),
+        "--verify-no-pii",
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(6));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["error"]["code"], "PII_DETECTED");
+
+    // 2. patch redacting email, API key, removing cookie banner, setting text & attr -> exits 0
+    let out = run(&[
+        "patch",
+        raw.to_str().unwrap(),
+        "-o",
+        clean.to_str().unwrap(),
+        "--redact",
+        ".user-email",
+        "--redact-regex",
+        "sk-[A-Za-z0-9]{16,}",
+        "--remove",
+        ".cookie-banner",
+        "--set-text",
+        "#heading=Acme Console",
+        "--set-attr",
+        "#pro@data-featured=true",
+        "--verify-no-pii",
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert!(v["report"]["total_matches"].as_u64().unwrap() >= 4);
+
+    // 3. opt with --strip-provenance
+    let out = run(&[
+        "opt",
+        clean.to_str().unwrap(),
+        "-o",
+        opt_out.to_str().unwrap(),
+        "--strip-provenance",
+        "--no-fonts",
+        "--no-webp",
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    let opt_arch = DcastArchive::read_file(&opt_out).unwrap();
+    assert!(opt_arch.doc.assets.values().all(|a| a.orig_url.is_none()));
+
+    // 4. edit (--trim, --compress-idle, --speed)
+    let out = run(&[
+        "edit",
+        clean.to_str().unwrap(),
+        "-o",
+        edited.to_str().unwrap(),
+        "--trim",
+        "0s..5s",
+        "--speed",
+        "2x",
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    let edited_arch = DcastArchive::read_file(&edited).unwrap();
+    assert!(edited_arch.doc.computed_duration_ms() <= 3000);
+
+    // 5. concat
+    let out = run(&[
+        "concat",
+        clean.to_str().unwrap(),
+        edited.to_str().unwrap(),
+        "-o",
+        merged.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    let merged_arch = DcastArchive::read_file(&merged).unwrap();
+    assert!(merged_arch.doc.computed_duration_ms() > 6000);
+
+    // 6. inspect (all modes)
+    let out = run(&["inspect", clean.to_str().unwrap(), "--fields", "meta,clicks,errors", "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["clicks"].as_array().unwrap().len(), 1);
+    assert_eq!(v["console_errors"].as_array().unwrap().len(), 1);
+
+    let out = run(&["inspect", clean.to_str().unwrap(), "--at", "1.5s", "--selector", "#heading"]);
+    assert_eq!(out.status.code(), Some(0));
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(s.contains("Acme Console"));
+
+    let out = run(&["inspect", clean.to_str().unwrap(), "--diff", "0s..1.5s", "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+
+    let out = run(&["inspect", clean.to_str().unwrap(), "--search", "Acme Console", "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    let hits: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(!hits.as_array().unwrap().is_empty());
+
+    let out = run(&["inspect", clean.to_str().unwrap(), "--console", "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap().as_array().unwrap().len(), 1);
+
+    let out = run(&["inspect", clean.to_str().unwrap(), "--network", "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap().as_array().unwrap().len(), 1);
+
+    let out = run(&["inspect", clean.to_str().unwrap(), "--to-playwright"]);
+    assert_eq!(out.status.code(), Some(0));
+    let pw = String::from_utf8_lossy(&out.stdout);
+    assert!(pw.contains("@playwright/test"));
+    assert!(pw.contains("#upgrade"));
+
+    // 7. export .html standalone zero-network bundle
+    let out = run(&[
+        "export",
+        clean.to_str().unwrap(),
+        "-o",
+        html_out.to_str().unwrap(),
+        "--copy-mode",
+        "--title",
+        "Demo Recording",
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    let html = std::fs::read_to_string(&html_out).unwrap();
+    assert!(html.contains("<domcast-player"));
+    assert!(html.contains("copy-mode"));
+    assert!(html.contains("Demo Recording"));
+    assert!(html.contains("createPlayer"));
+    assert!(html.contains("atob("));
+
+    // 8. verify passes on clean sanitized file
+    let out = run(&["verify", clean.to_str().unwrap(), "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+
+    // 9. verify fails with exit 6 on unsanitized archive
+    let bad = tmp.path().join("unsanitized.dcast");
+    let mut bad_arch = make_sample_archive(false);
+    bad_arch.flags &= !FLAG_SANITIZED;
+    bad_arch.write_file(&bad).unwrap();
+    let out = run(&["verify", bad.to_str().unwrap(), "--json"]);
+    assert_eq!(out.status.code(), Some(6));
+
+    // 10. skill show & skill install --dir
+    let out = run(&["skill", "show"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("name: domcast"));
+
+    let out = run(&["skill", "install", "--dir", skill_dir.to_str().unwrap(), "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(skill_dir.join("SKILL.md").is_file());
+    assert!(skill_dir.join("references/interactive-demos.md").is_file());
+    assert!(skill_dir.join("references/animated-videos.md").is_file());
+    assert!(skill_dir.join("references/docs-and-guides.md").is_file());
+    assert!(skill_dir.join("references/agent-debugging.md").is_file());
+}
+
+#[tokio::test]
+async fn live_cli_rec_opt_verify_export_and_session_triad() {
+    if domcast_cdp::find_chrome_binary().is_err() {
+        eprintln!("skipping live CLI E2E test: Chrome binary not found");
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let mut routes = std::collections::HashMap::new();
+    let page = br#"<!doctype html><html><head><meta charset="utf-8"><title>CLI Live E2E</title>
+<style>body{font-family:system-ui;background:#111;color:#fff;padding:24px}</style></head>
+<body><h1 id="h">CLI Live Test</h1><img src="/dot.svg" width="32" height="32"></body></html>"#
+        .to_vec();
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><circle cx="16" cy="16" r="14" fill="#10b981"/></svg>"##
+        .to_vec();
+    routes.insert("/".into(), ("text/html; charset=utf-8".into(), page));
+    routes.insert("/dot.svg".into(), ("image/svg+xml".into(), svg));
+    let server = domcast_cdp::EphemeralServer::start(routes).await.unwrap();
+    let url = format!("{}/", server.base_url);
+
+    let raw = tmp.path().join("raw.dcast");
+    let opt = tmp.path().join("opt.dcast");
+    let html = tmp.path().join("out.html");
+    let mp4 = tmp.path().join("out.mp4");
+    let sess_out = tmp.path().join("session.dcast");
+    let bin = env!("CARGO_BIN_EXE_domcast");
+
+    // 1. rec -> opt -> verify --browser -> export .html -> export .mp4
+    let out = tokio::process::Command::new(bin)
+        .args(["rec", &url, "-o", raw.to_str().unwrap(), "--duration", "800ms", "--viewport", "640x480", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "rec stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+    let out = tokio::process::Command::new(bin)
+        .args(["opt", raw.to_str().unwrap(), "-o", opt.to_str().unwrap(), "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "opt stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+    let out = tokio::process::Command::new(bin)
+        .args(["verify", opt.to_str().unwrap(), "--browser", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "verify stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let out = tokio::process::Command::new(bin)
+        .args(["export", opt.to_str().unwrap(), "-o", html.to_str().unwrap(), "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(html.is_file());
+
+    let has_ffmpeg = Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if has_ffmpeg {
+        let out = tokio::process::Command::new(bin)
+            .args([
+                "export",
+                opt.to_str().unwrap(),
+                "-o",
+                mp4.to_str().unwrap(),
+                "--fps",
+                "8",
+                "--size",
+                "640x480",
+                "--json",
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "mp4 stderr: {}", String::from_utf8_lossy(&out.stderr));
+        let mp4_bytes = std::fs::read(&mp4).unwrap();
+        assert!(mp4_bytes.len() > 1000);
+        assert_eq!(&mp4_bytes[4..8], b"ftyp");
+    }
+
+    // 2. Non-blocking agent session triad: start -> mark -> stop
+    let sid = format!("e2e-{}", std::process::id());
+    let out = tokio::process::Command::new(bin)
+        .args(["start", &url, "--session", &sid, "--viewport", "640x480", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "start stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+    let out = tokio::process::Command::new(bin)
+        .args(["mark", "step-one", "--label", "First step", "--selector", "#h", "--session", &sid, "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "mark stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+    let out = tokio::process::Command::new(bin)
+        .args(["stop", "--session", &sid, "-o", sess_out.to_str().unwrap(), "--opt", "--verify", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stop stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let sess_arch = DcastArchive::read_file(&sess_out).unwrap();
+    assert!(!sess_arch.doc.meta.markers.is_empty(), "expected marker in session archive");
+
+    server.shutdown();
+}

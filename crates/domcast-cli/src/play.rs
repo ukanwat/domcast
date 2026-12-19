@@ -1,0 +1,212 @@
+use crate::assets::PLAYER_MIN_JS;
+use crate::error::CliError;
+use axum::Router;
+use axum::extract::State;
+use axum::http::{StatusCode, header};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::get;
+use futures_util::stream;
+use std::convert::Infallible;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+use tokio::sync::broadcast;
+
+#[derive(Clone)]
+struct PlayState {
+    dcast_path: PathBuf,
+    wrapper_path: Option<PathBuf>,
+    reload_tx: broadcast::Sender<()>,
+    watch: bool,
+}
+
+/// Starts an Axum local preview server with optional live-reload SSE when `.dcast` or wrapper changes.
+pub async fn run_play_server(
+    dcast_path: PathBuf,
+    wrapper_path: Option<PathBuf>,
+    port: u16,
+    open_browser: bool,
+    watch: bool,
+) -> Result<(), CliError> {
+    let (reload_tx, _) = broadcast::channel::<()>(32);
+
+    if watch {
+        let tx = reload_tx.clone();
+        let dp = dcast_path.clone();
+        let wp = wrapper_path.clone();
+        tokio::spawn(async move {
+            let mut last_dcast = file_mtime(&dp);
+            let mut last_wrap = wp.as_ref().and_then(file_mtime);
+            let mut tick = tokio::time::interval(Duration::from_millis(350));
+            loop {
+                tick.tick().await;
+                let cur_d = file_mtime(&dp);
+                let cur_w = wp.as_ref().and_then(file_mtime);
+                if cur_d != last_dcast || cur_w != last_wrap {
+                    last_dcast = cur_d;
+                    last_wrap = cur_w;
+                    let _ = tx.send(());
+                }
+            }
+        });
+    }
+
+    let state = Arc::new(PlayState {
+        dcast_path,
+        wrapper_path,
+        reload_tx,
+        watch,
+    });
+
+    let app = Router::new()
+        .route("/", get(serve_index))
+        .route("/player.min.js", get(serve_player_js))
+        .route("/recording.dcast", get(serve_dcast))
+        .route("/events", get(serve_sse))
+        .with_state(state);
+
+    let bind_addr = format!("127.0.0.1:{port}");
+    let listener = tokio::net::TcpListener::bind(&bind_addr).await.map_err(|e| {
+        CliError::bad_args(
+            "BIND_FAILED",
+            format!("Failed to bind preview server on {bind_addr}: {e}"),
+            "Try a different --port.",
+        )
+    })?;
+    let local_addr = listener.local_addr().map_err(|e| {
+        CliError::bad_args("BIND_FAILED", format!("Failed to read local addr: {e}"), "")
+    })?;
+    let url = format!("http://{local_addr}");
+    eprintln!("domcast preview serving at {url} (Ctrl+C to stop)");
+
+    if open_browser {
+        open_url_in_browser(&url);
+    }
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await
+        .map_err(|e| CliError::bad_args("SERVER_ERROR", format!("Preview server error: {e}"), ""))?;
+    Ok(())
+}
+
+async fn serve_index(State(state): State<Arc<PlayState>>) -> Response {
+    let reload_snippet = if state.watch {
+        r#"<script>
+try {
+  const es = new EventSource('/events');
+  es.onmessage = () => location.reload();
+} catch (_) {}
+</script>"#
+    } else {
+        ""
+    };
+
+    if let Some(ref wp) = state.wrapper_path {
+        match tokio::fs::read_to_string(wp).await {
+            Ok(mut html) => {
+                if !reload_snippet.is_empty() {
+                    if let Some(idx) = html.rfind("</body>") {
+                        html.insert_str(idx, reload_snippet);
+                    } else {
+                        html.push_str(reload_snippet);
+                    }
+                }
+                Html(html).into_response()
+            }
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to read wrapper HTML: {e}"),
+            )
+                .into_response(),
+        }
+    } else {
+        let title = state
+            .dcast_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("recording.dcast");
+        let html = format!(
+            r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>{title} — domcast</title>
+<style>
+  html,body{{margin:0;padding:0;height:100%;background:#0d0f14;color:#f3f4f6;font:14px/1.5 ui-sans-serif,system-ui,sans-serif}}
+  .wrap{{display:flex;flex-direction:column;height:100vh;padding:16px;gap:12px;box-sizing:border-box}}
+  domcast-player{{flex:1;min-height:0;width:100%;border:1px solid #262b38;border-radius:8px}}
+</style>
+<script src="/player.min.js"></script>
+</head>
+<body>
+<div class="wrap">
+  <domcast-player src="/recording.dcast" controls copy-mode search></domcast-player>
+</div>
+{reload_snippet}
+</body>
+</html>"#
+        );
+        Html(html).into_response()
+    }
+}
+
+async fn serve_player_js() -> Response {
+    (
+        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        PLAYER_MIN_JS,
+    )
+        .into_response()
+}
+
+async fn serve_dcast(State(state): State<Arc<PlayState>>) -> Response {
+    match tokio::fs::read(&state.dcast_path).await {
+        Ok(bytes) => (
+            [
+                (header::CONTENT_TYPE, "application/octet-stream"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::NOT_FOUND,
+            format!("Failed to read recording: {e}"),
+        )
+            .into_response(),
+    }
+}
+
+async fn serve_sse(
+    State(state): State<Arc<PlayState>>,
+) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
+    let rx = state.reload_tx.subscribe();
+    let s = stream::unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(()) => return Some((Ok(Event::default().data("reload")), rx)),
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+    Sse::new(s).keep_alive(KeepAlive::default())
+}
+
+fn file_mtime(path: &PathBuf) -> Option<SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+fn open_url_in_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", url])
+        .spawn();
+}
