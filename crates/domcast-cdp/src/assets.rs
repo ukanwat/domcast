@@ -304,7 +304,6 @@ pub fn rewrite_archive_assets(
     css_texts_by_url: &HashMap<String, String>,
 ) {
     let default_base = archive.doc.meta.url.clone();
-    let mut visited_imports = HashSet::new();
     let mut style_text_ids = HashSet::new();
     let mut elements = ElementIndex::default();
     for ev in &archive.doc.events {
@@ -333,19 +332,16 @@ pub fn rewrite_archive_assets(
                     &base,
                     url_to_hash,
                     css_texts_by_url,
-                    &mut visited_imports,
                 );
             }
             EventPayload::Mut(m) => {
                 for (id, text) in &mut m.txt {
                     if style_text_ids.contains(id) {
-                        visited_imports.clear();
                         *text = rewrite_css(
                             text,
                             &default_base,
                             url_to_hash,
                             css_texts_by_url,
-                            &mut visited_imports,
                         );
                     }
                 }
@@ -355,13 +351,12 @@ pub fn rewrite_archive_assets(
                         &default_base,
                         url_to_hash,
                         css_texts_by_url,
-                        &mut visited_imports,
                     );
                 }
                 for (id, name, val) in &mut m.attr {
                     let Some(v) = val else { continue };
                     if name.eq_ignore_ascii_case("style") {
-                        *v = rewrite_css(v, &default_base, url_to_hash, css_texts_by_url, &mut visited_imports);
+                        *v = rewrite_css(v, &default_base, url_to_hash, css_texts_by_url);
                     } else if elements.tag(*id).is_some_and(|t| domcast_format::inert_in_replay(t, &name.to_ascii_lowercase())) {
                         *val = None;
                     } else {
@@ -377,7 +372,6 @@ pub fn rewrite_archive_assets(
                         &default_base,
                         url_to_hash,
                         css_texts_by_url,
-                        &mut visited_imports,
                     );
                 }
                 if let Some(rule) = &mut c.rule {
@@ -386,7 +380,6 @@ pub fn rewrite_archive_assets(
                         &default_base,
                         url_to_hash,
                         css_texts_by_url,
-                        &mut visited_imports,
                     );
                 }
             }
@@ -439,13 +432,11 @@ pub fn rewrite_frame(
     base: &str,
     url_to_hash: &HashMap<String, String>,
     css_texts_by_url: &HashMap<String, String>,
-    visited_imports: &mut HashSet<String>,
 ) {
     for sheet in &mut frame.sheets {
-        visited_imports.clear();
-        sheet.css = rewrite_css(&sheet.css, base, url_to_hash, css_texts_by_url, visited_imports);
+        sheet.css = rewrite_css(&sheet.css, base, url_to_hash, css_texts_by_url);
     }
-    rewrite_node(&mut frame.tree, base, url_to_hash, css_texts_by_url, visited_imports);
+    rewrite_node(&mut frame.tree, base, url_to_hash, css_texts_by_url);
 }
 
 pub fn rewrite_node(
@@ -453,7 +444,6 @@ pub fn rewrite_node(
     base: &str,
     url_to_hash: &HashMap<String, String>,
     css_texts_by_url: &HashMap<String, String>,
-    visited_imports: &mut HashSet<String>,
 ) {
     match node {
         DomNode::Element {
@@ -468,7 +458,7 @@ pub fn rewrite_node(
             for (k, v) in attrs.iter_mut() {
                 let lk = k.to_ascii_lowercase();
                 if lk == "style" {
-                    *v = rewrite_css(v, base, url_to_hash, css_texts_by_url, visited_imports);
+                    *v = rewrite_css(v, base, url_to_hash, css_texts_by_url);
                     continue;
                 }
                 if domcast_format::inert_in_replay(&lower_tag, &lk) {
@@ -491,23 +481,22 @@ pub fn rewrite_node(
                             base,
                             url_to_hash,
                             css_texts_by_url,
-                            visited_imports,
                         );
                     }
                 }
             }
             for c in children.iter_mut() {
-                rewrite_node(c, base, url_to_hash, css_texts_by_url, visited_imports);
+                rewrite_node(c, base, url_to_hash, css_texts_by_url);
             }
         }
         DomNode::ShadowRoot { children, .. } => {
             for c in children.iter_mut() {
-                rewrite_node(c, base, url_to_hash, css_texts_by_url, visited_imports);
+                rewrite_node(c, base, url_to_hash, css_texts_by_url);
             }
         }
         DomNode::Frame { frame, .. } => {
             let child_base = frame.url.clone();
-            rewrite_frame(frame, &child_base, url_to_hash, css_texts_by_url, visited_imports);
+            rewrite_frame(frame, &child_base, url_to_hash, css_texts_by_url);
         }
         _ => {}
     }
@@ -539,7 +528,14 @@ pub fn rewrite_url_attr(kind: UrlAttr, v: &str, base: &str, url_to_hash: &HashMa
     }
 }
 
-pub fn rewrite_css(
+/// Rewrites one stylesheet text: its `@import`s inlined, its URLs to the packed assets. Each text
+/// inlines its own imports: a sheet the recording states again keeps them.
+pub fn rewrite_css(css: &str, base: &str, url_to_hash: &HashMap<String, String>, css_texts_by_url: &HashMap<String, String>) -> String {
+    inline_css(css, base, url_to_hash, css_texts_by_url, &mut HashSet::new())
+}
+
+/// `visited_imports`: the sheets this text already inlined (imports may form a cycle).
+fn inline_css(
     css: &str,
     base: &str,
     url_to_hash: &HashMap<String, String>,
@@ -560,7 +556,7 @@ pub fn rewrite_css(
         }
         if let Some(imported_css) = css_texts_by_url.get(&abs) {
             visited_imports.insert(abs.clone());
-            let rewritten = rewrite_css(
+            let rewritten = inline_css(
                 imported_css,
                 &abs,
                 url_to_hash,
@@ -633,13 +629,11 @@ mod tests {
         );
 
         let input = "@import url('/styles/base.css');\nbody { color: #111; }";
-        let mut visited = HashSet::new();
         let out = rewrite_css(
             input,
             "https://example.com/app/",
             &url_to_hash,
             &css_by_url,
-            &mut visited,
         );
         assert!(out.contains("dcast://a/0123456789abcdef"));
         assert!(!out.contains("cdn.example.com"));

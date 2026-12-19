@@ -342,7 +342,7 @@ impl Publisher {
     fn rewrite_value(&self, kind: Kind, raw: &str, base: &str) -> String {
         let map = &self.url_to_hash;
         match kind {
-            Kind::Css => rewrite_css(raw, base, map, &self.css_by_url, &mut HashSet::new()),
+            Kind::Css => rewrite_css(raw, base, map, &self.css_by_url),
             // Every URL a viewer gets is an asset ref or nothing: one whose bytes have not
             // arrived is published empty (and fixed up when they land), never as the page's own
             // URL, which a viewer would resolve against its own origin.
@@ -359,7 +359,7 @@ impl Publisher {
                     children: Vec::new(),
                     ns: None,
                 };
-                rewrite_node(&mut n, base, map, &self.css_by_url, &mut HashSet::new());
+                rewrite_node(&mut n, base, map, &self.css_by_url);
                 match n {
                     DomNode::Element { attrs, .. } => attrs.get("href").cloned().unwrap_or_default(),
                     _ => String::new(),
@@ -372,20 +372,19 @@ impl Publisher {
     fn rewrite(&self, ev: &mut DcastEvent) {
         let (map, css) = (&self.url_to_hash, &self.css_by_url);
         let base = self.base.as_str();
-        let mut visited = HashSet::new();
         match &mut ev.payload {
             EventPayload::Kf(kf) => {
                 let base = kf.frame.url.clone();
-                rewrite_frame(&mut kf.frame, &base, map, css, &mut visited);
+                rewrite_frame(&mut kf.frame, &base, map, css);
             }
             EventPayload::Mut(m) => {
                 for (id, text) in &mut m.txt {
                     if self.style_text_ids.contains(id) {
-                        *text = rewrite_css(text, base, map, css, &mut HashSet::new());
+                        *text = rewrite_css(text, base, map, css);
                     }
                 }
                 for add in &mut m.add {
-                    rewrite_node(&mut add.n, base, map, css, &mut visited);
+                    rewrite_node(&mut add.n, base, map, css);
                 }
                 for (_, name, val) in &mut m.attr {
                     if let (Some(kind), Some(v)) = (attr_kind_by_name(name), val.as_mut()) {
@@ -395,10 +394,10 @@ impl Publisher {
             }
             EventPayload::Css(c) => {
                 if let Some(text) = &mut c.css {
-                    *text = rewrite_css(text, base, map, css, &mut HashSet::new());
+                    *text = rewrite_css(text, base, map, css);
                 }
                 if let Some(rule) = &mut c.rule {
-                    *rule = rewrite_css(rule, base, map, css, &mut HashSet::new());
+                    *rule = rewrite_css(rule, base, map, css);
                 }
             }
             EventPayload::Can(can) => {

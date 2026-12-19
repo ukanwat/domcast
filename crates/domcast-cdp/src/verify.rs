@@ -231,15 +231,59 @@ fn tile_samples(archive: &DcastArchive) -> (Vec<TileSample>, Vec<TileRegionCheck
     (samples, skipped)
 }
 
+const OUT_OF_VIEW: &str = "element out of view at this instant";
+
+/// Compares the part of an element that shows in the screenshot `img` with the same part of its
+/// recorded frame; `r` is [`TILE_RECT_JS`]'s answer.
+#[cfg(feature = "tiles")]
+fn compare_visible(check: &mut TileRegionCheck, r: &serde_json::Value, img: &image::RgbImage, (rw, rh, rgb): (u32, u32, Vec<u8>)) {
+    use image::imageops::{FilterType, crop_imm, resize};
+    let num = |k: &str| r.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let (left, top) = (num("x").round() as i64, num("y").round() as i64);
+    let (w, h) = (num("w").round().max(0.0) as i64, num("h").round().max(0.0) as i64);
+    if w < 8 || h < 8 {
+        check.note = Some("region too small to compare".into());
+        check.ok = true;
+        return;
+    }
+    let span = |from: f64, len: f64, start: i64, size: i64, limit: u32| {
+        let a = (from - 0.01).ceil() as i64;
+        let b = (from + len + 0.01).floor() as i64;
+        (a.max(start).max(0), b.min(start + size).min(i64::from(limit)))
+    };
+    let (x0, x1) = span(num("vx"), num("vw"), left, w, img.width());
+    let (y0, y1) = span(num("vy"), num("vh"), top, h, img.height());
+    if x1 - x0 < 8 || y1 - y0 < 8 {
+        check.note = Some(OUT_OF_VIEW.into());
+        return;
+    }
+    let (cw, ch) = ((x1 - x0) as u32, (y1 - y0) as u32);
+    let Some(whole) = image::RgbImage::from_raw(rw, rh, rgb) else { return };
+    let whole = resize(&whole, w as u32, h as u32, FilterType::Triangle);
+    let reference = crop_imm(&whole, (x0 - left) as u32, (y0 - top) as u32, cw, ch).to_image();
+    let actual = crop_imm(img, x0 as u32, y0 as u32, cw, ch).to_image();
+    if let Some(m) = domcast_tiles::compare_region(reference.as_raw(), cw, ch, actual.as_raw(), cw, ch) {
+        check.ssim = Some((m.ssim * 10_000.0).round() / 10_000.0);
+        check.mad = Some((m.mad * 100.0).round() / 100.0);
+        check.ok = m.ok();
+    }
+}
+
+#[cfg(not(feature = "tiles"))]
+fn compare_visible(_: &mut TileRegionCheck, _: &serde_json::Value, _: &image::RgbImage, _: (u32, u32, Vec<u8>)) {}
+
 const TILE_RESTORE_JS: &str = "window.__dcTileCheck && window.__dcTileCheck(), true";
 
-/// In the page: seeks, then returns the on-screen content box (page px) of node `id`'s pixels.
+/// In the page: seeks, then returns where node `id`'s pixels are on screen (page px): its content
+/// box, and the part of it that shows (`vx`..`vh`). A tile keeps the pixels of the parts scrolled
+/// out of view, so an element not wholly in view is scrolled there first (undone by
+/// TILE_RESTORE_JS). `null`: the replay does not show the element.
 const TILE_RECT_JS: &str = r#"async (id, t) => {
   const p = window.__domcastPlayer;
   // Resolves once the frame is painted (or the failure is recorded).
   await window.__dcSeek(t);
   const r = p.rect(id);
-  if (!r || !r.visible) return null;
+  if (!r || !(r.w > 0 && r.h > 0)) return null;
   const doc = document.querySelector('iframe').contentDocument;
   // The node is the canvas/video whose box is exactly the player's rect for it (not a hit
   // test: other content may lie on top of it).
@@ -250,6 +294,8 @@ const TILE_RECT_JS: &str = r#"async (id, t) => {
     return near(b.left, r.x) && near(b.top, r.y) && near(b.width, r.w) && near(b.height, r.h);
   });
   if (!el) return null;
+  const shown = doc.defaultView.getComputedStyle(el);
+  if (shown.display === 'none' || shown.visibility === 'hidden' || parseFloat(shown.opacity) === 0) return null;
   // Only the element's own pixels: everything else is hidden (layout kept) for the screenshot,
   // so content lying over it in the page does not count. Undone by TILE_RESTORE_JS.
   // The recorded pixels are the composited result, ancestor effects included (e.g. a stats
@@ -265,8 +311,24 @@ const TILE_RECT_JS: &str = r#"async (id, t) => {
   for (let a = el; a && a.style; a = a.parentElement || (a.getRootNode && a.getRootNode().host)) {
     set(a, 'opacity', '1'); set(a, 'filter', 'none'); set(a, 'mix-blend-mode', 'normal');
   }
-  window.__dcTileCheck = () => { hide.remove(); for (const [e, k, v, p] of saved.reverse()) v ? e.style.setProperty(k, v, p) : e.style.removeProperty(k); };
-  await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+  const scrolls = [];
+  for (let a = el.parentNode; a; a = a.parentNode || a.host) if (a.scrollTo && a.nodeType === 1) scrolls.push([a, a.scrollLeft, a.scrollTop]);
+  window.__dcTileCheck = () => {
+    for (const [e, left, top] of scrolls) if (e.scrollLeft !== left || e.scrollTop !== top) e.scrollTo({ left, top, behavior: 'instant' });
+    hide.remove();
+    for (const [e, k, v, p] of saved.reverse()) v ? e.style.setProperty(k, v, p) : e.style.removeProperty(k);
+  };
+  const settle = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+  // The part of the element no ancestor and no viewport clips, as the browser computes it.
+  const seen = () => new Promise(r => { const o = new IntersectionObserver((es) => { o.disconnect(); r(es[es.length - 1].intersectionRect); }); o.observe(el); });
+  await settle();
+  let v = await seen();
+  const all = el.getBoundingClientRect();
+  if (v.width < all.width - 0.5 || v.height < all.height - 0.5) {
+    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    await settle();
+    v = await seen();
+  }
   const box = el.getBoundingClientRect();
   const cs = doc.defaultView.getComputedStyle(el);
   const px = (k) => parseFloat(cs[k]) || 0;
@@ -275,7 +337,8 @@ const TILE_RECT_JS: &str = r#"async (id, t) => {
   const h = box.height - px('borderTopWidth') - px('borderBottomWidth') - px('paddingTop') - px('paddingBottom');
   // The replay iframe's own page rect already includes the fit transform's offset.
   const s = r.screen.w / r.w, f = document.querySelector('iframe').getBoundingClientRect();
-  return { x: f.left + x * s, y: f.top + y * s, w: w * s, h: h * s };
+  return { x: f.left + x * s, y: f.top + y * s, w: w * s, h: h * s,
+           vx: f.left + v.left * s, vy: f.top + v.top * s, vw: v.width * s, vh: v.height * s };
 }"#;
 
 /// Replays a `.dcast` archive in headless Chrome via `player.min.js` and verifies:
@@ -512,7 +575,7 @@ window.__domcastReady = (async () => {{
             .filter(|v| !v.is_null());
         match (reference, rect) {
             (None, _) => check.note = Some("recorded tile frames do not decode".into()),
-            (_, None) => check.note = Some("element not visible in the replay".into()),
+            (_, None) => check.note = Some("the replay does not show the element".into()),
             (Some((rw, rh, rgb)), Some(r)) => {
                 let shot = client.call("Page.captureScreenshot", json!({ "format": "png" })).await;
                 let _ = client.eval_json(None, TILE_RESTORE_JS, false, Duration::from_secs(5)).await;
@@ -522,25 +585,18 @@ window.__domcastReady = (async () => {{
                     .and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok())
                     .and_then(|b| image::load_from_memory(&b).ok())
                     .map(|i| i.into_rgb8());
-                let num = |k: &str| r.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0).round().max(0.0) as u32;
                 if let Some(img) = img {
-                    let (x, y) = (num("x").min(img.width()), num("y").min(img.height()));
-                    let (w, h) = (num("w").min(img.width() - x), num("h").min(img.height() - y));
-                    if w >= 8 && h >= 8 {
-                        let crop = image::imageops::crop_imm(&img, x, y, w, h).to_image();
-                        if let Some(m) = domcast_tiles::compare_region(&rgb, rw, rh, crop.as_raw(), w, h) {
-                            check.ssim = Some((m.ssim * 10_000.0).round() / 10_000.0);
-                            check.mad = Some((m.mad * 100.0).round() / 100.0);
-                            check.ok = m.ok();
-                        }
-                    } else {
-                        check.note = Some("region too small to compare".into());
-                        check.ok = true;
-                    }
+                    compare_visible(&mut check, &r, &img, (rw, rh, rgb));
                 }
             }
         }
         tile_regions.push(check);
+    }
+    // An element nothing brings into view (e.g. a closed drawer) is judged by its other instant:
+    // one that never could be compared fails.
+    let shown: Vec<u32> = tile_regions.iter().filter(|c| c.ok && c.ssim.is_some()).map(|c| c.id).collect();
+    for c in tile_regions.iter_mut().filter(|c| c.note.as_deref() == Some(OUT_OF_VIEW)) {
+        c.ok = shown.contains(&c.id);
     }
 
     // Recorded state: what was on screen, by playback and by seek.

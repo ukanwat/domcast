@@ -37,6 +37,8 @@ impl Drop for InFlight<'_> {
 
 /// Sheet reads [`RecordingSession::pump`] has in flight at once.
 const SHEET_READS_AT_ONCE: usize = 16;
+/// Resource loads it has in flight at once (what a browser opens to one host).
+const LOADS_AT_ONCE: usize = 6;
 
 /// Runtime-agnostic async driver: owns a [`CdpTransport`] and a [`RecorderEngine`], sends the
 /// engine's commands and feeds results and events back. No timers or spawning: the host calls
@@ -52,6 +54,8 @@ pub struct RecordingSession<T: CdpTransport, S: EventSink = ArchiveSink> {
     /// delay a state read. Sheets go first: readiness waits on them, never on asset bytes.
     sheets: Mutex<std::collections::VecDeque<CdpCommand>>,
     background: Mutex<std::collections::VecDeque<CdpCommand>>,
+    /// Resources asked of the browser's loader again, next to the reads above.
+    loads: Mutex<std::collections::VecDeque<CdpCommand>>,
     /// CDP commands sent and not answered yet: (method, sent at), by send order.
     in_flight: Mutex<std::collections::BTreeMap<u64, (String, u64)>>,
     sends: std::sync::atomic::AtomicU64,
@@ -72,10 +76,11 @@ impl<T: CdpTransport> RecordingSession<T, ArchiveSink> {
     /// Ends the recording and returns the archive to pack.
     pub async fn finish(&self) -> PendingArchive {
         self.end().await;
-        self.engine()
-            .sink_mut()
-            .take()
-            .expect("ArchiveSink receives on_end from RecorderEngine::end")
+        let mut engine = self.engine();
+        let lost = engine.lost().clone();
+        let mut pending = engine.sink_mut().take().expect("ArchiveSink receives on_end from RecorderEngine::end");
+        pending.lost = lost;
+        pending
     }
 }
 
@@ -87,6 +92,7 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
             clock: Box::new(clock),
             sheets: Mutex::new(std::collections::VecDeque::new()),
             background: Mutex::new(std::collections::VecDeque::new()),
+            loads: Mutex::new(std::collections::VecDeque::new()),
             in_flight: Mutex::new(Default::default()),
             sends: Default::default(),
             pump_waker: Mutex::new(None),
@@ -188,6 +194,9 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
         // Sheet reads go out up to `SHEET_READS_AT_ONCE` at a time (CDP pipelines them; each
         // ends in its response or error): a new document's first keyframe waits for its
         // sheets' first reads, and one round trip each took seconds on a page with 100 sheets.
+        // Resource loads may wait on a server, so they run beside the reads: a read queued
+        // while they do starts at once.
+        let mut loading = None;
         loop {
             let (queue, batch) = {
                 let sheets = self.sheets.lock().unwrap_or_else(|e| e.into_inner());
@@ -198,10 +207,27 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
                 }
             };
             if batch.is_empty() {
-                break;
+                if loading.is_none() {
+                    let loads: Vec<_> = self.loads.lock().unwrap_or_else(|e| e.into_inner()).iter().take(LOADS_AT_ONCE).cloned().collect();
+                    let k = loads.len();
+                    if k == 0 {
+                        break;
+                    }
+                    loading = Some((k, Box::pin(futures_util::future::join_all(loads.into_iter().map(|cmd| self.execute(vec![cmd]))))));
+                }
+                let Some((k, run)) = loading.as_mut() else { break };
+                if let futures_util::future::Either::Left(_) = futures_util::future::select(run, Box::pin(self.queued(false))).await {
+                    self.loads.lock().unwrap_or_else(|e| e.into_inner()).drain(..*k);
+                    n += *k;
+                    loading = None;
+                }
+                continue;
             }
             let k = batch.len();
-            futures_util::future::join_all(batch.into_iter().map(|cmd| self.execute(vec![cmd]))).await;
+            // What a read asks for next is queued in its turn (a resource sweep's many reads
+            // wait behind any sheet read).
+            let asset = !batch[0].is_sheet_read();
+            futures_util::future::join_all(batch.into_iter().map(|cmd| self.run_chain(vec![cmd], false, asset, false))).await;
             queue.lock().unwrap_or_else(|e| e.into_inner()).drain(..k);
             n += k;
         }
@@ -211,11 +237,17 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
     /// Resolves once [`Self::pump`] has work: a notification from the queueing side, not a poll.
     /// The host's pump loop is `loop { work_queued().await; pump().await; }`.
     pub fn work_queued(&self) -> impl std::future::Future<Output = ()> + '_ {
+        self.queued(true)
+    }
+
+    /// Resolves once a sheet or asset read is queued, or (`loads`) a resource load.
+    fn queued(&self, loads: bool) -> impl std::future::Future<Output = ()> + '_ {
         std::future::poll_fn(move |cx| {
             // Registered before the check: a read queued in between still wakes this task.
             *self.pump_waker.lock().unwrap_or_else(|e| e.into_inner()) = Some(cx.waker().clone());
             let empty = self.sheets.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
-                && self.background.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+                && self.background.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+                && !(loads && !self.loads.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
             if empty { std::task::Poll::Pending } else { std::task::Poll::Ready(()) }
         })
     }
@@ -234,6 +266,8 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
             self.sheets.lock().unwrap_or_else(|e| e.into_inner()).push_back(cmd);
         } else if cmd.is_asset_read() {
             self.background.lock().unwrap_or_else(|e| e.into_inner()).push_back(cmd);
+        } else if cmd.is_resource_load() {
+            self.loads.lock().unwrap_or_else(|e| e.into_inner()).push_back(cmd);
         } else {
             return Some(cmd);
         }
@@ -241,6 +275,11 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
             w.wake();
         }
         None
+    }
+
+    /// [`Self::defer`] for each; returns the ones to run here.
+    fn defer_all(&self, cmds: Vec<CdpCommand>) -> Vec<CdpCommand> {
+        cmds.into_iter().filter_map(|c| self.defer(c)).collect()
     }
 
     pub async fn tick(&self) {
@@ -264,6 +303,7 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
         if took >= 5.0 || wait >= 5.0 {
             super::trace(|| serde_json::json!({ "ev": "engtick", "ms": took.round(), "wait": wait.round() }));
         }
+        let cmds = self.defer_all(cmds);
         let _ = self.run_chain(cmds, true, true, true).await;
     }
 
@@ -413,11 +453,12 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
     /// reads are abandoned, in flight or queued (their answers are ignored), so the new
     /// document's reads never wait on the old one's.
     async fn run_cmds(&self, cmds: Vec<CdpCommand>, ordered: bool, defer: bool) -> Result<(), SessionError> {
+        let cmds = if defer { self.defer_all(cmds) } else { cmds };
         self.run_chain(cmds, ordered, defer, false).await
     }
 
+    /// Runs `cmds` themselves; `defer` is about what they ask for next.
     async fn run_chain(&self, cmds: Vec<CdpCommand>, ordered: bool, defer: bool, abandon: bool) -> Result<(), SessionError> {
-        let cmds = if defer { cmds.into_iter().filter_map(|c| self.defer(c)).collect() } else { cmds };
         let doc = abandon.then(|| self.engine().doc_gen());
         let mut abandoned = false;
         // Each command with its answer once it came (a pipelined batch answers ahead).
@@ -498,7 +539,7 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
                     super::trace(|| serde_json::json!({ "ev": "eng", "m": m, "ms": took.round(), "wait": wait.round() }));
                 }
             }
-            let more: Vec<CdpCommand> = if defer { more.into_iter().filter_map(|c| self.defer(c)).collect() } else { more };
+            let more = if defer { self.defer_all(more) } else { more };
             for c in more.into_iter().rev() {
                 queue.push_front((c, None));
             }

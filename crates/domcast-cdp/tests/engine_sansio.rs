@@ -1367,7 +1367,10 @@ fn child_frames_are_read_at_once_and_shown_together() {
             }
             Some("S3") => engine.handle_response(cmd.followup, Err(()), 300),
             Some(s) => {
-                order.push(s.to_string());
+                // Asset byte reads (the frame's resource list) take their own queue.
+                if !cmd.is_asset_read() {
+                    order.push(s.to_string());
+                }
                 let r = if cmd.method == "DOM.getDocument" {
                     s2_reads += usize::from(s == "S2");
                     let text = if s == "S1" { "frame one" } else if s2_reads == 1 { "frame two, early" } else { "frame two" };

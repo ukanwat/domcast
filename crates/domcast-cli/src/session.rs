@@ -414,8 +414,8 @@ async fn handle_control_conn(
             let do_opt = parsed.get("opt").and_then(|v| v.as_bool()).unwrap_or(false);
             let recorder = rec_slot.lock().await.take();
             let result = match recorder {
-                Some(rec) => match rec.stop().await {
-                    Ok(mut archive) => {
+                Some(rec) => match rec.stop_with_report().await {
+                    Ok((mut archive, report)) => {
                         if do_opt
                             && let Ok(lean) = optimize_no_bigger(&archive, None, &OptimizeOpts::default())
                         {
@@ -427,7 +427,10 @@ async fn handle_control_conn(
                             let _ = std::fs::remove_file(&journal);
                         }
                         match save_res {
-                            Ok(info) => (200, info),
+                            Ok(mut info) => {
+                                info["lost_assets"] = json!(report.lost);
+                                (200, info)
+                            }
                             Err(e) => (500, json!({ "ok": false, "error": e })),
                         }
                     }

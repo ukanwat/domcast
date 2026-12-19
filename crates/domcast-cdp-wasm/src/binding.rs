@@ -309,7 +309,7 @@ impl Recorder {
     }
 
     /// Ends the recording: resolves to `{ bytes: Uint8Array, report: string }` where `report`
-    /// is JSON `{ selfCheck, reads, unresolved, final }` (`final`: metrics of the engine's
+    /// is JSON `{ selfCheck, reads, unresolved, lost, final }` (`final`: metrics of the engine's
     /// final state read). Rejects if no page state was ever captured.
     pub fn stop(&self) -> Promise {
         let inner = self.inner.clone();
@@ -346,6 +346,7 @@ impl Recorder {
                 "selfCheck": pending.self_check,
                 "reads": inner.session.read_stats().await,
                 "unresolved": pending.missing_urls(),
+                "lost": pending.lost_assets(),
                 "final": pending.final_frame.as_ref().map(|f| tree_metrics(&f.tree)),
             });
             let archive = pending.finalize().map_err(err)?;
