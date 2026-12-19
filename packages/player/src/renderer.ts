@@ -12,7 +12,6 @@ import {
 } from "./sanitize";
 import type {
   AssetTracker,
-  AudioTrack,
   CssPayload,
   DcastDocument,
   DcastEvent,
@@ -66,11 +65,6 @@ interface PendingFrame {
   iframe: HTMLIFrameElement;
   id: number;
   frame: FrameSnapshot;
-}
-
-interface AudioEntry {
-  el: HTMLAudioElement;
-  track: AudioTrack;
 }
 
 /** CSSStyleSheet constructor of the realm that owns `doc` (cross-realm constructed sheets throw NotAllowedError). */
@@ -291,10 +285,8 @@ export class DcastRenderer {
   #nowMs = 0;
   /** Animations the player paused (not the page). */
   #frozen = new WeakSet<Animation>();
-  #audioEntries: AudioEntry[] = [];
-  /** Pixel tiles + synced media (`media.min.js`), set once loaded. */
+  /** Pixel tiles + synced media and sound (`media.min.js`), set once loaded. */
   media: MediaExt | null = null;
-  #audioInitialized = false;
 
   #currentKfIdx = -1;
   #currentEventIdx = 0;
@@ -530,7 +522,6 @@ export class DcastRenderer {
   }
 
   #syncAudio(ms: number): void {
-    this.#syncTracks(ms);
     this.media?.sync(ms, this.#playing, this.#rate, this.#muted);
   }
 
@@ -542,16 +533,6 @@ export class DcastRenderer {
   }
 
   destroy(): void {
-    for (const entry of this.#audioEntries) {
-      try {
-        entry.el.pause();
-        entry.el.removeAttribute("src");
-        entry.el.load?.();
-      } catch {
-        // Ignore teardown errors
-      }
-    }
-    this.#audioEntries.length = 0;
     this.media?.destroy();
     this.#nodeMap.clear();
     this.#frameDocs.clear();
@@ -1539,57 +1520,6 @@ export class DcastRenderer {
         anim.currentTime = Math.max(0, ms - start);
       } catch (e) {
         console.debug("domcast: animation not timed", e);
-      }
-    }
-  }
-
-  #initAudio(): void {
-    if (this.#audioInitialized) return;
-    this.#audioInitialized = true;
-    const tracks = this.#dcast.audio;
-    if (!tracks || tracks.length === 0 || typeof Audio === "undefined") return;
-    for (const track of tracks) {
-      const url = this.#assetUrls.get(track.asset);
-      if (!url) continue;
-      try {
-        const el = new Audio(url);
-        el.preload = "auto";
-        el.volume = Math.max(0, Math.min(1, track.gain ?? 1));
-        el.muted = this.#muted;
-        this.#audioEntries.push({ el, track });
-      } catch {
-        // Ignore unsupported audio environment
-      }
-    }
-  }
-
-  #syncTracks(ms: number): void {
-    if (!this.#dcast.audio || this.#dcast.audio.length === 0) return;
-    this.#initAudio();
-    for (const { el, track } of this.#audioEntries) {
-      const trackLocalSec = (ms - track.startMs + (track.offsetMs ?? 0)) / 1000;
-      const inRange = ms >= track.startMs;
-      try {
-        el.playbackRate = this.#rate;
-        if (!inRange) {
-          if (!el.paused) el.pause();
-          el.currentTime = Math.max(0, (track.offsetMs ?? 0) / 1000);
-          continue;
-        }
-        if (Math.abs(el.currentTime - trackLocalSec) > 0.15) {
-          el.currentTime = Math.max(0, trackLocalSec);
-        }
-        if (this.#playing && !this.#muted) {
-          if (el.paused) {
-            el.play()?.catch(() => {
-              // Ignore autoplay restriction rejections
-            });
-          }
-        } else if (!el.paused) {
-          el.pause();
-        }
-      } catch {
-        // Ignore audio seek errors before metadata loads
       }
     }
   }

@@ -21,7 +21,7 @@
  *   as a Web Animation on its element, at `t - start` for every t in it: playback and seek alike.
  */
 import { createLiveMedia, type LiveMediaStats } from "./live-media";
-import type { DcastDocument, DcastEvent, MediaPayload, Transition } from "./types";
+import type { AudioTrack, DcastDocument, DcastEvent, MediaPayload, Transition } from "./types";
 
 export interface MediaHost {
   doc: DcastDocument;
@@ -399,6 +399,8 @@ export function create(host: MediaHost): MediaExt {
   };
   let indexed = 0;
   let muted = false;
+  /** The recording's audio tracks (`doc.audio`), made at the first sync. */
+  let tracks: Array<{ el: HTMLAudioElement; track: AudioTrack }> | undefined;
   const live = host.live ? createLiveMedia({ ...host, track: host.live, paint }) : null;
 
   const index = (): void => {
@@ -506,6 +508,51 @@ export function create(host: MediaHost): MediaExt {
     }
   };
 
+  const syncTracks = (ms: number, playing: boolean, rate: number): void => {
+    if (!tracks) {
+      tracks = [];
+      if (typeof Audio === "undefined") return;
+      for (const track of host.doc.audio || []) {
+        const url = host.assetUrls.get(track.asset);
+        if (!url) continue;
+        try {
+          const el = new Audio(url);
+          el.preload = "auto";
+          el.volume = Math.max(0, Math.min(1, track.gain ?? 1));
+          el.muted = muted;
+          tracks.push({ el, track });
+        } catch {
+          // Ignore unsupported audio environment
+        }
+      }
+    }
+    for (const { el, track } of tracks) {
+      const trackLocalSec = (ms - track.startMs + (track.offsetMs ?? 0)) / 1000;
+      try {
+        el.playbackRate = rate;
+        if (ms < track.startMs) {
+          if (!el.paused) el.pause();
+          el.currentTime = Math.max(0, (track.offsetMs ?? 0) / 1000);
+          continue;
+        }
+        if (Math.abs(el.currentTime - trackLocalSec) > 0.15) {
+          el.currentTime = Math.max(0, trackLocalSec);
+        }
+        if (playing && !muted) {
+          if (el.paused) {
+            el.play()?.catch(() => {
+              // Ignore autoplay restriction rejections
+            });
+          }
+        } else if (!el.paused) {
+          el.pause();
+        }
+      } catch {
+        // Ignore audio seek errors before metadata loads
+      }
+    }
+  };
+
   /** A host video's frame for the synced time is on its image: true, or false if it can't be.
    *  Woken by the video's own events and by each frame shown. */
   const hostSettled = (h: Host): Promise<boolean> =>
@@ -532,6 +579,7 @@ export function create(host: MediaHost): MediaExt {
     stats: live ? () => live.stats() : undefined,
     sync(ms, playing, rate, m) {
       muted = m;
+      if (host.doc.audio?.length) syncTracks(ms, playing, rate);
       index();
       touched.clear();
       live?.pump(muted);
@@ -649,6 +697,15 @@ export function create(host: MediaHost): MediaExt {
       if (failed.length) throw Object.assign(new Error(`domcast: nodes ${failed.join(", ")} could not be painted`), { nodes: failed });
     },
     destroy() {
+      for (const { el } of tracks || []) {
+        try {
+          el.pause();
+          el.removeAttribute("src");
+          el.load?.();
+        } catch {
+          // Ignore teardown errors
+        }
+      }
       live?.destroy();
       for (const h of hosts.values()) {
         h.v.pause();
