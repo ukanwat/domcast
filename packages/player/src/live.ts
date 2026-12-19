@@ -185,6 +185,10 @@ const store = (db: IDBDatabase, mode: IDBTransactionMode) => db.transaction("a",
 
 const REF = /dcast:\/\/a\/([0-9a-f]{16})/g;
 
+/** A font (712 bytes, scripts/blank-font.py) whose one glyph, for every character (an emoji with a variation selector too),
+ *  draws nothing and takes no room. */
+const BLANK = "AAEAAAAKAIAAAwAgT1MvMkEYP0MAAAEoAAAAYGNtYXBHZD8jAAABkAAAANBnbHlmAAAAAAAAAmgAAAABaGVhZF8WQOAAAACsAAAANmhoZWEAAQACAAAA5AAAACRobXR4AAAAAAAAAYgAAAAGbG9jYQAAAAAAAAJgAAAABm1heHAAAwACAAABCAAAACBuYW1lAKdqyAAAAmwAAAA8cG9zdAADAAAAAAKoAAAAIAABAAAAAQAA1RZGQF8PPPUAAwPoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwACAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAEAAAACAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAAAAwAAAZAABQAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAPz8/PwAAACD//wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAIAAAAFAAAAFAADAAoAAAC0AA4AAACgAAAAAgD+DgAAACAAAAAAAP4PAAAAIAAAAAAAAAAfAAAg3wAgAP8AIQD/ACIA/wAjAP8AJAD/ACUA/wAmAP8AJwD/ACgA/wApAP8AKgD/ACsA/wAsAP8ALQD/AC4A/wAvAP8AMAD/ADEA/wAyAP8B8AD/AfEA/wHyAP8B8wD/AfQA/wH1AP8B9gD/AfcA/wH4AP8B+QD/AfoA/wANAAAAAAAcAAAAAAAAAAEAAAAgABD//wAAAAEAAAAAAAAAAAAAAAAAAAAEADYAAQAAAAAAAQABAAAAAQAAAAAAAgABAAEAAwABBAkAAQACAAIAAwABBAkAAgACAARiUgBiAFIAAwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+
 /**
  * Live player for a `domcast rec --stream` WebSocket. Same API as `createPlayer`, plus live
  * stats, rejoin, and takeover. Importing this module also makes `createPlayer(el, { src:
@@ -420,6 +424,8 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   /** What the frames of the newest document refer to: the server sends nothing for an older one,
    *  so a font only that one used (its `lacks` stay) must not hold a frame. */
   let docRefs = new Set<string>();
+  /** The characters past Latin-1 (which every subset has) in the newest document's frames. */
+  let drawn = new Set<string>();
   const inDoc = (font: string): boolean => docRefs.has(font) || [...docRefs].some((h) => cssTexts.get(h)?.includes(font));
   const closure = async (text: string, superseded: () => boolean): Promise<void> => {
     const sheets = [...new Set([...text.matchAll(SHEET_REF)].map((m) => m[1]))];
@@ -516,6 +522,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         wheeled.clear();
         remoteFocus = null;
         followedFocus = null;
+        holding.clear();
       }
       remoteVal.clear();
       remoteScroll.clear();
@@ -589,6 +596,43 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     } else if (predictable(active)) keyboard?.focus({ preventScroll: true });
   };
 
+  // Which font draws a character is known only once the page has drawn it: a font here may be a
+  // subset without it, and one the page falls back to is not here at all. So a typed character
+  // the page has not shown yet has its place in the text (value, caret) but is not painted, until
+  // the page's own frame brings it, with the font it needs (`closure`). The rest is as before.
+  /** Inputs with such text: their `style` before and with the blank font put first for it. */
+  const holding = new Map<HTMLElement, { chars: string; face: FontFace; was: string | null; now: string | null }>();
+  const undrawn = (c: string): boolean => c > "\xff" && (!drawn.has(c) || [...assets.lacks].some(([h, chars]) => chars.includes(c) && inDoc(h)));
+  const holdText = (): void => {
+    const want = new Map<HTMLElement, string>();
+    for (const o of ops) {
+      const el = o.k === "edit" && [...o.ins].some(undrawn) && (rnode(o.id) as HTMLInputElement | null);
+      // Whole characters as read (a letter and its marks): a browser draws each in one font.
+      if (el) for (const { segment } of new Intl.Segmenter().segment(el.value)) if ([...segment].some(undrawn)) want.set(el, (want.get(el) ?? "") + segment);
+    }
+    for (const [el, h] of holding) {
+      // (A `style` the page wrote meanwhile is the page's.)
+      const kept = el.getAttribute("style") === h.now;
+      if (kept && want.get(el) === h.chars) {
+        want.delete(el);
+        continue;
+      }
+      holding.delete(el);
+      el.ownerDocument.fonts.delete(h.face);
+      if (kept) h.was === null ? el.removeAttribute("style") : el.setAttribute("style", h.was);
+    }
+    for (const [el, chars] of want) {
+      const d = el.ownerDocument;
+      // (In either case: `text-transform`.)
+      const range = [...new Set(chars + chars.toUpperCase() + chars.toLowerCase())].map((c) => `U+${c.codePointAt(0)!.toString(16)}`).join();
+      const face = new (d.defaultView as unknown as typeof globalThis).FontFace("dc-hold", Uint8Array.from(atob(BLANK), (c) => c.charCodeAt(0)), { unicodeRange: range });
+      d.fonts.add(face);
+      const was = el.getAttribute("style");
+      el.style.setProperty("font-family", `dc-hold,${getComputedStyle(el).fontFamily}`, "important");
+      holding.set(el, { chars, face, was, now: el.getAttribute("style") });
+    }
+  };
+
   /** Sets every predicted property to the page's value plus the ops not acked yet. */
   const reconcile = (touched: Iterable<string> = []): void => {
     const keys = new Set<string>(touched);
@@ -624,6 +668,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         if (el && want !== undefined && el.selectedIndex !== want) el.selectedIndex = want;
       }
     }
+    holdText();
     pstats.pending = ops.length;
   };
 
@@ -794,6 +839,8 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         for (const m of text.matchAll(REF_ANY)) docRefs.add(m[1]);
         if (!newDoc && !(type === EVENTS && swapping())) await closure(text, superseded);
         if (superseded()) break;
+        if (newDoc) drawn = new Set();
+        for (const c of text.match(/[^\0-\xff]/gu) ?? []) drawn.add(c);
         if (t0 === null && type === KF) t0 = wallNow() + offset - evs[0][0];
         append(evs, seq, b.length, type === EVENTS && seq > joinSeq);
         if (t0 !== null) {
