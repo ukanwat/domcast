@@ -15,11 +15,11 @@ domcast-opt = { path = "../domcast-opt" }
 serde.workspace = true
 serde_json.workspace = true
 wasm-bindgen = "=0.2.130"
-js-sys = "0.3"
+js-sys = { version = "0.3", optional = true }
 
 [features]
 default = ["core", "opt"]
 # JS exports of the core module: decode/encode/inspect/search/diff/patch/redact/edit/concat/verify.
-core = []
+core = ["dep:js-sys"]
 # JS export of the opt module: font subsetting + WebP transcoding (`domcast opt`).
-opt = []
+opt = ["dep:js-sys"]

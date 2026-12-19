@@ -10,6 +10,7 @@ default = ["native", "tiles"]
 # Without it only the transport-agnostic recording core (`engine`) is built (wasm32-ready).
 native = [
     "dep:tokio",
+    "dep:futures-util",
     "dep:tokio-tungstenite",
     "dep:reqwest",
     "dep:tempfile",
@@ -28,7 +29,7 @@ domcast-tiles = { path = "../domcast-tiles", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-futures-util.workspace = true
+futures-util = { workspace = true, optional = true }
 url.workspace = true
 base64.workspace = true
 sha2.workspace = true
