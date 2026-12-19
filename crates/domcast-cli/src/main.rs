@@ -24,7 +24,7 @@ use domcast_format::{
 };
 use domcast_opt::{
     AudioAddition, EditOpts, OptimizeOpts, PatchOp, PatchOpts, PatchSpec, compress_idle_opts,
-    concat, edit, optimize, patch, verify_no_pii,
+    concat, edit, optimize, patch, pattern_matches, verify_no_pii, verify_patterns,
 };
 use error::{CliError, EXIT_OK};
 use export::{HtmlBundleOpts, build_standalone_html};
@@ -1376,6 +1376,20 @@ fn cmd_patch(
         });
     }
 
+    // The text rules' own patterns: `--verify-no-pii` also requires that none of them still
+    // matches anywhere (a replacement that reintroduces its own pattern is not a residue).
+    let own_patterns: Vec<String> = ops
+        .iter()
+        .filter_map(|op| match op {
+            PatchOp::Redact { pattern: Some(p), placeholder, .. } => {
+                Some((p.clone(), placeholder.clone().unwrap_or_default()))
+            }
+            PatchOp::Replace { pattern, with, .. } => Some((pattern.clone(), with.clone())),
+            _ => None,
+        })
+        .filter(|(p, with)| !pattern_matches(p, with).unwrap_or(true))
+        .map(|(p, _)| p)
+        .collect();
     let report = patch(
         &mut archive,
         &PatchSpec { ops },
@@ -1392,7 +1406,8 @@ fn cmd_patch(
     })?;
 
     if args.verify_no_pii {
-        let findings = verify_no_pii(&archive);
+        let mut findings = verify_no_pii(&archive);
+        findings.extend(verify_patterns(&archive, &own_patterns).unwrap_or_default());
         if !findings.is_empty() {
             let summary = format!(
                 "PII verification failed: {} residual finding(s) detected (first: {:?} at {})",

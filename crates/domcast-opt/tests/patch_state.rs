@@ -460,3 +460,85 @@ fn redacting_a_recorded_tiled_canvas_removes_its_track() {
     let back = DcastArchive::decode(&a.encode().unwrap()).unwrap();
     assert!(domcast_format::verify_invariants(&back).is_empty(), "{:?}", domcast_format::verify_invariants(&back));
 }
+
+fn text_rules(patterns: &[&str]) -> PatchSpec {
+    PatchSpec {
+        ops: patterns
+            .iter()
+            .map(|p| PatchOp::Redact { selector: None, pattern: Some((*p).into()), placeholder: Some("[REDACTED]".into()), blur_class: None, range: None })
+            .collect(),
+    }
+}
+
+const EMAIL: &str = r"re:/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/";
+
+/// Repro of the register-page leak: typed values are recorded per keystroke, so the email and
+/// name appear as every prefix ("j", "ja", … "jane.doe@exam"), which no pattern matches alone.
+#[test]
+fn keystroke_prefixes_of_a_matched_value_are_redacted_at_every_moment() {
+    let email = "jane.doe@example.com";
+    let name = "Jane Doe";
+    let mut events = Vec::new();
+    for (i, n) in (1..=email.len()).enumerate() {
+        let t = 100 + 50 * i as u64;
+        events.push(json!([t, "inp", {"epoch": 0, "id": 10, "val": &email[..n]}]));
+        // Some pages mirror the value into the attribute too.
+        events.push(json!([t, "mut", {"epoch": 0, "attr": [[10, "value", &email[..n]]]}]));
+    }
+    for (i, n) in (1..=name.len()).enumerate() {
+        events.push(json!([2000 + 50 * i as u64, "inp", {"epoch": 0, "id": 11, "val": &name[..n]}]));
+    }
+    // A later state shows the name in text too, and the first input is cleared again.
+    events.push(json!([3000, "mut", {"epoch": 0, "add": [{"p": 4, "n": [12, "p", {}, [[13, "#t", "Welcome, Jane Doe!"]]]}]}]));
+    events.push(json!([3100, "inp", {"epoch": 0, "id": 10, "val": ""}]));
+    let mut a = doc(json!([[10, "input", {"type": "email", "name": "email"}, []], [11, "input", {"name": "full_name"}, []]]), json!(events));
+    patch(&mut a, &text_rules(&[EMAIL, "re:/Jane Doe/"]), &PatchOpts::default()).unwrap();
+
+    for t in moments(&a.doc) {
+        let dom = reconstruct_at(&a.doc, t).unwrap();
+        for id in [10u32, 11] {
+            let v = dom.inputs.get(&id).and_then(|i| i.val.clone()).unwrap_or_default();
+            assert!(v.is_empty() || v == "[REDACTED]", "at {t}ms input {id} shows {v:?}");
+        }
+    }
+    let json = serde_json::to_string(&a.doc).unwrap();
+    for leak in ["jane", "Jane", "@example", "doe"] {
+        assert!(!json.contains(leak), "{leak} leaked");
+    }
+    // The text keeps its context: only the match is replaced where it occurs literally.
+    assert_eq!(reconstruct_at(&a.doc, 5000).unwrap().text_content(12), "Welcome, [REDACTED]!");
+    assert!(verify_no_pii(&a).is_empty());
+    assert!(domcast_opt::verify_patterns(&a, &[EMAIL.into(), "re:/Jane Doe/".into()]).unwrap().is_empty());
+}
+
+/// Repro of the register-page leak: the email in links is percent-encoded
+/// (`/login?prefill_email=jane.doe%40example.com`), with entities and form encoding too.
+#[test]
+fn encoded_copies_in_urls_are_matched_redacted_and_verified() {
+    let hrefs = [
+        "/login?prefill_email=jane.doe%40example.com",
+        "/register?email=jane.doe%2540example.com&name=Jane+Doe",
+        "https://x.test/?e=jane&#46;doe&#64;example.com",
+    ];
+    let links: Vec<Value> = hrefs.iter().enumerate().map(|(i, h)| json!([20 + i as u32 * 2, "a", {"href": h, "class": "nav"}, [[21 + i as u32 * 2, "#t", "Sign in"]]])).collect();
+    let mut a = doc(json!(links), json!([
+        [500, "mut", {"epoch": 0, "add": [{"p": 4, "n": [40, "a", {"href": "/u?prefill_email=jane.doe%40example.com"}, []]}]}],
+        [600, "net", {"method": "GET", "url": "https://api.test/check?email=jane.doe%40example.com", "status": 200, "durMs": 3}]
+    ]));
+    let before = verify_no_pii(&a);
+    assert!(before.len() >= 4, "the shared normaliser lets verify see encoded emails: {before:?}");
+    assert!(!domcast_opt::verify_patterns(&a, &["re:/Jane Doe/".into()]).unwrap().is_empty(), "Jane+Doe is a match");
+
+    patch(&mut a, &text_rules(&[EMAIL, "re:/Jane Doe/"]), &PatchOpts::default()).unwrap();
+    assert!(verify_no_pii(&a).is_empty(), "{:?}", verify_no_pii(&a));
+    assert!(domcast_opt::verify_patterns(&a, &[EMAIL.into(), "re:/Jane Doe/".into()]).unwrap().is_empty());
+    let json = serde_json::to_string(&a.doc).unwrap();
+    for leak in ["jane", "Jane", "40example", "%40"] {
+        assert!(!json.contains(leak), "{leak} leaked: {json}");
+    }
+    // Unrelated attributes and text are untouched.
+    let dom = reconstruct_at(&a.doc, 1000).unwrap();
+    assert_eq!(dom.text_content(20), "Sign in");
+    let VNode::Element { attrs, .. } = &dom.nodes[&20] else { panic!() };
+    assert_eq!(attrs.get("class").map(String::as_str), Some("nav"));
+}
