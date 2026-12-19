@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>WebAssembly in the browser - domcast field notes</title>
+<link rel="stylesheet" href="article.css">
+</head>
+<body>
+<header><strong>domcast field notes</strong><a href="#history">History</a><a href="#design">Design</a><a href="#browsers">Browsers</a><a href="#tooling">Tooling</a></header>
+<main>
+<aside>
+  <b>Contents</b>
+  <ol><li><a href="#history">History</a></li><li><a href="#design">Design</a></li><li><a href="#browsers">Browser support</a></li><li><a href="#tooling">Tooling</a></li><li><a href="#limits">Limits</a></li></ol>
+</aside>
+<article>
+  <h1>WebAssembly in the browser</h1>
+  <p class="lede">A short, original explainer written for the domcast test suite.</p>
+  <div class="infobox">
+    <img src="article-diagram.svg" alt="Source compiles to a .wasm module that runs in a virtual machine" width="240">
+    <table><tr><th>Kind</th><td>Binary instruction format</td></tr><tr><th>Runs in</th><td>Every major browser</td></tr><tr><th>Text form</th><td><code>.wat</code></td></tr></table>
+  </div>
+  <p>WebAssembly is a compact binary format for a stack-based virtual machine. A browser validates a module, compiles it ahead of time or in tiers, and runs it next to JavaScript in the same sandbox. Code written in Rust, C, C++, Go and many other languages can target it.</p>
+  <figure><img src="article-hero.png" alt="Abstract gradient illustration" width="480" height="240"><figcaption>Figure 1. A module is a set of functions, memories, tables and globals.</figcaption></figure>
+  <h2 id="history">History</h2>
+  <p>The format grew out of earlier experiments with typed subsets of JavaScript. Browser vendors agreed on a minimum viable product, shipped it, and then extended it with threads, SIMD, reference types, tail calls and garbage-collected structs.</p>
+  <h2 id="design">Design</h2>
+  <p>Modules declare their imports and exports. Linear memory is a resizable array of bytes that the host can read and write. Control flow is structured, which makes validation a single linear pass, and there are no raw jumps.</p>
+  <figure><img src="article-chart.png" alt="Bar chart of module sizes" width="360" height="200"><figcaption>Figure 2. Sizes of seven sample modules after optimisation.</figcaption></figure>
+  <h2 id="browsers">Browser support</h2>
+  <table>
+    <tr><th>Browser</th><th>Engine</th><th>Streaming compile</th></tr>
+    <tr><td>Chrome</td><td>V8</td><td>Yes</td></tr>
+    <tr><td>Firefox</td><td>SpiderMonkey</td><td>Yes</td></tr>
+    <tr><td>Safari</td><td>JavaScriptCore</td><td>Yes</td></tr>
+  </table>
+  <p>Every browser that matters today can instantiate a module straight from a network stream, so compilation overlaps with the download.</p>
+  <h2 id="tooling">Tooling</h2>
+  <p>Toolchains such as <code>wasm-bindgen</code> generate the glue between JavaScript and a module. Optimisers shrink the binary, and debuggers map instructions back to source lines.</p>
+  <figure><img src="article-photo.jpg" alt="Noisy green test photograph" width="320" height="200"><figcaption>Figure 3. A photograph-like test image, stored as JPEG.</figcaption></figure>
+  <h2 id="limits">Limits</h2>
+  <p>A module cannot touch the DOM directly; it calls into JavaScript for that. Memory is bounded, and each call across the boundary has a small cost, so the browser remains the host of record.</p>
+</article>
+</main>
+</body>
+</html>

@@ -111,14 +111,14 @@ const SYSTEM_FONT = "/System/Library/Fonts/Supplemental/Andale Mono.ttf";
 
 const files = {};
 before(async () => {
-  for (const name of ["todo", "dashboard", "nav", "wiki"]) files[name] = join(fixtures, `${name}.dcast`);
+  for (const name of ["todo", "dashboard", "nav", "article"]) files[name] = join(fixtures, `${name}.dcast`);
   const syn = tmp("synthetic.dcast");
   writeFileSync(syn, await synthetic());
   files.synthetic = syn;
 });
 
 const bytesOf = (name) => readFileSync(files[name]);
-const NAMES = ["todo", "dashboard", "nav", "wiki", "synthetic"];
+const NAMES = ["todo", "dashboard", "nav", "article", "synthetic"];
 
 describe("decode / encode", () => {
   for (const name of NAMES) {
@@ -185,7 +185,7 @@ describe("inspect", () => {
 });
 
 describe("search / diff", () => {
-  const queries = { todo: ["release", "open", "Order"], dashboard: ["event", "1,2"], nav: ["sign", "dashboard"], wiki: ["WebAssembly", "browser"], synthetic: ["todo", "invoice"] };
+  const queries = { todo: ["release", "open", "Order"], dashboard: ["event", "1,2"], nav: ["sign", "dashboard"], article: ["WebAssembly", "browser"], synthetic: ["todo", "invoice"] };
   for (const name of NAMES) {
     test(`${name}: search and diff`, async () => {
       const bytes = bytesOf(name);
@@ -314,14 +314,15 @@ describe("edit / concat / verify / opt", () => {
     const w = await core.verify(broken);
     assert.equal(w.ok, false);
     assert.ok(w.violations.length > 0);
-    // The CLI prints its report, then the failure envelope; compare the report.
-    const { browser, ...c } = JSON.parse(r.stdout.split(/\n(?=\{)/)[0]);
+    // The CLI prints one JSON document: the failure envelope carrying the report; compare the report.
+    const { browser, error, ...c } = JSON.parse(r.stdout);
+    assert.equal(error.code, "VERIFY_FAILED");
     assert.equal(browser, null);
     assert.deepEqual(w, c);
   });
 
   test("concat", async () => {
-    const combos = [["todo", "dashboard"], ["nav", "synthetic", "todo"], ["wiki", "todo"]];
+    const combos = [["todo", "dashboard"], ["nav", "synthetic", "todo"], ["article", "todo"]];
     for (const combo of combos) {
       const out = tmp("concat.dcast");
       const c = ok("concat", ...combo.map((n) => files[n]), "-o", out);
@@ -355,7 +356,7 @@ describe("edit / concat / verify / opt", () => {
         if (args.length === 0) stats[name] = w.report;
       }
     }
-    assert.ok(stats.wiki.webp_converted > 0, "wiki images are transcoded to WebP");
+    assert.ok(stats.article.webp_converted > 0, "article images are transcoded to WebP");
     if (stats.font) assert.equal(stats.font.fonts_subsetted, 1, "the web font is subset");
   });
 });

@@ -26,6 +26,8 @@ describe.skipIf(!CHROME)("attachDomcast (real Chrome)", () => {
     const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
     const cast = await attachDomcast(page, { url: `http://127.0.0.1:${fixtures.port}/index.html` });
     await page.waitForLoadState("load");
+    // The page adds two timed items at 150/300 ms; click after them so the clicked items are 3 and 4.
+    await page.waitForFunction(() => document.querySelectorAll("#list li").length === 2);
     await page.fill("#name", "Ada");
     await page.click("#add");
     await page.click("#add");
