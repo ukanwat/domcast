@@ -54,7 +54,7 @@ pub struct Output {
 
 fn read(bytes: &[u8]) -> CoreResult<DcastArchive> {
     DcastArchive::decode(bytes).map_err(|e| {
-        CoreError::new("INVALID_DCAST", format!("Failed to decode archive: {e}"))
+        CoreError::new(e.code(), format!("Failed to decode archive: {e}"))
     })
 }
 

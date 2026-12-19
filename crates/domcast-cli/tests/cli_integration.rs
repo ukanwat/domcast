@@ -277,6 +277,23 @@ fn exit_codes_and_json_errors() {
     assert_eq!(v["ok"], false);
     assert_eq!(v["error"]["code"], "INVALID_RANGE");
 
+    // Exit 2 with its own code: asset table entries that share bytes (SCHEMA.md §1).
+    let bytes = std::fs::read(&sample).unwrap();
+    let meta_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let mut doc: Value = serde_json::from_reader(flate2::read::GzDecoder::new(&bytes[16..16 + meta_len])).unwrap();
+    for key in ["000000000000000a", "000000000000000b"] {
+        doc["assets"][key] = serde_json::json!({ "off": 0, "len": 1, "mime": "image/png" });
+    }
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut gz, &serde_json::to_vec(&doc).unwrap()).unwrap();
+    let meta = gz.finish().unwrap();
+    let overlap = tmp.path().join("overlap.dcast");
+    std::fs::write(&overlap, [&bytes[..8], &(meta.len() as u32).to_le_bytes(), &bytes[12..16], &meta, &bytes[16 + meta_len..]].concat()).unwrap();
+    let out = run(&["verify", overlap.to_str().unwrap(), "--json"]);
+    assert_eq!(out.status.code(), Some(2));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["error"]["code"], "ASSET_RANGE_OVERLAP", "{v}");
+
     // Exit 4: output already exists without --force
     let out = run(&[
         "opt",

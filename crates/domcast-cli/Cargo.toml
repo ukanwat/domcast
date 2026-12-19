@@ -40,3 +40,4 @@ futures-util.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+flate2.workspace = true

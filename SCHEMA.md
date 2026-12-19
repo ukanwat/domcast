@@ -18,7 +18,13 @@ Little-endian binary framing:
 | `16` | `meta_len` | `bytes` | Standard RFC 1952 gzip stream inflating to UTF-8 JSON (`DcastDocument`) |
 | `16 + meta_len` | `rest` | `bytes` | Concatenated raw binary asset pack referenced by `assets[hash].off` + `assets[hash].len` |
 
-**Inflate bound (readers MUST enforce).** The gzip trailer's `ISIZE` declares the JSON's uncompressed size. A reader rejects the file (`INVALID_DCAST`) if `ISIZE > min(max_json_bytes, 64 × meta_len)` (default `max_json_bytes` = 512 MiB; real recordings inflate < 10×), and stops inflating as soon as the stream produces more than `ISIZE` bytes. Writers therefore emit one gzip member whose JSON stays within the bound.
+### Decode limits (readers MUST enforce)
+A malformed or hostile file fails fast, in memory bounded by its own size plus the cap:
+- **One inflate cap per file**, default 512 MiB: the JSON section and every `enc: "gzip"` asset together.
+- **Every gzip member** (the JSON section, each gzip asset) is bounded: its trailer's `ISIZE` must be `≤ min(64 × its compressed size, what is left of the cap)` (real recordings inflate < 10×), checked before inflating, and inflation stops as soon as the stream produces more than `ISIZE` bytes. Otherwise the file is `INVALID_DCAST`.
+- **Asset ranges** `[off, off + len)` lie inside the asset pack (`ASSET_OUT_OF_BOUNDS`) and no two non-empty ranges overlap (`ASSET_RANGE_OVERLAP`), checked before any asset is inflated.
+
+Writers therefore emit one gzip member per section or asset, packed back to back.
 
 ### Decoding in Browser (Zero Dependencies)
 ```ts

@@ -109,13 +109,19 @@ pub fn decode(frame: &[u8]) -> Result<(u8, u32, &[u8]), FrameError> {
     Ok((frame[0], seq, &frame[HEADER_LEN..]))
 }
 
-/// JSON text of a payload (gunzipped if needed).
+/// JSON text of a payload (gunzipped if needed), inflated within the file format's bound:
+/// at most 64× the payload and 512 MiB (SCHEMA.md §1).
 pub fn json_text(payload: &[u8]) -> Result<Vec<u8>, FrameError> {
     if payload.starts_with(&[0x1f, 0x8b]) {
+        let limit = domcast_format::MAX_JSON_BYTES.min(domcast_format::MAX_INFLATE_RATIO * payload.len() as u64);
         let mut out = Vec::new();
         GzDecoder::new(payload)
+            .take(limit + 1)
             .read_to_end(&mut out)
             .map_err(|e| FrameError::Payload(e.to_string()))?;
+        if out.len() as u64 > limit {
+            return Err(FrameError::Payload(format!("gzip payload inflates past {limit} B")));
+        }
         Ok(out)
     } else {
         Ok(payload.to_vec())

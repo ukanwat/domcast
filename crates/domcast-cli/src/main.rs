@@ -822,7 +822,7 @@ fn read_archive(path: &Path) -> Result<DcastArchive, CliError> {
     })?;
     DcastArchive::decode(&bytes).map_err(|e| {
         CliError::bad_args(
-            "INVALID_DCAST",
+            e.code(),
             format!("Failed to decode '{}': {e}", path.display()),
             "Ensure the file is a valid .dcast v1 archive.",
         )

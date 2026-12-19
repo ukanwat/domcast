@@ -14,9 +14,11 @@ use std::path::Path;
 use thiserror::Error;
 
 pub const HEADER_LEN: usize = 16;
-/// Default inflate cap for the JSON section (SCHEMA.md §1): 512 MiB.
+/// Default inflate cap for a whole file (SCHEMA.md §1): the JSON section and every gzip asset
+/// together inflate to at most 512 MiB.
 pub const MAX_JSON_BYTES: u64 = 512 * 1024 * 1024;
-/// The JSON section may inflate to at most this multiple of its compressed size (real recordings: < 10×).
+/// A gzip member (the JSON section or one asset) may inflate to at most this multiple of its
+/// compressed size (real recordings: < 10×).
 pub const MAX_INFLATE_RATIO: u64 = 64;
 
 #[derive(Debug, Error)]
@@ -42,6 +44,10 @@ pub enum DcastError {
     },
     #[error("JSON section inflates to {declared} bytes, over the {limit}-byte limit")]
     InflateLimit { declared: u64, limit: u64 },
+    #[error("asset '{key}' inflates to {declared} bytes, over its {limit}-byte limit (64 × stored, within the file's inflate cap)")]
+    AssetInflateLimit { key: String, declared: u64, limit: u64 },
+    #[error("asset '{key}' (off={off}, len={len}) overlaps asset '{other}' in the asset pack")]
+    AssetRangeOverlap { key: String, other: String, off: u64, len: u64 },
     #[error("gzip error: {0}")]
     Gzip(#[from] std::io::Error),
     #[error("json error: {0}")]
@@ -50,6 +56,18 @@ pub enum DcastError {
     InvalidSelector(String),
     #[error("timestamp {t_ms}ms has no preceding keyframe")]
     NoKeyframe { t_ms: u64 },
+}
+
+impl DcastError {
+    /// Stable error code for the CLI's `--json` output and the wasm core (the player throws the
+    /// same): a malformed asset table has its own, any other unreadable file is `INVALID_DCAST`.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::AssetOutOfBounds { .. } => "ASSET_OUT_OF_BOUNDS",
+            Self::AssetRangeOverlap { .. } => "ASSET_RANGE_OVERLAP",
+            _ => "INVALID_DCAST",
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, DcastError>;
@@ -274,10 +292,12 @@ impl DcastArchive {
         Self::decode_with_limit(bytes, MAX_JSON_BYTES)
     }
 
-    /// [`decode`](Self::decode) with an explicit inflate cap for the JSON section. The gzip trailer
-    /// declares the uncompressed size; it must fit `min(max_json_bytes, 64 × compressed)`, and
-    /// inflation stops as soon as it produces more than it declared.
-    pub fn decode_with_limit(bytes: &[u8], max_json_bytes: u64) -> Result<Self> {
+    /// [`decode`](Self::decode) with an explicit inflate cap for the whole file (SCHEMA.md §1).
+    /// Every gzip member (the JSON section, each gzip asset) declares its size in its trailer; it
+    /// must fit `min(64 × compressed, what is left of the cap)`, and inflation stops as soon as it
+    /// produces more than it declared. Asset ranges must lie in the pack and must not overlap,
+    /// checked before any asset is inflated.
+    pub fn decode_with_limit(bytes: &[u8], max_inflate_bytes: u64) -> Result<Self> {
         if bytes.len() < HEADER_LEN {
             return Err(DcastError::TruncatedHeader(bytes.len()));
         }
@@ -296,19 +316,8 @@ impl DcastArchive {
         let gz_slice = &bytes[HEADER_LEN..HEADER_LEN + meta_len];
         let asset_pack = &bytes[HEADER_LEN + meta_len..];
 
-        let limit = max_json_bytes.min(MAX_INFLATE_RATIO * meta_len as u64);
-        let declared = match gz_slice.len() {
-            n if n >= 18 => u64::from(u32::from_le_bytes(gz_slice[n - 4..].try_into().unwrap())),
-            _ => u64::MAX,
-        };
-        if declared > limit {
-            return Err(DcastError::InflateLimit { declared, limit });
-        }
-        let mut json_bytes = Vec::with_capacity(declared as usize);
-        GzDecoder::new(gz_slice).take(declared + 1).read_to_end(&mut json_bytes)?;
-        if json_bytes.len() as u64 != declared {
-            return Err(DcastError::InflateLimit { declared: json_bytes.len() as u64, limit: declared });
-        }
+        let json_bytes = inflate(gz_slice, max_inflate_bytes, |declared, limit| DcastError::InflateLimit { declared, limit })?;
+        let mut budget = max_inflate_bytes - json_bytes.len() as u64;
         // Deep DOMs nest two JSON levels per DOM level: no recursion limit.
         let mut doc: DcastDocument = {
             use serde::Deserialize;
@@ -321,43 +330,17 @@ impl DcastArchive {
         }
         doc.upgrade_index_only_markers();
 
+        let ranges = asset_ranges(&doc.assets, asset_pack.len())?;
         let mut assets = HashMap::with_capacity(doc.assets.len());
         for (key, entry) in &doc.assets {
-            let end = entry
-                .off
-                .checked_add(entry.len)
-                .ok_or_else(|| DcastError::AssetOutOfBounds {
-                    key: key.clone(),
-                    off: entry.off,
-                    len: entry.len,
-                    pack_len: asset_pack.len(),
-                })?;
-            let start_usize = usize::try_from(entry.off).map_err(|_| DcastError::AssetOutOfBounds {
-                key: key.clone(),
-                off: entry.off,
-                len: entry.len,
-                pack_len: asset_pack.len(),
-            })?;
-            let end_usize = usize::try_from(end).map_err(|_| DcastError::AssetOutOfBounds {
-                key: key.clone(),
-                off: entry.off,
-                len: entry.len,
-                pack_len: asset_pack.len(),
-            })?;
-            if end_usize > asset_pack.len() {
-                return Err(DcastError::AssetOutOfBounds {
-                    key: key.clone(),
-                    off: entry.off,
-                    len: entry.len,
-                    pack_len: asset_pack.len(),
-                });
-            }
-            let stored = &asset_pack[start_usize..end_usize];
+            let stored = &asset_pack[ranges[key.as_str()].clone()];
             let raw = match entry.enc.as_deref() {
                 None => stored.to_vec(),
                 Some(ENC_GZIP) => {
-                    let mut out = Vec::new();
-                    GzDecoder::new(stored).read_to_end(&mut out)?;
+                    let out = inflate(stored, budget, |declared, limit| {
+                        DcastError::AssetInflateLimit { key: key.clone(), declared, limit }
+                    })?;
+                    budget -= out.len() as u64;
                     out
                 }
                 Some(other) => return Err(DcastError::UnknownEncoding { key: key.clone(), enc: other.into() }),
@@ -436,6 +419,52 @@ fn referenced_closure(
 /// Asset keys are content hashes (16 or 64 lowercase hex digits); any other key is kept as is.
 fn is_hash_key(k: &str) -> bool {
     (k.len() == 16 || k.len() == 64) && k.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Inflates one gzip member to at most `min(cap, 64 × compressed)` bytes. The trailer's ISIZE
+/// must fit the limit, and inflation stops one byte past it; `over(size, limit)` is the error.
+fn inflate(gz: &[u8], cap: u64, over: impl Fn(u64, u64) -> DcastError) -> Result<Vec<u8>> {
+    let limit = cap.min(MAX_INFLATE_RATIO.saturating_mul(gz.len() as u64));
+    let declared = match gz.len() {
+        n if n >= 18 => u64::from(u32::from_le_bytes(gz[n - 4..].try_into().unwrap())),
+        _ => u64::MAX,
+    };
+    if declared > limit {
+        return Err(over(declared, limit));
+    }
+    let mut out = Vec::with_capacity(declared as usize);
+    GzDecoder::new(gz).take(declared + 1).read_to_end(&mut out)?;
+    if out.len() as u64 != declared {
+        return Err(over(out.len() as u64, declared));
+    }
+    Ok(out)
+}
+
+/// The pack range of every asset, checked: each lies inside the pack and no two overlap
+/// (empty ranges never overlap). A file whose entries share bytes is malformed: one stored
+/// blob read as many assets multiplies what a reader inflates.
+fn asset_ranges(
+    table: &BTreeMap<String, AssetEntry>,
+    pack_len: usize,
+) -> Result<HashMap<&str, std::ops::Range<usize>>> {
+    let mut ranges = HashMap::with_capacity(table.len());
+    for (key, e) in table {
+        let end = e.off.checked_add(e.len).filter(|&end| end <= pack_len as u64);
+        let Some(end) = end else {
+            return Err(DcastError::AssetOutOfBounds { key: key.clone(), off: e.off, len: e.len, pack_len });
+        };
+        ranges.insert(key.as_str(), e.off as usize..end as usize);
+    }
+    let mut sorted: Vec<(&str, &std::ops::Range<usize>)> = ranges.iter().map(|(k, r)| (*k, r)).filter(|(_, r)| !r.is_empty()).collect();
+    sorted.sort_by_key(|(_, r)| (r.start, r.end));
+    for w in sorted.windows(2) {
+        let ((prev, p), (key, r)) = (w[0], w[1]);
+        if r.start < p.end {
+            let e = &table[key];
+            return Err(DcastError::AssetRangeOverlap { key: key.into(), other: prev.into(), off: e.off, len: e.len });
+        }
+    }
+    Ok(ranges)
 }
 
 /// Resolves stylesheet text references to their text. The assets used only that way leave the

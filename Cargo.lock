@@ -908,6 +908,7 @@ dependencies = [
  "domcast-opt",
  "domcast-stream",
  "domcast-viewer",
+ "flate2",
  "futures-util",
  "regex",
  "serde",
