@@ -4,12 +4,14 @@ mod error;
 mod export;
 mod mcp;
 mod play;
+mod primitives;
 mod session;
 
-use assets::{PLAYER_MIN_JS, SKILL_MD, SKILL_REFERENCES};
+use assets::{SKILL_MD, SKILL_REFERENCES, player_with_media};
 use clap::{Args, Parser, Subcommand};
 use config::{
-    CliConfig, SpeedSpec, is_json_mode, parse_color_scheme, parse_duration_ms, parse_range_ms,
+    CliConfig, SpeedSpec, is_json_mode, parse_color_scheme, parse_duration_ms, parse_range_ms, time_within_recording,
+    within_recording,
     parse_speed_spec, parse_viewport,
 };
 use domcast_cdp::{
@@ -17,13 +19,13 @@ use domcast_cdp::{
     render_video, verify_in_browser,
 };
 use domcast_format::{
-    AudioKind, DcastArchive, EventPayload, FLAG_HAS_AUDIO, FLAG_SANITIZED, InspectAtOpts,
-    format_diff, format_summary, generate_playwright_test, inspect_at, inspect_diff,
-    inspect_summary, search_timeline, verify_invariants,
+    AudioKind, DcastArchive, EventPayload, FLAG_HAS_AUDIO, InspectAtOpts, VerifyReport,
+    filter_summary_fields, format_diff, format_summary, generate_playwright_test, inspect_at,
+    inspect_diff, inspect_summary, search_timeline, verify_archive, verify_invariants,
 };
 use domcast_opt::{
-    AudioAddition, EditOpts, OptimizeOpts, PatchOp, PatchOpts, PatchSpec, concat, edit, optimize,
-    patch, verify_no_pii,
+    AudioAddition, EditOpts, OptimizeOpts, PatchOp, PatchOpts, PatchSpec, compress_idle_opts,
+    concat, edit, optimize, patch, pattern_matches, verify_no_pii, verify_patterns,
 };
 use error::{CliError, EXIT_OK};
 use export::{HtmlBundleOpts, build_standalone_html};
@@ -83,9 +85,13 @@ enum Commands {
     Concat(ConcatArgs),
     /// Token-safe 3-level recording inspection, diff, search, and Playwright export
     Inspect(InspectArgs),
+    /// Semantic diff between two recordings (or two moments): elements, text, assets, styles
+    Diff(primitives::DiffArgs),
+    /// Add, list, or remove data-only annotations (note | chapter | callout)
+    Annotate(primitives::AnnotateArgs),
     /// Export .dcast to standalone .html, .mp4, .webm, .gif, or Markdown SOP (.md)
     Export(ExportArgs),
-    /// Start local preview server with live-reload SSE
+    /// Open recordings in a native window (OS webview), or with --browser in a local preview server
     Play(PlayArgs),
     /// Verify structural invariants, sanitization, and optional live headless Chrome replay
     Verify(VerifyArgs),
@@ -138,6 +144,9 @@ struct RecArgs {
     /// Show visible browser window instead of headless
     #[arg(long)]
     headed: bool,
+    /// Record Chrome's error page when the page fails to load (default: fail with exit 5)
+    #[arg(long)]
+    allow_error_pages: bool,
     /// Optional command to run while recording (stops automatically when command exits)
     #[arg(last = true, allow_hyphen_values = true)]
     cmd: Vec<String>,
@@ -431,24 +440,61 @@ struct ExportArgs {
     /// Padding (px) around target elements in Markdown guide crops
     #[arg(long, default_value_t = 48)]
     crop_pad: u32,
+    /// Freeze this moment (e.g. 3.2s) as a static, script-free HTML page instead of a player
+    #[arg(long)]
+    at: Option<String>,
+    /// Experimental: lay the page out at another viewport (WxH) (html only)
+    #[arg(long)]
+    viewport: Option<String>,
+    /// Experimental: replay with another color scheme, light|dark (html only)
+    #[arg(long)]
+    theme: Option<String>,
 }
 
 #[derive(Args)]
 struct PlayArgs {
-    /// Input .dcast archive
-    input: PathBuf,
-    /// Local port (0 for ephemeral)
-    #[arg(long, default_value_t = 4173)]
+    /// .dcast recordings, one window each (none: an empty window that accepts drag-and-drop)
+    files: Vec<PathBuf>,
+    /// Seek here (milliseconds) before the first frame
+    #[arg(long)]
+    start: Option<u64>,
+    /// Start playing immediately
+    #[arg(long)]
+    autoplay: bool,
+    /// Loop playback
+    #[arg(long = "loop")]
+    loop_playback: bool,
+    /// Start paused with selectable, copyable text
+    #[arg(long)]
+    copy: bool,
+    /// Window title (default: the recording's title)
+    #[arg(long)]
+    title: Option<String>,
+    /// Window inner size WxH in logical px (default: the recording's viewport)
+    #[arg(long, value_parser = parse_size)]
+    size: Option<(u32, u32)>,
+    /// Serve one recording to the browser with live reload instead of opening a window
+    /// (the only mode in builds without the `viewer` feature)
+    #[arg(long)]
+    browser: bool,
+    /// Local port (0 for ephemeral) (--browser)
+    #[arg(long, default_value_t = 4173, requires = "browser")]
     port: u16,
-    /// Open browser automatically
-    #[arg(long)]
+    /// Open the browser automatically (--browser)
+    #[arg(long, requires = "browser")]
     open: bool,
-    /// Watch .dcast and wrapper files for live reload via SSE
-    #[arg(long)]
+    /// Watch .dcast and wrapper files for live reload via SSE (--browser)
+    #[arg(long, requires = "browser")]
     watch: bool,
-    /// Optional custom wrapper HTML file
-    #[arg(long)]
+    /// Optional custom wrapper HTML file (--browser)
+    #[arg(long, requires = "browser")]
     wrapper: Option<PathBuf>,
+}
+
+fn parse_size(v: &str) -> Result<(u32, u32), String> {
+    let bad = || format!("'{v}' is not WxH");
+    let (w, h) = v.split_once('x').ok_or_else(bad)?;
+    Ok((w.parse().map_err(|_| bad())?, h.parse().map_err(|_| bad())?))
 }
 
 #[derive(Args)]
@@ -459,6 +505,10 @@ struct VerifyArgs {
     /// Also replay in headless Chrome to check images, fonts, console/CSP errors, and seek latency
     #[arg(long)]
     browser: bool,
+    /// With --browser: replay with this player bundle (the one you ship) instead of the built-in
+    /// one; a `media.min.js` next to it is served too, as a site would
+    #[arg(long, value_name = "PLAYER_JS", requires = "browser")]
+    player: Option<PathBuf>,
     /// Record URL (or the attached --cdp tab when URL is omitted) for --duration and check that
     /// replaying the recording reproduces the page's final DOM (node count, structure, text)
     #[arg(long, value_name = "URL", num_args = 0..=1, default_missing_value = "")]
@@ -524,18 +574,62 @@ struct DaemonArgs {
 const STACK_BYTES: usize = 512 * 1024 * 1024;
 
 fn main() {
+    // macOS may append a process serial number when it launches the binary from Finder.
+    let cli = Cli::parse_from(std::env::args_os().filter(|a| !a.to_string_lossy().starts_with("-psn_")));
+    // The native viewer owns the main thread (AppKit) and runs without the tokio runtime.
+    #[cfg(feature = "viewer")]
+    let cli = match cli {
+        Cli { command: Commands::Play(args), json, .. } if !args.browser => {
+            if let Err(e) = play_native(args) {
+                e.print(json);
+                std::process::exit(e.exit_code);
+            }
+            std::process::exit(EXIT_OK);
+        }
+        cli => cli,
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(STACK_BYTES)
         .build()
         .expect("tokio runtime");
     // The entry future runs on a worker thread so it gets the large stack too.
-    let code = runtime.block_on(async { tokio::spawn(entry()).await.unwrap_or(1) });
+    let code = runtime.block_on(async { tokio::spawn(entry(cli)).await.unwrap_or(1) });
     std::process::exit(code);
 }
 
-async fn entry() -> i32 {
-    let cli = Cli::parse();
+/// `domcast play` in a native window: `domcast_viewer::run` (one window per file).
+#[cfg(feature = "viewer")]
+fn play_native(args: PlayArgs) -> Result<(), CliError> {
+    let opts = domcast_viewer::ViewerOptions {
+        title: args.title,
+        size: args.size,
+        start_ms: args.start.unwrap_or(0),
+        autoplay: args.autoplay,
+        loop_playback: args.loop_playback,
+        copy_mode: args.copy,
+        ..Default::default()
+    };
+    domcast_viewer::run(args.files, opts).map_err(|e| {
+        let mut err = match &e {
+            domcast_viewer::ViewerError::Io { .. } => {
+                CliError::not_found("FILE_NOT_FOUND", e.to_string(), "Check the file path.")
+            }
+            domcast_viewer::ViewerError::InvalidFile { .. } => {
+                CliError::bad_args("INVALID_DCAST", e.to_string(), "Open a .dcast v1 recording.")
+            }
+            _ => CliError::browser(
+                "VIEWER_FAILED",
+                e.to_string(),
+                "Retry with `domcast play --browser <file>` to use the browser instead.",
+            ),
+        };
+        err.exit_code = e.exit_code();
+        err
+    })
+}
+
+async fn entry(cli: Cli) -> i32 {
     let cfg = match CliConfig::load(cli.config.as_deref()) {
         Ok(c) => c,
         Err(e) => {
@@ -568,7 +662,9 @@ async fn run(cli: Cli, cfg: CliConfig, json_mode: bool) -> Result<(), CliError> 
         Commands::Patch(args) => cmd_patch(args, force, quiet, json_mode),
         Commands::Edit(args) => cmd_edit(args, force, quiet, json_mode),
         Commands::Concat(args) => cmd_concat(args, force, json_mode),
-        Commands::Inspect(args) => cmd_inspect(args, json_mode),
+        Commands::Inspect(args) => cmd_inspect(args, json_mode).await,
+        Commands::Diff(args) => primitives::cmd_diff(args, json_mode),
+        Commands::Annotate(args) => primitives::cmd_annotate(args, force, json_mode),
         Commands::Export(args) => cmd_export(args, force, quiet, json_mode).await,
         Commands::Play(args) => cmd_play(args).await,
         Commands::Verify(args) => cmd_verify(args, json_mode).await,
@@ -768,10 +864,16 @@ async fn cmd_rec(
         trace,
         rolling_ms,
         headless: !args.headed,
+        allow_error_pages: args.allow_error_pages,
         ..Default::default()
     })
     .await
     .map_err(session::recorder_start_error)?;
+    // Progress (stderr, also in --json mode): the first keyframe is captured, so anything that
+    // happens from now on is recorded. Scripts driving the page can wait for this line.
+    if !quiet && recorder.has_keyframe().await {
+        eprintln!("domcast: recording");
+    }
 
     let cdp_url = recorder.cdp_ws_url().to_string();
 
@@ -846,24 +948,41 @@ async fn cmd_rec(
     let summary = inspect_summary(&archive.doc);
     let duration_ms = archive.doc.meta.duration_ms.max(summary.duration_ms);
 
+    // Saved either way; a recording that drifted from the page or coalesced states away
+    // beyond the lag bound is reported as a failure, never as ok.
+    let faithful = report.self_check.as_ref().is_some_and(|c| c.ok) && capture_faithful(&report.reads);
+    let result = json!({
+        "ok": faithful,
+        "file": out_path.display().to_string(),
+        "bytes": bytes,
+        "duration_ms": duration_ms,
+        "pages": summary.pages.len(),
+        "clicks": summary.clicks.len(),
+        "markers": summary.markers.len(),
+        "assets": summary.stats.assets,
+        "self_check": report.self_check,
+        "capture": report.reads,
+        "unresolved_refs": report.unresolved.len(),
+        "frames_loading_at_stop": report.frames_loading_at_stop,
+    });
+    if !faithful {
+        return Err(CliError::policy(
+            "CAPTURE_NOT_FAITHFUL",
+            format!(
+                "saved {}, but the recording is not faithful to the page (self_check ok={}, late_reads={} over {} ms, drift={}, unreadable_frames={})",
+                out_path.display(),
+                report.self_check.as_ref().is_some_and(|c| c.ok),
+                report.reads.late_reads,
+                report.reads.lag_bound_ms,
+                report.reads.drift,
+                report.reads.unreadable_frames
+            ),
+            "The page changed faster than it could be read, or a change was missed; see `capture` and report the URL.",
+        )
+        .with_result(result));
+    }
     if json_mode {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "ok": true,
-                "file": out_path.display().to_string(),
-                "bytes": bytes,
-                "duration_ms": duration_ms,
-                "pages": summary.pages.len(),
-                "clicks": summary.clicks.len(),
-                "markers": summary.markers.len(),
-                "assets": summary.stats.assets,
-                "self_check": report.self_check,
-                "capture": report.reads,
-                "unresolved_refs": report.unresolved.len(),
-            }))
-            .unwrap()
-        );
+        println!("{}", serde_json::to_string_pretty(&result).unwrap());
     } else {
         println!(
             "saved {} ({} bytes, {:.2}s, {} pages, {} assets)",
@@ -1123,8 +1242,9 @@ fn cmd_patch(
 
     let mut archive = read_archive(&args.input)?;
 
+    let duration = archive.doc.computed_duration_ms();
     let range: Option<[u64; 2]> = if let Some(ref r) = args.range {
-        let (s, e) = parse_range_ms(r)?;
+        let (s, e) = within_recording(parse_range_ms(r)?, duration, "--range")?;
         Some([s, e])
     } else if args.from.is_some() || args.to.is_some() {
         let s = match args.from {
@@ -1142,6 +1262,7 @@ fn cmd_patch(
                 "Ensure --from <= --to.",
             ));
         }
+        let (s, e) = within_recording((s, e), duration, "--from/--to")?;
         Some([s, e])
     } else {
         None
@@ -1258,6 +1379,20 @@ fn cmd_patch(
         });
     }
 
+    // The text rules' own patterns: `--verify-no-pii` also requires that none of them still
+    // matches anywhere (a replacement that reintroduces its own pattern is not a residue).
+    let own_patterns: Vec<String> = ops
+        .iter()
+        .filter_map(|op| match op {
+            PatchOp::Redact { pattern: Some(p), placeholder, .. } => {
+                Some((p.clone(), placeholder.clone().unwrap_or_default()))
+            }
+            PatchOp::Replace { pattern, with, .. } => Some((pattern.clone(), with.clone())),
+            _ => None,
+        })
+        .filter(|(p, with)| !pattern_matches(p, with).unwrap_or(true))
+        .map(|(p, _)| p)
+        .collect();
     let report = patch(
         &mut archive,
         &PatchSpec { ops },
@@ -1274,7 +1409,8 @@ fn cmd_patch(
     })?;
 
     if args.verify_no_pii {
-        let findings = verify_no_pii(&archive);
+        let mut findings = verify_no_pii(&archive);
+        findings.extend(verify_patterns(&archive, &own_patterns).unwrap_or_default());
         if !findings.is_empty() {
             let summary = format!(
                 "PII verification failed: {} residual finding(s) detected (first: {:?} at {})",
@@ -1340,16 +1476,15 @@ fn cmd_edit(
     let mut archive = read_archive(&args.input)?;
     let mut opts = EditOpts::default();
 
+    let duration = archive.doc.computed_duration_ms();
     if let Some(ref t) = args.trim {
-        opts.trim = Some(parse_range_ms(t)?);
+        opts.trim = Some(within_recording(parse_range_ms(t)?, duration, "--trim")?);
     }
     for c in &args.cut {
-        opts.cuts.push(parse_range_ms(c)?);
+        opts.cuts.push(within_recording(parse_range_ms(c)?, duration, "--cut")?);
     }
     if let Some(ref idle) = args.compress_idle {
-        let thresh = parse_duration_ms(idle)?;
-        let target = (thresh / 3).min(500);
-        opts.compress_idle = Some((thresh, target));
+        opts.compress_idle = Some(compress_idle_opts(parse_duration_ms(idle)?));
     }
     for sp in &args.speed {
         match parse_speed_spec(sp)? {
@@ -1449,7 +1584,7 @@ fn cmd_concat(args: ConcatArgs, force: bool, json_mode: bool) -> Result<(), CliE
     Ok(())
 }
 
-fn cmd_inspect(args: InspectArgs, json_mode: bool) -> Result<(), CliError> {
+async fn cmd_inspect(args: InspectArgs, json_mode: bool) -> Result<(), CliError> {
     let archive = read_archive(&args.input)?;
 
     if args.to_playwright {
@@ -1538,9 +1673,9 @@ fn cmd_inspect(args: InspectArgs, json_mode: bool) -> Result<(), CliError> {
         } else {
             for l in logs {
                 println!(
-                    "@{:.2}s [{:?}] {}",
+                    "@{:.2}s [{}] {}",
                     l["t_ms"].as_u64().unwrap_or(0) as f64 / 1000.0,
-                    l["level"],
+                    l["level"].as_str().unwrap_or("log"),
                     l["text"].as_str().unwrap_or("")
                 );
             }
@@ -1603,7 +1738,9 @@ fn cmd_inspect(args: InspectArgs, json_mode: bool) -> Result<(), CliError> {
     }
 
     if let Some(ref diff_range) = args.diff {
+        let duration = archive.doc.computed_duration_ms();
         let (t1, t2) = parse_range_ms(diff_range)?;
+        let (t1, t2) = (time_within_recording(t1, duration, "--diff start")?, time_within_recording(t2.min(duration), duration, "--diff end")?);
         let diff = inspect_diff(&archive.doc, t1, t2).map_err(|e| {
             CliError::bad_args("DIFF_FAILED", e.to_string(), "Check timestamp range against recording duration.")
         })?;
@@ -1616,7 +1753,7 @@ fn cmd_inspect(args: InspectArgs, json_mode: bool) -> Result<(), CliError> {
     }
 
     if let Some(ref at_str) = args.at {
-        let t_ms = parse_duration_ms(at_str)?;
+        let t_ms = time_within_recording(parse_duration_ms(at_str)?, archive.doc.computed_duration_ms(), "--at")?;
         let around = match args.around {
             Some(ref s) => {
                 let cleaned = s.trim().trim_start_matches(['n', 'N']);
@@ -1648,7 +1785,7 @@ fn cmd_inspect(args: InspectArgs, json_mode: bool) -> Result<(), CliError> {
                 other => CliError::bad_args("INSPECT_FAILED", other.to_string(), ""),
             }
         })?;
-        if args.selector.is_some() && !res.content.contains("- ") && !res.content.contains('<') {
+        if args.selector.is_some() && !res.has_nodes() {
             return Err(CliError::not_found(
                 "SELECTOR_NOT_FOUND",
                 format!(
@@ -1667,10 +1804,35 @@ fn cmd_inspect(args: InspectArgs, json_mode: bool) -> Result<(), CliError> {
                 args.max_chars
             );
         }
-        if json_mode {
-            println!("{}", serde_json::to_string_pretty(&res).unwrap());
+        // Geometry is not stored in a recording: lay the replay out at `t` (same engine).
+        let layout = if args.boxes || args.styles {
+            let ids: Vec<u32> = NODE_REF_RE
+                .captures_iter(&res.content)
+                .filter_map(|c| c[1].parse().ok())
+                .collect::<std::collections::BTreeSet<u32>>()
+                .into_iter()
+                .take(2000)
+                .collect();
+            let bytes = archive.encode().map_err(|e| CliError::bad_args("ENCODE_FAILED", e.to_string(), ""))?;
+            Some(
+                domcast_cdp::layout_at(&archive, &bytes, &player_with_media(), t_ms, &ids, args.styles)
+                    .await
+                    .map_err(|e| CliError::browser("LAYOUT_FAILED", e.to_string(), "Boxes come from replaying in Chrome; ensure Chrome is installed."))?,
+            )
         } else {
-            println!("{}", res.content);
+            None
+        };
+        if json_mode {
+            let mut v = serde_json::to_value(&res).unwrap();
+            if let Some(l) = &layout {
+                v["layout"] = serde_json::to_value(l).unwrap();
+            }
+            println!("{}", serde_json::to_string_pretty(&v).unwrap());
+        } else {
+            match &layout {
+                Some(l) => println!("{}", annotate_layout(&res.content, l)),
+                None => println!("{}", res.content),
+            }
         }
         return Ok(());
     }
@@ -1679,35 +1841,10 @@ fn cmd_inspect(args: InspectArgs, json_mode: bool) -> Result<(), CliError> {
     let summary = inspect_summary(&archive.doc);
     if json_mode {
         if let Some(ref fields_str) = args.fields {
-            let full = serde_json::to_value(&summary).unwrap_or(Value::Null);
-            let mut filtered = serde_json::Map::new();
-            for field in fields_str.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
-                match field {
-                    "meta" => {
-                        for k in ["title", "url", "generator", "duration_ms", "viewport", "color_scheme"] {
-                            if let Some(v) = full.get(k) {
-                                filtered.insert(k.to_string(), v.clone());
-                            }
-                        }
-                    }
-                    "errors" => {
-                        if let Some(v) = full.get("console_errors") {
-                            filtered.insert("console_errors".into(), v.clone());
-                        }
-                    }
-                    "network" => {
-                        if let Some(v) = full.get("failed_network") {
-                            filtered.insert("failed_network".into(), v.clone());
-                        }
-                    }
-                    other => {
-                        if let Some(v) = full.get(other) {
-                            filtered.insert(other.to_string(), v.clone());
-                        }
-                    }
-                }
-            }
-            println!("{}", serde_json::to_string_pretty(&Value::Object(filtered)).unwrap());
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&filter_summary_fields(&summary, fields_str)).unwrap()
+            );
         } else {
             println!("{}", serde_json::to_string_pretty(&summary).unwrap());
         }
@@ -1724,7 +1861,36 @@ async fn cmd_export(
     json_mode: bool,
 ) -> Result<(), CliError> {
     check_output_path(&args.out, force, false)?;
-    let archive = read_archive(&args.input)?;
+    let (retarget_vp, retarget_scheme) =
+        primitives::retarget_flags(args.viewport.as_deref(), args.theme.as_deref())?;
+    let html_out = matches!(
+        args.to.as_deref().map(|s| s.to_ascii_lowercase()).or_else(|| {
+            args.out.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase())
+        }).as_deref(),
+        Some("html" | "htm")
+    );
+    if !html_out && (args.at.is_some() || retarget_vp.is_some() || retarget_scheme.is_some()) {
+        return Err(CliError::bad_args(
+            "UNSUPPORTED_FLAG",
+            "--at, --viewport and --theme apply to HTML export only",
+            "Export to a .html file (or pass --to html).",
+        ));
+    }
+    if args.at.is_some() {
+        return primitives::export_frozen(
+            &args.input,
+            &args.out,
+            args.at.as_deref(),
+            retarget_vp,
+            retarget_scheme,
+            quiet,
+            json_mode,
+        );
+    }
+    let mut archive = read_archive(&args.input)?;
+    // Experimental retarget: the embedded recording itself is rewritten, so the bundled player
+    // needs no extra code.
+    domcast_format::retarget_document(&mut archive.doc, retarget_vp, retarget_scheme);
     let dcast_bytes = archive.encode().map_err(|e| {
         CliError::bad_args("ENCODE_FAILED", e.to_string(), "")
     })?;
@@ -1840,7 +2006,7 @@ async fn cmd_export(
                     height,
                     dpr: args.dpr,
                     wrapper_html,
-                    player_js: PLAYER_MIN_JS.to_string(),
+                    player_js: player_with_media(),
                     max_duration_ms: None,
                 },
             )
@@ -1890,7 +2056,7 @@ async fn cmd_export(
                 &dcast_bytes,
                 &GuideOpts {
                     output_md: args.out.clone(),
-                    player_js: PLAYER_MIN_JS.to_string(),
+                    player_js: player_with_media(),
                     crop_pad: args.crop_pad,
                 },
             )
@@ -1933,19 +2099,58 @@ async fn cmd_export(
 }
 
 async fn cmd_play(args: PlayArgs) -> Result<(), CliError> {
-    if !args.input.is_file() {
+    let [input] = <[PathBuf; 1]>::try_from(args.files).map_err(|_| {
+        CliError::bad_args(
+            "BAD_ARGS",
+            "`domcast play --browser` serves exactly one recording",
+            "Pass one .dcast file.",
+        )
+    })?;
+    if !input.is_file() {
         return Err(CliError::not_found(
             "FILE_NOT_FOUND",
-            format!("Recording '{}' not found", args.input.display()),
+            format!("Recording '{}' not found", input.display()),
             "Check the file path.",
         ));
     }
-    play::run_play_server(args.input, args.wrapper, args.port, args.open, args.watch).await
+    play::run_play_server(input, args.wrapper, args.port, args.open, args.watch).await
+}
+
+/// `[node=n42]` references in `inspect --at` output.
+static NODE_REF_RE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"\[node=n(\d+)\]").unwrap());
+
+/// Appends each node's box (and styles) to its `[node=nN]` reference.
+fn annotate_layout(content: &str, layout: &std::collections::BTreeMap<u32, domcast_cdp::NodeLayout>) -> String {
+    NODE_REF_RE
+        .replace_all(content, |c: &regex::Captures<'_>| {
+            let Some(l) = c[1].parse::<u32>().ok().and_then(|id| layout.get(&id)) else {
+                return c[0].to_string();
+            };
+            let mut out = format!("[node=n{} box={},{} {}x{}", &c[1], l.x.round(), l.y.round(), l.w.round(), l.h.round());
+            if !l.visible {
+                out.push_str(" not-visible");
+            }
+            if let Some(s) = &l.styles {
+                let parts: Vec<String> = s.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                out.push_str(&format!(" style({})", parts.join("; ")));
+            }
+            out.push(']');
+            out
+        })
+        .into_owned()
+}
+
+/// No state was coalesced away beyond the lag bound, the event-driven reads missed nothing, and
+/// no frame was given up as unreadable.
+fn capture_faithful(reads: &domcast_cdp::engine::ReadStats) -> bool {
+    reads.late_reads == 0 && reads.drift == 0 && reads.unreadable_frames == 0
 }
 
 /// Stop failures: no captured state is its own error (exit 5) rather than an empty file.
 fn recorder_stop_error(e: domcast_cdp::RecorderError) -> CliError {
     match e {
+        domcast_cdp::RecorderError::NavigationFailed(_) => session::navigation_error(e),
         domcast_cdp::RecorderError::NoKeyframe => CliError::browser(
             "NO_KEYFRAME",
             e.to_string(),
@@ -1979,20 +2184,20 @@ async fn cmd_verify_live(args: VerifyArgs, json_mode: bool) -> Result<(), CliErr
     let (archive, report) = recorder.stop_with_report().await.map_err(recorder_stop_error)?;
     let violations = verify_invariants(&archive);
     let replay_ok = report.self_check.as_ref().is_some_and(|c| c.ok);
-    let ok = replay_ok && violations.is_empty();
+    let ok = replay_ok && capture_faithful(&report.reads) && violations.is_empty();
+    let result = json!({
+        "ok": ok,
+        "url": archive.doc.meta.url,
+        "self_check": report.self_check,
+        "capture": report.reads,
+        "unresolved_refs": report.unresolved.len(),
+        "frames_loading_at_stop": report.frames_loading_at_stop,
+        "violations": violations,
+    });
     if json_mode {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "ok": ok,
-                "url": archive.doc.meta.url,
-                "self_check": report.self_check,
-                "capture": report.reads,
-                "unresolved_refs": report.unresolved.len(),
-                "violations": violations,
-            }))
-            .unwrap()
-        );
+        if ok {
+            println!("{}", serde_json::to_string_pretty(&result).unwrap());
+        }
     } else if let Some(c) = &report.self_check {
         println!(
             "verify --live {}: replay {} ({} / {} nodes, structure {}, text {}), {} state reads avg {:.1} ms max {} ms",
@@ -2011,12 +2216,15 @@ async fn cmd_verify_live(args: VerifyArgs, json_mode: bool) -> Result<(), CliErr
         return Err(CliError::policy(
             "LIVE_REPLAY_DRIFT",
             format!(
-                "replay does not reproduce the final page state (self_check={:?}, violations={})",
+                "the recording is not faithful to the page (self_check={:?}, late_reads={}, drift={}, violations={})",
                 report.self_check,
+                report.reads.late_reads,
+                report.reads.drift,
                 violations.len()
             ),
             "Report the URL: the recorder's state diff or the reconstructor disagree.",
-        ));
+        )
+        .with_result(result));
     }
     Ok(())
 }
@@ -2027,15 +2235,29 @@ async fn cmd_verify(args: VerifyArgs, json_mode: bool) -> Result<(), CliError> {
     }
     let input = args.input.clone().unwrap_or_default();
     let archive = read_archive(&input)?;
-    let violations = verify_invariants(&archive);
-    let sanitized = (archive.flags & FLAG_SANITIZED) != 0;
+    let VerifyReport {
+        ok: offline_ok,
+        sanitized,
+        violations,
+    } = verify_archive(&archive);
 
     let browser_report = if args.browser {
         let bytes = archive.encode().map_err(|e| {
             CliError::bad_args("ENCODE_FAILED", e.to_string(), "")
         })?;
+        let player_js = match &args.player {
+            None => player_with_media(),
+            Some(p) => {
+                let core = std::fs::read_to_string(p).map_err(|e| CliError::not_found("PLAYER_NOT_FOUND", format!("{}: {e}", p.display()), ""))?;
+                let media = p.parent().map(|d| d.join("media.min.js")).and_then(|m| std::fs::read_to_string(m).ok());
+                match media {
+                    Some(m) => format!("{m}\n{core}"),
+                    None => core,
+                }
+            }
+        };
         Some(
-            verify_in_browser(&archive, &bytes, PLAYER_MIN_JS)
+            verify_in_browser(&archive, &bytes, &player_js)
                 .await
                 .map_err(|e| {
                     CliError::browser(
@@ -2050,19 +2272,18 @@ async fn cmd_verify(args: VerifyArgs, json_mode: bool) -> Result<(), CliError> {
     };
 
     let browser_ok = browser_report.as_ref().map(|r| r.passed).unwrap_or(true);
-    let ok = violations.is_empty() && sanitized && browser_ok;
+    let ok = offline_ok && browser_ok;
+    let result = json!({
+        "ok": ok,
+        "sanitized": sanitized,
+        "violations": violations,
+        "browser": browser_report,
+    });
 
     if json_mode {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "ok": ok,
-                "sanitized": sanitized,
-                "violations": violations,
-                "browser": browser_report,
-            }))
-            .unwrap()
-        );
+        if ok {
+            println!("{}", serde_json::to_string_pretty(&result).unwrap());
+        }
     } else {
         println!(
             "verify {}: sanitized={} violations={} {}",
@@ -2071,12 +2292,14 @@ async fn cmd_verify(args: VerifyArgs, json_mode: bool) -> Result<(), CliError> {
             violations.len(),
             if let Some(ref br) = browser_report {
                 format!(
-                    "browser_ok={} broken_imgs={} failed_fonts={} console_errs={} page_errs={} seek_latency={:.2}ms",
+                    "browser_ok={} broken_imgs={} failed_fonts={} console_errs={} page_errs={} tile_regions_bad={}/{} seek_latency={:.2}ms",
                     br.passed,
                     br.broken_images.len(),
                     br.failed_fonts.len(),
                     br.console_errors.len(),
                     br.page_errors.len(),
+                    br.tile_regions.iter().filter(|c| !c.ok).count(),
+                    br.tile_regions.len(),
                     br.seek_latency_ms
                 )
             } else {
@@ -2085,6 +2308,21 @@ async fn cmd_verify(args: VerifyArgs, json_mode: bool) -> Result<(), CliError> {
         );
         for v in &violations {
             eprintln!("  [{}] {}", v.code, v.message);
+        }
+        if let Some(br) = &browser_report {
+            for e in br.console_errors.iter().chain(&br.page_errors) {
+                eprintln!("  [BROWSER_ERROR] {e}");
+            }
+            for c in br.tile_regions.iter().filter(|c| !c.ok) {
+                eprintln!(
+                    "  [TILE_PIXELS] node {} @{:.2}s does not show its recorded pixels (ssim {:?}, mean abs diff {:?}){}",
+                    c.id,
+                    c.t as f64 / 1000.0,
+                    c.ssim,
+                    c.mad,
+                    c.note.as_deref().map(|n| format!(": {n}")).unwrap_or_default()
+                );
+            }
         }
     }
 
@@ -2096,7 +2334,8 @@ async fn cmd_verify(args: VerifyArgs, json_mode: bool) -> Result<(), CliError> {
                 violations.len()
             ),
             "Fix the reported invariant or browser replay issues and re-run `domcast verify`.",
-        ));
+        )
+        .with_result(result));
     }
     Ok(())
 }

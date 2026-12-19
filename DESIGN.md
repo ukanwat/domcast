@@ -46,7 +46,7 @@ Existing tools fail in opposite directions:
 - **First-class Stylesheet Table (`sheets`):**
   - Captures `<link rel="stylesheet">`, `<style>`, AND constructable `document.adoptedStyleSheets` / `shadowRoot.adoptedStyleSheets` by reading live `CSSStyleSheet.cssRules` (fixing `rrweb`'s #1 unstyled-page failure on Tailwind v4, Lit, styled-components, Emotion).
   - All CSS `url(...)` references (resolved relative to each stylesheet's `href`, not `location.href`) and `<img src>` / active `currentSrc` are rewritten to `dcast://a/<hash>`. At playback time, `dcast://a/<hash>` resolves to local `blob:` URLs in memory — **zero external network calls, immune to link rot & CORS forever.**
-  - **Pseudo-state preservation:** `:hover`, `:focus`, `:focus-visible`, and `:active` selectors are augmented at capture/optimize time to also match `.dc-hover`, `.dc-focus`, `.dc-active` so virtual cursor playback triggers real hover/focus styles!
+  - **Pseudo-state preservation:** the file keeps the page's CSS as written and records the interaction state (hover chain, focus, pressed element) in `ptr`. The player maps `:hover`, `:active`, `:focus`, `:focus-visible`, `:focus-within` and `:defined` in selectors onto that recorded state when it loads a sheet (SCHEMA §5). This is done at replay, not at capture or in `opt`: the file stays the page's real CSS (state, not a player-specific rewrite), streams get it with no extra pass, and there is one mechanism.
 
 ### 2.3 Minimal Orthogonal Event Set (13 Event Types)
 Every event is a compact tuple `[t_ms, code, payload]`:
@@ -77,10 +77,8 @@ Every event is a compact tuple `[t_ms, code, payload]`:
    - **Engine stylesheet truth (`CSS.styleSheetAdded` + `CSS.getStyleSheetText`):** Blink hands us every `<link>`, `<style>`, `adoptedStyleSheets`, `insertRule`, and closed Shadow DOM stylesheet in exact cascade order — zero JS monkey-patching.
    - **Engine DOM piercing (`DOM.getDocument({ pierce: true })`):** Pierces open & closed Shadow DOM + iframes natively, and `Page.addScriptToEvaluateOnNewDocument` preserves capture seamlessly across full-page reloads & cross-origin navigations.
 2. **Chrome MV3 Extension (`packages/extension`):**
-   - 1-click record current tab (+ optional mic/tab Opus audio at ~24–32 kbps via `chrome.tabCapture` + Offscreen Document — zero `chrome.debugger` banner).
-   - Uses background-worker privileged fetches (bypassing page CORS) + persistent `webNavigation.onCommitted` / IndexedDB buffering to uphold the same zero-external-URL invariant across multi-page flows.
-3. **Drop-in App SDK (`@domcast/capture`):**
-   - Optional ~5 KB rolling-buffer recorder for embedding a zero-SaaS "Export Bug Recording" button inside your own app.
+   - A thin shell around the same engine: popup Record/Stop, `chrome.debugger` as the CDP transport into `domcast-cdp` compiled to WebAssembly (`crates/domcast-cdp-wasm`, `@domcast/engine`). One recording path: the extension, the CLI and `@domcast/playwright` run the same recorder, so a recording of the same page has the same content whichever entry point made it.
+   - Stop downloads the `.dcast` and opens it in the standalone editor (`packages/editor`: trim/redact with `@domcast/core`, preview with `@domcast/player`).
 
 ---
 
@@ -156,8 +154,8 @@ Untrusted `.dcast` files must be 100% safe to embed on any domain:
 | **1. Unstyled Shadow DOM / CSS-in-JS** | `adoptedStyleSheets` & `CSSStyleSheet.insertRule` aren't in DOM text | Read `cssRules` + `adoptedStyleSheets` across document & open shadow roots; hook `insertRule`/`deleteRule`/`replaceSync` |
 | **2. Multi-MB font/image bloat** | Full WOFF2 families + 2× PNGs | Collect exact rendered Unicode codepoints across timeline → native Rust font subsetting + WebP transcode + SHA-256 dedup |
 | **3. Broken relative CSS URLs & `@import`** | Resolving against `location.href` instead of sheet URL | Resolve against `sheet.href`; inline `@import` recursively; capture active `img.currentSrc` |
-| **4. Missing hover/focus visual states** | Virtual cursor doesn't trigger browser `:hover` | Rewrite `:hover`/`:focus`/`:active` selectors → `.dc-hover`/`.dc-focus`/`.dc-active` classes driven by recorded pointer/focus events |
-| **5. Blank `<canvas>` / `<video>` boxes** | Canvas pixels aren't DOM nodes | Auto-detect visible `<canvas>`/`<video>`, capture diff-skipped WebP frames into asset pack |
+| **4. Missing hover/focus visual states** | Virtual cursor doesn't trigger browser `:hover` | The player maps `:hover`/`:focus`/`:active`/... in selectors → `.dc-*` classes driven by recorded pointer/focus state |
+| **5. Blank `<canvas>` / `<video>` boxes** | Canvas pixels aren't DOM nodes | Real media bytes + `media` state events where there is a media file; otherwise per-element VP9 video tiles from the engine compositor, changed frames only (SCHEMA §4.1). Builds without the `tiles` feature record a canvas as WebP `can` bitmaps instead; keyframes re-state whichever is in use |
 | **6. Slow backward scrubbing** | Replaying 10,000 mutations from `t=0` | Periodic full `kf` keyframes (every ~5s or 500 muts) → backward seek jumps to nearest prior `kf` and replays ≤500 small deltas (<30 ms) |
 | **7. Broken SVG icons / `blob:` images / `srcset`** | `createElement` vs `createElementNS`, external `<use>` sprites, expired `blob:` URLs | Track explicit SVG/MathML namespaces; inline external `<use href>` sprites; capture rendered `img.currentSrc` and snapshot `blob:` images immediately |
 | **8. Top-Layer `<dialog>`/`popover` & dark-mode/scrollbar reflow** | `open` attr alone misses Top Layer `::backdrop`; light/dark or scrollbar width mismatch shifts line wraps | Explicitly track & replay `showModal()`/`showPopover()`; record `{ w, h, dpr, colorScheme }` and lock `color-scheme` + scrollbar gutter inside replay iframe |
@@ -175,12 +173,15 @@ projects/domcast/
 ├── crates/
 │   ├── domcast-format/       # .dcast v1 binary codec, schema, sanitizer, DOM state reconstructor
 │   ├── domcast-opt/          # SHA-256 dedup, WebP transcode, native Rust font subsetter, patch/redact/trim/concat
-│   ├── domcast-cdp/          # Raw CDP WebSocket recorder (multi-page) + headless Chrome frame-stepper for render/guide
+│   ├── domcast-cdp/          # The recording engine (transport-agnostic core) + native CDP host, frame-stepper for render/guide
+│   ├── domcast-cdp-wasm/     # The engine compiled to WebAssembly behind a JS transport (@domcast/engine)
 │   └── domcast-cli/          # `domcast` single binary (record, optimize, patch, bundle, render, guide, summary/dom/diff/to-test)
 ├── packages/
-│   ├── capture/              # Zero-dep TS in-page DOM/CSSOM/ShadowDOM capture hook (compiled & embedded into CLI + extension)
+│   ├── engine/               # @domcast/engine: the CDP recording engine (WASM) for JS hosts
+│   ├── playwright/           # attachDomcast(page): the engine over a Playwright CDPSession
 │   ├── player/               # Zero-dep TS headless player (`createDomcastPlayer`, ≤15 KB gzip) + tiny `<domcast-player>` wrapper
-│   └── extension/            # Chrome MV3 extension (1-click tab record, Offscreen Opus audio, local redact/export)
+│   ├── editor/               # Standalone static .dcast editor (trim/redact/export)
+│   └── extension/            # Chrome MV3 extension: the engine over chrome.debugger; Stop opens the editor
 ├── examples/
 │   ├── minimal-player/       # Forkable asciinema-style starter skin (~80 lines)
 │   ├── guided-tour/          # Forkable Supademo-style click-through starter (~100 lines)
@@ -194,7 +195,7 @@ projects/domcast/
 
 ## 9. Step 1 Acceptance Bar (Fail-Fast Gate Before Extension or Polish)
 
-Build `domcast-format` + `packages/capture` + `domcast-cdp` (record) + `packages/player` (headless `seek` + `getElementRect` + `search` + `setCopyMode` + `injectCSS`) + `domcast-cli` (`record`, `optimize`, `bundle`, `summary`), and run `bench/` against **5 real live websites**:
+Build `domcast-format` + `domcast-cdp` (record) + `packages/player` (headless `seek` + `getElementRect` + `search` + `setCopyMode` + `injectCSS`) + `domcast-cli` (`record`, `optimize`, `bundle`, `summary`), and run `bench/` against **5 real live websites**:
 1. **GitHub repo / PR page** (complex CSS, custom fonts, SVGs, syntax-highlighted code)
 2. **Modern docs site** (MDN / Tailwind docs — CSS variables, code blocks, interactive tabs)
 3. **Dynamic SPA** (modals, form inputs, client-side routing, CSS-in-JS)

@@ -162,6 +162,36 @@ pub fn parse_range_ms(input: &str) -> Result<(u64, u64), CliError> {
     Ok((start, end))
 }
 
+/// A range's part inside the recording: `[start, end] ∩ [0, duration]`. An empty intersection
+/// (the range starts at or after the end) is an argument error (exit 2); nothing is ever
+/// extended beyond the recording.
+pub fn within_recording(range: (u64, u64), duration_ms: u64, what: &str) -> Result<(u64, u64), CliError> {
+    let (start, end) = (range.0.min(duration_ms), range.1.min(duration_ms));
+    if start >= end {
+        return Err(CliError::bad_args(
+            "RANGE_OUTSIDE_RECORDING",
+            format!(
+                "{what} {}..{} ms does not overlap the recording (0..{duration_ms} ms)",
+                range.0, range.1
+            ),
+            "Use a range inside the recording; `domcast inspect <file>` shows its duration.",
+        ));
+    }
+    Ok((start, end))
+}
+
+/// A time inside the recording `[0, duration]`, else an argument error (exit 2).
+pub fn time_within_recording(t: u64, duration_ms: u64, what: &str) -> Result<u64, CliError> {
+    if t > duration_ms {
+        return Err(CliError::bad_args(
+            "RANGE_OUTSIDE_RECORDING",
+            format!("{what} {t} ms is after the end of the recording ({duration_ms} ms)"),
+            "Use a time inside the recording; `domcast inspect <file>` shows its duration.",
+        ));
+    }
+    Ok(t)
+}
+
 /// Parses a viewport string like `1280x800` into `(width, height)`.
 pub fn parse_viewport(input: &str) -> Result<(u32, u32), CliError> {
     let lower = input.trim().to_ascii_lowercase();

@@ -175,6 +175,7 @@ fn make_sample_archive(with_pii: bool) -> DcastArchive {
         },
         assets: BTreeMap::new(),
         audio: vec![],
+        annotations: vec![],
         events: vec![
             DcastEvent::new(0, EventPayload::Kf(KfEvent { epoch: 0, frame })),
             DcastEvent::new(
@@ -200,6 +201,7 @@ fn make_sample_archive(with_pii: bool) -> DcastArchive {
                     tx: None,
                     ty: None,
                     loc: None,
+                    fv: None,
                 }),
             ),
             DcastEvent::new(
@@ -459,6 +461,16 @@ fn opt_patch_pii_gate_edit_concat_inspect_export_verify_skill() {
     bad_arch.write_file(&bad).unwrap();
     let out = run(&["verify", bad.to_str().unwrap(), "--json"]);
     assert_eq!(out.status.code(), Some(6));
+    // Exactly one JSON document: the result and the error together.
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let docs: Vec<serde_json::Value> = serde_json::Deserializer::from_str(&stdout)
+        .into_iter::<serde_json::Value>()
+        .collect::<Result<_, _>>()
+        .expect("stdout is JSON");
+    assert_eq!(docs.len(), 1, "{stdout}");
+    assert_eq!(docs[0]["ok"], false);
+    assert_eq!(docs[0]["error"]["code"], "VERIFY_FAILED");
+    assert_eq!(docs[0]["sanitized"], false, "the verify result is in the same document");
 
     // 10. skill show & skill install --dir
     let out = run(&["skill", "show"]);
@@ -608,34 +620,40 @@ struct ExternalChrome {
 impl ExternalChrome {
     fn launch(urls: &[String]) -> Self {
         let profile = TempDir::new().unwrap();
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let log = profile.path().join("chrome.log");
         let mut cmd = Command::new(domcast_cdp::find_chrome_binary().unwrap());
+        // Port 0: Chrome picks a free port and says which (a port picked here could be taken by
+        // a parallel test before Chrome binds it).
         cmd.arg("--headless=new")
-            .arg(format!("--remote-debugging-port={port}"))
+            .arg("--remote-debugging-port=0")
             .arg(format!("--user-data-dir={}", profile.path().display()))
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
             .args(urls)
             .stdout(std::process::Stdio::null())
-            .stderr(std::fs::File::create(profile.path().join("chrome.log")).unwrap());
+            .stderr(std::fs::File::create(&log).unwrap());
         if std::env::var("CHROME_NO_SANDBOX").is_ok_and(|v| v == "1") {
             cmd.arg("--no-sandbox");
         }
         let mut child = cmd.spawn().unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let port = loop {
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            if let Some(port) = text
+                .lines()
+                .find_map(|l| l.split("DevTools listening on ws://127.0.0.1:").nth(1))
+                .and_then(|rest| rest.split('/').next())
+                .and_then(|p| p.parse::<u16>().ok())
+            {
+                break port;
+            }
             assert!(
                 std::time::Instant::now() < deadline,
-                "Chrome did not open its DevTools port (exit: {:?}): {}",
-                child.try_wait(),
-                std::fs::read_to_string(profile.path().join("chrome.log")).unwrap_or_default()
+                "Chrome did not report its DevTools port (exit: {:?}): {text}",
+                child.try_wait()
             );
             std::thread::sleep(std::time::Duration::from_millis(50));
-        }
+        };
         Self {
             child,
             port,
@@ -791,6 +809,7 @@ fn mcp_stdio_initialize_list_and_call_match_cli_json() {
 
     let mut child = domcast_bin()
         .arg("mcp")
+        .env("DOMCAST_MCP_ROOT", tmp.path())
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
@@ -813,7 +832,7 @@ fn mcp_stdio_initialize_list_and_call_match_cli_json() {
 
     let list = rpc(serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).unwrap();
     let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["record_start", "record_mark", "record_stop", "inspect", "search", "patch", "export"]);
+    assert_eq!(names, ["record_start", "record_mark", "record_stop", "inspect", "diff", "annotate", "search", "patch", "export"]);
 
     // A tool result is exactly the CLI's --json output.
     let call = rpc(serde_json::json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
@@ -837,6 +856,18 @@ fn mcp_stdio_initialize_list_and_call_match_cli_json() {
     assert_eq!(missing["result"]["isError"], true);
     assert_eq!(missing["result"]["structuredContent"]["ok"], false);
     assert!(missing["result"]["structuredContent"]["error"]["hint"].is_string());
+
+    // Arguments are data and paths stay in the workspace (M16).
+    for args in [
+        serde_json::json!({ "file": "--help" }),
+        serde_json::json!({ "file": "/etc/hosts" }),
+        serde_json::json!({ "file": "../outside.dcast" }),
+    ] {
+        let r = rpc(serde_json::json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": { "name": "inspect", "arguments": args } }))
+            .unwrap();
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        assert_eq!(r["result"]["structuredContent"]["error"]["code"], "BAD_TOOL_ARGUMENTS", "{r}");
+    }
 
     let unknown = rpc(serde_json::json!({ "jsonrpc": "2.0", "id": 6, "method": "nope" })).unwrap();
     assert_eq!(unknown["error"]["code"], -32601);
@@ -894,9 +925,28 @@ async fn live_rec_coexists_with_playwright_on_the_same_tab() {
     let bin = env!("CARGO_BIN_EXE_domcast");
     let out_path = tmp.path().join("agent.dcast");
     let port = chrome.port.to_string();
-    let rec = tokio::process::Command::new(bin)
-        .args(["rec", "--cdp", &port, "--target", "/flow", "-o", out_path.to_str().unwrap(), "--duration", "6s", "--json"])
-        .output();
+    let mut rec_child = tokio::process::Command::new(bin)
+        .args(["rec", "--cdp", &port, "--target", "/flow", "-o", out_path.to_str().unwrap(), "--duration", "8s", "--json"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Wait for the recorder's own signal (first keyframe captured), not for a time.
+    let mut rec_err = tokio::io::BufReader::new(rec_child.stderr.take().unwrap());
+    let mut stderr_text = String::new();
+    loop {
+        use tokio::io::AsyncBufReadExt;
+        let mut line = String::new();
+        let n = tokio::time::timeout(std::time::Duration::from_secs(60), rec_err.read_line(&mut line))
+            .await
+            .expect("recorder never reported it was recording")
+            .unwrap();
+        assert!(n > 0, "recorder exited before recording: {stderr_text}");
+        stderr_text.push_str(&line);
+        if line.trim() == "domcast: recording" {
+            break;
+        }
+    }
     let agent_js = format!(
         r#"const {{ chromium }} = require('playwright');
 (async () => {{
@@ -914,18 +964,13 @@ async fn live_rec_coexists_with_playwright_on_the_same_tab() {
 }})().catch(e => {{ console.error(e); process.exit(1); }});"#,
         base = server.base_url
     );
-    let agent = async {
-        // Let domcast attach and take its first keyframe, then drive the tab.
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        tokio::process::Command::new("node")
-            .current_dir(&pw_dir)
-            .args(["-e", &agent_js])
-            .output()
-            .await
-            .unwrap()
-    };
-    let (rec_out, agent_out) = tokio::join!(rec, agent);
-    let rec_out = rec_out.unwrap();
+    let agent_out = tokio::process::Command::new("node")
+        .current_dir(&pw_dir)
+        .args(["-e", &agent_js])
+        .output()
+        .await
+        .unwrap();
+    let rec_out = rec_child.wait_with_output().await.unwrap();
 
     // The agent's actions were unaffected.
     assert!(agent_out.status.success(), "agent failed: {}", String::from_utf8_lossy(&agent_out.stderr));
@@ -934,19 +979,30 @@ async fn live_rec_coexists_with_playwright_on_the_same_tab() {
     assert_eq!(agent["typed"], "hello agent");
     assert_eq!(agent["done"], "Order placed");
 
-    // The recording followed the agent across both pages.
-    assert_eq!(rec_out.status.code(), Some(0), "rec stderr: {}", String::from_utf8_lossy(&rec_out.stderr));
+    // The recording followed the agent across both pages. The "Clicked!" state lasted 800 ms,
+    // longer than the recorder's lag bound: it is recorded, unless the recorder could not keep
+    // its bound under load, which it must then report (late reads: exit 6, not faithful).
     let report: Value = serde_json::from_slice(&rec_out.stdout).unwrap();
+    if report["capture"]["late_reads"].as_u64().unwrap_or(0) > 0 {
+        assert_eq!(rec_out.status.code(), Some(6), "late reads must fail rec: {report}");
+        assert_eq!(report["error"]["code"], "CAPTURE_NOT_FAITHFUL", "{report}");
+        server.shutdown();
+        return;
+    }
+    assert_eq!(rec_out.status.code(), Some(0), "rec: {report}");
     assert_eq!(report["self_check"]["ok"], true, "{report}");
     let archive = DcastArchive::read_file(&out_path).unwrap();
     let urls: Vec<&str> = archive.doc.meta.pages.iter().map(|p| p.url.as_str()).collect();
     assert!(urls.iter().any(|u| u.ends_with("/flow")) && urls.iter().any(|u| u.ends_with("/done")), "pages: {urls:?}");
-    assert!(
-        archive.doc.events.iter().any(|e| matches!(&e.payload, EventPayload::Inp(i) if i.val.as_deref() == Some("hello agent"))),
-        "typed value recorded"
-    );
     let first_page_end = archive.doc.meta.pages.iter().find(|p| p.url.ends_with("/done")).unwrap().t.saturating_sub(1);
     let before_nav = domcast_format::reconstruct_at(&archive.doc, first_page_end).unwrap();
+    // The typed value is state before the navigation (from a keyframe or an `inp`, whichever
+    // the timing produced).
+    assert!(
+        before_nav.inputs.values().any(|i| i.val.as_deref() == Some("hello agent")),
+        "typed value recorded: {:?}",
+        before_nav.inputs
+    );
     assert!(
         before_nav.to_html(before_nav.root_id, 16).contains("Clicked!"),
         "timeline: {:?} report: {report}",
@@ -957,4 +1013,167 @@ async fn live_rec_coexists_with_playwright_on_the_same_tab() {
     let verify = run(&["verify", out_path.to_str().unwrap(), "--json"]);
     assert_eq!(verify.status.code(), Some(0), "verify: {}", String::from_utf8_lossy(&verify.stdout));
     server.shutdown();
+}
+
+/// A page that fails to load is a failure, not a recording of Chrome's error page: `rec`
+/// exits 5 with one JSON error and writes nothing; with `--allow-error-pages` it records the
+/// error page on purpose, and `verify` flags it.
+#[test]
+fn rec_of_an_unreachable_url_fails_unless_error_pages_are_allowed() {
+    if domcast_cdp::find_chrome_binary().is_err() {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let out_path = tmp.path().join("unreachable.dcast");
+    let out = run(&["rec", "http://127.0.0.1:1/", "--duration", "2s", "-o", out_path.to_str().unwrap(), "--json"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(5), "{stdout}");
+    let docs: Vec<Value> = serde_json::Deserializer::from_str(&stdout).into_iter::<Value>().collect::<Result<_, _>>().unwrap();
+    assert_eq!(docs.len(), 1, "{stdout}");
+    assert_eq!(docs[0]["error"]["code"], "NAVIGATION_FAILED", "{stdout}");
+    assert!(docs[0]["error"]["message"].as_str().unwrap().contains("127.0.0.1:1"));
+    assert!(!out_path.exists(), "no file for a failed navigation");
+
+    let out = run(&[
+        "rec", "http://127.0.0.1:1/", "--duration", "2s", "-o", out_path.to_str().unwrap(), "--json", "--allow-error-pages",
+    ]);
+    assert!(out_path.exists(), "recorded on purpose: {}", String::from_utf8_lossy(&out.stdout));
+    let out = run(&["verify", out_path.to_str().unwrap(), "--json"]);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(6));
+    assert!(v["violations"].as_array().unwrap().iter().any(|x| x["code"] == "ERROR_PAGE"), "{v}");
+}
+
+/// `inspect --at --boxes` shows boxes in text and JSON: geometry comes from laying the replay
+/// out at that time in Chrome (a recording stores none).
+#[test]
+fn inspect_at_boxes_shows_boxes_in_text_and_json() {
+    if domcast_cdp::find_chrome_binary().is_err() {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("sample.dcast");
+    write_sample(&path, false);
+    let out = run(&["inspect", path.to_str().unwrap(), "--at", "0s", "--boxes"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(text.contains(" box="), "{text}");
+    let out = run(&["inspect", path.to_str().unwrap(), "--at", "0s", "--boxes", "--styles", "--json"]);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let layout = v["layout"].as_object().expect("layout");
+    assert!(!layout.is_empty());
+    assert!(layout.values().any(|l| l["w"].as_f64().unwrap_or(0.0) > 0.0 && l["s"]["display"].is_string()), "{v}");
+}
+
+/// One `mark` is one marker: start, mark x3, stop, inspect lists exactly 3 (JSON and text),
+/// and the file's `meta.markers` index equals its `mark` events.
+#[tokio::test]
+async fn three_marks_are_three_markers() {
+    if domcast_cdp::find_chrome_binary().is_err() {
+        return;
+    }
+    let mut routes = std::collections::HashMap::new();
+    routes.insert("/".to_string(), ("text/html".to_string(), b"<!doctype html><title>m</title><p>marks".to_vec()));
+    let server = domcast_cdp::EphemeralServer::start(routes).await.unwrap();
+    let tmp = TempDir::new().unwrap();
+    let out_path = tmp.path().join("marks.dcast");
+    let session = format!("marks-{}", std::process::id());
+    let url = format!("{}/", server.base_url);
+    let run_async = |args: Vec<String>| tokio::task::spawn_blocking(move || domcast_bin().args(&args).output().unwrap());
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let started = run_async(s(&["start", &url, "--session", &session, "--json"])).await.unwrap();
+    assert_eq!(started.status.code(), Some(0), "{}", String::from_utf8_lossy(&started.stdout));
+    for i in 1..=3 {
+        let m = run_async(s(&["mark", &format!("step{i}"), "--session", &session, "--json"])).await.unwrap();
+        assert_eq!(m.status.code(), Some(0), "{}", String::from_utf8_lossy(&m.stdout));
+    }
+    let stopped = run_async(s(&["stop", "--session", &session, "-o", out_path.to_str().unwrap(), "--json"])).await.unwrap();
+    assert_eq!(stopped.status.code(), Some(0), "{}", String::from_utf8_lossy(&stopped.stdout));
+
+    let json: Value = serde_json::from_slice(&run(&["inspect", out_path.to_str().unwrap(), "--json"]).stdout).unwrap();
+    let names: Vec<&str> = json["markers"].as_array().unwrap().iter().map(|m| m["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["step1", "step2", "step3"]);
+    let text = String::from_utf8_lossy(&run(&["inspect", out_path.to_str().unwrap()]).stdout).to_string();
+    assert_eq!(text.matches(" step").count(), 3, "{text}");
+    let archive = DcastArchive::read_file(&out_path).unwrap();
+    assert_eq!(archive.doc.meta.markers, archive.doc.markers());
+}
+
+/// M15: a recorder killed with SIGKILL takes its launched Chrome (and helpers) down with it.
+#[cfg(unix)]
+#[tokio::test]
+async fn sigkill_of_rec_does_not_orphan_chrome() {
+    if domcast_cdp::find_chrome_binary().is_err() {
+        return;
+    }
+    let mut routes = std::collections::HashMap::new();
+    routes.insert("/".to_string(), ("text/html".to_string(), b"<!doctype html><title>k</title><p>kill me".to_vec()));
+    let server = domcast_cdp::EphemeralServer::start(routes).await.unwrap();
+    let tmp = TempDir::new().unwrap();
+    let marker = format!("--dc-orphan-test={}", std::process::id());
+    // The pattern without its leading dashes (pgrep would take it for an option).
+    let pattern = marker.trim_start_matches('-').to_string();
+    let running = || Command::new("pgrep").args(["-f", &pattern]).output().map(|o| !o.stdout.is_empty()).unwrap_or(false);
+    let mut rec = domcast_bin()
+        .args(["rec", &format!("{}/", server.base_url), "--duration", "60s", "-o", tmp.path().join("k.dcast").to_str().unwrap()])
+        .env("CHROME_ARGS", &marker)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create(tmp.path().join("rec.log")).unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !running() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Chrome never started: {}",
+            std::fs::read_to_string(tmp.path().join("rec.log")).unwrap_or_default()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    rec.kill().unwrap(); // SIGKILL
+    rec.wait().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while running() {
+        assert!(std::time::Instant::now() < deadline, "Chrome outlived the killed recorder");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// Ranges are intersected with the recording [0, duration]: a trim past the end ends at the
+/// end (never a duration invented from the request), and an empty intersection is exit 2.
+/// Same rule for --cut, patch --range / --from/--to, inspect --diff and inspect --at.
+#[test]
+fn ranges_are_clamped_to_the_recording() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("r.dcast");
+    write_sample(&src, false);
+    let duration = DcastArchive::read_file(&src).unwrap().doc.computed_duration_ms();
+    assert!(duration > 2078, "sample duration {duration}");
+    let p = |n: &str| tmp.path().join(n).to_str().unwrap().to_string();
+    let code = |args: &[&str]| run(args).status.code();
+
+    // Trim past the end: the output ends where the recording ends.
+    let trimmed = p("t.dcast");
+    assert_eq!(code(&["edit", src.to_str().unwrap(), "-o", &trimmed, "--trim", "2.078s..999s", "--json"]), Some(0));
+    let out = DcastArchive::read_file(Path::new(&trimmed)).unwrap();
+    assert_eq!(out.doc.meta.duration_ms, duration - 2078, "trim is the intersection");
+    // Entirely outside: exit 2, nothing written.
+    let none = p("none.dcast");
+    let o = run(&["edit", src.to_str().unwrap(), "-o", &none, "--trim", "999s..1000s", "--json"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("RANGE_OUTSIDE_RECORDING"));
+    assert!(!Path::new(&none).exists());
+    assert_eq!(code(&["edit", src.to_str().unwrap(), "-o", &p("c.dcast"), "--cut", "999s..1000s", "--json"]), Some(2));
+    assert_eq!(code(&["edit", src.to_str().unwrap(), "-o", &p("c2.dcast"), "--cut", "1s..999s", "--json"]), Some(0));
+
+    // patch --range / --from --to
+    assert_eq!(code(&["patch", src.to_str().unwrap(), "-o", &p("p.dcast"), "--range", "999s..1000s", "--redact", "h1", "--json"]), Some(2));
+    assert_eq!(code(&["patch", src.to_str().unwrap(), "-o", &p("p2.dcast"), "--range", "0s..999s", "--redact", "h1", "--json"]), Some(0));
+    assert_eq!(code(&["patch", src.to_str().unwrap(), "-o", &p("p3.dcast"), "--from", "999s", "--redact", "h1", "--json"]), Some(2));
+
+    // inspect --diff / --at
+    assert_eq!(code(&["inspect", src.to_str().unwrap(), "--diff", "0s..999s", "--json"]), Some(0));
+    assert_eq!(code(&["inspect", src.to_str().unwrap(), "--diff", "999s..1000s", "--json"]), Some(2));
+    assert_eq!(code(&["inspect", src.to_str().unwrap(), "--at", "999s", "--json"]), Some(2));
 }

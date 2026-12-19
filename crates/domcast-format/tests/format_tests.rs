@@ -26,6 +26,7 @@ fn make_base_doc(tree: DomNode, sheets: Vec<StyleSheetRecord>) -> DcastDocument 
         },
         assets: BTreeMap::new(),
         audio: vec![],
+        annotations: vec![],
         events: vec![DcastEvent::new(
             0,
             EventPayload::Kf(KfEvent {
@@ -285,6 +286,7 @@ fn binary_roundtrip_and_asset_offsets() {
                 tx: None,
                 ty: None,
                 loc: None,
+                fv: None,
             }),
         ),
         DcastEvent::new(
@@ -596,6 +598,7 @@ fn virtual_dom_reconstruct_diff_search_playwright() {
             tx: None,
             ty: None,
             loc: None,
+            fv: None,
         }),
     ));
     doc.events.push(DcastEvent::new(
@@ -795,4 +798,202 @@ fn ptr_element_offsets_are_optional_and_round_trip() {
     assert_eq!((p.tx, p.ty), (Some(0.25), Some(1.0)));
     let again: DcastEvent = serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
     assert_eq!(again, new);
+}
+
+/// `inspect --diff` text is for people and agents: input changes read as values, never as
+/// Rust debug output.
+#[test]
+fn diff_text_formats_input_changes_without_debug_output() {
+    let d = TimelineDiff {
+        t1_ms: 0,
+        t2_ms: 1500,
+        url_before: "https://a.test/".into(),
+        url_after: "https://a.test/".into(),
+        title_before: "A".into(),
+        title_after: "A".into(),
+        dom_removed: Vec::new(),
+        dom_added: Vec::new(),
+        input_changes: vec![
+            InputDiff {
+                node_id: 7,
+                before: None,
+                after: Some(InputState { id: 7, val: Some("say \"hi\"".into()), chk: None, sel: None }),
+            },
+            InputDiff {
+                node_id: 8,
+                before: Some(InputState { id: 8, val: None, chk: Some(false), sel: None }),
+                after: Some(InputState { id: 8, val: None, chk: Some(true), sel: None }),
+            },
+            InputDiff {
+                node_id: 9,
+                before: Some(InputState { id: 9, val: None, chk: None, sel: Some(0) }),
+                after: Some(InputState { id: 9, val: None, chk: None, sel: Some(2) }),
+            },
+        ],
+        network_calls: Vec::new(),
+    };
+    let text = format_diff(&d);
+    for debug in ["Some(", "None", "InputState", "{ id"] {
+        assert!(!text.contains(debug), "{debug} in:\n{text}");
+    }
+    assert!(text.contains("input [n7]: (none) -> \"say \\\"hi\\\"\""), "{text}");
+    assert!(text.contains("input [n8]: unchecked -> checked"), "{text}");
+    assert!(text.contains("input [n9]: option #0 -> option #2"), "{text}");
+}
+
+/// One `mark` is one marker: the summary takes markers from `mark` events (the record), not
+/// from both the events and the `meta.markers` index of them.
+#[test]
+fn one_mark_is_one_marker() {
+    let mut doc = make_base_doc(simple_tree(), vec![]);
+    doc.meta.markers = vec![MarkerEntry { t: 100, name: "step".into(), label: Some("Step 1".into()), target_id: None, data: None }];
+    doc.events.push(DcastEvent::new(
+        100,
+        EventPayload::Mark(MarkEvent { name: "step".into(), label: Some("Step 1".into()), id: None, sel: None, data: None }),
+    ));
+    let s = inspect_summary(&doc);
+    assert_eq!(s.markers.len(), 1, "{:?}", s.markers);
+    // Writing rebuilds the index from the events: it can never disagree with them.
+    doc.meta.markers.push(MarkerEntry { t: 999, name: "stale".into(), label: None, target_id: None, data: None });
+    let back = DcastArchive::decode(&DcastArchive::new(doc.clone()).encode().unwrap()).unwrap();
+    assert_eq!(back.doc.meta.markers, back.doc.markers());
+    assert_eq!(back.doc.meta.markers.len(), 1);
+    // An index-only file (no mark events) is upgraded to mark events when read.
+    doc.events.pop();
+    doc.meta.markers.truncate(1);
+    let mut legacy = doc.clone();
+    legacy.upgrade_index_only_markers();
+    assert_eq!(inspect_summary(&legacy).markers.len(), 1);
+}
+
+/// REVIEW-W25 M8: a 408 KB file whose JSON inflates to 400 MB of whitespace must fail cleanly,
+/// before inflating, and a gzip trailer that under-declares the size must stop inflation.
+#[test]
+fn gzip_bomb_is_rejected_before_inflating() {
+    let bomb = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/bomb.dcast")).unwrap();
+    assert_eq!(bomb.len(), 408_155);
+    let t = std::time::Instant::now();
+    match DcastArchive::decode(&bomb) {
+        Err(DcastError::InflateLimit { declared, limit }) => {
+            assert_eq!(declared, 419_431_238);
+            assert_eq!(limit, 64 * 408_139);
+        }
+        other => panic!("bomb must hit the inflate limit, got {:?}", other.map(|_| ())),
+    }
+    assert!(t.elapsed().as_millis() < 500, "rejected without inflating ({:?})", t.elapsed());
+
+    // A normal file decodes; with an explicit cap below its size it fails.
+    let archive = DcastArchive::new(make_base_doc(simple_tree(), vec![]));
+    let mut bytes = archive.encode().unwrap();
+    assert!(DcastArchive::decode(&bytes).is_ok());
+    assert!(matches!(DcastArchive::decode_with_limit(&bytes, 10), Err(DcastError::InflateLimit { .. })));
+
+    // A trailer that claims fewer bytes than the stream produces: inflation stops at the claim.
+    let meta_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    bytes[16 + meta_len - 4..16 + meta_len].copy_from_slice(&20u32.to_le_bytes());
+    assert!(matches!(DcastArchive::decode(&bytes), Err(DcastError::InflateLimit { declared: 21, limit: 20 })));
+}
+
+/// M17: the verifier sees every CSS URL token, not only `url(...)`.
+#[test]
+fn verifier_flags_unpacked_urls_in_image_set_import_and_src() {
+    for css in [
+        r#".a { background-image: image-set("http://localhost:8002/imageset.png" 1x) }"#,
+        r#"@import "https://cdn.example.com/x.css";"#,
+        r#"@font-face { font-family: F; src: src("/fonts/f.woff2") }"#,
+        r#".b { background: -webkit-image-set('/rel.png' 1x) }"#,
+    ] {
+        let doc = make_base_doc(simple_tree(), vec![StyleSheetRecord { id: 1, css: css.into(), media: None, disabled: None, adopted: None }]);
+        let archive = DcastArchive { flags: FLAG_SANITIZED, doc, assets: Default::default() };
+        let v = verify_invariants(&archive);
+        assert!(v.iter().any(|v| v.code == "EXTERNAL_CSS_URL"), "{css}: {v:?}");
+    }
+}
+
+#[test]
+fn tile_and_media_events_round_trip_and_verify() {
+    let tile = r#"[40,"tile",{"epoch":0,"id":7,"w":960,"h":600,"box":[480.0,300.0],"a":"0011223344556677","key":true,"codec":"vp09.00.21.08.01.06.06.06.00"}]"#;
+    let delta = r#"[73,"tile",{"epoch":0,"id":7,"w":960,"h":600,"a":"8899aabbccddeeff"}]"#;
+    let drm = r#"[80,"tile",{"epoch":0,"id":9,"w":640,"h":360,"key":true,"drm":true}]"#;
+    let media = r#"[90,"media",{"epoch":0,"id":11,"k":"pause","ct":2.5,"p":true,"r":1.0,"muted":true}]"#;
+    for json in [tile, delta, drm, media] {
+        let ev: DcastEvent = serde_json::from_str(json).unwrap();
+        assert_eq!(serde_json::to_string(&ev).unwrap(), json, "byte-identical round trip");
+    }
+    let ev: DcastEvent = serde_json::from_str(tile).unwrap();
+    let EventPayload::Tile(t) = &ev.payload else { panic!() };
+    assert_eq!((t.key, t.css_box, t.codec.as_deref()), (true, Some([480.0, 300.0]), Some("vp09.00.21.08.01.06.06.06.00")));
+    // `r` defaults to 1 when omitted.
+    let ev: DcastEvent = serde_json::from_str(r#"[0,"media",{"epoch":0,"id":1,"k":"time","ct":0,"p":false}]"#).unwrap();
+    let EventPayload::Media(m) = &ev.payload else { panic!() };
+    assert_eq!((m.k, m.r), (MediaKind::Time, 1.0));
+
+    // A tile pointing at a missing asset is a structural violation.
+    let mut doc = make_base_doc(simple_tree(), Vec::new());
+    doc.events.push(serde_json::from_str(delta).unwrap());
+    let v = verify_invariants(&DcastArchive::new(doc));
+    assert!(v.iter().any(|x| x.code == "DANGLING_TILE_ASSET"), "{v:?}");
+}
+
+/// One decoder reads every event type: a real tiles recording (canvas 2D at DPR 2, recorded by
+/// the merged engine) decodes, verifies, and re-encodes to the same document.
+#[test]
+fn a_recorded_tiles_file_decodes_verifies_and_round_trips() {
+    let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/canvas2d-tiles.dcast")).unwrap();
+    let a = DcastArchive::decode(&bytes).unwrap();
+    let tiles: Vec<&TileEvent> = a.doc.events.iter().filter_map(|e| match &e.payload { EventPayload::Tile(t) => Some(t), _ => None }).collect();
+    assert!(tiles.len() > 10 && tiles[0].key && tiles[0].codec.as_deref().is_some_and(|c| c.starts_with("vp09.")));
+    assert!(tiles.iter().all(|t| t.a.as_ref().is_some_and(|k| a.doc.assets[k].mime == "video/x-dcast-tile")));
+    assert!(verify_invariants(&a).is_empty(), "{:?}", verify_invariants(&a));
+    let again = DcastArchive::decode(&a.encode().unwrap()).unwrap();
+    assert_eq!(serde_json::to_value(&again.doc).unwrap(), serde_json::to_value(&a.doc).unwrap());
+}
+
+/// A replay runs no page behaviour: `autofocus` is stripped like event handlers (focus itself
+/// is recorded state).
+#[test]
+fn sanitizer_strips_autofocus() {
+    assert!(is_forbidden_attr("input", "autofocus"));
+    assert!(is_forbidden_attr("input", "AutoFocus"));
+    assert!(!is_forbidden_attr("input", "placeholder"));
+}
+
+/// Search covers text, never binary bytes: base64 `data:` payloads (inline fonts in CSS, images
+/// in attributes) are not searched; CSS text and attributes are.
+#[test]
+fn search_ignores_binary_data_url_payloads() {
+    let tree = DomNode::Element {
+        id: 1,
+        tag: "#doc".into(),
+        attrs: BTreeMap::new(),
+        children: vec![DomNode::Element {
+            id: 2,
+            tag: "html".into(),
+            attrs: BTreeMap::new(),
+            children: vec![
+                DomNode::Element {
+                    id: 3,
+                    tag: "style".into(),
+                    attrs: BTreeMap::new(),
+                    children: vec![DomNode::Text {
+                        id: 2_000_000_001,
+                        text: "@font-face{src:url(data:font/woff2;base64,d09GMgABAAAAAQXyzzyQ)} .pricing-card{color:red}".into(),
+                    }],
+                    ns: None,
+                },
+                DomNode::Element {
+                    id: 4,
+                    tag: "img".into(),
+                    attrs: [("src".to_string(), "data:image/png;base64,iVBORw0KGgoXyzzyQ".to_string())].into_iter().collect(),
+                    children: vec![],
+                    ns: None,
+                },
+            ],
+            ns: None,
+        }],
+        ns: None,
+    };
+    let doc = make_base_doc(tree, vec![]);
+    assert!(search_timeline(&doc, "xyzzy").is_empty(), "{:?}", search_timeline(&doc, "xyzzy"));
+    assert_eq!(search_timeline(&doc, "pricing-card").len(), 1);
 }

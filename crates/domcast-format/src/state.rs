@@ -1,10 +1,10 @@
 use crate::codec::{DcastArchive, DcastError, Result};
 use crate::sanitize::{
-    css_has_forbidden_uri, extract_css_urls, has_forbidden_uri, is_external_http_url,
+    css_has_forbidden_uri, extract_css_urls, has_forbidden_uri,
     is_forbidden_attr, is_forbidden_meta, is_forbidden_tag, is_uri_attr,
 };
 use crate::schema::{
-    ASSET_URL_PREFIX, ColorScheme, CssOp, DcastDocument, DcastEvent, DomNode, EventPayload,
+    ASSET_URL_PREFIX, Annotation, ColorScheme, CssOp, DcastDocument, DcastEvent, DomNode, EventPayload,
     FORMAT_VERSION, FrameSnapshot, InputState, Locator, LogEvent, LogLevel, MarkerEntry, Namespace,
     NavKind, NetEvent, PageEntry, PtrKind, ShadowMode, StyleSheetRecord, TopLayerState, Viewport,
 };
@@ -203,9 +203,14 @@ impl VirtualDom {
                 }
                 for add in &m.add {
                     let node_id = add.n.id();
-                    // Detach if moving an existing node.
-                    if self.nodes.contains_key(&node_id) {
-                        self.detach_node(node_id);
+                    // An add of an existing node id is a move, never a duplicate: every node of
+                    // the added subtree that is live elsewhere leaves its old place first.
+                    let mut ids = BTreeSet::new();
+                    collect_dom_node_ids(&add.n, &mut ids);
+                    for id in ids {
+                        if self.nodes.contains_key(&id) {
+                            self.detach_node(id);
+                        }
                     }
                     insert_dom_node(&mut self.nodes, &add.n, Some(add.p));
                     if let Some(parent_node) = self.nodes.get_mut(&add.p)
@@ -399,6 +404,8 @@ impl VirtualDom {
                 self.canvas_assets
                     .insert(can.id, (can.asset.clone(), can.w, can.h));
             }
+            // Pixel tiles and media playback state do not change the DOM.
+            EventPayload::Tile(_) | EventPayload::Media(_) => {}
             EventPayload::Nav(nav) => {
                 self.url = nav.url.clone();
                 self.title = nav.title.clone();
@@ -872,7 +879,30 @@ pub struct TimelineSummary {
     pub console_errors: Vec<ConsoleErrorSummary>,
     pub failed_network: Vec<FailedNetSummary>,
     pub markers: Vec<MarkerEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub annotations: Vec<Annotation>,
     pub stats: SizeStats,
+}
+
+/// Projects a summary onto the comma-separated field groups of `inspect --fields`
+/// (`meta`, `errors`, `network`, or any top-level summary key).
+pub fn filter_summary_fields(summary: &TimelineSummary, fields: &str) -> serde_json::Value {
+    let full = serde_json::to_value(summary).unwrap_or(serde_json::Value::Null);
+    let mut filtered = serde_json::Map::new();
+    for field in fields.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let keys = match field {
+            "meta" => vec!["title", "url", "generator", "duration_ms", "viewport", "color_scheme"],
+            "errors" => vec!["console_errors"],
+            "network" => vec!["failed_network"],
+            other => vec![other],
+        };
+        for k in keys {
+            if let Some(v) = full.get(k) {
+                filtered.insert(k.to_string(), v.clone());
+            }
+        }
+    }
+    serde_json::Value::Object(filtered)
 }
 
 /// Produces a compact (~400-token) structured summary of a recording.
@@ -880,7 +910,8 @@ pub fn inspect_summary(doc: &DcastDocument) -> TimelineSummary {
     let mut clicks = Vec::new();
     let mut console_errors = Vec::new();
     let mut failed_network = Vec::new();
-    let mut markers = doc.meta.markers.clone();
+    // Markers come only from the `mark` events (the one source of truth).
+    let markers = doc.markers();
     let mut keyframes = 0usize;
 
     for ev in &doc.events {
@@ -912,15 +943,6 @@ pub fn inspect_summary(doc: &DcastDocument) -> TimelineSummary {
                     dur_ms: net.dur_ms,
                 });
             }
-            EventPayload::Mark(m) => {
-                markers.push(MarkerEntry {
-                    t: ev.t,
-                    name: m.name.clone(),
-                    label: m.label.clone(),
-                    target_id: m.id,
-                    data: m.data.clone(),
-                });
-            }
             _ => {}
         }
     }
@@ -938,6 +960,7 @@ pub fn inspect_summary(doc: &DcastDocument) -> TimelineSummary {
         console_errors,
         failed_network,
         markers,
+        annotations: doc.annotations.clone(),
         stats: SizeStats {
             events: doc.events.len(),
             keyframes,
@@ -951,14 +974,17 @@ pub fn inspect_summary(doc: &DcastDocument) -> TimelineSummary {
 pub fn format_summary(s: &TimelineSummary) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "{} ({})\n  duration: {:.2}s | viewport: {}x{}@{}x ({:?}) | events: {} (kf: {}) | assets: {} ({} B)\n",
+        "{} ({})\n  duration: {:.2}s | viewport: {}x{}@{}x ({}) | events: {} (kf: {}) | assets: {} ({} B)\n",
         s.title,
         s.url,
         s.duration_ms as f64 / 1000.0,
         s.viewport.w,
         s.viewport.h,
         s.viewport.dpr,
-        s.color_scheme,
+        match s.color_scheme {
+            ColorScheme::Light => "light",
+            ColorScheme::Dark => "dark",
+        },
         s.stats.events,
         s.stats.keyframes,
         s.stats.assets,
@@ -1003,6 +1029,28 @@ pub fn format_summary(s: &TimelineSummary) -> String {
                 m.t as f64 / 1000.0,
                 m.name,
                 lbl
+            ));
+        }
+    }
+    if !s.annotations.is_empty() {
+        out.push_str("Annotations:\n");
+        for a in &s.annotations {
+            let dur = a.dur.map(|d| format!("+{:.2}s", d as f64 / 1000.0)).unwrap_or_default();
+            let target = a
+                .target
+                .as_ref()
+                .map(|t| match (t.id, &t.sel) {
+                    (Some(id), _) => format!(" [n{id}]"),
+                    (None, Some(sel)) => format!(" [{sel}]"),
+                    (None, None) => String::new(),
+                })
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "  @{:.2}s{dur} {} {}{target} \"{}\"\n",
+                a.t as f64 / 1000.0,
+                a.id,
+                a.kind,
+                a.text
             ));
         }
     }
@@ -1061,6 +1109,13 @@ pub struct InspectAtResult {
     pub viewport: Viewport,
     pub content: String,
     pub truncated: bool,
+}
+
+impl InspectAtResult {
+    /// True when the rendered tree or HTML contains at least one node.
+    pub fn has_nodes(&self) -> bool {
+        self.content.contains("- ") || self.content.contains('<')
+    }
 }
 
 /// Inspects the reconstructed DOM at `t_ms` as a compact Playwright-style semantic tree or raw HTML.
@@ -1260,7 +1315,7 @@ fn render_semantic_node(
     }
 }
 
-fn semantic_role<'a>(lower_tag: &str, attrs: &'a BTreeMap<String, String>) -> Option<&'a str> {
+pub(crate) fn semantic_role<'a>(lower_tag: &str, attrs: &'a BTreeMap<String, String>) -> Option<&'a str> {
     if let Some(r) = attrs.get("role")
         && !r.trim().is_empty()
     {
@@ -1438,6 +1493,22 @@ pub fn inspect_diff(doc: &DcastDocument, t1_ms: u64, t2_ms: u64) -> Result<Timel
     })
 }
 
+/// Human-readable input state: `"text"`, `checked` / `unchecked`, `option #2`, or `(none)`.
+fn input_text(i: Option<&InputState>) -> String {
+    let Some(i) = i else { return "(none)".into() };
+    let mut parts = Vec::new();
+    if let Some(v) = &i.val {
+        parts.push(format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")));
+    }
+    if let Some(c) = i.chk {
+        parts.push(if c { "checked".into() } else { "unchecked".into() });
+    }
+    if let Some(s) = i.sel {
+        parts.push(format!("option #{s}"));
+    }
+    if parts.is_empty() { "(empty)".into() } else { parts.join(" ") }
+}
+
 pub fn format_diff(d: &TimelineDiff) -> String {
     let mut out = String::new();
     out.push_str(&format!(
@@ -1459,8 +1530,10 @@ pub fn format_diff(d: &TimelineDiff) -> String {
     }
     for ic in &d.input_changes {
         out.push_str(&format!(
-            "input [n{}]: {:?} -> {:?}\n",
-            ic.node_id, ic.before, ic.after
+            "input [n{}]: {} -> {}\n",
+            ic.node_id,
+            input_text(ic.before.as_ref()),
+            input_text(ic.after.as_ref())
         ));
     }
     for n in &d.network_calls {
@@ -1488,6 +1561,18 @@ pub struct SearchHit {
 }
 
 /// Searches across all keyframes, text/node/attr mutations, and input updates in the timeline.
+static BASE64_DATA_RE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r#"(?i)(data:[^,\s"')]*;base64,)[A-Za-z0-9+/=]+"#).unwrap());
+
+/// `text` with the base64 payload of every `data:` URL removed (binary bytes are never search
+/// content; the `data:<mime>;base64,` prefix stays).
+fn without_base64_payloads(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(";base64,") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    BASE64_DATA_RE.replace_all(text, "$1")
+}
+
 pub fn search_timeline(doc: &DcastDocument, query: &str) -> Vec<SearchHit> {
     let q = query.to_lowercase();
     if q.is_empty() {
@@ -1497,6 +1582,8 @@ pub fn search_timeline(doc: &DcastDocument, query: &str) -> Vec<SearchHit> {
     let mut seen: BTreeSet<(u32, String)> = BTreeSet::new();
 
     let mut push_hit = |t_ms: u64, node_id: u32, text: &str| {
+        // Text only: base64 payloads of `data:` URLs (inline fonts, images) are bytes.
+        let text = &*without_base64_payloads(text);
         if text.to_lowercase().contains(&q) {
             let snippet = make_snippet(text, &q, 100);
             if seen.insert((node_id, snippet.clone())) {
@@ -1759,6 +1846,25 @@ impl InvariantViolation {
     }
 }
 
+/// Result of the offline integrity check behind `domcast verify`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyReport {
+    pub ok: bool,
+    pub sanitized: bool,
+    pub violations: Vec<InvariantViolation>,
+}
+
+/// Checks invariants and the sanitized flag; `ok` requires both.
+pub fn verify_archive(archive: &DcastArchive) -> VerifyReport {
+    let violations = verify_invariants(archive);
+    let sanitized = archive.is_sanitized();
+    VerifyReport {
+        ok: violations.is_empty() && sanitized,
+        sanitized,
+        violations,
+    }
+}
+
 /// Validates all structural, security, and offline-asset invariants of a `.dcast` archive.
 pub fn verify_invariants(archive: &DcastArchive) -> Vec<InvariantViolation> {
     let mut violations = Vec::new();
@@ -1832,17 +1938,35 @@ pub fn verify_invariants(archive: &DcastArchive) -> Vec<InvariantViolation> {
         }
     }
 
+    violations.extend(verify_mutation_consistency(&archive.doc));
+
     // Walk events for security & offline subresource invariants.
+    let mut elements = crate::urls::ElementIndex::default();
     for ev in &doc.events {
         match &ev.payload {
             EventPayload::Kf(kf) => {
+                elements.add_tree(&kf.frame.tree);
                 verify_frame_invariants(doc, &kf.frame, ev.t, &mut violations);
             }
             EventPayload::Mut(m) => {
                 for add in &m.add {
+                    elements.add_tree(&add.n);
                     verify_node_invariants(doc, &add.n, ev.t, &mut violations);
                 }
                 for (id, name, val) in &m.attr {
+                    if let Some(v) = val {
+                        let unpacked: Vec<String> = match elements.subresource_attr(*id, name) {
+                            crate::urls::UrlAttr::None => Vec::new(),
+                            crate::urls::UrlAttr::Single => vec![v.clone()],
+                            crate::urls::UrlAttr::Srcset => crate::urls::parse_srcset(v).into_iter().map(|c| c.url).collect(),
+                        };
+                        for u in unpacked.iter().filter(|u| !crate::urls::is_self_contained_url(u)) {
+                            violations.push(InvariantViolation::new(
+                                "EXTERNAL_SUBRESOURCE_URL",
+                                format!("@{:.2}s node n{id} sets {name}='{u}' (not a packed asset)", ev.t as f64 / 1000.0),
+                            ));
+                        }
+                    }
                     if is_forbidden_attr("", name) {
                         violations.push(InvariantViolation::new(
                             "FORBIDDEN_ATTR",
@@ -1882,6 +2006,14 @@ pub fn verify_invariants(archive: &DcastArchive) -> Vec<InvariantViolation> {
                     ),
                 ));
             }
+            EventPayload::Tile(tile) => {
+                if let Some(a) = tile.a.as_ref().filter(|a| !doc.assets.contains_key(*a)) {
+                    violations.push(InvariantViolation::new(
+                        "DANGLING_TILE_ASSET",
+                        format!("@{:.2}s tile n{} references missing asset '{}'", ev.t as f64 / 1000.0, tile.id, a),
+                    ));
+                }
+            }
             _ => {}
         }
     }
@@ -1895,6 +2027,12 @@ fn verify_frame_invariants(
     t_ms: u64,
     violations: &mut Vec<InvariantViolation>,
 ) {
+    if frame.url.starts_with("chrome-error://") {
+        violations.push(InvariantViolation::new(
+            "ERROR_PAGE",
+            format!("@{:.2}s the document is the browser's error page (the page failed to load)", t_ms as f64 / 1000.0),
+        ));
+    }
     for sheet in &frame.sheets {
         verify_css_invariants(doc, &sheet.css, t_ms, violations);
     }
@@ -1914,10 +2052,10 @@ fn verify_css_invariants(
         ));
     }
     for url in extract_css_urls(css) {
-        if is_external_http_url(&url) {
+        if !crate::urls::is_self_contained_url(&url) {
             violations.push(InvariantViolation::new(
                 "EXTERNAL_CSS_URL",
-                format!("@{:.2}s CSS url() references external URL '{url}'", t_ms as f64 / 1000.0),
+                format!("@{:.2}s CSS references '{url}' (not a packed asset)", t_ms as f64 / 1000.0),
             ));
         } else if let Some(hash) = url.strip_prefix(ASSET_URL_PREFIX)
             && !doc.assets.contains_key(hash)
@@ -1973,24 +2111,23 @@ fn verify_node_invariants(
                 if k.eq_ignore_ascii_case("style") {
                     verify_css_invariants(doc, v, t_ms, violations);
                 }
-                // Check external subresource URLs (allowing `<a href>` and `<area href>`).
-                if is_subresource_attr(&lower_tag, k, attrs, *ns) {
-                    if k.eq_ignore_ascii_case("srcset") {
-                        for part in v.split(',') {
-                            let u = part.split_whitespace().next().unwrap_or("");
-                            if is_external_http_url(u) {
-                                violations.push(InvariantViolation::new(
-                                    "EXTERNAL_SUBRESOURCE_URL",
-                                    format!("@{:.2}s <{tag} srcset> references '{u}'", t_ms as f64 / 1000.0),
-                                ));
-                            }
-                        }
-                    } else if is_external_http_url(v) {
-                        violations.push(InvariantViolation::new(
-                            "EXTERNAL_SUBRESOURCE_URL",
-                            format!("@{:.2}s <{tag} {k}> references '{v}'", t_ms as f64 / 1000.0),
-                        ));
-                    }
+                if crate::urls::inert_in_replay(&lower_tag, &k.to_ascii_lowercase()) {
+                    violations.push(InvariantViolation::new(
+                        "INERT_URL_KEPT",
+                        format!("@{:.2}s <{tag} {k}> would make a replay fetch (inert in a replay)", t_ms as f64 / 1000.0),
+                    ));
+                }
+                // Subresource URLs must be packed or self-contained (navigation URLs load nothing).
+                let unpacked: Vec<String> = match crate::urls::subresource_attr(&lower_tag, &k.to_ascii_lowercase(), *ns) {
+                    crate::urls::UrlAttr::None => Vec::new(),
+                    crate::urls::UrlAttr::Single => vec![v.clone()],
+                    crate::urls::UrlAttr::Srcset => crate::urls::parse_srcset(v).into_iter().map(|c| c.url).collect(),
+                };
+                for u in unpacked.iter().filter(|u| !crate::urls::is_self_contained_url(u)) {
+                    violations.push(InvariantViolation::new(
+                        "EXTERNAL_SUBRESOURCE_URL",
+                        format!("@{:.2}s <{tag} {k}> references '{u}' (not a packed asset)", t_ms as f64 / 1000.0),
+                    ));
                 }
                 verify_dcast_refs_in_str(doc, v, t_ms, violations);
             }
@@ -2017,36 +2154,53 @@ fn verify_node_invariants(
     }
 }
 
-fn is_subresource_attr(
-    lower_tag: &str,
-    attr: &str,
-    attrs: &BTreeMap<String, String>,
-    ns: Option<Namespace>,
-) -> bool {
-    let k = attr.to_ascii_lowercase();
-    match lower_tag {
-        "img" | "source" => matches!(k.as_str(), "src" | "srcset"),
-        "video" => matches!(k.as_str(), "src" | "poster"),
-        "audio" => k == "src",
-        "link" => {
-            if k != "href" {
-                return false;
+/// An `add` of a node that is still live (attached, and not removed by the same mutation) would
+/// duplicate it in a player that builds the subtree anew: recorders must emit a move as
+/// `rem` + `add`. Checked by replaying the timeline.
+pub fn verify_mutation_consistency(doc: &DcastDocument) -> Vec<InvariantViolation> {
+    let mut out = Vec::new();
+    let mut vd: Option<VirtualDom> = None;
+    for ev in &doc.events {
+        if let (EventPayload::Mut(m), Some(dom)) = (&ev.payload, vd.as_ref())
+            && m.epoch == dom.epoch
+        {
+            let removed: BTreeSet<u32> = m.rem.iter().copied().collect();
+            let live = |mut id: u32| -> bool {
+                // Attached to the document root, with no ancestor-or-self removed by this `mut`.
+                loop {
+                    if removed.contains(&id) {
+                        return false;
+                    }
+                    if id == dom.root_id {
+                        return true;
+                    }
+                    match dom.nodes.get(&id).and_then(|n| n.parent()) {
+                        Some(p) => id = p,
+                        None => return false,
+                    }
+                }
+            };
+            for add in &m.add {
+                let mut ids = BTreeSet::new();
+                collect_dom_node_ids(&add.n, &mut ids);
+                if let Some(id) = ids.into_iter().find(|id| dom.nodes.contains_key(id) && live(*id)) {
+                    out.push(InvariantViolation::new(
+                        "ADD_EXISTING_NODE",
+                        format!("@{:.2}s mut adds n{id}, which is still live (a move must remove it first)", ev.t as f64 / 1000.0),
+                    ));
+                }
             }
-            attrs
-                .iter()
-                .find(|(ak, _)| ak.eq_ignore_ascii_case("rel"))
-                .map(|(_, rel)| {
-                    rel.split_whitespace()
-                        .any(|tok| tok.eq_ignore_ascii_case("stylesheet") || tok.eq_ignore_ascii_case("icon") || tok.eq_ignore_ascii_case("preload"))
-                })
-                .unwrap_or(false)
         }
-        "image" | "use" => {
-            (ns == Some(Namespace::Svg) || lower_tag == "image" || lower_tag == "use")
-                && matches!(k.as_str(), "href" | "xlink:href")
+        match &ev.payload {
+            EventPayload::Kf(kf) => vd = Some(VirtualDom::from_frame(kf.epoch, &kf.frame)),
+            _ => {
+                if let Some(dom) = vd.as_mut() {
+                    dom.apply_event(ev);
+                }
+            }
         }
-        _ => false,
     }
+    out
 }
 
 fn verify_dcast_refs_in_str(

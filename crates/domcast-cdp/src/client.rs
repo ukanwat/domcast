@@ -47,9 +47,13 @@ pub struct CdpEvent {
     pub method: String,
     pub params: Value,
     pub session_id: Option<String>,
+    /// Position among all events of this connection, in wire order (1, 2, ...).
+    pub seq: u64,
 }
 
-type PendingMap = Arc<Mutex<HashMap<u64, (String, oneshot::Sender<Result<Value, CdpError>>)>>>;
+/// A response and the `seq` of the last event received before it on the wire.
+type Response = (Result<Value, CdpError>, u64);
+type PendingMap = Arc<Mutex<HashMap<u64, (String, oneshot::Sender<Response>)>>>;
 
 /// Async multiplexed CDP JSON-RPC WebSocket client.
 #[derive(Clone)]
@@ -58,6 +62,8 @@ pub struct CdpClient {
     next_id: Arc<AtomicU64>,
     pending: PendingMap,
     events: broadcast::Sender<CdpEvent>,
+    /// `seq` of the last event received (wire order).
+    events_seq: Arc<AtomicU64>,
     closed: Arc<AtomicBool>,
     default_timeout: Duration,
 }
@@ -96,6 +102,8 @@ impl CdpClient {
 
         let pending_reader = pending.clone();
         let events_reader = events_tx.clone();
+        let events_seq = Arc::new(AtomicU64::new(0));
+        let seq_reader = events_seq.clone();
         let closed_reader = closed.clone();
         let debug = std::env::var_os("DOMCAST_CDP_DEBUG").is_some();
         tokio::spawn(async move {
@@ -128,11 +136,14 @@ impl CdpClient {
                         if let Some(id) = frame_id(&text) {
                             let entry = pending_reader.lock().await.remove(&id);
                             if let Some((method, responder)) = entry {
-                                let _ = responder.send(Err(CdpError::Protocol {
-                                    method,
-                                    code: -32700,
-                                    message: format!("unparseable CDP response: {e}"),
-                                }));
+                                let _ = responder.send((
+                                    Err(CdpError::Protocol {
+                                        method,
+                                        code: -32700,
+                                        message: format!("unparseable CDP response: {e}"),
+                                    }),
+                                    seq_reader.load(Ordering::SeqCst),
+                                ));
                             }
                         } else if debug {
                             eprintln!("[domcast-cdp] dropped unparseable CDP event: {e}");
@@ -147,6 +158,7 @@ impl CdpClient {
                         guard.remove(&id)
                     };
                     if let Some((method, responder)) = entry {
+                        let before = seq_reader.load(Ordering::SeqCst);
                         if let Some(err) = val.get("error") {
                             let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
                             let message = err
@@ -154,14 +166,17 @@ impl CdpClient {
                                 .and_then(|m| m.as_str())
                                 .unwrap_or("unknown CDP error")
                                 .to_string();
-                            let _ = responder.send(Err(CdpError::Protocol {
-                                method,
-                                code,
-                                message,
-                            }));
+                            let _ = responder.send((
+                                Err(CdpError::Protocol {
+                                    method,
+                                    code,
+                                    message,
+                                }),
+                                before,
+                            ));
                         } else {
                             let result = val.get("result").cloned().unwrap_or(Value::Null);
-                            let _ = responder.send(Ok(result));
+                            let _ = responder.send((Ok(result), before));
                         }
                     }
                 } else if let Some(method) = val.get("method").and_then(|m| m.as_str()) {
@@ -170,10 +185,12 @@ impl CdpClient {
                         .get("sessionId")
                         .and_then(|s| s.as_str())
                         .map(|s| s.to_string());
+                    let seq = seq_reader.fetch_add(1, Ordering::SeqCst) + 1;
                     let _ = events_reader.send(CdpEvent {
                         method: method.to_string(),
                         params,
                         session_id,
+                        seq,
                     });
                 }
             }
@@ -181,7 +198,7 @@ impl CdpClient {
             closed_reader.store(true, Ordering::SeqCst);
             let mut guard = pending_reader.lock().await;
             for (_, (_, waiter)) in guard.drain() {
-                let _ = waiter.send(Err(CdpError::Disconnected));
+                let _ = waiter.send((Err(CdpError::Disconnected), u64::MAX));
             }
         });
 
@@ -190,6 +207,7 @@ impl CdpClient {
             next_id: Arc::new(AtomicU64::new(1)),
             pending,
             events: events_tx,
+            events_seq,
             closed,
             default_timeout: Duration::from_secs(30),
         })
@@ -199,6 +217,11 @@ impl CdpClient {
         self.events.subscribe()
     }
 
+    /// `seq` of the last event received so far (wire order).
+    pub fn events_seq(&self) -> u64 {
+        self.events_seq.load(Ordering::SeqCst)
+    }
+
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
     }
@@ -206,6 +229,7 @@ impl CdpClient {
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, CdpError> {
         self.call_inner(None, method, params, self.default_timeout)
             .await
+            .0
     }
 
     pub async fn call_session(
@@ -216,6 +240,7 @@ impl CdpClient {
     ) -> Result<Value, CdpError> {
         self.call_inner(session_id, method, params, self.default_timeout)
             .await
+            .0
     }
 
     pub async fn call_with_timeout(
@@ -225,7 +250,14 @@ impl CdpClient {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, CdpError> {
-        self.call_inner(session_id, method, params, timeout).await
+        self.call_inner(session_id, method, params, timeout).await.0
+    }
+
+    /// Like [`Self::call_with_timeout`], also returning the `seq` of the last event received
+    /// before the response: CDP delivers events and responses of a connection in order, and
+    /// this keeps that order observable.
+    pub async fn call_ordered(&self, session_id: Option<&str>, method: &str, params: Value) -> (Result<Value, CdpError>, u64) {
+        self.call_inner(session_id, method, params, self.default_timeout).await
     }
 
     async fn call_inner(
@@ -234,9 +266,9 @@ impl CdpClient {
         method: &str,
         params: Value,
         timeout: Duration,
-    ) -> Result<Value, CdpError> {
+    ) -> Response {
         if self.is_closed() {
-            return Err(CdpError::Disconnected);
+            return (Err(CdpError::Disconnected), 0);
         }
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -254,26 +286,32 @@ impl CdpClient {
         if let Some(sid) = session_id {
             msg["sessionId"] = Value::String(sid.to_string());
         }
-        let encoded = serde_json::to_string(&msg)?;
+        let encoded = match serde_json::to_string(&msg) {
+            Ok(e) => e,
+            Err(e) => return (Err(e.into()), 0),
+        };
         if std::env::var_os("DOMCAST_CDP_DEBUG").is_some() {
             eprintln!("[domcast-cdp] -> {id} {method}");
         }
         if self.tx.send(encoded).is_err() {
             let mut guard = self.pending.lock().await;
             guard.remove(&id);
-            return Err(CdpError::Disconnected);
+            return (Err(CdpError::Disconnected), 0);
         }
 
         match tokio::time::timeout(timeout, resp_rx).await {
             Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err(CdpError::Disconnected),
+            Ok(Err(_)) => (Err(CdpError::Disconnected), 0),
             Err(_) => {
                 let mut guard = self.pending.lock().await;
                 guard.remove(&id);
-                Err(CdpError::Timeout {
-                    method: method.to_string(),
-                    timeout,
-                })
+                (
+                    Err(CdpError::Timeout {
+                        method: method.to_string(),
+                        timeout,
+                    }),
+                    0,
+                )
             }
         }
     }

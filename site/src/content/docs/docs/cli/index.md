@@ -11,18 +11,20 @@ compose however you like. Each command's page ends with its own `--help`, genera
 | Command | What it does |
 |---|---|
 | [`rec`, `start`, `mark`, `stop`](rec/) | record a page |
-| [`play`](play/) | preview locally |
+| [`play`](play/) | watch a recording (native window, or `--browser`) |
 | [`inspect`](inspect/) | summary, DOM at a time, diff, assets, traces, Playwright test |
+| [`diff`](diff/) | what changed between two recordings or two moments |
+| [`annotate`](annotate/) | notes, chapters and callouts on the timeline |
 | [search](search/) | find text anywhere in the timeline |
 | [`patch`](patch/) | rewrite or redact the file |
 | [`edit`](edit/) | trim, cut, speed, idle, audio |
 | [`concat`](concat/) | join recordings |
 | [`opt`](opt/) | make a file smaller |
-| [`export`](export/) | html, mp4, webm, gif, markdown |
+| [`export`](export/) | html, mp4, webm, gif, markdown, or one frozen moment |
 | [`verify`](verify/) | check a file, replay it, compare with a live page |
 | [`mcp`, `skill`](mcp/) | for agents |
 
-<!-- TODO(merge): add `diff`, `annotate` (w3-primitives) and `live` (w25-stream) rows after merging, then re-run the generator. -->
+<!-- TODO(merge): add the `live` row (w25-stream) after merging, then re-run the generator. -->
 
 ## Options every command takes
 

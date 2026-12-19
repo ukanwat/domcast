@@ -1,0 +1,829 @@
+//! Pixel tiles: the one place a domcast recording uses pixels.
+//!
+//! Elements whose truth is pixels (canvas 2D/WebGL, `<video>` without a fetchable source) are
+//! cut out of the engine's own compositor output (`Page.startScreencast`) at their content box,
+//! in device pixels, and encoded as one video track per element. Everything else stays DOM.
+//!
+//! [`TileCapture`] is sans-IO like the recording engine: the engine hands it the opaque
+//! elements of each state ([`TileCapture::set_targets`]), forwards `Page.screencastFrame`
+//! events and the results of the commands it asks for, and drains finished frames
+//! ([`TileCapture::take_frames`]) into `tile` events + assets. The encoder is injected
+//! ([`EncoderFactory`]); natively that is [`vp9::Vp9`].
+//!
+//! Capture per screencast frame:
+//! 1. ack the frame (so the compositor keeps sending), keep only the newest while busy;
+//! 2. read each target's content quad (`DOM.getBoxModel`) and the current scroll
+//!    (`Page.getLayoutMetrics`); a quad read after the frame is shifted by the scroll delta
+//!    between the frame (its own metadata) and the read, so window scroll never smears tiles;
+//! 3. crop the visible part into the element's persistent buffer (parts scrolled out of view
+//!    keep their last pixels), skip unchanged buffers, encode the rest.
+//!
+//! The screencast is composited in DIPs: at a device pixel ratio above 1 its frames are
+//! downscaled. There the screencast crop only detects change, and the pixels of changed
+//! elements come from one full-viewport `Page.captureScreenshot` (device pixels; a copy of
+//! the current surface). A `clip` is not used: Chrome implements it by transiently changing
+//! the viewport, which other observers of the page (the user's screen) can see. At DPR 1 the
+//! screencast frame is already exact and nothing more is read.
+
+#[cfg(feature = "vp9")]
+pub mod vp9;
+
+use base64::Engine as _;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
+
+#[cfg(not(target_arch = "wasm32"))]
+pub trait MaybeSend: Send {}
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: Send + ?Sized> MaybeSend for T {}
+#[cfg(target_arch = "wasm32")]
+pub trait MaybeSend {}
+#[cfg(target_arch = "wasm32")]
+impl<T: ?Sized> MaybeSend for T {}
+
+/// One encoded access unit.
+pub struct Encoded {
+    pub bytes: Vec<u8>,
+    /// Independently decodable (IDR).
+    pub key: bool,
+}
+
+/// A video encoder for one track of fixed size.
+pub trait TileEncoder: MaybeSend {
+    /// Encodes one RGB8 frame (`w * h * 3` bytes, both even). `None` = nothing to emit.
+    fn encode(&mut self, rgb: &[u8], force_key: bool) -> Option<Encoded>;
+    /// WebCodecs codec string for the stream starting at key unit `key_unit`.
+    fn codec(&self, key_unit: &[u8]) -> String;
+}
+
+/// Makes encoders; one per track and frame size.
+pub trait EncoderFactory: MaybeSend {
+    fn create(&self, w: u32, h: u32, fps: u32) -> Option<Box<dyn TileEncoder>>;
+}
+
+#[derive(Debug, Clone)]
+pub struct TileOpts {
+    /// Upper bound on encoded frames per second per tile.
+    pub fps: u32,
+    /// A key frame at least this often (bounds seek cost); also forced at every engine keyframe.
+    pub key_interval_ms: u64,
+    /// Screencast image format: `"png"` (lossless, ~2-3x the CPU) or `"jpeg"`.
+    pub format: &'static str,
+    /// JPEG quality when `format == "jpeg"`.
+    pub quality: u8,
+}
+
+impl Default for TileOpts {
+    fn default() -> Self {
+        Self { fps: 30, key_interval_ms: 2000, format: "jpeg", quality: 92 }
+    }
+}
+
+/// A command the capture wants sent to the recorded page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TileCmd {
+    pub method: &'static str,
+    pub params: Value,
+    pub followup: TileFollowup,
+}
+
+/// What to do with a [`TileCmd`]'s result.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TileFollowup {
+    Ignore,
+    /// Content quad of a target for frame `seq`.
+    Box { seq: u64, id: u32 },
+    /// Scroll position after the quads of frame `seq`; the frame is processed now.
+    Metrics { seq: u64 },
+    /// Isolated-world handle of a video, for the protection check.
+    DrmNode { id: u32 },
+    DrmCheck { id: u32 },
+    /// Device-pixel screenshot of the viewport (`vw` CSS px wide) for changed targets (id,
+    /// content quad in viewport CSS px). Always used, even if newer frames were read since: a
+    /// screenshot shows the current pixels.
+    Shot { targets: Vec<(u32, [f64; 4])>, vw: f64, retry: u8 },
+}
+
+/// A finished tile frame for the engine to emit (`asset` key + bytes, then a `tile` event).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TileFrame {
+    /// Host time (ms) the pixels were composited.
+    pub now_ms: u64,
+    pub id: u32,
+    pub w: u32,
+    pub h: u32,
+    /// Content box size in CSS px.
+    pub css: (f64, f64),
+    pub key: bool,
+    pub codec: Option<String>,
+    /// Encoded access unit; empty for `drm`.
+    pub bytes: Vec<u8>,
+    pub drm: bool,
+}
+
+/// A target of the current state: node id and whether it is a `<video>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Target {
+    pub id: u32,
+    pub video: bool,
+}
+
+struct Track {
+    video: bool,
+    /// Coded size (even), RGB8 content-box pixels; `None` until first seen.
+    w: u32,
+    h: u32,
+    css: (f64, f64),
+    buf: Vec<u8>,
+    /// Screencast-resolution copy of the box, for change detection when `buf` is device px.
+    probe: Vec<u8>,
+    enc: Option<Box<dyn TileEncoder>>,
+    last_hash: Option<u64>,
+    last_key_ms: u64,
+    last_frame_ms: u64,
+    force_key: bool,
+    drm: bool,
+    drm_checked_ms: Option<u64>,
+    drm_inflight: bool,
+}
+
+impl Track {
+    fn new(video: bool) -> Self {
+        Self {
+            video,
+            w: 0,
+            h: 0,
+            css: (0.0, 0.0),
+            buf: Vec::new(),
+            probe: Vec::new(),
+            enc: None,
+            last_hash: None,
+            last_key_ms: 0,
+            last_frame_ms: 0,
+            force_key: true,
+            drm: false,
+            drm_checked_ms: None,
+            drm_inflight: false,
+        }
+    }
+}
+
+struct Pending {
+    now_ms: u64,
+    data: String,
+    scroll: (f64, f64),
+    offset_top: f64,
+    device_w: f64,
+}
+
+struct InFlight {
+    frame: Pending,
+    quads: BTreeMap<u32, [f64; 4]>,
+}
+
+/// How often a `<video>` target is re-checked for protection (EME keys are set after load).
+const DRM_RECHECK_MS: u64 = 2000;
+const DRM_FN: &str = "function(){return !!this.mediaKeys}";
+
+/// Sans-IO tile capture (see the crate docs).
+pub struct TileCapture {
+    opts: TileOpts,
+    factory: Box<dyn EncoderFactory>,
+    tracks: BTreeMap<u32, Track>,
+    casting: bool,
+    iso_ctx: Option<i64>,
+    dpr: f64,
+    scrollbar: f64,
+    seq: u64,
+    inflight: Option<InFlight>,
+    queued: Option<Pending>,
+    last_processed_ms: Option<u64>,
+    out: Vec<TileFrame>,
+    /// Encode/crop/decode time spent, in microseconds (host-measured CPU cost).
+    pub cpu_us: u64,
+}
+
+impl TileCapture {
+    pub fn new(opts: TileOpts, factory: Box<dyn EncoderFactory>) -> Self {
+        Self {
+            opts,
+            factory,
+            tracks: BTreeMap::new(),
+            casting: false,
+            iso_ctx: None,
+            dpr: 1.0,
+            scrollbar: 0.0,
+            seq: 0,
+            inflight: None,
+            queued: None,
+            last_processed_ms: None,
+            out: Vec::new(),
+            cpu_us: 0,
+        }
+    }
+
+    /// The opaque elements of the newest engine state (top document). Starts the screencast
+    /// when the first appears and stops it when none are left, so pages without pixel
+    /// elements cost nothing.
+    /// `dpr` is the page's device pixel ratio, `scrollbar` the vertical scrollbar gutter (CSS
+    /// px) the layout reserves.
+    pub fn set_targets(&mut self, targets: &[Target], iso_ctx: Option<i64>, dpr: f64, scrollbar: f64, now_ms: u64) -> Vec<TileCmd> {
+        self.iso_ctx = iso_ctx;
+        self.dpr = if dpr > 0.0 { dpr } else { 1.0 };
+        self.scrollbar = scrollbar.max(0.0);
+        self.tracks.retain(|id, _| targets.iter().any(|t| t.id == *id));
+        for t in targets {
+            self.tracks.entry(t.id).or_insert_with(|| Track::new(t.video));
+        }
+        let mut cmds = self.drm_checks(now_ms);
+        if !self.tracks.is_empty() && !self.casting {
+            self.casting = true;
+            let mut p = json!({ "format": self.opts.format, "everyNthFrame": 1 });
+            if self.opts.format == "jpeg" {
+                p["quality"] = json!(self.opts.quality);
+            }
+            cmds.push(TileCmd { method: "Page.startScreencast", params: p, followup: TileFollowup::Ignore });
+        } else if self.tracks.is_empty() && self.casting {
+            self.casting = false;
+            self.inflight = None;
+            self.queued = None;
+            cmds.push(TileCmd { method: "Page.stopScreencast", params: json!({}), followup: TileFollowup::Ignore });
+        }
+        cmds
+    }
+
+    pub fn is_casting(&self) -> bool {
+        self.casting
+    }
+
+    /// The engine emitted a keyframe: every track restarts with a key frame of its current
+    /// pixels at that instant, so a late joiner (or a seek) never needs older tile data.
+    pub fn on_keyframe(&mut self, now_ms: u64) {
+        let start = Clock::start();
+        for (&id, tr) in self.tracks.iter_mut() {
+            if tr.drm {
+                if tr.w > 0 {
+                    self.out.push(drm_frame(id, tr, now_ms));
+                }
+                continue;
+            }
+            tr.force_key = true;
+            if tr.buf.is_empty() {
+                continue;
+            }
+            if let Some(f) = encode(id, tr, now_ms) {
+                self.out.push(f);
+            }
+        }
+        self.cpu_us += start.elapsed_us();
+    }
+
+    /// `Page.screencastFrame`.
+    pub fn on_frame(&mut self, p: &Value, now_ms: u64) -> Vec<TileCmd> {
+        let mut cmds = Vec::new();
+        if let Some(sid) = p.get("sessionId") {
+            cmds.push(TileCmd {
+                method: "Page.screencastFrameAck",
+                params: json!({ "sessionId": sid }),
+                followup: TileFollowup::Ignore,
+            });
+        }
+        let (Some(data), Some(md)) = (p.get("data").and_then(Value::as_str), p.get("metadata")) else {
+            return cmds;
+        };
+        if !self.casting {
+            return cmds;
+        }
+        let num = |k: &str| md.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+        self.queued = Some(Pending {
+            now_ms,
+            data: data.to_string(),
+            scroll: (num("scrollOffsetX"), num("scrollOffsetY")),
+            offset_top: num("offsetTop"),
+            device_w: num("deviceWidth"),
+        });
+        cmds.extend(self.tick(now_ms));
+        cmds
+    }
+
+    /// Starts reading the queued frame when idle and the frame budget allows; re-checks
+    /// videos for protection. Call from the engine's tick too.
+    pub fn tick(&mut self, now_ms: u64) -> Vec<TileCmd> {
+        let mut cmds = self.drm_checks(now_ms);
+        if self.inflight.is_some() || self.queued.is_none() {
+            return cmds;
+        }
+        let gap = 1000 / u64::from(self.opts.fps.max(1));
+        if self.last_processed_ms.is_some_and(|l| now_ms < l + gap) {
+            return cmds;
+        }
+        let frame = self.queued.take().expect("checked");
+        self.seq += 1;
+        let seq = self.seq;
+        for &id in self.tracks.keys() {
+            cmds.push(TileCmd {
+                method: "DOM.getBoxModel",
+                params: json!({ "backendNodeId": id }),
+                followup: TileFollowup::Box { seq, id },
+            });
+        }
+        cmds.push(TileCmd { method: "Page.getLayoutMetrics", params: json!({}), followup: TileFollowup::Metrics { seq } });
+        self.inflight = Some(InFlight { frame, quads: BTreeMap::new() });
+        cmds
+    }
+
+    /// Feeds back a command result (`None` = the command failed).
+    pub fn on_response(&mut self, f: TileFollowup, result: Option<&Value>, now_ms: u64) -> Vec<TileCmd> {
+        match f {
+            TileFollowup::Ignore => Vec::new(),
+            TileFollowup::Box { seq, id } => {
+                if let (Some(inf), Some(q)) = (self.inflight.as_mut().filter(|_| seq == self.seq), result.and_then(content_rect)) {
+                    inf.quads.insert(id, q);
+                }
+                Vec::new()
+            }
+            TileFollowup::Metrics { seq } => {
+                if seq != self.seq {
+                    return Vec::new();
+                }
+                let Some(inf) = self.inflight.take() else {
+                    return Vec::new();
+                };
+                let vv = result.and_then(|r| r.get("cssVisualViewport"));
+                let num = |k: &str| vv.and_then(|v| v.get(k)).and_then(Value::as_f64);
+                let scroll_now = vv.map(|_| (num("pageX").unwrap_or(0.0), num("pageY").unwrap_or(0.0)));
+                // The window's width in CSS px (the space of the quads): frames and screenshots
+                // cover it, so their scale is image width / this. (Screencast metadata's
+                // `deviceWidth` is not reliable under emulation.)
+                let css_w = num("clientWidth").map(|w| w + self.scrollbar).unwrap_or(inf.frame.device_w);
+                self.last_processed_ms = Some(now_ms);
+                let mut cmds = self.process(inf, scroll_now, css_w);
+                cmds.extend(self.tick(now_ms));
+                cmds
+            }
+            TileFollowup::Shot { targets, vw, retry } => {
+                let start = Clock::start();
+                let img = result
+                    .and_then(|r| r.get("data")?.as_str())
+                    .and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok())
+                    .and_then(|b| image::load_from_memory(&b).ok());
+                // Another client's capture can momentarily change the output scale: only a
+                // device-pixel image is used (the next change reads again).
+                let img = img.filter(|i| (i.width() as f64 - vw * self.dpr).abs() <= 2.0);
+                if img.is_none() {
+                    self.cpu_us += start.elapsed_us();
+                    if retry < 3 {
+                        return vec![self.shot_cmd(targets, vw, retry + 1)];
+                    }
+                    // Gave up: the next screencast frame of these targets reads again.
+                    for (id, _) in targets {
+                        if let Some(tr) = self.tracks.get_mut(&id) {
+                            tr.last_hash = None;
+                        }
+                    }
+                    return Vec::new();
+                }
+                if let Some(img) = img {
+                    let img = img.into_rgb8();
+                    let (iw, ih) = (img.width() as i64, img.height() as i64);
+                    for (id, q) in targets {
+                        let Some(tr) = self.tracks.get_mut(&id) else { continue };
+                        let (ox, oy) = ((q[0] * self.dpr).round() as i64, (q[1] * self.dpr).round() as i64);
+                        paste(&mut tr.buf, tr.w as i64, tr.h as i64, img.as_raw(), iw, ih, -ox, -oy);
+                        if let Some(f) = encode(id, tr, now_ms) {
+                            self.out.push(f);
+                        }
+                    }
+                }
+                self.cpu_us += start.elapsed_us();
+                Vec::new()
+            }
+            TileFollowup::DrmNode { id } => {
+                match result.and_then(|r| r.pointer("/object/objectId")).and_then(Value::as_str) {
+                    Some(oid) => vec![TileCmd {
+                        method: "Runtime.callFunctionOn",
+                        params: json!({ "objectId": oid, "functionDeclaration": DRM_FN, "returnByValue": true }),
+                        followup: TileFollowup::DrmCheck { id },
+                    }],
+                    None => {
+                        if let Some(tr) = self.tracks.get_mut(&id) {
+                            tr.drm_inflight = false;
+                        }
+                        Vec::new()
+                    }
+                }
+            }
+            TileFollowup::DrmCheck { id } => {
+                let drm = result.and_then(|r| r.pointer("/result/value")).and_then(Value::as_bool) == Some(true);
+                if let Some(tr) = self.tracks.get_mut(&id) {
+                    tr.drm_inflight = false;
+                    // Announced with its box at the next frame (see `process`).
+                    tr.drm |= drm;
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    /// Finished frames, in capture order.
+    pub fn take_frames(&mut self) -> Vec<TileFrame> {
+        std::mem::take(&mut self.out)
+    }
+
+    fn drm_checks(&mut self, now_ms: u64) -> Vec<TileCmd> {
+        let Some(ctx) = self.iso_ctx else {
+            return Vec::new();
+        };
+        let mut cmds = Vec::new();
+        for (&id, tr) in self.tracks.iter_mut() {
+            if !tr.video || tr.drm || tr.drm_inflight || tr.drm_checked_ms.is_some_and(|t| now_ms < t + DRM_RECHECK_MS) {
+                continue;
+            }
+            tr.drm_inflight = true;
+            tr.drm_checked_ms = Some(now_ms);
+            cmds.push(TileCmd {
+                method: "DOM.resolveNode",
+                params: json!({ "backendNodeId": id, "executionContextId": ctx, "objectGroup": "domcast-tiles" }),
+                followup: TileFollowup::DrmNode { id },
+            });
+        }
+        cmds
+    }
+
+    fn process(&mut self, inf: InFlight, scroll_now: Option<(f64, f64)>, css_w: f64) -> Vec<TileCmd> {
+        let start = Clock::start();
+        let mut cmds = Vec::new();
+        let InFlight { frame, quads } = inf;
+        let decoded = (!quads.is_empty())
+            .then(|| base64::engine::general_purpose::STANDARD.decode(frame.data.as_bytes()).ok())
+            .flatten()
+            .and_then(|b| image::load_from_memory(&b).ok());
+        let Some(img) = decoded else {
+            return cmds;
+        };
+        let img = img.into_rgb8();
+        let (iw, ih) = (img.width() as i64, img.height() as i64);
+        let scale = if css_w > 0.0 { iw as f64 / css_w } else { 1.0 };
+        // Device pixels need a screenshot when the screencast is downscaled.
+        let hidpi = self.dpr > scale + 0.01;
+        let out_scale = if hidpi { self.dpr } else { scale };
+        let scroll = scroll_now.unwrap_or(frame.scroll);
+        // Quads are viewport coordinates at read time; the frame was composited at its own
+        // scroll offset.
+        let (dx, dy) = (scroll.0 - frame.scroll.0, scroll.1 - frame.scroll.1);
+        let px = img.as_raw();
+        let mut shot = Vec::new();
+        for (id, q) in quads {
+            let Some(tr) = self.tracks.get_mut(&id) else { continue };
+            if q[2] * out_scale < 2.0 || q[3] * out_scale < 2.0 {
+                continue;
+            }
+            let even = |v: f64| (v.round() as u32 + 1) & !1;
+            let (w, h) = (even(q[2] * out_scale), even(q[3] * out_scale));
+            if (w, h) != (tr.w, tr.h) || (q[2], q[3]) != tr.css {
+                tr.w = w;
+                tr.h = h;
+                tr.css = (q[2], q[3]);
+                tr.buf = vec![0; (w * h * 3) as usize];
+                tr.probe.clear();
+                tr.enc = None;
+                tr.last_hash = None;
+                tr.force_key = true;
+            }
+            if tr.drm {
+                // Protected pixels are black to the compositor: a placeholder of this box.
+                if tr.force_key {
+                    tr.force_key = false;
+                    self.out.push(drm_frame(id, tr, frame.now_ms));
+                }
+                continue;
+            }
+            // The box in the frame, at frame scale.
+            let ox = ((q[0] + dx) * scale).round() as i64;
+            let oy = ((q[1] + dy - frame.offset_top) * scale).round() as i64;
+            let (pw, ph) = if hidpi { (even(q[2] * scale) as i64, even(q[3] * scale) as i64) } else { (w as i64, h as i64) };
+            if ox + pw <= 0 || oy + ph <= 0 || ox >= iw || oy >= ih {
+                continue; // entirely out of view: nothing new to see
+            }
+            let target = if hidpi {
+                if tr.probe.len() != (pw * ph * 3) as usize {
+                    tr.probe = vec![0; (pw * ph * 3) as usize];
+                }
+                &mut tr.probe
+            } else {
+                &mut tr.buf
+            };
+            paste(target, pw, ph, px, iw, ih, -ox, -oy);
+            let mut hs = std::collections::hash_map::DefaultHasher::new();
+            target.hash(&mut hs);
+            let hash = hs.finish();
+            if Some(hash) == tr.last_hash && !tr.force_key {
+                continue;
+            }
+            if frame.now_ms >= tr.last_key_ms + self.opts.key_interval_ms {
+                tr.force_key = true;
+            }
+            tr.last_hash = Some(hash);
+            if tr.enc.is_none() {
+                tr.enc = self.factory.create(w, h, self.opts.fps);
+            }
+            if !hidpi {
+                if let Some(f) = encode(id, tr, frame.now_ms) {
+                    self.out.push(f);
+                }
+                continue;
+            }
+            shot.push((id, q));
+        }
+        if !shot.is_empty() {
+            cmds.push(self.shot_cmd(shot, css_w, 0));
+        }
+        self.cpu_us += start.elapsed_us();
+        cmds
+    }
+
+    fn shot_cmd(&self, targets: Vec<(u32, [f64; 4])>, vw: f64, retry: u8) -> TileCmd {
+        let mut p = json!({ "format": self.opts.format, "optimizeForSpeed": true });
+        if self.opts.format == "jpeg" {
+            p["quality"] = json!(self.opts.quality);
+        }
+        TileCmd { method: "Page.captureScreenshot", params: p, followup: TileFollowup::Shot { targets, vw, retry } }
+    }
+}
+
+/// Copies `src` (`sw`x`sh` RGB8) into `dst` (`dw`x`dh`) with `src`'s origin at `(x, y)` of
+/// `dst`, clipped to both.
+#[allow(clippy::too_many_arguments)]
+fn paste(dst: &mut [u8], dw: i64, dh: i64, src: &[u8], sw: i64, sh: i64, x: i64, y: i64) {
+    let (x0, y0) = (x.max(0), y.max(0));
+    let (x1, y1) = ((x + sw).min(dw), (y + sh).min(dh));
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let row = ((x1 - x0) * 3) as usize;
+    for dy in y0..y1 {
+        let s = (((dy - y) * sw + (x0 - x)) * 3) as usize;
+        let d = ((dy * dw + x0) * 3) as usize;
+        dst[d..d + row].copy_from_slice(&src[s..s + row]);
+    }
+}
+
+fn drm_frame(id: u32, tr: &Track, now_ms: u64) -> TileFrame {
+    TileFrame { now_ms, id, w: tr.w, h: tr.h, css: tr.css, key: true, codec: None, bytes: Vec::new(), drm: true }
+}
+
+fn encode(id: u32, tr: &mut Track, now_ms: u64) -> Option<TileFrame> {
+    let enc = tr.enc.as_mut()?;
+    let e = enc.encode(&tr.buf, tr.force_key)?;
+    if e.bytes.is_empty() {
+        return None;
+    }
+    // A track starts with a key frame: drop deltas until one exists.
+    if !e.key && tr.last_frame_ms == 0 && tr.force_key {
+        return None;
+    }
+    tr.last_frame_ms = now_ms.max(1);
+    if e.key {
+        tr.force_key = false;
+        tr.last_key_ms = now_ms;
+    }
+    let codec = e.key.then(|| enc.codec(&e.bytes));
+    Some(TileFrame { now_ms, id, w: tr.w, h: tr.h, css: tr.css, key: e.key, codec, bytes: e.bytes, drm: false })
+}
+
+/// RGB8 (`w`x`h`, both even) to planar I420 (`w*h*3/2` bytes: Y, U, V), BT.601 limited range
+/// with 2x2 chroma averaging, rounded.
+pub fn rgb_to_i420(rgb: &[u8], w: usize, h: usize, out: &mut [u8]) {
+    let (y_plane, uv) = out.split_at_mut(w * h);
+    let (u_plane, v_plane) = uv.split_at_mut(w * h / 4);
+    for (px, y) in rgb.as_chunks::<3>().0.iter().zip(y_plane.iter_mut()) {
+        let (r, g, b) = (i32::from(px[0]), i32::from(px[1]), i32::from(px[2]));
+        *y = ((66 * r + 129 * g + 25 * b + 128) >> 8).wrapping_add(16) as u8;
+    }
+    let cw = w / 2;
+    for cy in 0..h / 2 {
+        for cx in 0..cw {
+            let (mut r, mut g, mut b) = (0, 0, 0);
+            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let p = ((2 * cy + dy) * w + 2 * cx + dx) * 3;
+                r += i32::from(rgb[p]);
+                g += i32::from(rgb[p + 1]);
+                b += i32::from(rgb[p + 2]);
+            }
+            u_plane[cy * cw + cx] = (((-38 * r - 74 * g + 112 * b + 512) >> 10) + 128) as u8;
+            v_plane[cy * cw + cx] = (((112 * r - 94 * g - 18 * b + 512) >> 10) + 128) as u8;
+        }
+    }
+}
+
+/// How a replayed region compares with the recorded pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RegionMatch {
+    /// Mean SSIM over 8x8 luma windows (1 = identical).
+    pub ssim: f64,
+    /// Mean absolute luma difference (0..255).
+    pub mad: f64,
+}
+
+impl RegionMatch {
+    /// The replay shows the recorded pixels: structure kept (SSIM) and no large shift in
+    /// brightness or colour (an all-black or missing region fails even where the recording is
+    /// mostly dark).
+    pub fn ok(&self) -> bool {
+        self.ssim >= 0.90 && self.mad <= 6.0
+    }
+}
+
+/// Compares `actual` (RGB8 `aw`x`ah`, e.g. a crop of a replay screenshot) with `reference`
+/// (RGB8 `rw`x`rh`, e.g. a decoded tile frame), resizing the reference to the actual size.
+pub fn compare_region(reference: &[u8], rw: u32, rh: u32, actual: &[u8], aw: u32, ah: u32) -> Option<RegionMatch> {
+    let r = image::RgbImage::from_raw(rw, rh, reference.to_vec())?;
+    let a = image::RgbImage::from_raw(aw, ah, actual.to_vec())?;
+    let r = image::imageops::resize(&r, aw, ah, image::imageops::FilterType::Triangle);
+    let luma = |p: &image::Rgb<u8>| 0.299 * f64::from(p[0]) + 0.587 * f64::from(p[1]) + 0.114 * f64::from(p[2]);
+    let (la, lr): (Vec<f64>, Vec<f64>) = a.pixels().zip(r.pixels()).map(|(x, y)| (luma(x), luma(y))).unzip();
+    let (w, h) = (aw as usize, ah as usize);
+    let mad = la.iter().zip(&lr).map(|(x, y)| (x - y).abs()).sum::<f64>() / la.len().max(1) as f64;
+    let (c1, c2) = ((0.01f64 * 255.0).powi(2), (0.03f64 * 255.0).powi(2));
+    let (mut total, mut n) = (0.0, 0.0);
+    for by in (0..h.saturating_sub(7)).step_by(8) {
+        for bx in (0..w.saturating_sub(7)).step_by(8) {
+            let (mut sa, mut sb, mut saa, mut sbb, mut sab) = (0.0, 0.0, 0.0, 0.0, 0.0);
+            for y in by..by + 8 {
+                for x in bx..bx + 8 {
+                    let (pa, pb) = (la[y * w + x], lr[y * w + x]);
+                    sa += pa;
+                    sb += pb;
+                    saa += pa * pa;
+                    sbb += pb * pb;
+                    sab += pa * pb;
+                }
+            }
+            let (ma, mb) = (sa / 64.0, sb / 64.0);
+            let (va, vb, cov) = (saa / 64.0 - ma * ma, sbb / 64.0 - mb * mb, sab / 64.0 - ma * mb);
+            total += ((2.0 * ma * mb + c1) * (2.0 * cov + c2)) / ((ma * ma + mb * mb + c1) * (va + vb + c2));
+            n += 1.0;
+        }
+    }
+    Some(RegionMatch { ssim: if n == 0.0 { 1.0 } else { total / n }, mad })
+}
+
+/// `[x, y, w, h]` (CSS px, viewport) of the content box from a `DOM.getBoxModel` result. A
+/// transformed element uses its quad's bounding box.
+fn content_rect(r: &Value) -> Option<[f64; 4]> {
+    let q: Vec<f64> = r.pointer("/model/content")?.as_array()?.iter().filter_map(Value::as_f64).collect();
+    if q.len() != 8 {
+        return None;
+    }
+    let xs = [q[0], q[2], q[4], q[6]];
+    let ys = [q[1], q[3], q[5], q[7]];
+    let min = |v: [f64; 4]| v.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = |v: [f64; 4]| v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    Some([min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)])
+}
+
+/// CPU-time measurement where a clock exists (natively); zero on wasm32.
+struct Clock(#[cfg(not(target_arch = "wasm32"))] std::time::Instant);
+
+impl Clock {
+    fn start() -> Self {
+        Clock(
+            #[cfg(not(target_arch = "wasm32"))]
+            std::time::Instant::now(),
+        )
+    }
+
+    fn elapsed_us(&self) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.0.elapsed().as_micros() as u64
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            0
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Raw;
+    impl TileEncoder for Raw {
+        fn encode(&mut self, rgb: &[u8], force_key: bool) -> Option<Encoded> {
+            Some(Encoded { bytes: rgb.to_vec(), key: force_key })
+        }
+        fn codec(&self, _: &[u8]) -> String {
+            "raw".into()
+        }
+    }
+    struct RawFactory;
+    impl EncoderFactory for RawFactory {
+        fn create(&self, _: u32, _: u32, _: u32) -> Option<Box<dyn TileEncoder>> {
+            Some(Box::new(Raw))
+        }
+    }
+
+    fn png_frame(w: u32, h: u32, f: impl Fn(u32, u32) -> [u8; 3]) -> String {
+        let img = image::RgbImage::from_fn(w, h, |x, y| image::Rgb(f(x, y)));
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        base64::engine::general_purpose::STANDARD.encode(out.into_inner())
+    }
+
+    fn quad(x: f64, y: f64, w: f64, h: f64) -> Value {
+        json!({ "model": { "content": [x, y, x + w, y, x + w, y + h, x, y + h] } })
+    }
+
+    /// Drives one frame through the capture, answering its commands like the page would.
+    fn feed(tc: &mut TileCapture, data: String, frame_scroll: f64, now_scroll: f64, rect: (f64, f64, f64, f64), now: u64) {
+        let p = json!({ "data": data, "sessionId": 1,
+            "metadata": { "deviceWidth": 100.0, "deviceHeight": 100.0, "scrollOffsetX": 0.0, "scrollOffsetY": frame_scroll, "offsetTop": 0.0 } });
+        let mut q: std::collections::VecDeque<TileCmd> = tc.on_frame(&p, now).into();
+        while let Some(c) = q.pop_front() {
+            let res = match c.method {
+                "DOM.getBoxModel" => Some(quad(rect.0, rect.1, rect.2, rect.3)),
+                "Page.getLayoutMetrics" => Some(json!({ "cssVisualViewport": { "pageX": 0.0, "pageY": now_scroll, "clientWidth": 100.0 } })),
+                // A DPR-2 viewport of 100x100 CSS px; only the target box is red.
+                "Page.captureScreenshot" => Some(json!({ "data": png_frame(200, 200, |x, y| {
+                    if (20..80).contains(&x) && (40..60).contains(&y) { [200, 10, 10] } else { [0, 0, 0] }
+                }) })),
+                _ => None,
+            };
+            q.extend(tc.on_response(c.followup, res.as_ref(), now));
+        }
+    }
+
+    #[test]
+    fn crops_content_box_in_device_px_and_skips_unchanged() {
+        let mut tc = TileCapture::new(TileOpts { fps: 1000, ..Default::default() }, Box::new(RawFactory));
+        let cmds = tc.set_targets(&[Target { id: 7, video: false }], None, 1.0, 0.0, 0);
+        assert_eq!(cmds[0].method, "Page.startScreencast");
+        // 200x100 image for a 100-CSS-px-wide device: DPR 2. Element at CSS (10,20) 30x10.
+        let img = png_frame(200, 100, |x, y| if (20..80).contains(&x) && (40..60).contains(&y) { [255, 0, 0] } else { [0, 0, 255] });
+        feed(&mut tc, img.clone(), 0.0, 0.0, (10.0, 20.0, 30.0, 10.0), 10);
+        let f = tc.take_frames();
+        assert_eq!(f.len(), 1);
+        assert_eq!((f[0].w, f[0].h, f[0].key), (60, 20, true));
+        assert!(f[0].bytes.chunks(3).all(|p| p == [255, 0, 0]), "exact crop");
+        feed(&mut tc, img, 0.0, 0.0, (10.0, 20.0, 30.0, 10.0), 20);
+        assert!(tc.take_frames().is_empty(), "unchanged pixels are not re-encoded");
+    }
+
+    #[test]
+    fn scroll_between_frame_and_read_is_compensated() {
+        let mut tc = TileCapture::new(TileOpts { fps: 1000, ..Default::default() }, Box::new(RawFactory));
+        tc.set_targets(&[Target { id: 1, video: false }], None, 1.0, 0.0, 0);
+        let img = png_frame(100, 100, |x, y| if (10..20).contains(&x) && (30..40).contains(&y) { [0, 255, 0] } else { [0, 0, 0] });
+        // Frame composited at scrollY 0 with the element at y=30; read after scrolling 5px.
+        feed(&mut tc, img, 0.0, 5.0, (10.0, 25.0, 10.0, 10.0), 10);
+        let f = tc.take_frames();
+        assert!(f[0].bytes.chunks(3).all(|p| p == [0, 255, 0]));
+    }
+
+    #[test]
+    fn hidpi_pixels_come_from_a_device_pixel_screenshot() {
+        let mut tc = TileCapture::new(TileOpts { fps: 1000, ..Default::default() }, Box::new(RawFactory));
+        tc.set_targets(&[Target { id: 3, video: false }], None, 2.0, 0.0, 0);
+        // DIP-sized screencast frame (100 px for 100 CSS px) of a DPR-2 page.
+        let img = png_frame(100, 100, |_, _| [0, 0, 0]);
+        feed(&mut tc, img, 0.0, 0.0, (10.0, 20.0, 30.0, 10.0), 10);
+        let f = tc.take_frames();
+        assert_eq!(f.len(), 1);
+        assert_eq!((f[0].w, f[0].h, f[0].css), (60, 20, (30.0, 10.0)));
+        assert!(f[0].bytes.chunks(3).all(|p| p == [200, 10, 10]), "pixels from the screenshot");
+    }
+
+    #[test]
+    fn i420_is_bt601_limited_range() {
+        let mut out = vec![0u8; 6];
+        // 2x2: white, black, red, blue.
+        rgb_to_i420(&[255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 0, 255], 2, 2, &mut out);
+        assert_eq!(&out[..4], &[235, 16, 82, 41]);
+        assert_eq!((out[4], out[5]), (146, 151)); // 2x2 average (127.5, 63.75, 127.5): U 146.6, V 151.4
+    }
+
+    #[test]
+    fn region_compare_fails_black_and_passes_same() {
+        let rf: Vec<u8> = (0..64 * 64).flat_map(|i| if (i % 64) > 20 && (i / 64) > 20 && (i % 64) < 44 && (i / 64) < 44 { [150u8, 110, 60] } else { [0, 0, 0] }).collect();
+        let same = compare_region(&rf, 64, 64, &rf, 64, 64).unwrap();
+        assert!(same.ok() && same.ssim > 0.999, "{same:?}");
+        let black = compare_region(&rf, 64, 64, &vec![0; 64 * 64 * 3], 64, 64).unwrap();
+        assert!(!black.ok(), "a mostly-dark recording replayed all black must fail: {black:?}");
+    }
+
+    #[test]
+    fn keyframes_and_stop() {
+        let mut tc = TileCapture::new(TileOpts { fps: 1000, ..Default::default() }, Box::new(RawFactory));
+        tc.set_targets(&[Target { id: 1, video: false }], None, 1.0, 0.0, 0);
+        feed(&mut tc, png_frame(100, 100, |_, _| [9, 9, 9]), 0.0, 0.0, (0.0, 0.0, 10.0, 10.0), 10);
+        tc.take_frames();
+        tc.on_keyframe(50);
+        let f = tc.take_frames();
+        assert_eq!((f.len(), f[0].key, f[0].now_ms), (1, true, 50));
+        let cmds = tc.set_targets(&[], None, 1.0, 0.0, 60);
+        assert_eq!(cmds[0].method, "Page.stopScreencast");
+    }
+}

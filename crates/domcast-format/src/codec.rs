@@ -13,6 +13,10 @@ use std::path::Path;
 use thiserror::Error;
 
 pub const HEADER_LEN: usize = 16;
+/// Default inflate cap for the JSON section (SCHEMA.md §1): 512 MiB.
+pub const MAX_JSON_BYTES: u64 = 512 * 1024 * 1024;
+/// The JSON section may inflate to at most this multiple of its compressed size (real recordings: < 10×).
+pub const MAX_INFLATE_RATIO: u64 = 64;
 
 #[derive(Debug, Error)]
 pub enum DcastError {
@@ -33,6 +37,8 @@ pub enum DcastError {
         len: u64,
         pack_len: usize,
     },
+    #[error("JSON section inflates to {declared} bytes, over the {limit}-byte limit")]
+    InflateLimit { declared: u64, limit: u64 },
     #[error("gzip error: {0}")]
     Gzip(#[from] std::io::Error),
     #[error("json error: {0}")]
@@ -184,6 +190,8 @@ impl DcastArchive {
         let (pack, table) = self.pack_assets_internal()?;
         let mut doc_clone = self.doc.clone();
         doc_clone.v = FORMAT_VERSION;
+        // `meta.markers` is an index of the `mark` events, rebuilt on every write.
+        doc_clone.meta.markers = doc_clone.markers();
         doc_clone.assets = table;
 
         let json_bytes = serde_json::to_vec(&doc_clone)?;
@@ -217,6 +225,13 @@ impl DcastArchive {
 
     /// Decodes a `.dcast` v1 binary buffer into a `DcastArchive`.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
+        Self::decode_with_limit(bytes, MAX_JSON_BYTES)
+    }
+
+    /// [`decode`](Self::decode) with an explicit inflate cap for the JSON section. The gzip trailer
+    /// declares the uncompressed size; it must fit `min(max_json_bytes, 64 × compressed)`, and
+    /// inflation stops as soon as it produces more than it declared.
+    pub fn decode_with_limit(bytes: &[u8], max_json_bytes: u64) -> Result<Self> {
         if bytes.len() < HEADER_LEN {
             return Err(DcastError::TruncatedHeader(bytes.len()));
         }
@@ -235,11 +250,21 @@ impl DcastArchive {
         let gz_slice = &bytes[HEADER_LEN..HEADER_LEN + meta_len];
         let asset_pack = &bytes[HEADER_LEN + meta_len..];
 
-        let mut decoder = GzDecoder::new(gz_slice);
-        let mut json_bytes = Vec::new();
-        decoder.read_to_end(&mut json_bytes)?;
+        let limit = max_json_bytes.min(MAX_INFLATE_RATIO * meta_len as u64);
+        let declared = match gz_slice.len() {
+            n if n >= 18 => u64::from(u32::from_le_bytes(gz_slice[n - 4..].try_into().unwrap())),
+            _ => u64::MAX,
+        };
+        if declared > limit {
+            return Err(DcastError::InflateLimit { declared, limit });
+        }
+        let mut json_bytes = Vec::with_capacity(declared as usize);
+        GzDecoder::new(gz_slice).take(declared + 1).read_to_end(&mut json_bytes)?;
+        if json_bytes.len() as u64 != declared {
+            return Err(DcastError::InflateLimit { declared: json_bytes.len() as u64, limit: declared });
+        }
         // Deep DOMs nest two JSON levels per DOM level: no recursion limit.
-        let doc: DcastDocument = {
+        let mut doc: DcastDocument = {
             use serde::Deserialize;
             let mut de = serde_json::Deserializer::from_slice(&json_bytes);
             de.disable_recursion_limit();
@@ -248,6 +273,7 @@ impl DcastArchive {
         if doc.v != FORMAT_VERSION {
             return Err(DcastError::UnsupportedVersion(doc.v));
         }
+        doc.upgrade_index_only_markers();
 
         let mut assets = HashMap::with_capacity(doc.assets.len());
         for (key, entry) in &doc.assets {

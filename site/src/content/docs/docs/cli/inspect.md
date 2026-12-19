@@ -16,7 +16,7 @@ Prints what's in a recording as text or JSON, sized for reading by a model:
 - `--assets`, `--console`, `--network`: the asset table and recorded traces (`rec --trace`);
 - `--to-playwright`: a Playwright test that repeats the recorded interactions.
 
-<!-- TODO(merge): `domcast diff a.dcast b.dcast` (two recordings or two moments) and `domcast annotate` land from w3-primitives; give them their own pages after merging. -->
+To compare two recordings (or two moments of one) element by element, use [diff](../diff/).
 
 ## Examples
 

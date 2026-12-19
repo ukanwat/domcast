@@ -21,6 +21,26 @@ describe("DcastRenderer & deterministic seek()", () => {
     vi.restoreAllMocks();
   });
 
+  it("applies runtime updates of a <style>'s text from a keyframe immediately", async () => {
+    const frame = makeFrame();
+    const body = (frame.tree as any)[3][1][3][1];
+    body[3].push([40, "style", {}, [[41, "#t", ".modal{color:red}"]]]);
+    const doc: DcastDocument = makeDoc({
+      events: [
+        [0, "kf", { epoch: 0, frame }],
+        [1000, "mut", { epoch: 0, txt: [[41, ".modal{color:red}.panel{display:flex}"]] }],
+      ],
+    });
+    const player = await createPlayer(mount, { src: doc });
+    const idoc = mount.querySelector("iframe")!.contentDocument!;
+    await player.seek(500);
+    expect(idoc.querySelectorAll("style:not([data-dc-base])")[0]?.textContent ?? "").not.toContain(".panel");
+    await player.seek(1500);
+    const css = Array.from(idoc.querySelectorAll("style")).map((s) => s.textContent).join("\n");
+    expect(css).toContain(".panel{display:flex}");
+    player.destroy();
+  });
+
   it("handles forward incremental deltas and backward keyframe rebuilds cleanly", async () => {
     const doc: DcastDocument = makeDoc({
       meta: {
@@ -75,7 +95,10 @@ describe("DcastRenderer & deterministic seek()", () => {
 
     // t=0 initial keyframe
     expect(idoc.getElementById("title")?.textContent).toBe("Hello World");
-    expect(idoc.querySelector("style[data-dc-base]")?.textContent).toContain("color-scheme:dark");
+    // The recorded scheme is the page's preference: carried by the replay <iframe> element, never
+    // forced into the document (tests/chrome/color-scheme.mjs checks the rendering).
+    expect(iframe.style.colorScheme).toBe("dark");
+    expect(idoc.querySelector("style[data-dc-base]")?.textContent).not.toContain("color-scheme");
     expect(idoc.querySelector("style[data-dc-base]")?.textContent).toContain("scrollbar-gutter:stable");
 
     // Forward incremental delta within same keyframe (DOM node identity preserved!)
@@ -95,7 +118,7 @@ describe("DcastRenderer & deterministic seek()", () => {
     // Cross keyframe forward -> epoch 1
     await player.seek(6500);
     expect(idoc.getElementById("title")?.textContent).toBe("Page Two Updated");
-    expect(idoc.querySelector("style[data-dc-base]")?.textContent).toContain("color-scheme:light");
+    expect(iframe.style.colorScheme).toBe("light");
 
     // Backward seek across keyframe boundary -> rebuilds epoch 0 + replays up to 2200ms
     await player.seek(2200);
@@ -291,10 +314,8 @@ describe("DcastRenderer & deterministic seek()", () => {
     expect(btn.classList.contains("dc-focus")).toBe(true);
     expect(btn.classList.contains("dc-active")).toBe(true);
 
-    // Canvas overlay fallback (jsdom lacks 2d canvas context)
-    const overlay = idoc.querySelector('img[data-dc-canvas-overlay="60"]') as HTMLImageElement;
-    expect(overlay).not.toBeNull();
-    expect(overlay.src).toMatch(/^blob:/);
+    // Canvas frames are painted as the canvas's background once decoded; jsdom can't decode
+    // images, so that path is covered in real Chrome by tests/chrome/seek-paint.mjs.
 
     player.destroy();
     // Blob URLs revoked cleanly on destroy

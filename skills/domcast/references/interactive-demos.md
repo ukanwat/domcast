@@ -128,11 +128,26 @@ function positionOverlay(step) {
 
 ### Live Tour Iteration
 ```bash
-domcast play clean.dcast --wrapper ./tour.html --port 4173
+domcast play clean.dcast --browser --wrapper ./tour.html --port 4173
 ```
 Changes to `clean.dcast` or `tour.html` auto-reload immediately. When satisfied, ship it as a single offline file:
 ```bash
 domcast export clean.dcast -o tour.html --wrapper ./tour.html
 ```
+
+### Annotations Instead of Hard-Coded Steps
+Keep tour copy in the recording as data, then render it however you like:
+```bash
+domcast annotate clean.dcast add --at 2.1s --dur 1.5s --kind callout --text "Create a workspace" --selector "#new-btn" --in-place
+domcast annotate clean.dcast add --at 0s --kind chapter --text "Getting started" --in-place
+domcast annotate clean.dcast list --json
+```
+```js
+import { annotations } from "@domcast/player/extras";
+const track = annotations(player);
+for (const a of track.list()) addStep(a);                    // { id, t, dur?, kind, text, target?, meta? }
+track.on((a) => showTooltip(a.text, a.target?.sel ? player.rect(a.target.sel) : null));
+```
+`edit` and `concat` move annotations with the timeline.
 
 See `examples/guided-tour/` for a complete ~120-line forkable implementation with Next/Back, step progress, beacon, tooltip, and smooth zoom.

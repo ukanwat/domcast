@@ -3,17 +3,12 @@ use regex::Regex;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;
 
-static CSS_URL_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?i)url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"']*))\s*\)"#).unwrap());
 
 static FONT_FAMILY_DECL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)font-family\s*:\s*([^;}]+)").unwrap());
 
 static FONT_FACE_BLOCK_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?is)@font-face\s*\{[^}]*\}").unwrap());
-
-static PSEUDO_HOVER_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r":(hover|focus-visible|focus|active)\b").unwrap());
 
 const GENERIC_FAMILIES: &[&str] = &[
     "serif",
@@ -36,200 +31,12 @@ const GENERIC_FAMILIES: &[&str] = &[
     "revert-layer",
 ];
 
-/// Rewrites CSS `url(...)` references using a lookup map of `old_url -> new_url`.
+/// Rewrites CSS URLs (every URL token) using a lookup map of `old_url -> new_url`.
 pub fn rewrite_css_asset_urls(css: &str, url_map: &HashMap<String, String>) -> String {
     if url_map.is_empty() {
         return css.to_string();
     }
-    CSS_URL_RE
-        .replace_all(css, |cap: &regex::Captures<'_>| {
-            let inner = cap
-                .get(1)
-                .or_else(|| cap.get(2))
-                .or_else(|| cap.get(3))
-                .map(|m| m.as_str().trim())
-                .unwrap_or("");
-            if let Some(new_url) = url_map.get(inner) {
-                format!("url(\"{new_url}\")")
-            } else {
-                cap[0].to_string()
-            }
-        })
-        .into_owned()
-}
-
-/// Augments `:hover`, `:focus`, `:focus-visible`, and `:active` selectors so virtual
-/// cursor playback triggers the matching `.dc-hover`, `.dc-focus`, `.dc-active` classes.
-pub fn rewrite_pseudo_states(css: &str) -> String {
-    let mut out = String::with_capacity(css.len());
-    let chars: Vec<char> = css.chars().collect();
-    let mut i = 0;
-    let mut selector_start = 0;
-    let mut brace_depth = 0usize;
-    let mut in_comment = false;
-    let mut quote: Option<char> = None;
-
-    // Track whether each open brace level is a rule block (declarations) vs at-rule group (@media etc.).
-    let mut block_is_at_group: Vec<bool> = Vec::new();
-
-    while i < chars.len() {
-        let c = chars[i];
-        if in_comment {
-            if c == '*' && i + 1 < chars.len() && chars[i + 1] == '/' {
-                in_comment = false;
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if let Some(q) = quote {
-            if c == '\\' && i + 1 < chars.len() {
-                i += 2;
-                continue;
-            }
-            if c == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
-            in_comment = true;
-            i += 2;
-            continue;
-        }
-        if c == '"' || c == '\'' {
-            quote = Some(c);
-            i += 1;
-            continue;
-        }
-
-        let inside_decl = block_is_at_group.last().copied().map(|g| !g).unwrap_or(false);
-
-        if c == '{' {
-            let header: String = chars[selector_start..i].iter().collect();
-            let trimmed = header.trim_start();
-            let is_at_group = trimmed.starts_with("@media")
-                || trimmed.starts_with("@supports")
-                || trimmed.starts_with("@layer")
-                || trimmed.starts_with("@container")
-                || trimmed.starts_with("@scope")
-                || trimmed.starts_with("@document");
-            if !inside_decl && !trimmed.starts_with('@') {
-                out.push_str(&augment_selector_list(&header));
-            } else {
-                out.push_str(&header);
-            }
-            out.push('{');
-            block_is_at_group.push(is_at_group);
-            brace_depth += 1;
-            i += 1;
-            selector_start = i;
-            continue;
-        }
-        if c == '}' {
-            let seg: String = chars[selector_start..i].iter().collect();
-            out.push_str(&seg);
-            out.push('}');
-            if brace_depth > 0 {
-                brace_depth -= 1;
-                block_is_at_group.pop();
-            }
-            i += 1;
-            selector_start = i;
-            continue;
-        }
-        if c == ';' && !inside_decl {
-            let seg: String = chars[selector_start..=i].iter().collect();
-            out.push_str(&seg);
-            i += 1;
-            selector_start = i;
-            continue;
-        }
-        i += 1;
-    }
-
-    if selector_start < chars.len() {
-        let rem: String = chars[selector_start..].iter().collect();
-        out.push_str(&rem);
-    }
-    out
-}
-
-fn augment_selector_list(header: &str) -> String {
-    if !PSEUDO_HOVER_RE.is_match(header) {
-        return header.to_string();
-    }
-    let leading_ws_len = header.len() - header.trim_start().len();
-    let trailing_ws_len = header.len() - header.trim_end().len();
-    let leading = &header[..leading_ws_len];
-    let trailing = if trailing_ws_len > 0 {
-        &header[header.len() - trailing_ws_len..]
-    } else {
-        ""
-    };
-    let core = header.trim();
-
-    let mut result = Vec::new();
-    for sel in split_selectors(core) {
-        let s = sel.trim();
-        if s.is_empty() {
-            continue;
-        }
-        result.push(s.to_string());
-        if PSEUDO_HOVER_RE.is_match(s) && !s.contains(".dc-hover") && !s.contains(".dc-focus") && !s.contains(".dc-active") {
-            let mapped = PSEUDO_HOVER_RE.replace_all(s, |cap: &regex::Captures<'_>| match &cap[1] {
-                "hover" => ".dc-hover".to_string(),
-                "focus" => ".dc-focus".to_string(),
-                "focus-visible" => ".dc-focus-visible".to_string(),
-                "active" => ".dc-active".to_string(),
-                _ => cap[0].to_string(),
-            });
-            let mapped_s = mapped.into_owned();
-            if mapped_s != s {
-                result.push(mapped_s);
-            }
-            if s.contains(":focus-visible") {
-                let focus_fallback = s.replace(":focus-visible", ".dc-focus");
-                if focus_fallback != s && !result.contains(&focus_fallback) {
-                    result.push(focus_fallback);
-                }
-            }
-        }
-    }
-
-    format!("{leading}{}{trailing}", result.join(", "))
-}
-
-fn split_selectors(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    let mut paren = 0usize;
-    let mut bracket = 0usize;
-    let mut quote: Option<char> = None;
-    for (i, c) in s.char_indices() {
-        if let Some(q) = quote {
-            if c == q {
-                quote = None;
-            }
-            continue;
-        }
-        match c {
-            '"' | '\'' => quote = Some(c),
-            '(' => paren += 1,
-            ')' => paren = paren.saturating_sub(1),
-            '[' => bracket += 1,
-            ']' => bracket = bracket.saturating_sub(1),
-            ',' if paren == 0 && bracket == 0 => {
-                out.push(&s[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    out.push(&s[start..]);
-    out
+    domcast_format::map_css_urls(css, |u| Some(url_map.get(u.trim()).cloned().unwrap_or_else(|| u.to_string())))
 }
 
 /// Collects all normalized lowercase font-family names referenced outside `@font-face` blocks.

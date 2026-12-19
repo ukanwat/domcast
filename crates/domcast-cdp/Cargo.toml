@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["native"]
+default = ["native", "tiles"]
 # Chrome launcher/attacher, WebSocket CDP transport, renderer, verifier (tokio + networking).
 # Without it only the transport-agnostic recording core (`engine`) is built (wasm32-ready).
 native = [
@@ -15,10 +15,16 @@ native = [
     "dep:tempfile",
     "dep:chrono",
     "dep:serde_stacker",
+    "dep:image",
 ]
+# Pixel tiles for canvas/WebGL/MSE video, VP9-encoded by libvpx built from vendored source
+# (needs make, perl, libclang and, on x86_64, nasm; see CONTRIBUTING.md). Without it the
+# recorder snapshots canvases as `can` bitmaps instead.
+tiles = ["native", "domcast-tiles/vp9"]
 
 [dependencies]
 domcast-format = { path = "../domcast-format" }
+domcast-tiles = { path = "../domcast-tiles", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -35,6 +41,7 @@ reqwest = { workspace = true, optional = true }
 chrono = { workspace = true, optional = true }
 serde_stacker = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

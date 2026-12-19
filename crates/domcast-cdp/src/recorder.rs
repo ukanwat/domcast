@@ -30,6 +30,8 @@ pub enum RecorderError {
     Format(#[from] domcast_format::DcastError),
     #[error("no page state was ever captured (the page never rendered a document, or every read failed)")]
     NoKeyframe,
+    #[error("navigation failed: {0}")]
+    NavigationFailed(String),
     #[error("recorder error: {0}")]
     Other(String),
 }
@@ -41,6 +43,11 @@ pub struct WsTransport {
     session_id: Option<String>,
     events: Mutex<broadcast::Receiver<CdpEvent>>,
     timeout: Duration,
+    /// Events handled by the event loop (wire `seq`); ordered sends wait on it.
+    processed: std::sync::atomic::AtomicU64,
+    processed_changed: tokio::sync::Notify,
+    /// `seq` of the last event handed to the event loop.
+    returned: std::sync::atomic::AtomicU64,
 }
 
 impl WsTransport {
@@ -52,6 +59,9 @@ impl WsTransport {
             session_id,
             events,
             timeout: Duration::from_secs(15),
+            processed: std::sync::atomic::AtomicU64::new(0),
+            processed_changed: tokio::sync::Notify::new(),
+            returned: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -60,37 +70,75 @@ impl WsTransport {
     }
 }
 
+fn transport_error(e: CdpError) -> TransportError {
+    match e {
+        CdpError::Disconnected => TransportError::Disconnected,
+        CdpError::Timeout { method, .. } => TransportError::Timeout { method },
+        CdpError::Protocol { method, code, message } => TransportError::Protocol { method, code, message },
+        other => TransportError::Other(other.to_string()),
+    }
+}
+
+impl WsTransport {
+    fn set_processed(&self, seq: u64) {
+        self.processed.fetch_max(seq, std::sync::atomic::Ordering::SeqCst);
+        self.processed_changed.notify_waiters();
+    }
+}
+
 impl CdpTransport for WsTransport {
     async fn send(&self, session: Option<&str>, method: &str, params: Value) -> Result<Value, TransportError> {
         self.client
             .call_with_timeout(session.or(self.session_id.as_deref()), method, params, self.timeout)
             .await
-            .map_err(|e| match e {
-                CdpError::Disconnected => TransportError::Disconnected,
-                CdpError::Timeout { method, .. } => TransportError::Timeout { method },
-                CdpError::Protocol { method, code, message } => TransportError::Protocol { method, code, message },
-                other => TransportError::Other(other.to_string()),
-            })
+            .map_err(transport_error)
+    }
+
+    async fn send_ordered(&self, session: Option<&str>, method: &str, params: Value) -> Result<Value, TransportError> {
+        let (res, before) = self.client.call_ordered(session.or(self.session_id.as_deref()), method, params).await;
+        // Every event that preceded this response on the wire is processed first.
+        loop {
+            let waiter = self.processed_changed.notified();
+            if self.processed.load(std::sync::atomic::Ordering::SeqCst) >= before || self.client.is_closed() {
+                break;
+            }
+            waiter.await;
+        }
+        res.map_err(transport_error)
     }
 
     async fn next_event(&self) -> Option<TransportEvent> {
+        // The event loop asks for the next event only after handling the previous one.
+        self.set_processed(self.returned.load(std::sync::atomic::Ordering::SeqCst));
         let mut rx = self.events.lock().await;
         loop {
             match rx.recv().await {
                 Ok(ev) => {
-                    if ev.session_id.as_deref() == self.session_id.as_deref() {
-                        return Some(TransportEvent::new(ev.method, ev.params));
+                    let mine = ev.session_id.as_deref() == self.session_id.as_deref();
+                    if mine || ev.session_id.is_some() {
+                        self.returned.store(ev.seq, std::sync::atomic::Ordering::SeqCst);
+                        let mut out = match ev.session_id {
+                            Some(child) if !mine => TransportEvent::child(ev.method, ev.params, child),
+                            _ => TransportEvent::new(ev.method, ev.params),
+                        };
+                        out.seq = ev.seq;
+                        return Some(out);
                     }
-                    // Flattened child sessions the engine auto-attached (OOPIFs, workers).
-                    if let Some(child) = ev.session_id {
-                        return Some(TransportEvent::child(ev.method, ev.params, child));
-                    }
+                    // Not ours: nothing to process.
+                    self.set_processed(ev.seq);
                 }
                 // Dropped events would desync the DOM mirror: ask the engine to re-snapshot.
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    return Some(TransportEvent::new(crate::engine::RESYNC_EVENT, json!({})));
+                    let seq = self.client.events_seq();
+                    self.returned.store(seq, std::sync::atomic::Ordering::SeqCst);
+                    let mut out = TransportEvent::new(crate::engine::RESYNC_EVENT, json!({}));
+                    out.seq = seq;
+                    return Some(out);
                 }
-                Err(broadcast::error::RecvError::Closed) => return None,
+                Err(broadcast::error::RecvError::Closed) => {
+                    self.set_processed(u64::MAX);
+                    return None;
+                }
             }
         }
     }
@@ -101,8 +149,13 @@ impl CdpTransport for WsTransport {
 pub struct RecordReport {
     pub self_check: Option<crate::engine::SelfCheck>,
     pub reads: crate::engine::ReadStats,
+    /// Frames still mid-navigation when the recording stopped (after waiting up to 3 s): the
+    /// final state includes their partial documents.
+    pub frames_loading_at_stop: usize,
     /// References in the document the browser never loaded (stripped, not fetched).
     pub unresolved: Vec<String>,
+    /// Host CPU time spent on pixel tiles (screencast decode, crop, encode), microseconds.
+    pub tile_cpu_us: u64,
     /// The final engine state read (the instant the recording ends).
     #[serde(skip)]
     pub final_frame: Option<domcast_format::FrameSnapshot>,
@@ -115,9 +168,22 @@ pub struct CdpRecorder {
     tasks: Vec<JoinHandle<()>>,
     cdp_ws_url: String,
     target_id: Option<String>,
+    allow_error_pages: bool,
 }
 
 impl CdpRecorder {
+    /// Ends without a recording: stops the loops, closes our CDP session and shuts a launched
+    /// Chrome down (an attached browser is left as it was).
+    async fn abandon(&mut self) {
+        for t in self.tasks.drain(..) {
+            t.abort();
+        }
+        self.session.transport().client().close();
+        if let Some(chrome) = self.chrome.take() {
+            chrome.shutdown().await;
+        }
+    }
+
     /// Launches Chrome (or attaches to `opts.cdp_endpoint` / `opts.target` without opening a
     /// tab) and starts recording.
     pub async fn start(opts: RecordOpts) -> Result<Self, RecorderError> {
@@ -185,15 +251,26 @@ impl CdpRecorder {
             tasks: vec![tick_task, run_task],
             cdp_ws_url,
             target_id,
+            allow_error_pages: opts.allow_error_pages,
         };
 
+        let mut recorder = recorder;
         recorder.session.begin().await?;
+        if !opts.allow_error_pages && let Some(err) = recorder.session.navigation_error().await {
+            recorder.abandon().await;
+            return Err(RecorderError::NavigationFailed(err));
+        }
         let wait = if opts.url.is_some() { 15 } else { 5 };
         let deadline = Instant::now() + Duration::from_secs(wait);
         while Instant::now() < deadline && !recorder.session.has_keyframe().await {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         Ok(recorder)
+    }
+
+    /// The first keyframe was captured (the recording is replayable from here on).
+    pub async fn has_keyframe(&self) -> bool {
+        self.session.has_keyframe().await
     }
 
     pub fn cdp_ws_url(&self) -> &str {
@@ -231,8 +308,20 @@ impl CdpRecorder {
     pub async fn stop_with_report(mut self) -> Result<(DcastArchive, RecordReport), RecorderError> {
         // Let in-flight events land, then stop the event loop; `finish` does a final state read.
         tokio::time::sleep(Duration::from_millis(100)).await;
+        // End on a consistent state: frames mid-navigation get (bounded) time to settle; any
+        // still loading are reported, never silently counted.
+        let settle = Instant::now() + Duration::from_secs(3);
+        while self.session.loading_frames().await > 0 && Instant::now() < settle {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let frames_loading_at_stop = self.session.loading_frames().await;
         for t in self.tasks.drain(..) {
             t.abort();
+        }
+        let nav_error = self.session.navigation_error().await;
+        if let Some(err) = nav_error.filter(|_| !self.allow_error_pages) {
+            self.abandon().await;
+            return Err(RecorderError::NavigationFailed(err));
         }
         let pending = self.session.finish().await;
         if !pending.document().events.iter().any(|e| matches!(e.payload, domcast_format::EventPayload::Kf(_))) {
@@ -243,10 +332,12 @@ impl CdpRecorder {
             return Err(RecorderError::NoKeyframe);
         }
         let report = RecordReport {
+            frames_loading_at_stop,
             self_check: pending.self_check.clone(),
             reads: self.session.read_stats().await,
             final_frame: pending.final_frame.clone(),
             unresolved: Vec::new(),
+            tile_cpu_us: self.session.tile_cpu_us().await,
         };
         if let Some(check) = &report.self_check
             && !check.ok

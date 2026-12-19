@@ -16,6 +16,8 @@ pub struct CliError {
     pub hint: String,
     pub retryable: bool,
     pub next_commands: Vec<String>,
+    /// The command's own result, reported in the same (single) JSON document as the error.
+    pub result: Option<Box<serde_json::Value>>,
 }
 
 impl CliError {
@@ -27,6 +29,7 @@ impl CliError {
             hint: hint.into(),
             retryable: false,
             next_commands: Vec::new(),
+            result: None,
         }
     }
 
@@ -38,6 +41,7 @@ impl CliError {
             hint: hint.into(),
             retryable: false,
             next_commands: Vec::new(),
+            result: None,
         }
     }
 
@@ -48,7 +52,8 @@ impl CliError {
             message: format!("Output file '{path}' already exists"),
             hint: "Pass --force to overwrite, pick a different -o path, or use --in-place.".into(),
             retryable: false,
-            next_commands: vec![format!("--force")],
+            next_commands: vec!["--force".to_string()],
+            result: None,
         }
     }
 
@@ -60,6 +65,7 @@ impl CliError {
             hint: hint.into(),
             retryable: true,
             next_commands: Vec::new(),
+            result: None,
         }
     }
 
@@ -71,7 +77,15 @@ impl CliError {
             hint: hint.into(),
             retryable: false,
             next_commands: Vec::new(),
+            result: None,
         }
+    }
+
+    /// Attaches the command's result: a failing command prints exactly one JSON document,
+    /// `{ok: false, ...result, error}`.
+    pub fn with_result(mut self, result: serde_json::Value) -> Self {
+        self.result = Some(Box::new(result));
+        self
     }
 
     pub fn with_next(mut self, cmds: impl IntoIterator<Item = String>) -> Self {
@@ -108,7 +122,15 @@ impl CliError {
                     next_commands: &self.next_commands,
                 },
             };
-            if let Ok(s) = serde_json::to_string_pretty(&env) {
+            let Ok(mut doc) = serde_json::to_value(&env) else { return };
+            if let (Some(serde_json::Value::Object(result)), serde_json::Value::Object(out)) = (self.result.as_deref(), &mut doc) {
+                for (k, v) in result {
+                    if k != "ok" && k != "error" {
+                        out.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            if let Ok(s) = serde_json::to_string_pretty(&doc) {
                 println!("{s}");
             }
         } else {

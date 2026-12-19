@@ -2,7 +2,7 @@
 title: search
 description: Find text anywhere in the timeline.
 sidebar:
-  order: 4
+  order: 6
 ---
 
 Text in a `.dcast` is text, so you can search every state the page was in, not just the

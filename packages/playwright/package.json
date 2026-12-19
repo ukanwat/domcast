@@ -1,7 +1,7 @@
 {
   "name": "@domcast/playwright",
   "version": "1.0.0",
-  "description": "Playwright adapter for capturing multi-page .dcast v1 recordings with real network asset bytes and SHA-256 deduplication.",
+  "description": "Record Playwright pages to .dcast with domcast's CDP engine (the CLI's recorder, compiled to WebAssembly) over a CDPSession.",
   "type": "module",
   "license": "MIT",
   "main": "./dist/index.cjs",
@@ -24,11 +24,11 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@domcast/capture": "workspace:*"
+    "@domcast/engine": "workspace:*"
   },
   "peerDependencies": {
-    "playwright": ">=1.30.0",
-    "playwright-core": ">=1.30.0"
+    "playwright": ">=1.66.0",
+    "playwright-core": ">=1.66.0"
   },
   "peerDependenciesMeta": {
     "playwright": {
@@ -39,9 +39,10 @@
     }
   },
   "devDependencies": {
-    "@domcast/player": "workspace:*",
+    "@domcast/core": "workspace:*",
     "@types/node": "^22.0.0",
     "esbuild": "^0.25.0",
+    "playwright-core": "1.66.1",
     "typescript": "^5.7.0",
     "vitest": "^3.0.0"
   }

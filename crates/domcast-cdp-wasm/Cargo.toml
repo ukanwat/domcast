@@ -1,0 +1,23 @@
+[package]
+name = "domcast-cdp-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WebAssembly binding of the domcast-cdp recording engine: the CLI's recorder behind a JS CdpTransport (Playwright CDPSession, chrome.debugger)"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+domcast-cdp = { path = "../domcast-cdp", default-features = false }
+domcast-format = { path = "../domcast-format" }
+serde.workspace = true
+serde_json.workspace = true
+futures-util.workspace = true
+futures-channel = "0.3"
+sha2.workspace = true
+hex.workspace = true
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"

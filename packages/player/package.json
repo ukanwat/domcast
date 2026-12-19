@@ -16,7 +16,12 @@
       "types": "./dist/element.d.ts",
       "import": "./dist/element.js"
     },
+    "./extras": {
+      "types": "./dist/extras.d.ts",
+      "import": "./dist/extras.js"
+    },
     "./standalone": "./dist/player.min.js",
+    "./media": "./dist/media.min.js",
     "./studio": "./dist/studio.min.js"
   },
   "files": [
@@ -28,7 +33,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "size": "node scripts/build.mjs --check-size",
-    "test:chrome": "node tests/chrome/cssom-realm.mjs && node tests/chrome/doc-mode.mjs"
+    "test:chrome": "node tests/chrome/cssom-realm.mjs && node tests/chrome/doc-mode.mjs && node tests/chrome/top-layer.mjs && node tests/chrome/links.mjs && node tests/chrome/seek-paint.mjs && node tests/chrome/canvas-box.mjs && node tests/chrome/pseudo-state.mjs && node tests/chrome/frames.mjs && node tests/chrome/gzip-bomb.mjs && node tests/chrome/color-scheme.mjs && node tests/chrome/data-image.mjs && node tests/chrome/element.mjs"
   },
   "devDependencies": {
     "esbuild": "^0.25.0",

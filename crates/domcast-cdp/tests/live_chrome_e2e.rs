@@ -13,7 +13,12 @@ use std::process::Command;
 use std::time::Duration;
 use tempfile::TempDir;
 
-const PLAYER_MIN_JS: &str = include_str!("../../domcast-cli/assets/player.min.js");
+/// The player plus its lazily loaded tiles/media module, inlined as the CLI does.
+const PLAYER_MIN_JS: &str = concat!(
+    include_str!("../../domcast-cli/assets/media.min.js"),
+    "\n",
+    include_str!("../../domcast-cli/assets/player.min.js")
+);
 
 fn has_ffmpeg() -> bool {
     Command::new("ffmpeg")
@@ -200,7 +205,12 @@ async fn live_engine_first_record_verify_render_guide() {
     assert_eq!((btn_click.tx, btn_click.ty), (Some(0.5), Some(0.5)), "{btn_click:?}");
     let loc = btn_click.loc.as_ref().expect("click locator");
     assert_eq!((loc.role.as_str(), loc.name.as_str(), loc.css.as_str()), ("button", "Increment", "#btn"), "{loc:?}");
-    assert!(doc.events.iter().any(|e| matches!(&e.payload, EventPayload::Can(_))), "canvas frame");
+    // Canvas pixels are a video tile from the engine's screencast (not a page-JS snapshot).
+    assert!(
+        doc.events.iter().any(|e| matches!(&e.payload, EventPayload::Tile(t) if t.key && t.codec.as_deref().is_some_and(|c| c.starts_with("vp09.")))),
+        "canvas tile key frame"
+    );
+    assert!(!doc.events.iter().any(|e| matches!(&e.payload, EventPayload::Can(_))), "no `can` snapshots with tiles on");
     let page1_kf = doc
         .events
         .iter()
@@ -281,7 +291,7 @@ async fn live_cross_site_iframe_is_recorded_as_dom() {
             "text/html; charset=utf-8".to_string(),
             br#"<!doctype html><html><head><style>.c{color:rgb(200,0,0)}</style></head><body>
 <p class="c" id="msg">hello from the child site</p><iframe id="inner" src="/inner"></iframe>
-<script>setTimeout(()=>{document.getElementById('msg').textContent='child updated after load'},1200);</script>
+<script>addEventListener('load',()=>setTimeout(()=>{document.getElementById('msg').textContent='child updated after load';fetch('/done')},300));</script>
 </body></html>"#
                 .to_vec(),
         ),
@@ -290,6 +300,7 @@ async fn live_cross_site_iframe_is_recorded_as_dom() {
         "/inner".to_string(),
         ("text/html; charset=utf-8".to_string(), br#"<!doctype html><body><b>nested inner frame</b></body>"#.to_vec()),
     );
+    child_routes.insert("/done".to_string(), ("text/plain".to_string(), b"ok".to_vec()));
     let child = EphemeralServer::start(child_routes).await.unwrap();
     let child_url = child.base_url.replace("127.0.0.1", "localhost");
 
@@ -314,7 +325,12 @@ async fn live_cross_site_iframe_is_recorded_as_dom() {
     })
     .await
     .expect("start");
-    tokio::time::sleep(Duration::from_millis(3000)).await;
+    // Wait for the child's own signal (loaded, nested frame in, text changed), not a fixed time.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !child.requests().iter().any(|r| r.path == "/done") {
+        assert!(std::time::Instant::now() < deadline, "the child page never finished: {:?}", child.requests());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let (archive, report) = recorder.stop_with_report().await.expect("stop");
     parent.shutdown();
     child.shutdown();
@@ -330,9 +346,12 @@ async fn live_cross_site_iframe_is_recorded_as_dom() {
     assert!(tree.contains("nested inner frame"), "nested frame inside the OOPIF recorded");
     assert!(tree.contains("rgb(200,0,0)") || tree.contains("rgb(200, 0, 0)"), "OOPIF stylesheet recorded");
     assert!(html.contains("Parent page"));
+    // The change reaches the timeline after the first keyframe (as a diff, or in a refresh
+    // keyframe, depending on when it was read).
     assert!(
-        archive.doc.events.iter().any(|e| matches!(&e.payload, EventPayload::Mut(_))),
-        "the child's change arrived as a diff"
+        archive.doc.events.iter().skip(1).any(|e| matches!(&e.payload, EventPayload::Mut(_) | EventPayload::Kf(_))
+            && serde_json::to_string(e).unwrap().contains("child updated after load")),
+        "the child's change is on the timeline"
     );
 
     // And it replays in the player.

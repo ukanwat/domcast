@@ -1,10 +1,13 @@
+use crate::optimize::collect_referenced_assets;
+use crate::normalize;
+use crate::rewrite::{Hit, Key, Rewriter, Scope, in_range, rewrite_timeline};
 use domcast_format::{
-    DcastArchive, DcastError, DomNode, ElementView, EventPayload, FrameSnapshot, Result,
+    DcastArchive, DcastDocument, DcastError, DomNode, EventPayload, PtrEvent, Result,
     SelectorList,
 };
-use regex::{Regex, RegexBuilder};
+use regex::{Captures, NoExpand, Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
 
 /// Declarative patch specification matching `patches.json` in `CLI-AND-API.md`.
@@ -69,15 +72,22 @@ pub struct PatchReport {
     pub applied: bool,
 }
 
-/// Compiled matcher supporting either literal substring or `re:/pattern/[i]`.
+/// `match` value that selects every email, JWT, API key, and Luhn-valid card number
+/// (the patterns `verify_no_pii` reports).
+pub const PII_PRESET: &str = "preset:pii";
+
+/// Compiled matcher supporting a literal substring, `re:/pattern/[i]`, or [`PII_PRESET`].
 enum TextMatcher {
     Literal(String),
     Regex(Regex),
+    Pii,
 }
 
 impl TextMatcher {
     fn compile(spec: &str) -> Result<Self> {
-        if let Some(rest) = spec.strip_prefix("re:/") {
+        if spec == PII_PRESET {
+            Ok(TextMatcher::Pii)
+        } else if let Some(rest) = spec.strip_prefix("re:/") {
             let last_slash = rest.rfind('/').ok_or_else(|| {
                 DcastError::InvalidSelector(format!("invalid regex literal '{spec}': missing closing '/'"))
             })?;
@@ -92,6 +102,24 @@ impl TextMatcher {
         } else {
             Ok(TextMatcher::Literal(spec.to_string()))
         }
+    }
+
+    fn is_match(&self, text: &str) -> bool {
+        match self {
+            TextMatcher::Literal(lit) => !lit.is_empty() && text.contains(lit.as_str()),
+            TextMatcher::Regex(re) => re.is_match(text),
+            TextMatcher::Pii => {
+                EMAIL_RE.is_match(text)
+                    || JWT_RE.is_match(text)
+                    || API_KEY_RE.is_match(text)
+                    || CARD_CANDIDATE_RE.find_iter(text).any(|m| is_card_number(m.as_str()))
+            }
+        }
+    }
+
+    /// Whether the rule matches any normalised view of `text` (see [`crate::normalize`]).
+    fn matches_normalized(&self, text: &str) -> bool {
+        normalize::views(text).iter().any(|v| self.is_match(v))
     }
 
     fn replace_in(&self, text: &str, replacement: &str) -> (String, usize) {
@@ -115,15 +143,47 @@ impl TextMatcher {
                     (re.replace_all(text, replacement).into_owned(), count)
                 }
             }
+            TextMatcher::Pii => {
+                let mut out = text.to_string();
+                let mut count = 0usize;
+                for re in [&*EMAIL_RE, &*JWT_RE, &*API_KEY_RE] {
+                    let n = re.find_iter(&out).count();
+                    if n > 0 {
+                        out = re.replace_all(&out, NoExpand(replacement)).into_owned();
+                        count += n;
+                    }
+                }
+                let mut cards = 0usize;
+                let replaced = CARD_CANDIDATE_RE.replace_all(&out, |c: &Captures| {
+                    if is_card_number(&c[0]) {
+                        cards += 1;
+                        replacement.to_string()
+                    } else {
+                        c[0].to_string()
+                    }
+                });
+                if cards > 0 {
+                    out = replaced.into_owned();
+                    count += cards;
+                }
+                (out, count)
+            }
         }
     }
 }
 
-fn in_range(t_ms: u64, range: Option<[u64; 2]>) -> bool {
-    match range {
-        None => true,
-        Some([t1, t2]) => t_ms >= t1 && t_ms <= t2,
-    }
+/// Redacts every PII match ([`PII_PRESET`]) across the archive with `[REDACTED]`.
+pub fn redact_pii(archive: &mut DcastArchive) -> Result<PatchReport> {
+    let spec = PatchSpec {
+        ops: vec![PatchOp::Redact {
+            selector: None,
+            pattern: Some(PII_PRESET.to_string()),
+            placeholder: None,
+            blur_class: None,
+            range: None,
+        }],
+    };
+    patch(archive, &spec, &PatchOpts::default())
 }
 
 /// Applies a `PatchSpec` to an archive. When `opts.dry_run` is true, returns exact
@@ -142,6 +202,10 @@ pub fn patch(
         });
     }
     let report = apply_patch_inner(archive, spec)?;
+    // Bytes only redacted or removed nodes used must not ship in the output.
+    let referenced = collect_referenced_assets(&archive.doc);
+    archive.doc.assets.retain(|k, _| referenced.contains(k));
+    archive.assets.retain(|k, _| referenced.contains(k));
     archive.rebuild_asset_offsets()?;
     Ok(PatchReport {
         applied: true,
@@ -149,9 +213,14 @@ pub fn patch(
     })
 }
 
+/// Every op goes through [`rewrite_timeline`]: a selector op gets the [`Scope`] of nodes the
+/// selector matches at any moment (see `rewrite.rs`); text ops without a selector get every node,
+/// plus the non-DOM text a recording carries (console, network, markers, pages, navigation,
+/// stylesheets, annotations).
 fn apply_patch_inner(archive: &mut DcastArchive, spec: &PatchSpec) -> Result<PatchReport> {
     let mut op_matches = Vec::with_capacity(spec.ops.len());
     let mut total_matches = 0usize;
+    let doc = &mut archive.doc;
 
     for op in &spec.ops {
         let count = match op {
@@ -162,11 +231,7 @@ fn apply_patch_inner(archive: &mut DcastArchive, spec: &PatchSpec) -> Result<Pat
                 range,
             } => {
                 let matcher = TextMatcher::compile(pattern)?;
-                let sel = match selector {
-                    Some(s) => Some(SelectorList::parse(s)?),
-                    None => None,
-                };
-                apply_replace(archive, &matcher, with, sel.as_ref(), *range)
+                replace_text(doc, &matcher, with, selector.as_deref(), *range)?
             }
             PatchOp::Redact {
                 selector,
@@ -175,22 +240,29 @@ fn apply_patch_inner(archive: &mut DcastArchive, spec: &PatchSpec) -> Result<Pat
                 blur_class,
                 range,
             } => {
-                let ph = placeholder.as_deref().unwrap_or("••••-••••");
                 let mut count = 0usize;
-                if let Some(sel_str) = selector {
-                    let sel = SelectorList::parse(sel_str)?;
-                    count += apply_redact_selector(archive, &sel, ph, blur_class.as_deref(), *range);
+                if let Some(sel) = selector {
+                    let scope = Scope::of_selector(doc, SelectorList::parse(sel)?, *range);
+                    let mut rw = RedactRw {
+                        placeholder: placeholder.as_deref().unwrap_or("••••-••••"),
+                        blur_class: blur_class.as_deref(),
+                    };
+                    // Redaction is permanent: a node that matched is erased everywhere its
+                    // content appears in the file, not only inside the range.
+                    rewrite_timeline(doc, &scope, &mut rw, *range, true);
+                    count += scope.matched_count();
                 }
                 if let Some(pat) = pattern {
                     let matcher = TextMatcher::compile(pat)?;
-                    let pat_ph = placeholder.as_deref().unwrap_or("[REDACTED]");
-                    count += apply_replace(archive, &matcher, pat_ph, None, *range);
+                    let ph = placeholder.as_deref().unwrap_or("[REDACTED]");
+                    count += replace_text(doc, &matcher, ph, None, *range)?;
                 }
                 count
             }
             PatchOp::Remove { selector, range } => {
-                let sel = SelectorList::parse(selector)?;
-                apply_remove(archive, &sel, *range)
+                let scope = Scope::of_selector(doc, SelectorList::parse(selector)?, *range);
+                rewrite_timeline(doc, &scope, &mut RemoveRw, *range, false);
+                scope.matched_count()
             }
             PatchOp::Set {
                 selector,
@@ -198,8 +270,13 @@ fn apply_patch_inner(archive: &mut DcastArchive, spec: &PatchSpec) -> Result<Pat
                 value,
                 range,
             } => {
-                let sel = SelectorList::parse(selector)?;
-                apply_set(archive, &sel, attr, value.as_deref(), *range)
+                let scope = Scope::of_selector(doc, SelectorList::parse(selector)?, *range);
+                let mut rw = SetRw {
+                    attr,
+                    value: value.as_deref(),
+                };
+                rewrite_timeline(doc, &scope, &mut rw, *range, false);
+                scope.matched_count()
             }
         };
         op_matches.push(count);
@@ -213,741 +290,383 @@ fn apply_patch_inner(archive: &mut DcastArchive, spec: &PatchSpec) -> Result<Pat
     })
 }
 
-fn apply_replace(
-    archive: &mut DcastArchive,
+/// Text replacement in the nodes a selector matches at any moment (or every node), and, without
+/// a selector, in every other text the recording carries.
+fn replace_text(
+    doc: &mut DcastDocument,
     matcher: &TextMatcher,
     with: &str,
-    selector: Option<&SelectorList>,
+    selector: Option<&str>,
     range: Option<[u64; 2]>,
-) -> usize {
-    let mut count = 0usize;
-    let mut scoped_ids = BTreeSet::new();
-
-    // Pre-collect matching node IDs from all keyframes/mutations so range-scoped
-    // mutations referencing earlier nodes are still matched accurately.
-    if let Some(sel) = selector {
-        for ev in &archive.doc.events {
-            match &ev.payload {
-                EventPayload::Kf(kf) => {
-                    collect_matching_subtree_ids(&kf.frame.tree, sel, &mut Vec::new(), false, &mut scoped_ids);
-                }
-                EventPayload::Mut(m) => {
-                    for add in &m.add {
-                        collect_matching_subtree_ids(&add.n, sel, &mut Vec::new(), false, &mut scoped_ids);
-                    }
-                }
-                _ => {}
-            }
-        }
+) -> Result<usize> {
+    let scope = match selector {
+        Some(s) => Scope::of_selector(doc, SelectorList::parse(s)?, range),
+        None => Scope::All,
+    };
+    // Pass A finds the matching fields without changing anything; pass B rewrites them.
+    let mut scan = ScanRw {
+        matcher,
+        fields: HashSet::new(),
+    };
+    rewrite_timeline(doc, &scope, &mut scan, range, false);
+    let mut rw = ReplaceRw {
+        matcher,
+        with,
+        fields: scan.fields,
+        count: 0,
+    };
+    rewrite_timeline(doc, &scope, &mut rw, range, false);
+    if selector.is_none() {
+        replace_outside_dom(doc, &mut rw, range);
     }
+    Ok(rw.count)
+}
 
-    for ev in &mut archive.doc.events {
+fn replace_outside_dom(doc: &mut DcastDocument, rw: &mut ReplaceRw, range: Option<[u64; 2]>) {
+    for ev in &mut doc.events {
         if !in_range(ev.t, range) {
             continue;
         }
         match &mut ev.payload {
             EventPayload::Kf(kf) => {
-                if selector.is_some() {
-                    count += replace_in_frame_scoped(&mut kf.frame, matcher, with, &scoped_ids);
-                } else {
-                    count += replace_in_frame_all(&mut kf.frame, matcher, with);
+                for s in &mut kf.frame.sheets {
+                    rw.apply(&mut s.css);
+                }
+                rw.apply(&mut kf.frame.title);
+            }
+            EventPayload::Css(c) => {
+                if let Some(css) = c.css.as_mut() {
+                    rw.apply(css);
+                }
+                if let Some(rule) = c.rule.as_mut() {
+                    rw.apply(rule);
                 }
             }
-            EventPayload::Mut(m) => {
-                for add in &mut m.add {
-                    if selector.is_some() {
-                        count += replace_in_node_scoped(&mut add.n, matcher, with, &scoped_ids);
-                    } else {
-                        count += replace_in_node_all(&mut add.n, matcher, with);
-                    }
+            EventPayload::Log(log) => rw.apply(&mut log.text),
+            EventPayload::Net(net) => {
+                rw.apply(&mut net.url);
+                if let Some(b) = net.req_body.as_mut() {
+                    rw.apply(b);
                 }
-                for (id, txt) in &mut m.txt {
-                    if selector.is_some() && !scoped_ids.contains(id) {
-                        continue;
-                    }
-                    let (new_t, n) = matcher.replace_in(txt, with);
-                    if n > 0 {
-                        *txt = new_t;
-                        count += n;
-                    }
-                }
-                for (id, _name, val) in &mut m.attr {
-                    if selector.is_some() && !scoped_ids.contains(id) {
-                        continue;
-                    }
-                    if let Some(v) = val.as_mut() {
-                        let (new_v, n) = matcher.replace_in(v, with);
-                        if n > 0 {
-                            *v = new_v;
-                            count += n;
-                        }
-                    }
+                if let Some(b) = net.res_body.as_mut() {
+                    rw.apply(b);
                 }
             }
-            EventPayload::Inp(inp) => {
-                if selector.is_some() && !scoped_ids.contains(&inp.id) {
-                    continue;
-                }
-                if let Some(val) = inp.val.as_mut() {
-                    let (new_v, n) = matcher.replace_in(val, with);
-                    if n > 0 {
-                        *val = new_v;
-                        count += n;
-                    }
+            EventPayload::Mark(mark) => {
+                if let Some(l) = mark.label.as_mut() {
+                    rw.apply(l);
                 }
             }
-            EventPayload::Log(log) if selector.is_none() => {
-                let (new_t, n) = matcher.replace_in(&log.text, with);
-                if n > 0 {
-                    log.text = new_t;
-                    count += n;
-                }
-            }
-            EventPayload::Net(net) if selector.is_none() => {
-                let (new_u, n) = matcher.replace_in(&net.url, with);
-                if n > 0 {
-                    net.url = new_u;
-                    count += n;
-                }
-                if let Some(rb) = net.req_body.as_mut() {
-                    let (new_b, n) = matcher.replace_in(rb, with);
-                    if n > 0 {
-                        *rb = new_b;
-                        count += n;
-                    }
-                }
-                if let Some(rb) = net.res_body.as_mut() {
-                    let (new_b, n) = matcher.replace_in(rb, with);
-                    if n > 0 {
-                        *rb = new_b;
-                        count += n;
-                    }
-                }
-            }
-            EventPayload::Mark(mark) if selector.is_none() => {
-                if let Some(lbl) = mark.label.as_mut() {
-                    let (new_l, n) = matcher.replace_in(lbl, with);
-                    if n > 0 {
-                        *lbl = new_l;
-                        count += n;
-                    }
-                }
+            EventPayload::Nav(nav) => {
+                rw.apply(&mut nav.url);
+                rw.apply(&mut nav.title);
             }
             _ => {}
         }
     }
-
-    if selector.is_none() && range.is_none() {
-        for p in &mut archive.doc.meta.pages {
-            let (u, n1) = matcher.replace_in(&p.url, with);
-            if n1 > 0 {
-                p.url = u;
-                count += n1;
-            }
-            let (t, n2) = matcher.replace_in(&p.title, with);
-            if n2 > 0 {
-                p.title = t;
-                count += n2;
-            }
-        }
-        let (u, n1) = matcher.replace_in(&archive.doc.meta.url, with);
-        if n1 > 0 {
-            archive.doc.meta.url = u;
-            count += n1;
-        }
-        let (t, n2) = matcher.replace_in(&archive.doc.meta.title, with);
-        if n2 > 0 {
-            archive.doc.meta.title = t;
-            count += n2;
+    for a in &mut doc.annotations {
+        if in_range(a.t, range) {
+            rw.apply(&mut a.text);
         }
     }
-
-    count
-}
-
-fn replace_in_frame_all(frame: &mut FrameSnapshot, matcher: &TextMatcher, with: &str) -> usize {
-    let mut count = replace_in_node_all(&mut frame.tree, matcher, with);
-    for inp in &mut frame.inputs {
-        if let Some(val) = inp.val.as_mut() {
-            let (nv, n) = matcher.replace_in(val, with);
-            if n > 0 {
-                *val = nv;
-                count += n;
+    if range.is_none() {
+        for p in &mut doc.meta.pages {
+            rw.apply(&mut p.url);
+            rw.apply(&mut p.title);
+        }
+        for m in &mut doc.meta.markers {
+            if let Some(l) = m.label.as_mut() {
+                rw.apply(l);
             }
         }
-    }
-    count
-}
-
-fn replace_in_node_all(node: &mut DomNode, matcher: &TextMatcher, with: &str) -> usize {
-    let mut count = 0usize;
-    match node {
-        DomNode::Text { text, .. } => {
-            let (nt, n) = matcher.replace_in(text, with);
-            if n > 0 {
-                *text = nt;
-                count += n;
-            }
-        }
-        DomNode::Element {
-            attrs, children, ..
-        } => {
-            for v in attrs.values_mut() {
-                let (nv, n) = matcher.replace_in(v, with);
-                if n > 0 {
-                    *v = nv;
-                    count += n;
-                }
-            }
-            for c in children {
-                count += replace_in_node_all(c, matcher, with);
-            }
-        }
-        DomNode::ShadowRoot { children, .. } => {
-            for c in children {
-                count += replace_in_node_all(c, matcher, with);
-            }
-        }
-        DomNode::Frame { frame, .. } => {
-            count += replace_in_frame_all(frame, matcher, with);
-        }
-        _ => {}
-    }
-    count
-}
-
-fn replace_in_frame_scoped(
-    frame: &mut FrameSnapshot,
-    matcher: &TextMatcher,
-    with: &str,
-    ids: &BTreeSet<u32>,
-) -> usize {
-    let mut count = replace_in_node_scoped(&mut frame.tree, matcher, with, ids);
-    for inp in &mut frame.inputs {
-        if ids.contains(&inp.id)
-            && let Some(val) = inp.val.as_mut()
-        {
-            let (nv, n) = matcher.replace_in(val, with);
-            if n > 0 {
-                *val = nv;
-                count += n;
-            }
-        }
-    }
-    count
-}
-
-fn replace_in_node_scoped(
-    node: &mut DomNode,
-    matcher: &TextMatcher,
-    with: &str,
-    ids: &BTreeSet<u32>,
-) -> usize {
-    let mut count = 0usize;
-    match node {
-        DomNode::Text { id, text } => {
-            if ids.contains(id) {
-                let (nt, n) = matcher.replace_in(text, with);
-                if n > 0 {
-                    *text = nt;
-                    count += n;
-                }
-            }
-        }
-        DomNode::Element {
-            id,
-            attrs,
-            children,
-            ..
-        } => {
-            if ids.contains(id) {
-                for v in attrs.values_mut() {
-                    let (nv, n) = matcher.replace_in(v, with);
-                    if n > 0 {
-                        *v = nv;
-                        count += n;
-                    }
-                }
-            }
-            for c in children {
-                count += replace_in_node_scoped(c, matcher, with, ids);
-            }
-        }
-        DomNode::ShadowRoot { children, .. } => {
-            for c in children {
-                count += replace_in_node_scoped(c, matcher, with, ids);
-            }
-        }
-        DomNode::Frame { frame, .. } => {
-            count += replace_in_frame_scoped(frame, matcher, with, ids);
-        }
-        _ => {}
-    }
-    count
-}
-
-fn apply_redact_selector(
-    archive: &mut DcastArchive,
-    sel: &SelectorList,
-    placeholder: &str,
-    blur_class: Option<&str>,
-    range: Option<[u64; 2]>,
-) -> usize {
-    let mut count = 0usize;
-    let mut redacted_ids = BTreeSet::new();
-
-    // Pre-collect matching node IDs so range-scoped mut.txt / inp events on existing nodes are redacted.
-    for ev in &archive.doc.events {
-        match &ev.payload {
-            EventPayload::Kf(kf) => {
-                collect_matching_subtree_ids(&kf.frame.tree, sel, &mut Vec::new(), false, &mut redacted_ids);
-            }
-            EventPayload::Mut(m) => {
-                for add in &m.add {
-                    collect_matching_subtree_ids(&add.n, sel, &mut Vec::new(), false, &mut redacted_ids);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    for ev in &mut archive.doc.events {
-        if !in_range(ev.t, range) {
-            continue;
-        }
-        match &mut ev.payload {
-            EventPayload::Kf(kf) => {
-                count += redact_node_subtree(
-                    &mut kf.frame.tree,
-                    sel,
-                    &mut Vec::new(),
-                    false,
-                    placeholder,
-                    blur_class,
-                    &mut redacted_ids,
-                );
-                for inp in &mut kf.frame.inputs {
-                    if redacted_ids.contains(&inp.id) && inp.val.is_some() {
-                        inp.val = Some(placeholder.to_string());
-                    }
-                }
-            }
-            EventPayload::Mut(m) => {
-                for add in &mut m.add {
-                    count += redact_node_subtree(
-                        &mut add.n,
-                        sel,
-                        &mut Vec::new(),
-                        false,
-                        placeholder,
-                        blur_class,
-                        &mut redacted_ids,
-                    );
-                }
-                for (id, txt) in &mut m.txt {
-                    if redacted_ids.contains(id) {
-                        *txt = placeholder.to_string();
-                        count += 1;
-                    }
-                }
-                for (id, name, val) in &mut m.attr {
-                    if redacted_ids.contains(id) && name.eq_ignore_ascii_case("value") {
-                        *val = Some(placeholder.to_string());
-                        count += 1;
-                    }
-                }
-            }
-            EventPayload::Inp(inp) if redacted_ids.contains(&inp.id) && inp.val.is_some() => {
-                inp.val = Some(placeholder.to_string());
-                count += 1;
-            }
-            _ => {}
-        }
-    }
-
-    count
-}
-
-fn redact_node_subtree(
-    node: &mut DomNode,
-    sel: &SelectorList,
-    ancestors: &mut Vec<(String, std::collections::BTreeMap<String, String>)>,
-    inside_match: bool,
-    placeholder: &str,
-    blur_class: Option<&str>,
-    redacted_ids: &mut BTreeSet<u32>,
-) -> usize {
-    let mut count = 0usize;
-    match node {
-        DomNode::Text { id, text } => {
-            if inside_match && !text.trim().is_empty() {
-                *text = placeholder.to_string();
-                redacted_ids.insert(*id);
-            }
-        }
-        DomNode::Element {
-            id,
-            tag,
-            attrs,
-            children,
-            ..
-        } => {
-            let anc_views: Vec<ElementView<'_>> = ancestors
-                .iter()
-                .rev()
-                .map(|(t, a)| ElementView { tag: t, attrs: a })
-                .collect();
-            let self_matched = sel.matches(ElementView { tag, attrs }, &anc_views);
-            let now_inside = inside_match || self_matched;
-
-            if self_matched {
-                count += 1;
-                redacted_ids.insert(*id);
-                if attrs.contains_key("value") {
-                    attrs.insert("value".to_string(), placeholder.to_string());
-                }
-                if let Some(cls) = blur_class {
-                    let cur = attrs.get("class").cloned().unwrap_or_default();
-                    let tokens: Vec<&str> = cur.split_whitespace().collect();
-                    if !tokens.contains(&cls) {
-                        let next = if cur.trim().is_empty() {
-                            cls.to_string()
-                        } else {
-                            format!("{} {cls}", cur.trim())
-                        };
-                        attrs.insert("class".to_string(), next);
-                    }
-                }
-            } else if now_inside {
-                redacted_ids.insert(*id);
-                if attrs.contains_key("value") {
-                    attrs.insert("value".to_string(), placeholder.to_string());
-                }
-            }
-
-            ancestors.push((tag.clone(), attrs.clone()));
-            for c in children {
-                count += redact_node_subtree(
-                    c,
-                    sel,
-                    ancestors,
-                    now_inside,
-                    placeholder,
-                    blur_class,
-                    redacted_ids,
-                );
-            }
-            ancestors.pop();
-        }
-        DomNode::ShadowRoot { children, .. } => {
-            for c in children {
-                count += redact_node_subtree(
-                    c,
-                    sel,
-                    ancestors,
-                    inside_match,
-                    placeholder,
-                    blur_class,
-                    redacted_ids,
-                );
-            }
-        }
-        DomNode::Frame { frame, .. } => {
-            count += redact_node_subtree(
-                &mut frame.tree,
-                sel,
-                &mut Vec::new(),
-                false,
-                placeholder,
-                blur_class,
-                redacted_ids,
-            );
-        }
-        _ => {}
-    }
-    count
-}
-
-fn collect_matching_subtree_ids(
-    node: &DomNode,
-    sel: &SelectorList,
-    ancestors: &mut Vec<(String, std::collections::BTreeMap<String, String>)>,
-    inside_match: bool,
-    out: &mut BTreeSet<u32>,
-) {
-    match node {
-        DomNode::Text { id, .. } => {
-            if inside_match {
-                out.insert(*id);
-            }
-        }
-        DomNode::Element {
-            id,
-            tag,
-            attrs,
-            children,
-            ..
-        } => {
-            let anc_views: Vec<ElementView<'_>> = ancestors
-                .iter()
-                .rev()
-                .map(|(t, a)| ElementView { tag: t, attrs: a })
-                .collect();
-            let now_inside = inside_match || sel.matches(ElementView { tag, attrs }, &anc_views);
-            if now_inside {
-                out.insert(*id);
-            }
-            ancestors.push((tag.clone(), attrs.clone()));
-            for c in children {
-                collect_matching_subtree_ids(c, sel, ancestors, now_inside, out);
-            }
-            ancestors.pop();
-        }
-        DomNode::ShadowRoot { children, .. } => {
-            for c in children {
-                collect_matching_subtree_ids(c, sel, ancestors, inside_match, out);
-            }
-        }
-        DomNode::Frame { frame, .. } => {
-            collect_matching_subtree_ids(&frame.tree, sel, &mut Vec::new(), false, out);
-        }
-        _ => {}
+        rw.apply(&mut doc.meta.url);
+        rw.apply(&mut doc.meta.title);
     }
 }
 
-fn apply_remove(
-    archive: &mut DcastArchive,
-    sel: &SelectorList,
-    range: Option<[u64; 2]>,
-) -> usize {
-    let mut removed_count = 0usize;
-    let mut removed_ids = BTreeSet::new();
+/// Attributes a redacted element keeps: the ones that only shape its box. A redacted element
+/// keeps its box and loses its content, so every other attribute (links, `data-*`, `srcset`,
+/// `title`, ARIA text, media sources, …) is dropped, with no list of "sensitive" ones to keep
+/// up to date. `data-dc-*` is domcast's own replay plumbing.
+const LAYOUT_ATTRS: &[&str] = &[
+    "class", "style", "id", "width", "height", "role", "type", "hidden", "dir", "lang", "colspan",
+    "rowspan",
+];
 
-    for ev in &mut archive.doc.events {
-        if !in_range(ev.t, range) {
-            continue;
-        }
-        match &mut ev.payload {
-            EventPayload::Kf(kf) => {
-                let mut root = std::mem::replace(&mut kf.frame.tree, DomNode::element(0, "#doc"));
-                if let Some(clean) = remove_matching_nodes(
-                    root,
-                    sel,
-                    &mut Vec::new(),
-                    &mut removed_count,
-                    &mut removed_ids,
-                ) {
-                    kf.frame.tree = clean;
-                } else {
-                    root = DomNode::element(0, "#doc");
-                    kf.frame.tree = root;
-                }
-                kf.frame.inputs.retain(|inp| !removed_ids.contains(&inp.id));
-                kf.frame.top_layer.retain(|tl| !removed_ids.contains(&tl.id));
-            }
-            EventPayload::Mut(m) => {
-                let orig_adds = std::mem::take(&mut m.add);
-                for add in orig_adds {
-                    if let Some(clean) = remove_matching_nodes(
-                        add.n,
-                        sel,
-                        &mut Vec::new(),
-                        &mut removed_count,
-                        &mut removed_ids,
-                    ) {
-                        m.add.push(domcast_format::MutAdd {
-                            p: add.p,
-                            prev: add.prev,
-                            n: clean,
-                        });
-                    }
-                }
-                m.txt.retain(|(id, _)| !removed_ids.contains(id));
-                m.attr.retain(|(id, _, _)| !removed_ids.contains(id));
-            }
-            EventPayload::Inp(inp) if removed_ids.contains(&inp.id) => {
-                inp.val = None;
-                inp.chk = None;
-                inp.sel = None;
-            }
-            _ => {}
-        }
-    }
-
-    // Remove empty mutation & emptied input events in range.
-    archive.doc.events.retain(|ev| match &ev.payload {
-        EventPayload::Mut(m) => !m.is_empty(),
-        EventPayload::Inp(inp) => {
-            !removed_ids.contains(&inp.id) || inp.val.is_some() || inp.chk.is_some() || inp.sel.is_some()
-        }
-        _ => true,
-    });
-
-    removed_count
+fn is_layout_attr(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    LAYOUT_ATTRS.contains(&lower.as_str()) || lower.starts_with("data-dc-")
 }
 
-fn remove_matching_nodes(
-    node: DomNode,
-    sel: &SelectorList,
-    ancestors: &mut Vec<(String, std::collections::BTreeMap<String, String>)>,
-    count: &mut usize,
-    removed_ids: &mut BTreeSet<u32>,
-) -> Option<DomNode> {
-    match node {
-        DomNode::Element {
-            id,
-            tag,
-            attrs,
-            children,
-            ns,
-        } => {
-            let anc_views: Vec<ElementView<'_>> = ancestors
-                .iter()
-                .rev()
-                .map(|(t, a)| ElementView { tag: t, attrs: a })
-                .collect();
-            if sel.matches(ElementView { tag: &tag, attrs: &attrs }, &anc_views) {
-                *count += 1;
-                collect_all_ids(
-                    &DomNode::Element {
-                        id,
-                        tag,
-                        attrs,
-                        children,
-                        ns,
-                    },
-                    removed_ids,
-                );
-                return None;
-            }
-            ancestors.push((tag.clone(), attrs.clone()));
-            let clean_children = children
-                .into_iter()
-                .filter_map(|c| remove_matching_nodes(c, sel, ancestors, count, removed_ids))
-                .collect();
-            ancestors.pop();
-            Some(DomNode::Element {
-                id,
-                tag,
-                attrs,
-                children: clean_children,
-                ns,
-            })
-        }
-        DomNode::ShadowRoot {
-            id,
-            mode,
-            sheets,
-            children,
-        } => {
-            let clean_children = children
-                .into_iter()
-                .filter_map(|c| remove_matching_nodes(c, sel, ancestors, count, removed_ids))
-                .collect();
-            Some(DomNode::ShadowRoot {
-                id,
-                mode,
-                sheets,
-                children: clean_children,
-            })
-        }
-        DomNode::Frame { id, mut frame } => {
-            let root = std::mem::replace(&mut frame.tree, DomNode::element(0, "#doc"));
-            if let Some(clean) =
-                remove_matching_nodes(root, sel, &mut Vec::new(), count, removed_ids)
-            {
-                frame.tree = clean;
-            }
-            Some(DomNode::Frame { id, frame })
-        }
-        other => Some(other),
-    }
+static CSS_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)url\(\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^)'"]*)\s*\)"#).unwrap()
+});
+
+/// Inline style of a redacted element: images it paints (`background-image`, masks, …) are blanked.
+fn blank_css_urls(style: &str) -> String {
+    CSS_URL_RE.replace_all(style, "none").into_owned()
 }
 
-fn collect_all_ids(node: &DomNode, out: &mut BTreeSet<u32>) {
-    out.insert(node.id());
-    if let Some(children) = node.children() {
-        for c in children {
-            collect_all_ids(c, out);
+struct RedactRw<'a> {
+    placeholder: &'a str,
+    blur_class: Option<&'a str>,
+}
+
+impl RedactRw<'_> {
+    fn with_blur(&self, class: &str) -> String {
+        let Some(cls) = self.blur_class else {
+            return class.to_string();
+        };
+        if class.split_whitespace().any(|t| t == cls) {
+            class.to_string()
+        } else if class.trim().is_empty() {
+            cls.to_string()
+        } else {
+            format!("{} {cls}", class.trim())
         }
     }
 }
 
-fn apply_set(
-    archive: &mut DcastArchive,
-    sel: &SelectorList,
-    attr: &str,
-    value: Option<&str>,
-    range: Option<[u64; 2]>,
-) -> usize {
-    let mut count = 0usize;
-    for ev in &mut archive.doc.events {
-        if !in_range(ev.t, range) {
-            continue;
+impl Rewriter for RedactRw<'_> {
+    fn element(&mut self, hit: Hit, _tag: &str, attrs: &mut BTreeMap<String, String>) -> bool {
+        if hit.inside {
+            attrs.retain(|k, _| is_layout_attr(k));
+            if let Some(st) = attrs.get_mut("style") {
+                *st = blank_css_urls(st);
+            }
         }
-        match &mut ev.payload {
-            EventPayload::Kf(kf) => {
-                count += set_attr_in_node(&mut kf.frame.tree, sel, &mut Vec::new(), attr, value);
-            }
-            EventPayload::Mut(m) => {
-                for add in &mut m.add {
-                    count += set_attr_in_node(&mut add.n, sel, &mut Vec::new(), attr, value);
-                }
-            }
-            _ => {}
+        if hit.matched && self.blur_class.is_some() {
+            let cur = attrs.get("class").cloned().unwrap_or_default();
+            attrs.insert("class".into(), self.with_blur(&cur));
+        }
+        true
+    }
+
+    fn text(&mut self, hit: Hit, text: &mut String) {
+        if hit.inside && !text.trim().is_empty() {
+            *text = self.placeholder.to_string();
         }
     }
-    count
+
+    fn attr_change(&mut self, hit: Hit, name: &str, val: &mut Option<String>) -> bool {
+        // The attribute never exists on a redacted node, so the change does not either.
+        if hit.inside && !is_layout_attr(name) {
+            return false;
+        }
+        let Some(v) = val.as_mut() else { return true };
+        if hit.inside && name.eq_ignore_ascii_case("style") {
+            *v = blank_css_urls(v);
+        }
+        if hit.matched && name.eq_ignore_ascii_case("class") {
+            *v = self.with_blur(v);
+        }
+        true
+    }
+
+    fn canvas(&mut self, hit: Hit) -> bool {
+        !hit.inside
+    }
+
+    fn frame_sheet(&mut self, hit: Hit, css: &mut String) {
+        if hit.inside {
+            *css = blank_css_urls(css);
+        }
+    }
+
+    fn input_value(&mut self, hit: Hit, val: &mut Option<String>) {
+        if hit.inside && val.is_some() {
+            *val = Some(self.placeholder.to_string());
+        }
+    }
+
+    fn pointer(&mut self, ptr: &mut PtrEvent) {
+        if let Some(l) = ptr.label.as_mut() {
+            *l = self.placeholder.to_string();
+        }
+        if let Some(loc) = ptr.loc.as_mut() {
+            loc.name = self.placeholder.to_string();
+            for f in [&mut loc.label, &mut loc.text] {
+                if f.is_some() {
+                    *f = Some(self.placeholder.to_string());
+                }
+            }
+        }
+    }
 }
 
-fn set_attr_in_node(
-    node: &mut DomNode,
-    sel: &SelectorList,
-    ancestors: &mut Vec<(String, std::collections::BTreeMap<String, String>)>,
-    attr: &str,
-    value: Option<&str>,
-) -> usize {
-    let mut count = 0usize;
-    match node {
-        DomNode::Element {
-            tag,
-            attrs,
-            children,
-            ..
-        } => {
-            let anc_views: Vec<ElementView<'_>> = ancestors
-                .iter()
-                .rev()
-                .map(|(t, a)| ElementView { tag: t, attrs: a })
-                .collect();
-            if sel.matches(ElementView { tag, attrs }, &anc_views) {
-                match value {
-                    Some(v) => {
-                        attrs.insert(attr.to_string(), v.to_string());
-                    }
-                    None => {
-                        attrs.remove(attr);
-                    }
-                }
-                count += 1;
-            }
-            ancestors.push((tag.clone(), attrs.clone()));
-            for c in children {
-                count += set_attr_in_node(c, sel, ancestors, attr, value);
-            }
-            ancestors.pop();
-        }
-        DomNode::ShadowRoot { children, .. } => {
-            for c in children {
-                count += set_attr_in_node(c, sel, ancestors, attr, value);
-            }
-        }
-        DomNode::Frame { frame, .. } => {
-            count += set_attr_in_node(&mut frame.tree, sel, &mut Vec::new(), attr, value);
-        }
-        _ => {}
+/// One field of one node: its text, one attribute, or its form value (the `value` attribute
+/// and the typed value are one field).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Field {
+    Text,
+    Attr(String),
+    Value,
+}
+
+fn attr_field(name: &str) -> Field {
+    if name.eq_ignore_ascii_case("value") {
+        Field::Value
+    } else {
+        Field::Attr(name.to_string())
     }
-    count
+}
+
+/// Pass A of a text rule: every (node, field) whose normalised value matches at any moment.
+struct ScanRw<'a> {
+    matcher: &'a TextMatcher,
+    fields: HashSet<(Key, Field)>,
+}
+
+impl ScanRw<'_> {
+    fn see(&mut self, hit: Hit, field: Field, v: &str) {
+        if hit.inside && self.matcher.matches_normalized(v) {
+            self.fields.insert((hit.key, field));
+        }
+    }
+}
+
+impl Rewriter for ScanRw<'_> {
+    fn element(&mut self, hit: Hit, _tag: &str, attrs: &mut BTreeMap<String, String>) -> bool {
+        for (k, v) in attrs.iter() {
+            self.see(hit, attr_field(k), v);
+        }
+        true
+    }
+
+    fn text(&mut self, hit: Hit, text: &mut String) {
+        self.see(hit, Field::Text, text);
+    }
+
+    fn attr_change(&mut self, hit: Hit, name: &str, val: &mut Option<String>) -> bool {
+        if let Some(v) = val {
+            self.see(hit, attr_field(name), v);
+        }
+        true
+    }
+
+    fn input_value(&mut self, hit: Hit, val: &mut Option<String>) {
+        if let Some(v) = val {
+            self.see(hit, Field::Value, v);
+        }
+    }
+}
+
+/// Pass B of a text rule. A field that matched at any moment is rewritten at every moment:
+/// where a value contains the match literally, the match is replaced (keeping its context);
+/// any other value of that field (a keystroke prefix, an encoded copy, an earlier version) is
+/// replaced whole. Strings outside the DOM are rewritten the same way when they match.
+struct ReplaceRw<'a> {
+    matcher: &'a TextMatcher,
+    with: &'a str,
+    fields: HashSet<(Key, Field)>,
+    count: usize,
+}
+
+impl ReplaceRw<'_> {
+    /// Rewrites a value of a field that matched at some moment.
+    fn rewrite(&mut self, s: &mut String) {
+        if s.trim().is_empty() || s == self.with {
+            return;
+        }
+        let (out, n) = self.matcher.replace_in(s, self.with);
+        if n > 0 && !self.matcher.matches_normalized(&out) {
+            *s = out;
+            self.count += n;
+        } else {
+            *s = self.with.to_string();
+            self.count += 1;
+        }
+    }
+
+    /// A string that is not a DOM field: rewritten when it matches itself.
+    fn apply(&mut self, s: &mut String) {
+        if self.matcher.matches_normalized(s) {
+            self.rewrite(s);
+        }
+    }
+
+    fn field(&mut self, hit: Hit, field: Field, s: &mut String) {
+        if hit.inside && self.fields.contains(&(hit.key, field)) {
+            self.rewrite(s);
+        }
+    }
+}
+
+impl Rewriter for ReplaceRw<'_> {
+    fn element(&mut self, hit: Hit, _tag: &str, attrs: &mut BTreeMap<String, String>) -> bool {
+        for (k, v) in attrs.iter_mut() {
+            self.field(hit, attr_field(k), v);
+        }
+        true
+    }
+
+    fn text(&mut self, hit: Hit, text: &mut String) {
+        self.field(hit, Field::Text, text);
+    }
+
+    fn attr_change(&mut self, hit: Hit, name: &str, val: &mut Option<String>) -> bool {
+        if let Some(v) = val.as_mut() {
+            self.field(hit, attr_field(name), v);
+        }
+        true
+    }
+
+    fn input_value(&mut self, hit: Hit, val: &mut Option<String>) {
+        if let Some(v) = val.as_mut() {
+            self.field(hit, Field::Value, v);
+        }
+    }
+
+    fn pointer(&mut self, ptr: &mut PtrEvent) {
+        if let Some(l) = ptr.label.as_mut() {
+            self.apply(l);
+        }
+        if let Some(loc) = ptr.loc.as_mut() {
+            self.apply(&mut loc.name);
+            if let Some(l) = loc.label.as_mut() {
+                self.apply(l);
+            }
+            if let Some(t) = loc.text.as_mut() {
+                self.apply(t);
+            }
+        }
+    }
+}
+
+struct RemoveRw;
+
+impl Rewriter for RemoveRw {
+    fn element(&mut self, hit: Hit, _tag: &str, _attrs: &mut BTreeMap<String, String>) -> bool {
+        !hit.matched
+    }
+}
+
+struct SetRw<'a> {
+    attr: &'a str,
+    value: Option<&'a str>,
+}
+
+impl Rewriter for SetRw<'_> {
+    fn element(&mut self, hit: Hit, _tag: &str, attrs: &mut BTreeMap<String, String>) -> bool {
+        if hit.matched {
+            match self.value {
+                Some(v) => {
+                    attrs.insert(self.attr.to_string(), v.to_string());
+                }
+                None => {
+                    attrs.remove(self.attr);
+                }
+            }
+        }
+        true
+    }
+
+    fn attr_change(&mut self, hit: Hit, name: &str, val: &mut Option<String>) -> bool {
+        if hit.matched && name == self.attr {
+            *val = self.value.map(str::to_string);
+        }
+        true
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -966,13 +685,15 @@ static API_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
 static CARD_CANDIDATE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(?:\d[ -]*?){13,19}\b").unwrap());
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Hash, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PiiKind {
     Email,
     Jwt,
     ApiKey,
     CreditCard,
+    /// A string still matching a text rule's own pattern (`verify_patterns`).
+    Pattern,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -984,59 +705,127 @@ pub struct PiiFinding {
     pub preview: String,
 }
 
-/// Scans every text node, attribute, input value, console log, and network event for
-/// residual emails, JWTs, API keys (`sk-`, `ghp_`, `AKIA`), and Luhn-valid credit cards.
+/// Scans every string a recording carries (DOM text and attributes, form values, click labels,
+/// console and network traces, navigation, markers, page titles/URLs, annotations), in every
+/// normalised view ([`crate::normalize`]), for residual emails, JWTs, API keys (`sk-`, `ghp_`,
+/// `AKIA`), and Luhn-valid credit cards. Every state of the recording is made of these strings,
+/// so a clean scan means no state shows one.
 pub fn verify_no_pii(archive: &DcastArchive) -> Vec<PiiFinding> {
     let mut findings = Vec::new();
+    walk_strings(archive, &mut |t, node, loc, s| scan_str_pii(t, node, loc, s, &mut findings));
+    findings
+}
+
+/// Whether a text rule's `match` value matches any normalised view of `s`.
+pub fn pattern_matches(pattern: &str, s: &str) -> Result<bool> {
+    Ok(TextMatcher::compile(pattern)?.matches_normalized(s))
+}
+
+/// Like [`verify_no_pii`], for the `match` values of text rules (`re:/…/`, literals,
+/// `preset:pii`): reports every string whose normalised view still matches one of them.
+pub fn verify_patterns(archive: &DcastArchive, patterns: &[String]) -> Result<Vec<PiiFinding>> {
+    let matchers = patterns.iter().map(|p| TextMatcher::compile(p)).collect::<Result<Vec<_>>>()?;
+    let mut findings = Vec::new();
+    walk_strings(archive, &mut |t, node, loc, s| {
+        if matchers.iter().any(|m| m.matches_normalized(s)) {
+            findings.push(PiiFinding {
+                kind: PiiKind::Pattern,
+                location: loc.to_string(),
+                t_ms: t,
+                node_id: node,
+                preview: mask_preview(s),
+            });
+        }
+    });
+    Ok(findings)
+}
+
+/// Called with (time, node id, location, string) for every string a recording carries.
+type StringVisitor<'a> = dyn FnMut(u64, Option<u32>, &str, &str) + 'a;
+
+fn walk_strings(archive: &DcastArchive, f: &mut StringVisitor) {
     for ev in &archive.doc.events {
         match &ev.payload {
             EventPayload::Kf(kf) => {
-                scan_node_pii(ev.t, &kf.frame.tree, &mut findings);
+                walk_node(ev.t, &kf.frame.tree, f);
                 for inp in &kf.frame.inputs {
                     if let Some(v) = &inp.val {
-                        scan_str_pii(ev.t, Some(inp.id), "input.val", v, &mut findings);
+                        f(ev.t, Some(inp.id), "input.val", v);
                     }
                 }
             }
             EventPayload::Mut(m) => {
                 for add in &m.add {
-                    scan_node_pii(ev.t, &add.n, &mut findings);
+                    walk_node(ev.t, &add.n, f);
                 }
                 for (id, txt) in &m.txt {
-                    scan_str_pii(ev.t, Some(*id), "mut.txt", txt, &mut findings);
+                    f(ev.t, Some(*id), "mut.txt", txt);
                 }
                 for (id, name, val) in &m.attr {
                     if let Some(v) = val {
-                        scan_str_pii(ev.t, Some(*id), &format!("mut.attr[{name}]"), v, &mut findings);
+                        f(ev.t, Some(*id), &format!("mut.attr[{name}]"), v);
                     }
                 }
             }
             EventPayload::Inp(inp) => {
                 if let Some(v) = &inp.val {
-                    scan_str_pii(ev.t, Some(inp.id), "inp.val", v, &mut findings);
+                    f(ev.t, Some(inp.id), "inp.val", v);
                 }
             }
             EventPayload::Log(log) => {
-                scan_str_pii(ev.t, None, "console.log", &log.text, &mut findings);
+                f(ev.t, None, "console.log", &log.text);
             }
             EventPayload::Net(net) => {
-                scan_str_pii(ev.t, None, "net.url", &net.url, &mut findings);
+                f(ev.t, None, "net.url", &net.url);
                 if let Some(rb) = &net.req_body {
-                    scan_str_pii(ev.t, None, "net.reqBody", rb, &mut findings);
+                    f(ev.t, None, "net.reqBody", rb);
                 }
                 if let Some(rb) = &net.res_body {
-                    scan_str_pii(ev.t, None, "net.resBody", rb, &mut findings);
+                    f(ev.t, None, "net.resBody", rb);
+                }
+            }
+            EventPayload::Ptr(ptr) => {
+                if let Some(l) = &ptr.label {
+                    f(ev.t, ptr.id, "ptr.label", l);
+                }
+                if let Some(loc) = &ptr.loc {
+                    for v in [Some(&loc.name), loc.label.as_ref(), loc.text.as_ref()].into_iter().flatten() {
+                        f(ev.t, ptr.id, "ptr.loc", v);
+                    }
                 }
             }
             _ => {}
         }
     }
-    findings
+    for ev in &archive.doc.events {
+        match &ev.payload {
+            EventPayload::Nav(nav) => {
+                f(ev.t, None, "nav.url", &nav.url);
+                f(ev.t, None, "nav.title", &nav.title);
+            }
+            EventPayload::Mark(m) => {
+                if let Some(l) = &m.label {
+                    f(ev.t, m.id, "mark.label", l);
+                }
+            }
+            EventPayload::Kf(kf) => f(ev.t, None, "frame.title", &kf.frame.title),
+            _ => {}
+        }
+    }
+    for p in &archive.doc.meta.pages {
+        f(p.t, None, "meta.pages.url", &p.url);
+        f(p.t, None, "meta.pages.title", &p.title);
+    }
+    f(0, None, "meta.url", &archive.doc.meta.url);
+    f(0, None, "meta.title", &archive.doc.meta.title);
+    for a in &archive.doc.annotations {
+        f(a.t, a.target.as_ref().and_then(|t| t.id), "annotation.text", &a.text);
+    }
 }
 
-fn scan_node_pii(t_ms: u64, node: &DomNode, out: &mut Vec<PiiFinding>) {
+fn walk_node(t_ms: u64, node: &DomNode, f: &mut StringVisitor) {
     match node {
-        DomNode::Text { id, text } => scan_str_pii(t_ms, Some(*id), "dom.text", text, out),
+        DomNode::Text { id, text } => f(t_ms, Some(*id), "dom.text", text),
         DomNode::Element {
             id,
             attrs,
@@ -1044,25 +833,42 @@ fn scan_node_pii(t_ms: u64, node: &DomNode, out: &mut Vec<PiiFinding>) {
             ..
         } => {
             for (k, v) in attrs {
-                scan_str_pii(t_ms, Some(*id), &format!("dom.attr[{k}]"), v, out);
+                f(t_ms, Some(*id), &format!("dom.attr[{k}]"), v);
             }
             for c in children {
-                scan_node_pii(t_ms, c, out);
+                walk_node(t_ms, c, f);
             }
         }
         DomNode::ShadowRoot { children, .. } => {
             for c in children {
-                scan_node_pii(t_ms, c, out);
+                walk_node(t_ms, c, f);
             }
         }
         DomNode::Frame { frame, .. } => {
-            scan_node_pii(t_ms, &frame.tree, out);
+            walk_node(t_ms, &frame.tree, f);
         }
         _ => {}
     }
 }
 
-fn scan_str_pii(
+fn scan_str_pii(t_ms: u64, node_id: Option<u32>, location: &str, text: &str, out: &mut Vec<PiiFinding>) {
+    let start = out.len();
+    for view in normalize::views(text) {
+        scan_view_pii(t_ms, node_id, location, &view, out);
+    }
+    // One finding per distinct match, whichever views revealed it.
+    let mut seen = HashSet::new();
+    let mut i = start;
+    while i < out.len() {
+        if seen.insert((out[i].kind, out[i].preview.clone())) {
+            i += 1;
+        } else {
+            out.remove(i);
+        }
+    }
+}
+
+fn scan_view_pii(
     t_ms: u64,
     node_id: Option<u32>,
     location: &str,
@@ -1097,8 +903,8 @@ fn scan_str_pii(
         });
     }
     for m in CARD_CANDIDATE_RE.find_iter(text) {
-        let digits: String = m.as_str().chars().filter(|c| c.is_ascii_digit()).collect();
-        if (13..=19).contains(&digits.len()) && luhn_check(&digits) {
+        if is_card_number(m.as_str()) {
+            let digits: String = m.as_str().chars().filter(|c| c.is_ascii_digit()).collect();
             out.push(PiiFinding {
                 kind: PiiKind::CreditCard,
                 location: location.to_string(),
@@ -1119,6 +925,11 @@ fn mask_preview(s: &str) -> String {
         let tail: String = chars[chars.len() - 2..].iter().collect();
         format!("{head}***{tail}")
     }
+}
+
+fn is_card_number(candidate: &str) -> bool {
+    let digits: String = candidate.chars().filter(|c| c.is_ascii_digit()).collect();
+    (13..=19).contains(&digits.len()) && luhn_check(&digits)
 }
 
 fn luhn_check(digits: &str) -> bool {

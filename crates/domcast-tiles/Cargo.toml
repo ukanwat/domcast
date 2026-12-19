@@ -1,0 +1,18 @@
+[package]
+name = "domcast-tiles"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pixel tiles for domcast: engine-screencast capture of pixel-only elements, encoded as per-element video tracks"
+
+[features]
+default = ["vp9"]
+# VP9 encoder: libvpx built from vendored source (needs a C toolchain, make and libclang).
+# Without it the capture core still builds (wasm32-ready) and the host injects an encoder.
+vp9 = ["dep:vp9-sys"]
+
+[dependencies]
+serde_json.workspace = true
+base64.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+vp9-sys = { version = "0.1.2", features = ["vendored"], optional = true }

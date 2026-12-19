@@ -51,7 +51,38 @@ pub enum AttrOp {
     Word,
 }
 
+/// Which nodes can change whether an element matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MatchDependency {
+    /// Only the element's own tag/attributes and those of its ancestors.
+    SelfAndAncestors,
+    /// Also its siblings (sibling combinators, structural pseudo-classes).
+    Siblings,
+    /// Anything in the document (`:has()`, …).
+    Document,
+}
+
 impl SelectorList {
+    /// The dependency scope of this selector list, derived from its parsed form. Every
+    /// combinator and compound part is listed here, so a new selector feature cannot be added
+    /// without deciding what it depends on.
+    pub fn dependency(&self) -> MatchDependency {
+        let mut dep = MatchDependency::SelfAndAncestors;
+        for complex in &self.selectors {
+            for (combinator, compound) in &complex.parts {
+                let d = match combinator {
+                    Combinator::None | Combinator::Descendant | Combinator::Child => {
+                        MatchDependency::SelfAndAncestors
+                    }
+                };
+                // Tag, id, class and attribute tests read only the element itself.
+                let CompoundSelector { tag: _, id: _, classes: _, attrs: _ } = compound;
+                dep = dep.max(d);
+            }
+        }
+        dep
+    }
+
     pub fn parse(input: &str) -> Result<Self> {
         let trimmed = input.trim();
         if trimmed.is_empty() {
@@ -279,24 +310,24 @@ fn parse_compound(input: &str, mut i: usize) -> Result<(CompoundSelector, usize)
             }
             b'#' => {
                 i += 1;
-                let (ident, ni) = read_ident(input, i);
+                let (ident, ni) = read_ident(input, i, false);
                 if ident.is_empty() {
                     return Err(DcastError::InvalidSelector(format!(
                         "expected id after '#' in '{input}'"
                     )));
                 }
-                sel.id = Some(ident.to_string());
+                sel.id = Some(ident);
                 i = ni;
             }
             b'.' => {
                 i += 1;
-                let (ident, ni) = read_ident(input, i);
+                let (ident, ni) = read_ident(input, i, false);
                 if ident.is_empty() {
                     return Err(DcastError::InvalidSelector(format!(
                         "expected class after '.' in '{input}'"
                     )));
                 }
-                sel.classes.push(ident.to_string());
+                sel.classes.push(ident);
                 i = ni;
             }
             b'[' => {
@@ -305,9 +336,15 @@ fn parse_compound(input: &str, mut i: usize) -> Result<(CompoundSelector, usize)
                 i = ni;
             }
             _ if i == start && (c.is_ascii_alphabetic() || c == b'_' || c == b'-') => {
-                let (ident, ni) = read_ident(input, i);
+                let (ident, ni) = read_ident(input, i, false);
                 sel.tag = Some(ident.to_ascii_lowercase());
                 i = ni;
+            }
+            b':' => {
+                return Err(DcastError::InvalidSelector(format!(
+                    "pseudo-classes and pseudo-elements are not supported ('{}' in '{input}'); escape a literal colon as '\\:'",
+                    &input[i..]
+                )));
             }
             _ => {
                 return Err(DcastError::InvalidSelector(format!(
@@ -320,18 +357,32 @@ fn parse_compound(input: &str, mut i: usize) -> Result<(CompoundSelector, usize)
     Ok((sel, i))
 }
 
-fn read_ident(input: &str, start: usize) -> (&str, usize) {
-    let bytes = input.as_bytes();
-    let mut i = start;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if c.is_ascii_alphanumeric() || c == b'-' || c == b'_' || c == b':' {
-            i += 1;
+/// Reads a CSS identifier. A backslash escapes the next character (`.md\:flex` is the class
+/// `md:flex`). An unescaped `:` ends a tag, id or class (it would start a pseudo-class, which is
+/// not supported) and is part of an attribute name only (`[xlink:href]`).
+fn read_ident(input: &str, start: usize, colon: bool) -> (String, usize) {
+    let mut out = String::new();
+    let mut chars = input[start..].char_indices().peekable();
+    let mut end = input.len();
+    while let Some(&(off, c)) = chars.peek() {
+        if c == '\\' {
+            chars.next();
+            match chars.next() {
+                Some((_, e)) => out.push(e),
+                None => {
+                    end = start + off + 1;
+                    break;
+                }
+            }
+        } else if c.is_alphanumeric() || c == '-' || c == '_' || (colon && c == ':') || !c.is_ascii() {
+            out.push(c);
+            chars.next();
         } else {
+            end = start + off;
             break;
         }
     }
-    (&input[start..i], i)
+    (out, end)
 }
 
 fn parse_attr(input: &str, start: usize) -> Result<(AttrMatcher, usize)> {
@@ -340,7 +391,7 @@ fn parse_attr(input: &str, start: usize) -> Result<(AttrMatcher, usize)> {
     while i < bytes.len() && bytes[i].is_ascii_whitespace() {
         i += 1;
     }
-    let (name, ni) = read_ident(input, i);
+    let (name, ni) = read_ident(input, i, true);
     if name.is_empty() {
         return Err(DcastError::InvalidSelector(format!(
             "empty attribute name in '{input}'"

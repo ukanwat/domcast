@@ -7,7 +7,7 @@ description: The v1 container, event types and sanitizer contract.
 This page is [SCHEMA.md](https://github.com/ukanwat/domcast/blob/main/SCHEMA.md), copied in by `site/scripts/gen-docs.py`.
 :::
 
-**Single Source of Truth** shared by all Rust crates (`domcast-format`, `domcast-opt`, `domcast-cdp`, `domcast-cli`) and TypeScript packages (`@domcast/capture`, `@domcast/player`, `@domcast/extension`, `@domcast/remotion`, `@domcast/playwright`, `@domcast/react`).
+**Single Source of Truth** shared by all Rust crates (`domcast-format`, `domcast-opt`, `domcast-cdp`, `domcast-cli`) and TypeScript packages (`@domcast/engine`, `@domcast/player`, `@domcast/extension`, `@domcast/remotion`, `@domcast/playwright`, `@domcast/react`).
 
 Any change to this contract requires updating BOTH Rust and TypeScript codecs and passing round-trip tests.
 
@@ -24,6 +24,8 @@ Little-endian binary framing:
 | `12` | `4` | `u32 LE` | `flags`: bit `0` (`0x01`) = `has_audio`, bit `1` (`0x02`) = `has_trace`, bit `2` (`0x04`) = `sanitized` (MUST be `1` on published files), bits `3..31` = reserved `0` |
 | `16` | `meta_len` | `bytes` | Standard RFC 1952 gzip stream inflating to UTF-8 JSON (`DcastDocument`) |
 | `16 + meta_len` | `rest` | `bytes` | Concatenated raw binary asset pack referenced by `assets[hash].off` + `assets[hash].len` |
+
+**Inflate bound (readers MUST enforce).** The gzip trailer's `ISIZE` declares the JSON's uncompressed size. A reader rejects the file (`INVALID_DCAST`) if `ISIZE > min(max_json_bytes, 64 × meta_len)` (default `max_json_bytes` = 512 MiB; real recordings inflate < 10×), and stops inflating as soon as the stream produces more than `ISIZE` bytes. Writers therefore emit one gzip member whose JSON stays within the bound.
 
 ### Decoding in Browser (Zero Dependencies)
 ```ts
@@ -53,6 +55,8 @@ export interface DcastDocument {
   audio?: AudioTrack[];
   /** Monotonically non-decreasing events sorted by timestamp `t` (ms from 0). */
   events: DcastEvent[];
+  /** Optional data-only annotations sorted by `t`. Omitted when empty (older files have none). */
+  annotations?: Annotation[];
 }
 
 export interface DcastMeta {
@@ -83,6 +87,26 @@ export interface AudioTrack {
   kind: "mic" | "tab" | "narration";
 }
 ```
+
+### `Annotation` (optional track, data only)
+
+```ts
+export interface Annotation {
+  id: string;                          // unique within the file (`domcast annotate` assigns a1, a2, …)
+  t: number;                           // ms from 0
+  dur?: number;                        // ms; omitted = a point in time
+  kind: "note" | "chapter" | "callout"; // writers use these; readers keep unknown kinds
+  text: string;
+  target?: { id?: number; sel?: string }; // node id in the epoch active at `t`, and/or a CSS selector
+  meta?: unknown;                      // free-form JSON for the consumer
+}
+```
+
+Annotations never carry pixels or styling and players never paint them: a player exposes them
+(`annotations(player)` from `@domcast/player/extras`) and the consumer decides what, if anything, to show.
+Backward compatible: v1 readers that predate the field ignore it, and files without annotations
+encode exactly as before. Timeline edits (`edit --trim/--cut/--speed/--compress-idle`, `concat`)
+move annotations with the timeline; one whose start is cut away is dropped (like markers).
 
 ### `Locator` (optional, on `ptr` clicks)
 
@@ -117,7 +141,7 @@ export type DomNode =
 
 export interface StyleSheetRecord {
   id: number;                  // unique sheet ID within epoch
-  css: string;                 // resolved CSS text (with dcast://a/<hash> URLs and .dc-hover/.dc-focus/.dc-active rules)
+  css: string;                 // the page's CSS text, with dcast://a/<hash> URLs (interaction pseudo-classes stay as written; the player maps them, see §5)
   media?: string;
   disabled?: boolean;
   adopted?: boolean;           // true if constructable adoptedStyleSheet
@@ -139,14 +163,15 @@ export interface FrameSnapshot {
   url: string;
   title: string;
   vp: { w: number; h: number; dpr: number };
-  colorScheme?: "light" | "dark";
+  colorScheme?: "light" | "dark";  // the page's preference (prefers-color-scheme), not a used scheme: players apply it once to the replay frame's
+                               // owner (every document and nested frame inherits it, as live) and never force it into a document
   scroll: [number, number];    // [scrollX, scrollY]
   sheets: StyleSheetRecord[];
   adoptedSheets?: number[];    // ordered sheet IDs for document.adoptedStyleSheets
   tree: DomNode;               // root document container: [0, "#doc", {}, [doctype, html]]
   inputs?: InputState[];
   topLayer?: TopLayerState[];
-  scrollbar?: number;          // vertical scrollbar gutter (CSS px) the recorded layout reserved; 0 = none (overlay/hidden)
+  scrollbar?: number;          // vertical scrollbar gutter (CSS px) this document's recorded layout reserved; 0 = none (overlay/hidden); absent in a nested #f = browser default
   opaque?: number[];           // node ids whose content is pixels, not DOM (canvas, video without a fetchable src)
 }
 ```
@@ -159,19 +184,42 @@ Every event is `[t_ms: number, code: string, payload: object]`:
 
 | Code | Payload | Description |
 |---|---|---|
-| `"kf"` | `{ epoch: number, frame: FrameSnapshot }` | Full keyframe (`t=0`, every full-page `nav`, and periodic ~5s / ~500 mutations for `<30ms` backward seek) |
+| `"kf"` | `{ epoch: number, frame: FrameSnapshot }` | Full keyframe (`t=0`, every full-page `nav`, and periodic ~5s / ~500 mutations for `<30ms` backward seek). State outside the tree is re-stated at the same `t` right after it: element scroll offsets (`scr`), the latest frame of every canvas (`can`) and the focus (`ptr` with `focus`/`fv`), so a seek never depends on events before the keyframe |
 | `"mut"` | `{ epoch: number, add?: Array<{ p: number, prev?: number | null, n: DomNode }>, rem?: number[], txt?: Array<[number, string]>, attr?: Array<[number, string, string | null]>, top?: TopLayerState[] }` | rAF-coalesced DOM mutation batch (`p` = parent nodeId, `prev` = previousSibling nodeId or `null` for first child) |
 | `"css"` | `{ epoch: number, op: "add" \| "replace" \| "insert" \| "delete" \| "adopted", sheetId?: number, css?: string, idx?: number, rule?: string, ownerId?: number, sheetIds?: number[] }` | Live CSSOM / `adoptedStyleSheets` update |
 | `"inp"` | `{ epoch: number, id: number, val?: string, chk?: boolean, sel?: number }` | Form element value/checked/selectedIndex update |
 | `"scr"` | `{ epoch: number, id: number, x: number, y: number }` | Scroll (`id = 0` for window) |
-| `"ptr"` | `{ epoch: number, k: "m" \| "d" \| "u" \| "c", x: number, y: number, id?: number, tx?: number, ty?: number, sel?: string, label?: string, hover?: number[], focus?: number, loc?: Locator }` | Pointer move/down/up/click + hover/focus node IDs. `x`/`y` are raw viewport CSS px; `id` is the target node and `tx`/`ty` (0..1) the pointer offset within that node's border box, so a player can re-derive the cursor after edits reflow the layout (optional; older files omit them) |
+| `"ptr"` | `{ epoch: number, k: "m" \| "d" \| "u" \| "c", x: number, y: number, id?: number, tx?: number, ty?: number, sel?: string, label?: string, hover?: number[], focus?: number, fv?: boolean, loc?: Locator }` | Pointer move/down/up/click + hover/focus node IDs. `x`/`y` are raw viewport CSS px; `id` is the target node and `tx`/`ty` (0..1) the pointer offset within that node's border box, so a player can re-derive the cursor after edits reflow the layout (optional; older files omit them). `id` is the event's own target (keyboard-activated clicks carry the target's centre as `x`/`y`). `fv` = the focused element matches `:focus-visible` (absent = not visible); a blur is a `ptr` without `focus` |
 | `"sel"` | `{ epoch: number, aId: number, aOff: number, fId: number, fOff: number }` | Text selection range |
 | `"vp"` | `{ w: number, h: number, dpr: number }` | Viewport resize |
-| `"can"` | `{ epoch: number, id: number, asset: string, w: number, h: number }` | Canvas/video bitmap WebP snapshot |
+| `"can"` | `{ epoch: number, id: number, asset: string, w: number, h: number }` | Canvas bitmap snapshot (WebP). The recorder emits it only when tile capture is off (a build without the `tiles` feature, or the WASM engine without an injected encoder); with tiles, a canvas is a `tile` track (§4.1). Keyframes re-state whichever is in use |
+| `"tile"` | `{ epoch: number, id: number, w: number, h: number, box?: [number, number], a?: string, key?: true, codec?: string, drm?: true }` | One frame of an element's pixel tile (see §4.1) |
+| `"media"` | `{ epoch: number, id: number, k: "play" \| "pause" \| "seeked" \| "rate" \| "vol" \| "ended" \| "time", ct: number, p: boolean, r?: number, vol?: number, muted?: boolean }` | Playback state of a `<video>`/`<audio>` whose bytes are packed (see §4.2) |
 | `"nav"` | `{ epoch: number, url: string, title: string, kind: "load" \| "spa" }` | Navigation event (`load` is followed immediately by a `"kf"` in the new `epoch`) |
 | `"log"` | `{ lvl: "log" \| "info" \| "warn" \| "error", text: string }` | Optional console message (`--trace`) |
 | `"net"` | `{ method: string, url: string, status: number, durMs: number, reqBytes?: number, resBytes?: number, reqBody?: string, resBody?: string }` | Optional redacted network entry (`--trace`) |
 | `"mark"` | `{ name: string, label?: string, id?: number, sel?: string, data?: unknown }` | Named chapter/step marker (zero visual opinion) |
+
+### 4.1 Pixel tiles (`tile`)
+
+Pixels are used only where pixels are the only truth: the elements in `FrameSnapshot.opaque` (canvas 2D/WebGL, `<video>` whose source is `blob:`/MediaSource or absent). Each such element `(epoch, id)` has one video track:
+
+- Every `tile` event is one coded frame, stored as asset `a` (mime `video/x-dcast-tile`). `w`/`h` are the coded size in **device pixels** of the element's **content box**. Frames at the same size form one decodable run that starts with a `key: true` frame carrying the WebCodecs `codec` string and `box`, the content box in CSS px. A size change starts a new key frame.
+- The codec is whatever the `codec` string names; players configure WebCodecs `VideoDecoder` with it. The recorder writes **VP9** (royalty-free): profile 0, 8-bit 4:2:0, BT.601 limited range, signalled in the full string `vp09.00.<level>.08.01.06.06.06.00` (Chrome takes the colour space from the string, not the bitstream). The `<level>` is the smallest VP9 level that fits the tile.
+- A frame is emitted only when the element's pixels changed. There is a key frame at least every 2 s and at every engine `kf` (same `t`). So decoding at time `t` needs only the frames from the last key frame `<= t`, and a stream joiner never needs data from before the `kf` it starts at.
+- Parts of the box outside the viewport keep their last captured pixels.
+- `drm: true` (no `a`): the element plays protected (EME) media, whose pixels the compositor cannot expose. Players show a labelled placeholder in its box.
+- Files and live streams carry the same events. In a stream each access unit is an `ASSET` frame sent before its `tile` event.
+- Player: decode with WebCodecs `VideoDecoder` (software decoding preferred, for identical pixels everywhere) from the last key frame. A player that can't show a tile must say so (console error and a placeholder), never leave the element silently empty. Show the frame in the element's own box: a replayed `<video>` plays it directly; a `<canvas>` gets a child `<video data-dc-tile>` of size `box` (the replay document runs no script, so a canvas there renders its children, not a bitmap).
+
+### 4.2 Synced media (`media`)
+
+A `<video>`/`<audio>` with a fetchable source keeps its `src` (packed as `dcast://a/<hash>`). Its playback is described by `media` events:
+
+- Every event carries the **full state**: `ct` = `currentTime` (s), `p` = `paused`, `r` = `playbackRate` (default 1), `vol`, `muted`. `k` is only the reason it was sampled (`time` = periodic/keyframe sample).
+- The state at timeline time `t'` is the latest event `(t, state)` with `t <= t'`. Position = `ct` when `p`, else `ct + (t' - t) / 1000 * r`.
+- Recorders emit a `k: "time"` sample per media element right after every `kf` (so seeks and stream joins need no earlier events) and on every play/pause/seeked/ratechange/volumechange/ended. While paused, `ct` should be the media time of the **presented** frame (`requestVideoFrameCallback` `mediaTime`): just after `pause()` the shown frame can be one frame ahead of `currentTime`.
+- Players set the element's position exactly when paused. While playing they let it run and correct only drift above ~0.3 s.
 
 ---
 
@@ -180,8 +228,10 @@ Every event is `[t_ms: number, code: string, payload: object]`:
 Both `domcast-format::sanitize` (Rust) and `@domcast/player` (JS) MUST enforce identically:
 - **Forbidden element tags (dropped with subtree):** `script`, `noscript`, `object`, `embed`, `applet`, `base`, `frame`, `frameset`
 - **Forbidden `<meta>`:** any `<meta>` with `http-equiv` matching `refresh` or `content-security-policy` (case-insensitive)
-- **Forbidden attributes:** any attribute starting with `on` (e.g., `onclick`, `onerror`, `onload`), `srcdoc` on `<iframe>`
+- **Forbidden attributes:** any attribute starting with `on` (e.g., `onclick`, `onerror`, `onload`), `autofocus` (page behaviour; focus is recorded state), `srcdoc` on `<iframe>`
 - **Forbidden URI schemes** in `href`, `src`, `xlink:href`, `action`, `formaction`, `poster`, `data`, CSS `url(...)`: `javascript:`, `vbscript:`, `data:text/html`
+- **Replay is a closed document:** clicks never navigate the replay or change its recorded state (capture-phase `preventDefault`); a clicked link is reported to the embedder (`player.on("link", {ms, href, nodeId})`), which decides what to do.
+- **Interaction state is recorded state:** in style-rule selectors only (not at-rule preludes, declarations, strings, comments, escapes, or after a pseudo-element) the player rewrites `:hover`, `:active`, `:focus`, `:focus-visible`, `:focus-within` to `.dc-hover`, `.dc-active`, `.dc-focus`, `.dc-focus-visible`, `.dc-focus-within` and `:defined` to `:not([data-dc-undefined])`, and sets those classes from `ptr` (`hover` chain; `:active` and `:focus-within` on the element and its flat-tree ancestors). Same specificity as the pseudo-class.
 - **Iframe replay sandbox:** `<iframe sandbox="allow-same-origin">` (NEVER `allow-scripts`), with injected `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline' blob: data:; img-src blob: data:; font-src blob: data:; media-src blob: data:;">`.
 
 ---

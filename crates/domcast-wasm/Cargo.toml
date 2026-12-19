@@ -1,0 +1,25 @@
+[package]
+name = "domcast-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WebAssembly bindings for domcast-format + domcast-opt (the engine behind @domcast/core)"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+domcast-format = { path = "../domcast-format" }
+domcast-opt = { path = "../domcast-opt" }
+serde.workspace = true
+serde_json.workspace = true
+wasm-bindgen = "=0.2.130"
+js-sys = "0.3"
+
+[features]
+default = ["core", "opt"]
+# JS exports of the core module: decode/encode/inspect/search/diff/patch/redact/edit/concat/verify.
+core = []
+# JS export of the opt module: font subsetting + WebP transcoding (`domcast opt`).
+opt = []

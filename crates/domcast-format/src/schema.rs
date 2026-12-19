@@ -93,6 +93,47 @@ pub struct DcastDocument {
     pub audio: Vec<AudioTrack>,
     #[serde(default)]
     pub events: Vec<DcastEvent>,
+    /// Data-only annotations on the timeline (notes, chapters, callouts); never rendered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub annotations: Vec<Annotation>,
+}
+
+impl DcastDocument {
+    /// The recording's markers: its `mark` events (the one source of truth; `meta.markers` is
+    /// only an index of them, rebuilt on every write).
+    pub fn markers(&self) -> Vec<MarkerEntry> {
+        self.events
+            .iter()
+            .filter_map(|e| match &e.payload {
+                EventPayload::Mark(m) => Some(MarkerEntry {
+                    t: e.t,
+                    name: m.name.clone(),
+                    label: m.label.clone(),
+                    target_id: m.id,
+                    data: m.data.clone(),
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A file that has markers only in `meta.markers` (no `mark` events) gets them as events,
+    /// so readers never need a second source.
+    pub fn upgrade_index_only_markers(&mut self) {
+        if self.meta.markers.is_empty() || self.events.iter().any(|e| matches!(e.payload, EventPayload::Mark(_))) {
+            return;
+        }
+        for m in self.meta.markers.clone() {
+            let at = self.events.partition_point(|e| e.t <= m.t);
+            self.events.insert(
+                at,
+                DcastEvent::new(
+                    m.t,
+                    EventPayload::Mark(MarkEvent { name: m.name, label: m.label, id: m.target_id, sel: None, data: m.data }),
+                ),
+            );
+        }
+    }
 }
 
 impl DcastDocument {
@@ -173,6 +214,39 @@ pub struct MarkerEntry {
     pub target_id: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<serde_json::Value>,
+}
+
+/// Annotation kinds a writer may use. Readers keep unknown kinds (forward compatible).
+pub const ANNOTATION_KINDS: &[&str] = &["note", "chapter", "callout"];
+
+/// A data-only annotation on the timeline (`SCHEMA.md` §2). Players expose it; they never paint it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Annotation {
+    pub id: String,
+    #[serde(deserialize_with = "de_u64_round")]
+    pub t: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_opt_u64_round"
+    )]
+    pub dur: Option<u64>,
+    /// `note` | `chapter` | `callout` (see [`ANNOTATION_KINDS`]).
+    pub kind: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<AnnotationTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<serde_json::Value>,
+}
+
+/// What an annotation points at: a node id in the epoch active at `t`, and/or a CSS selector.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AnnotationTarget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sel: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -596,6 +670,8 @@ impl Serialize for DcastEvent {
             EventPayload::Sel(p) => seq.serialize_element(p)?,
             EventPayload::Vp(p) => seq.serialize_element(p)?,
             EventPayload::Can(p) => seq.serialize_element(p)?,
+            EventPayload::Tile(p) => seq.serialize_element(p)?,
+            EventPayload::Media(p) => seq.serialize_element(p)?,
             EventPayload::Nav(p) => seq.serialize_element(p)?,
             EventPayload::Log(p) => seq.serialize_element(p)?,
             EventPayload::Net(p) => seq.serialize_element(p)?,
@@ -665,6 +741,12 @@ impl<'de> Deserialize<'de> for DcastEvent {
                     "can" => EventPayload::Can(
                         serde_json::from_value(payload_val).map_err(de::Error::custom)?,
                     ),
+                    "tile" => EventPayload::Tile(
+                        serde_json::from_value(payload_val).map_err(de::Error::custom)?,
+                    ),
+                    "media" => EventPayload::Media(
+                        serde_json::from_value(payload_val).map_err(de::Error::custom)?,
+                    ),
                     "nav" => EventPayload::Nav(
                         serde_json::from_value(payload_val).map_err(de::Error::custom)?,
                     ),
@@ -681,8 +763,8 @@ impl<'de> Deserialize<'de> for DcastEvent {
                         return Err(de::Error::unknown_variant(
                             other,
                             &[
-                                "kf", "mut", "css", "inp", "scr", "ptr", "sel", "vp", "can", "nav",
-                                "log", "net", "mark",
+                                "kf", "mut", "css", "inp", "scr", "ptr", "sel", "vp", "can", "tile",
+                                "media", "nav", "log", "net", "mark",
                             ],
                         ));
                     }
@@ -694,7 +776,7 @@ impl<'de> Deserialize<'de> for DcastEvent {
     }
 }
 
-/// All 13 `.dcast` v1 event payload variants.
+/// All 15 `.dcast` v1 event payload variants.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EventPayload {
     Kf(KfEvent),
@@ -706,6 +788,8 @@ pub enum EventPayload {
     Sel(SelEvent),
     Vp(VpEvent),
     Can(CanEvent),
+    Tile(TileEvent),
+    Media(MediaEvent),
     Nav(NavEvent),
     Log(LogEvent),
     Net(NetEvent),
@@ -724,6 +808,8 @@ impl EventPayload {
             EventPayload::Sel(_) => "sel",
             EventPayload::Vp(_) => "vp",
             EventPayload::Can(_) => "can",
+            EventPayload::Tile(_) => "tile",
+            EventPayload::Media(_) => "media",
             EventPayload::Nav(_) => "nav",
             EventPayload::Log(_) => "log",
             EventPayload::Net(_) => "net",
@@ -741,6 +827,8 @@ impl EventPayload {
             EventPayload::Ptr(e) => Some(e.epoch),
             EventPayload::Sel(e) => Some(e.epoch),
             EventPayload::Can(e) => Some(e.epoch),
+            EventPayload::Tile(e) => Some(e.epoch),
+            EventPayload::Media(e) => Some(e.epoch),
             EventPayload::Nav(e) => Some(e.epoch),
             EventPayload::Vp(_)
             | EventPayload::Log(_)
@@ -759,6 +847,8 @@ impl EventPayload {
             EventPayload::Ptr(e) => Some(&mut e.epoch),
             EventPayload::Sel(e) => Some(&mut e.epoch),
             EventPayload::Can(e) => Some(&mut e.epoch),
+            EventPayload::Tile(e) => Some(&mut e.epoch),
+            EventPayload::Media(e) => Some(&mut e.epoch),
             EventPayload::Nav(e) => Some(&mut e.epoch),
             EventPayload::Vp(_)
             | EventPayload::Log(_)
@@ -883,6 +973,9 @@ pub struct PtrEvent {
     pub hover: Option<Vec<u32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<u32>,
+    /// The focused element matches `:focus-visible` (keyboard focus ring); absent = not visible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fv: Option<bool>,
     /// Pointer position inside the target `id`'s border box as a fraction (0..1) of its
     /// width, so players can re-derive the cursor when edits reflow the layout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -941,6 +1034,72 @@ pub struct CanEvent {
     pub w: u32,
     #[serde(deserialize_with = "de_u32_round")]
     pub h: u32,
+}
+
+/// One frame of an element's pixel tile: the element's content box as rendered by the engine
+/// (device px), encoded as one access unit of a video track per `(epoch, id)`. Only elements
+/// whose truth is pixels get tiles (`FrameSnapshot::opaque`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TileEvent {
+    pub epoch: u32,
+    pub id: u32,
+    /// Coded frame size in device px (constant from one `key` frame to the next).
+    #[serde(deserialize_with = "de_u32_round")]
+    pub w: u32,
+    #[serde(deserialize_with = "de_u32_round")]
+    pub h: u32,
+    /// Content box `[w, h]` in CSS px the frame covers (on `key` frames).
+    #[serde(rename = "box", default, skip_serializing_if = "Option::is_none")]
+    pub css_box: Option<[f64; 2]>,
+    /// Asset holding the encoded access unit (absent for `drm`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a: Option<String>,
+    /// Independently decodable frame (decoding of the track restarts here).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub key: bool,
+    /// WebCodecs codec string, on `key` frames (e.g. `"vp09.00.21.08.01.06.06.06.00"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<String>,
+    /// Protected (EME) media: pixels cannot be captured; players show a placeholder.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub drm: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaKind {
+    Play,
+    Pause,
+    Seeked,
+    Rate,
+    Vol,
+    Ended,
+    Time,
+}
+
+/// Full playback state of a `<video>`/`<audio>` element whose bytes are in the pack; `k` is
+/// only the reason it was sampled. The state at any instant is the latest event's state,
+/// advanced by `(t' - t) * r` while playing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MediaEvent {
+    pub epoch: u32,
+    pub id: u32,
+    pub k: MediaKind,
+    /// `currentTime` in seconds.
+    pub ct: f64,
+    /// `paused`.
+    pub p: bool,
+    /// `playbackRate`.
+    #[serde(default = "one")]
+    pub r: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vol: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub muted: Option<bool>,
+}
+
+fn one() -> f64 {
+    1.0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

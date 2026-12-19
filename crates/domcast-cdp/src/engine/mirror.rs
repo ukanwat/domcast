@@ -92,7 +92,13 @@ pub(crate) struct Mirror {
     pub hash: u64,
     /// Nodes whose children were cut off by the read's depth bound (to be grafted in).
     pub truncated: Vec<u32>,
+    /// Nodes that recently left the state, kept so an interaction reported just before a
+    /// re-render can still be described (selector, label, ancestors). Not part of the state.
+    pub removed: HashMap<u32, MNode>,
 }
+
+/// Bound on [`Mirror::removed`] (it is cleared when exceeded).
+const REMOVED_KEPT: usize = 50_000;
 
 impl Mirror {
     /// Builds a state from a `DOM.getDocument` root (ids = `backendNodeId`).
@@ -161,7 +167,7 @@ impl Mirror {
         if let Some(a) = v.get("attributes") {
             a.to_string().hash(h);
         }
-        if let Some(node_id) = v.get("nodeId").and_then(|n| n.as_u64()) {
+        if let Some(node_id) = v.get("nodeId").and_then(|n| n.as_u64()).filter(|n| *n > 0) {
             self.by_node_id.insert(node_id, id);
         }
         self.nodes.insert(
@@ -227,15 +233,136 @@ impl Mirror {
         self.hash = self.hash.rotate_left(7) ^ h.finish();
     }
 
+    /// Removes the descendants of `id` (children, shadow roots, content document), keeping `id`.
+    /// Returns the removed ids.
+    pub fn detach_descendants(&mut self, id: u32) -> Vec<u32> {
+        let mut stack = self.nodes.get(&id).map(Self::kids_of).unwrap_or_default();
+        let mut removed = Vec::new();
+        while let Some(c) = stack.pop() {
+            let Some(n) = self.nodes.remove(&c) else { continue };
+            stack.extend(Self::kids_of(&n));
+            self.adopted.remove(&c);
+            self.remember_removed(c, n);
+            removed.push(c);
+        }
+        if let Some(n) = self.nodes.get_mut(&id) {
+            n.children.clear();
+            if let Kind::Element { shadow, content_doc, .. } = &mut n.kind {
+                shadow.clear();
+                *content_doc = None;
+            }
+        }
+        removed
+    }
+
+    fn unlink_child(&mut self, parent: u32, child: u32) {
+        if let Some(p) = self.nodes.get_mut(&parent) {
+            p.children.retain(|c| *c != child);
+            if let Kind::Element { shadow, content_doc, .. } = &mut p.kind {
+                shadow.retain(|c| *c != child);
+                if *content_doc == Some(child) {
+                    *content_doc = None;
+                }
+            }
+        }
+    }
+
+    /// Keeps a node that left the state for describing late-resolved interaction targets.
+    pub fn remember_removed(&mut self, id: u32, n: MNode) {
+        if self.removed.len() >= REMOVED_KEPT {
+            self.removed.clear();
+        }
+        self.removed.insert(id, n);
+    }
+
+    /// A node of the state, or one that recently left it.
+    pub fn node(&self, id: u32) -> Option<&MNode> {
+        self.nodes.get(&id).or_else(|| self.removed.get(&id))
+    }
+
+    fn kids_of(n: &MNode) -> Vec<u32> {
+        let mut out = n.children.clone();
+        if let Kind::Element { shadow, content_doc, .. } = &n.kind {
+            out.extend(shadow);
+            out.extend(content_doc);
+        }
+        out
+    }
+
+    /// Replaces the subtree at `id` with `part` (a state read of just that subtree, rooted at
+    /// `id`), keeping `id`'s place in its parent. Call [`Self::detach_descendants`] for every
+    /// replaced root first, so nodes moved between replaced subtrees are not lost.
+    pub fn merge_subtree(&mut self, id: u32, part: Mirror) {
+        let parent = self.nodes.get(&id).and_then(|n| n.parent);
+        let in_part: std::collections::HashSet<u32> = part.nodes.keys().copied().collect();
+        for (nid, mut n) in part.nodes {
+            if nid == id {
+                n.parent = parent;
+            } else if let Some(old_parent) = self.nodes.get(&nid).and_then(|o| o.parent).filter(|p| !in_part.contains(p)) {
+                // Live elsewhere (its old parent was not re-read): it moved. Unlink it there,
+                // so no node is ever listed under two parents.
+                self.unlink_child(old_parent, nid);
+            }
+            self.nodes.insert(nid, n);
+        }
+        self.adopted.extend(part.adopted);
+    }
+
+    /// Updates a node's own content (attributes / text) from a `DOM.describeNode(depth 0)`
+    /// result, keeping its children.
+    pub fn update_node(&mut self, id: u32, v: &Value) {
+        let Some(n) = self.nodes.get_mut(&id) else { return };
+        match &mut n.kind {
+            Kind::Element { attrs, frame_id, .. } => {
+                *attrs = parse_attrs(v);
+                if let Some(f) = v.get("frameId").and_then(|f| f.as_str()) {
+                    *frame_id = Some(f.to_string());
+                }
+            }
+            Kind::Text(t) | Kind::Comment(t) => *t = str_field(v, "nodeValue"),
+            _ => {}
+        }
+    }
+
+    /// The unit a change at `id` is re-read and diffed as: the nearest element ancestor-or-self
+    /// (shadow roots lift to their host), or the `<iframe>` owner for anything inside a
+    /// same-process frame document (`#f` content is replaced as a whole). `None` if detached.
+    pub fn diff_root(&self, id: u32) -> Option<u32> {
+        let (mut cur, mut root) = (id, None);
+        loop {
+            let n = self.nodes.get(&cur)?;
+            match (&n.kind, n.parent) {
+                (Kind::Element { .. }, _) if root.is_none() => root = Some(cur),
+                (Kind::Document { .. }, Some(_)) => root = None,
+                (Kind::Document { .. }, None) => return Some(root.unwrap_or(cur)),
+                _ => {}
+            }
+            cur = n.parent?;
+        }
+    }
+
+    /// True if `id` is `anc` or lies below it.
+    pub fn is_within(&self, mut id: u32, anc: u32) -> bool {
+        loop {
+            if id == anc {
+                return true;
+            }
+            match self.nodes.get(&id).and_then(|n| n.parent) {
+                Some(p) => id = p,
+                None => return false,
+            }
+        }
+    }
+
     pub fn tag(&self, id: u32) -> Option<&str> {
-        match &self.nodes.get(&id)?.kind {
+        match &self.node(id)?.kind {
             Kind::Element { tag, .. } => Some(tag),
             _ => None,
         }
     }
 
     pub fn attr(&self, id: u32, name: &str) -> Option<&str> {
-        match &self.nodes.get(&id)?.kind {
+        match &self.node(id)?.kind {
             Kind::Element { attrs, .. } => attrs.get(name).map(|s| s.as_str()),
             _ => None,
         }
@@ -276,7 +403,7 @@ impl Mirror {
         let mut out = Vec::new();
         let mut cur = Some(id);
         while let Some(c) = cur {
-            let Some(n) = self.nodes.get(&c) else { break };
+            let Some(n) = self.node(c) else { break };
             if matches!(n.kind, Kind::Element { .. }) {
                 out.push(c);
             }
@@ -399,27 +526,7 @@ impl Mirror {
                         ns: None,
                     });
                 }
-                let mut attrs = attrs.clone();
-                if lower == "input"
-                    && attrs.contains_key("value")
-                    && is_sensitive(attrs.get("type").map(|s| s.as_str()), attrs.get("autocomplete").map(|s| s.as_str()))
-                {
-                    // Secrets never leave the engine, whichever form they take.
-                    attrs.insert("value".into(), "••••".into());
-                }
-                if !svg && lower.contains('-') && ctx.undefined_element(&lower) {
-                    // State for `:defined` (replays run no scripts; the player maps it).
-                    attrs.insert("data-dc-undefined".into(), String::new());
-                }
-                if lower == "img"
-                    && !svg
-                    && let Some(src) = ctx.current_src(id).filter(|s| !s.is_empty())
-                {
-                    // The image Blink actually displays (srcset/picture already resolved).
-                    attrs.insert("src".into(), src);
-                    attrs.remove("srcset");
-                    attrs.remove("sizes");
-                }
+                let attrs = Self::shown_attrs(id, &lower, attrs, *svg, ctx);
                 let mut children = Vec::new();
                 for s in shadow {
                     if let Some(n) = self.serialize(*s, ctx, synth, None) {
@@ -486,6 +593,41 @@ impl Mirror {
         }
     }
 
+    /// The attributes an element (not a style owner) is serialized with.
+    pub fn serialized_attrs(&self, id: u32, ctx: &dyn SerializeCtx) -> Option<BTreeMap<String, String>> {
+        match &self.nodes.get(&id)?.kind {
+            Kind::Element { tag, attrs, svg, .. } if !self.is_css_owner(id) => {
+                Some(Self::shown_attrs(id, &tag.to_ascii_lowercase(), attrs, *svg, ctx))
+            }
+            _ => None,
+        }
+    }
+
+    fn shown_attrs(id: u32, lower: &str, attrs: &BTreeMap<String, String>, svg: bool, ctx: &dyn SerializeCtx) -> BTreeMap<String, String> {
+        let mut attrs = attrs.clone();
+        if lower == "input"
+            && attrs.contains_key("value")
+            && is_sensitive(attrs.get("type").map(|s| s.as_str()), attrs.get("autocomplete").map(|s| s.as_str()))
+        {
+            // Secrets never leave the engine, whichever form they take.
+            attrs.insert("value".into(), "••••".into());
+        }
+        if !svg && lower.contains('-') && ctx.undefined_element(lower) {
+            // State for `:defined` (replays run no scripts; the player maps it).
+            attrs.insert("data-dc-undefined".into(), String::new());
+        }
+        if lower == "img"
+            && !svg
+            && let Some(src) = ctx.current_src(id).filter(|s| !s.is_empty())
+        {
+            // The image Blink actually displays (srcset/picture already resolved).
+            attrs.insert("src".into(), src);
+            attrs.remove("srcset");
+            attrs.remove("sizes");
+        }
+        attrs
+    }
+
     fn serialize_children(&self, ids: &[u32], ctx: &dyn SerializeCtx, synth: &mut SynthIds, ns: Option<Namespace>) -> Vec<DomNode> {
         ids.iter().filter_map(|c| self.serialize(*c, ctx, synth, ns)).collect()
     }
@@ -495,7 +637,7 @@ impl Mirror {
         let mut parts = Vec::new();
         let mut cur = Some(id);
         while let Some(c) = cur {
-            let n = self.nodes.get(&c)?;
+            let n = self.node(c)?;
             let Kind::Element { tag, attrs, .. } = &n.kind else {
                 break;
             };
@@ -510,7 +652,7 @@ impl Mirror {
             }
             let siblings: Vec<u32> = n
                 .parent
-                .and_then(|p| self.nodes.get(&p))
+                .and_then(|p| self.node(p))
                 .map(|p| {
                     p.children
                         .iter()
@@ -554,7 +696,7 @@ impl Mirror {
         if depth > 12 || out.len() > 200 {
             return;
         }
-        let Some(n) = self.nodes.get(&id) else { return };
+        let Some(n) = self.node(id) else { return };
         match &n.kind {
             Kind::Text(t) => {
                 out.push_str(t);
@@ -586,6 +728,30 @@ pub(crate) fn is_sensitive(ty: Option<&str>, autocomplete: Option<&str>) -> bool
 }
 
 /// Adopted stylesheet ids of a document or shadow-root `DOM.Node`.
+/// Walks a CDP `Node` payload (events, `requestChildNodes` results): calls `seen(nodeId,
+/// backendNodeId)` for every node and `cut(nodeId)` for nodes whose children were not included.
+pub(crate) fn walk_pushed(v: &Value, seen: &mut dyn FnMut(u64, u32), cut: &mut dyn FnMut(u64)) {
+    let mut stack = vec![v];
+    while let Some(v) = stack.pop() {
+        let (Some(node_id), Some(backend)) = (
+            v.get("nodeId").and_then(|n| n.as_u64()),
+            v.get("backendNodeId").and_then(|b| b.as_u64()),
+        ) else {
+            continue;
+        };
+        seen(node_id, backend as u32);
+        let node_type = v.get("nodeType").and_then(|t| t.as_u64()).unwrap_or(0);
+        let declared = v.get("childNodeCount").and_then(|c| c.as_u64()).unwrap_or(0);
+        if v.get("children").is_none() && declared > 0 && matches!(node_type, 1 | 9 | 11) {
+            cut(node_id);
+        }
+        for key in ["children", "shadowRoots"] {
+            stack.extend(v.get(key).and_then(|c| c.as_array()).into_iter().flatten());
+        }
+        stack.extend(v.get("contentDocument"));
+    }
+}
+
 pub(crate) fn adopted_ids(v: &Value) -> Vec<String> {
     v.get("adoptedStyleSheets")
         .and_then(|a| a.as_array())

@@ -5,7 +5,19 @@ members = [
     "crates/domcast-opt",
     "crates/domcast-cdp",
     "crates/domcast-cli",
+    "crates/domcast-wasm",
+    "crates/domcast-cdp-wasm",
+    "crates/domcast-viewer",
+    "crates/domcast-tiles",
 ]
+
+# Size-tuned profile for the @domcast/core WebAssembly build (`cargo build --profile wasm`).
+[profile.wasm]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
 
 [workspace.package]
 version = "1.0.0"

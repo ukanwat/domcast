@@ -1,0 +1,11 @@
+<!doctype html><html><head><meta charset="utf-8"><title>drm video</title>
+<style>body{margin:0;font:16px system-ui;background:#fff}h1{margin:16px 24px;font-size:20px}video{display:block;margin:0 24px;width:480px;height:270px;background:#000}</style></head>
+<body><h1>EME-protected video (ClearKey)</h1><video id="v" muted playsinline></video>
+<script>
+(async () => {
+  const v = document.getElementById('v');
+  const access = await navigator.requestMediaKeySystemAccess('org.w3.clearkey', [{ initDataTypes: ['cenc'], videoCapabilities: [{ contentType: 'video/mp4; codecs="avc1.42c01e"' }] }]);
+  await v.setMediaKeys(await access.createMediaKeys());
+  document.title = 'drm ready';
+})();
+</script></body></html>

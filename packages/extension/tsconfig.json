@@ -11,10 +11,7 @@
     "isolatedModules": true,
     "skipLibCheck": true,
     "noEmit": true,
-    "paths": {
-      "@domcast/player": ["../player/src/index.ts"],
-      "@domcast/capture": ["../capture/src/types.ts"]
-    }
+    "customConditions": ["browser"]
   },
   "include": ["src/**/*.ts", "tests/**/*.ts"]
 }

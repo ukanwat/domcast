@@ -94,11 +94,24 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
     pub async fn tick(&self) {
         let now = self.now_ms();
         let cmds = self.engine.lock().await.tick(now);
-        let _ = self.execute(cmds).await;
+        let _ = self.execute_with(cmds, true).await;
     }
 
     pub async fn read_stats(&self) -> super::core::ReadStats {
         self.engine.lock().await.read_stats().clone()
+    }
+
+    pub async fn loading_frames(&self) -> usize {
+        self.engine.lock().await.loading_frames()
+    }
+
+    pub async fn navigation_error(&self) -> Option<String> {
+        self.engine.lock().await.navigation_error().map(|s| s.to_string())
+    }
+
+    /// Host CPU time spent on pixel tiles, in microseconds.
+    pub async fn tile_cpu_us(&self) -> u64 {
+        self.engine.lock().await.tile_cpu_us()
     }
 
     pub async fn has_keyframe(&self) -> bool {
@@ -109,7 +122,7 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
     pub async fn mark(&self, name: &str, label: Option<&str>, selector: Option<&str>, data: Option<Value>) -> u64 {
         let now = self.now_ms();
         let (t, cmd) = self.engine.lock().await.mark(name, label, selector, data, now);
-        let _ = self.execute(cmd.into_iter().collect()).await;
+        let _ = self.execute_with(cmd.into_iter().collect(), true).await;
         self.engine.lock().await.timeline_ms(t)
     }
 
@@ -124,9 +137,20 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
 
     /// Sends commands depth-first, feeding each result back and queueing follow-ups.
     async fn execute(&self, cmds: Vec<CdpCommand>) -> Result<(), SessionError> {
+        self.execute_with(cmds, false).await
+    }
+
+    /// `ordered`: results are fed back only after every event that preceded them on the wire
+    /// was handled (state reads then see the changes reported before them). Only for callers
+    /// other than the event loop itself, while it runs.
+    async fn execute_with(&self, cmds: Vec<CdpCommand>, ordered: bool) -> Result<(), SessionError> {
         let mut queue: std::collections::VecDeque<CdpCommand> = cmds.into();
         while let Some(cmd) = queue.pop_front() {
-            let res = self.transport.send(cmd.session.as_deref(), &cmd.method, cmd.params).await;
+            let res = if ordered {
+                self.transport.send_ordered(cmd.session.as_deref(), &cmd.method, cmd.params).await
+            } else {
+                self.transport.send(cmd.session.as_deref(), &cmd.method, cmd.params).await
+            };
             if cmd.required
                 && let Err(e) = &res
             {

@@ -30,21 +30,23 @@ The CLI is one Rust binary. Every command has `--json`, keeps progress off stdou
 | | |
 |---|---|
 | [`rec`](site/src/content/docs/docs/cli/rec.md), `start` / `mark` / `stop` | record a page in a Chrome it launches, one you attach to (`--cdp`), or around a command (`-- cmd`) |
-| [`play`](site/src/content/docs/docs/cli/play.md) | local preview server |
+| [`play`](site/src/content/docs/docs/cli/play.md) | open recordings in a native window on the OS webview (`--browser`: local preview server) |
 | [`inspect`](site/src/content/docs/docs/cli/inspect.md) | summary, DOM at a moment (`--at`), diff between moments, [search](site/src/content/docs/docs/cli/search.md), assets, console/network traces, a Playwright test |
+| [`diff`](site/src/content/docs/docs/cli/diff.md) | what changed between two recordings or two moments, matched by element identity |
+| [`annotate`](site/src/content/docs/docs/cli/annotate.md) | data-only notes, chapters and callouts on the timeline |
 | [`patch`](site/src/content/docs/docs/cli/patch.md) | rewrite or redact text, nodes, attributes, inputs and traces across the whole file; `--verify-no-pii` |
 | [`edit`](site/src/content/docs/docs/cli/edit.md), [`concat`](site/src/content/docs/docs/cli/concat.md) | trim, cut, speed, compress idle time, audio; join files |
-| [`export`](site/src/content/docs/docs/cli/export.md) | standalone `.html`, `.mp4`, `.webm`, `.gif`, Markdown guide |
+| [`export`](site/src/content/docs/docs/cli/export.md) | standalone `.html`, `.mp4`, `.webm`, `.gif`, Markdown guide, or one moment frozen as static HTML (`--at`) |
 | [`verify`](site/src/content/docs/docs/cli/verify.md) | check a file, replay it in headless Chrome, or compare a live page with its replay |
 | `opt` | dedupe assets, WebP images, subset fonts, rebalance keyframes |
 | [`mcp`](site/src/content/docs/docs/cli/mcp.md), `skill` | the same tools over MCP, and a SKILL.md for agents |
 
-<!-- TODO(merge): add rows once merged and checked against --help:
+Canvas, WebGL and MSE video have no DOM, so they're recorded as VP9 video tiles cut from Chrome's own
+compositor. Video and audio with a real file play the file in sync.
+
+<!-- TODO(merge): add a row once merged and checked against --help:
   - live streaming, `domcast live` / `rec --stream` (w25-stream): built on top of the same format. A stream is
     the file's event sequence sent as it's produced, so you can watch a session live and take over the browser.
-  - native viewer, `domcast play` (w2-viewer)
-  - `diff`, annotations, `export --at` (w3-primitives)
-  - video tiles for canvas / WebGL / MSE video (w3-tiles)
 -->
 
 The player, [`@domcast/player`](site/src/content/docs/docs/player.mdx), is under 15 KB gzipped and has no dependencies. Drop in the element:
@@ -55,7 +57,12 @@ The player, [`@domcast/player`](site/src/content/docs/docs/player.mdx), is under
 ```
 
 or drive it from code: `seek`, `play`, `playUntil`, `search`, `rect`, `cursor`, `injectCSS`, `onFrame`, and events.
-<!-- TODO(merge): @domcast/core (w25-core): describe once merged. -->
+Ship `media.min.js` next to it; it loads only for recordings with video tiles or synced media.
+
+In JavaScript, [`@domcast/core`](site/src/content/docs/docs/core.mdx) is the CLI's own Rust code compiled to
+WebAssembly (inspect, search, diff, patch, redact, edit, concat, verify, opt), with the same output as
+`domcast … --json`. [`@domcast/engine`](site/src/content/docs/docs/engine.mdx) is the recorder itself in
+WebAssembly, behind any CDP connection; `@domcast/playwright` and the Chrome extension record through it.
 
 ## Why not a video?
 

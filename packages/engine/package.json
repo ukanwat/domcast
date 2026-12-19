@@ -1,0 +1,30 @@
+{
+  "name": "@domcast/engine",
+  "version": "1.0.0",
+  "description": "domcast's CDP recording engine (the CLI's recorder) compiled to WebAssembly, driven through any JS CDP transport: Playwright CDPSession, chrome.debugger.",
+  "type": "module",
+  "license": "MIT",
+  "types": "./lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "node": "./lib/node.js",
+      "default": "./lib/web.js"
+    },
+    "./engine_bg.wasm": "./dist/engine_bg.wasm"
+  },
+  "files": [
+    "lib",
+    "dist/*.js",
+    "dist/*.wasm"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.0"
+  }
+}

@@ -2,7 +2,7 @@
 title: patch
 description: Rewrite or redact the file.
 sidebar:
-  order: 5
+  order: 7
 ---
 
 Changes the recording itself: every keyframe, mutation, input value and trace, so the change
@@ -12,7 +12,10 @@ holds at every point in the timeline and the original text is no longer in the f
 JSON file with `--spec`. `--dry-run` reports match counts per op. `--verify-no-pii` exits 6 if
 the output still contains something that looks like an email, JWT, API key or card number.
 
-<!-- TODO(patch): `--redact <selector>` currently misses nodes added by later mutations (re-rendered lists). Check with `inspect --search` after redacting until that's fixed. -->
+Selector rules follow the page's state: an element that matches at any moment is redacted
+everywhere it appears, including copies added later by re-renders. A redacted element keeps its
+box and loses its content. Text rules see each text node and attribute value as one string,
+however the page split it up.
 
 ## Examples
 

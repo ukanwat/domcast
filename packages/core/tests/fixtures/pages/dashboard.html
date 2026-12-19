@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Metrics Dashboard</title>
+<style>
+  body { font: 14px/1.5 Georgia, serif; margin: 0; background: #f6f7f9; }
+  nav { background: #1f3a5f; color: #fff; padding: 10px 20px; }
+  nav a { color: #cfe0ff; margin-right: 14px; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; padding: 20px; }
+  .tile { background: #fff; border-radius: 6px; padding: 14px; box-shadow: 0 1px 2px #0002; }
+  .tile b { font-size: 26px; display: block; }
+  .bar { height: 10px; background: linear-gradient(90deg, #3b82f6, #22c55e); border-radius: 5px; transition: width .2s; }
+  img { width: 32px; height: 32px; vertical-align: middle; }
+</style>
+</head>
+<body>
+  <nav><img alt="logo" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAN0lEQVR42mNgoAU4/+D/f2yYIs1EGUJIM15DiNWM1RBSNWMYMmoAFQygOBqpkpCokpSpkplIBQDWUj2L1JuvKQAAAABJRU5ErkJggg=="> <a href="#overview">Overview</a><a href="#billing">Billing</a><a href="#team">Team</a></nav>
+  <section class="grid">
+    <div class="tile">Visitors<b id="v">1,204</b><div class="bar" id="vb" style="width:40%"></div></div>
+    <div class="tile">Signups<b id="s">87</b><div class="bar" id="sb" style="width:25%"></div></div>
+    <div class="tile">Revenue<b id="r">$3,410</b><div class="bar" id="rb" style="width:60%"></div></div>
+  </section>
+  <section id="feed" style="padding:0 20px"><h2>Activity</h2><ol id="events"></ol></section>
+  <script>
+    let n = 0;
+    const tick = setInterval(() => {
+      n++;
+      document.getElementById('v').textContent = (1204 + n * 37).toLocaleString('en-US');
+      document.getElementById('vb').style.width = (40 + n * 7) + '%';
+      document.getElementById('s').textContent = String(87 + n);
+      const li = document.createElement('li');
+      li.textContent = 'Event ' + n + ': token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U';
+      document.getElementById('events').appendChild(li);
+      if (n === 5) { document.title = 'Metrics Dashboard (live)'; clearInterval(tick); }
+    }, 400);
+  </script>
+</body>
+</html>

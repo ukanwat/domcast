@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Rich page</title>
+<meta name="color-scheme" content="light dark">
+<style>
+:root{--bg:#f6f7fb;--fg:#1d2433;--card:#fff;--accent:#2f6fec}
+@media (prefers-color-scheme: dark){:root{--bg:#10141c;--fg:#e8ecf3;--card:#1b2230;--accent:#7aa7ff}}
+body{margin:0;font:16px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--fg)}
+header{position:sticky;top:0;background:var(--accent);color:#fff;padding:12px 24px;font-weight:600}
+main{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;padding:24px}
+@media (max-width:600px){main{grid-template-columns:1fr}header{font-size:20px}}
+.card{background:var(--card);border-radius:10px;padding:16px;box-shadow:0 1px 3px rgba(0,0,0,.15)}
+.hero{height:180px;background:url(grad.png) center/cover;border-radius:8px}
+button:hover{outline:3px solid orange}
+.tall{height:900px}
+</style></head>
+<body>
+<header>Rich page header</header>
+<main>
+ <section class="card"><h2>Form</h2>
+  <input id="name" placeholder="Name"><br>
+  <label><input type="checkbox" id="agree"> Agree</label><br>
+  <select id="plan"><option>Free</option><option>Pro</option><option>Team</option></select><br>
+  <textarea id="notes">initial</textarea><br><button id="go">Submit</button></section>
+ <section class="card"><h2>Media</h2><div class="hero"></div><canvas id="cv" width="200" height="80"></canvas><img src="grad.png" width="120" height="40" alt="gradient"></section>
+ <section class="card"><h2>Shadow</h2><x-badge></x-badge><iframe src="inner.html" width="220" height="90"></iframe></section>
+ <section class="card tall"><h2>Long</h2><p>Paragraph one about the recording format.</p><p>Second paragraph.</p></section>
+ <section class="card tall"><h2>Longer</h2><p>Copy text here to test selection.</p></section>
+ <section class="card tall"><h2>Longest</h2><p>End of page content.</p></section>
+</main>
+<script>
+customElements.define("x-badge", class extends HTMLElement{constructor(){super();const r=this.attachShadow({mode:"open"});const s=new CSSStyleSheet();s.replaceSync(".b{display:inline-block;padding:4px 10px;border-radius:99px;background:#16a34a;color:#fff}");r.adoptedStyleSheets=[s];r.innerHTML='<span class="b">shadow badge</span>';}});
+const c=document.getElementById("cv").getContext("2d");c.fillStyle="#e11d48";c.fillRect(0,0,200,80);c.fillStyle="#fff";c.font="20px sans-serif";c.fillText("canvas!",50,48);
+setTimeout(()=>{document.getElementById("name").value="Ada Lovelace";document.getElementById("agree").checked=true;document.getElementById("plan").selectedIndex=2;document.getElementById("notes").value="typed notes";window.scrollTo(0,400);},400);
+</script>
+</body></html>

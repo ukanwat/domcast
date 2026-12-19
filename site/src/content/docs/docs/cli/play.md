@@ -1,36 +1,50 @@
 ---
 title: play
-description: Preview locally.
+description: Watch a recording.
 sidebar:
   order: 2
 ---
 
-Serves a recording on a local port with the player, for looking at it in a browser.
-`--watch` reloads when the file (or `--wrapper`) changes.
+Opens recordings in a native window on the OS webview (WKWebView, WebView2, WebKitGTK): one
+window per file, no server, no network. With no file it opens an empty window that takes
+drag-and-drop and Cmd/Ctrl+O. It's what the `.dcast` file association launches (see
+[viewer](../../viewer/)).
 
-<!-- TODO(merge): the native viewer (`domcast play` from the w2-viewer branch) may replace this page's behaviour; re-run docs/gen.py after merging. -->
+`--browser` serves one recording on a local port to your browser instead, and `--watch` reloads
+it when the file (or `--wrapper`) changes. Builds without the `viewer` cargo feature always do
+this.
 
 ## Examples
 
 ```sh
-domcast play demo.dcast --open
-domcast play demo.dcast --port 0 --watch --wrapper ./my-page.html
+domcast play demo.dcast
+domcast play a.dcast b.dcast --autoplay --loop
+domcast play demo.dcast --start 4200 --copy          # paused at 4.2 s, text selectable
+domcast play demo.dcast --browser --open
+domcast play demo.dcast --browser --port 0 --watch --wrapper ./my-page.html
 ```
 
 ## Reference
 
 ```text
 $ domcast play --help
-Start local preview server with live-reload SSE
+Open recordings in a native window (OS webview), or with --browser in a local preview server
 
-Usage: domcast play [OPTIONS] <INPUT>
+Usage: domcast play [OPTIONS] [FILES]...
 
 Arguments:
-  <INPUT>  Input .dcast archive
+  [FILES]...  .dcast recordings, one window each (none: an empty window that accepts drag-and-drop)
 
 Options:
-      --port <PORT>        Local port (0 for ephemeral) [default: 4173]
-      --open               Open browser automatically
-      --watch              Watch .dcast and wrapper files for live reload via SSE
-      --wrapper <WRAPPER>  Optional custom wrapper HTML file
+      --start <START>      Seek here (milliseconds) before the first frame
+      --autoplay           Start playing immediately
+      --loop               Loop playback
+      --copy               Start paused with selectable, copyable text
+      --title <TITLE>      Window title (default: the recording's title)
+      --size <SIZE>        Window inner size WxH in logical px (default: the recording's viewport)
+      --browser            Serve one recording to the browser with live reload instead of opening a window (the only mode in builds without the `viewer` feature)
+      --port <PORT>        Local port (0 for ephemeral) (--browser) [default: 4173]
+      --open               Open the browser automatically (--browser)
+      --watch              Watch .dcast and wrapper files for live reload via SSE (--browser)
+      --wrapper <WRAPPER>  Optional custom wrapper HTML file (--browser)
 ```

@@ -36,6 +36,7 @@ fn base_archive(tree: DomNode, sheets: Vec<StyleSheetRecord>) -> DcastArchive {
         },
         assets: BTreeMap::new(),
         audio: vec![],
+        annotations: vec![],
         events: vec![DcastEvent::new(
             0,
             EventPayload::Kf(KfEvent {
@@ -225,11 +226,10 @@ fn optimize_dedup_gc_webp_css_fonts_and_keyframes() {
         "SVG asset must be preserved verbatim"
     );
 
-    // Verify pseudo-state CSS rewriting.
+    // Interaction pseudo-classes stay as written (the player maps them at replay).
     if let EventPayload::Kf(kf) = &opt.doc.events[0].payload {
         let out_css = &kf.frame.sheets[0].css;
-        assert!(out_css.contains(".btn.dc-hover"), "missing .dc-hover: {out_css}");
-        assert!(out_css.contains(".btn.dc-focus"), "missing .dc-focus: {out_css}");
+        assert!(out_css.contains(".btn:hover") && !out_css.contains("dc-hover"), "pseudo-states rewritten: {out_css}");
         assert!(!out_css.contains("UnusedFont"), "UnusedFont should be pruned");
         assert!(out_css.contains("UsedFont"), "UsedFont should remain");
     } else {
@@ -278,15 +278,6 @@ fn optimize_dedup_gc_webp_css_fonts_and_keyframes() {
     // Verify state reconstruction after rebalancing matches final text at 12000ms.
     let dom = reconstruct_at(&decoded.doc, 12000).unwrap();
     assert_eq!(dom.text_content(2), "Final text!");
-}
-
-#[test]
-fn css_pseudo_and_unused_font_face_unit_checks() {
-    let input = "a:hover, button:active { color: red; } @media (min-width: 600px) { .x:focus { outline: none; } }";
-    let out = rewrite_pseudo_states(input);
-    assert!(out.contains("a:hover, a.dc-hover"));
-    assert!(out.contains("button:active, button.dc-active"));
-    assert!(out.contains(".x:focus, .x.dc-focus"));
 }
 
 #[test]
@@ -687,4 +678,122 @@ fn edit_piecewise_speed_ranges() {
     assert_eq!(sped.doc.events[1].t, 4000);
     assert_eq!(sped.doc.events[2].t, 5000);
     assert_eq!(sped.doc.meta.duration_ms, 9000);
+}
+
+#[test]
+fn redact_pii_clears_every_verify_no_pii_finding_and_keeps_non_luhn_digits() {
+    let tree = DomNode::Element {
+        id: 0,
+        tag: "#doc".into(),
+        attrs: BTreeMap::new(),
+        children: vec![DomNode::Element {
+            id: 1,
+            tag: "p".into(),
+            attrs: BTreeMap::from([("title".into(), "bob@corp.io".into())]),
+            children: vec![DomNode::Text {
+                id: 2,
+                text: "Card 4532 0151 1283 0366, order 1234567890123456, key AKIAIOSFODNN7EXAMPLE".into(),
+            }],
+            ns: None,
+        }],
+        ns: None,
+    };
+    let mut archive = base_archive(tree, vec![]);
+    archive.doc.events.push(DcastEvent::new(
+        1000,
+        EventPayload::Log(LogEvent {
+            lvl: LogLevel::Info,
+            text: "user alice@secretcorp.com cost $5".into(),
+        }),
+    ));
+    assert_eq!(verify_no_pii(&archive).len(), 4);
+
+    let report = redact_pii(&mut archive).unwrap();
+    assert_eq!(report.total_matches, 4);
+    assert!(verify_no_pii(&archive).is_empty());
+    let dom = reconstruct_at(&archive.doc, 0).unwrap();
+    assert_eq!(
+        dom.text_content(1),
+        "Card [REDACTED], order 1234567890123456, key [REDACTED]"
+    );
+    let EventPayload::Log(log) = &archive.doc.events[1].payload else {
+        panic!("expected log event");
+    };
+    // `$` in surrounding text is kept literally.
+    assert_eq!(log.text, "user [REDACTED] cost $5");
+}
+
+#[test]
+fn compress_idle_opts_caps_target() {
+    assert_eq!(compress_idle_opts(900), (900, 300));
+    assert_eq!(compress_idle_opts(3000), (3000, 500));
+}
+
+/// Optimizing an optimized file changes nothing (no growth on a second pass).
+#[test]
+fn optimize_is_idempotent() {
+    let tree = DomNode::Element {
+        id: 1,
+        tag: "#doc".into(),
+        attrs: BTreeMap::new(),
+        children: vec![DomNode::Element { id: 2, tag: "html".into(), attrs: BTreeMap::new(), children: vec![], ns: None }],
+        ns: None,
+    };
+    let css = ".link, .link:active, .link:focus, .link:hover, .link:link { color: red } a:focus-visible { outline: 2px solid } @media (hover: hover) { .b:hover > .c:focus { x: y } }";
+    let sheets = vec![StyleSheetRecord { id: 1, css: css.into(), media: None, disabled: None, adopted: None }];
+    let once = optimize(&base_archive(tree, sheets), &OptimizeOpts::default()).unwrap().0;
+    let twice = optimize(&once, &OptimizeOpts::default()).unwrap().0;
+    assert_eq!(serde_json::to_string(&twice.doc).unwrap(), serde_json::to_string(&once.doc).unwrap());
+    assert!(twice.encode().unwrap().len() <= once.encode().unwrap().len());
+}
+
+#[test]
+fn trim_and_cut_carry_tile_chains_and_media_state() {
+    let tree = DomNode::Element { id: 0, tag: "#doc".into(), attrs: BTreeMap::new(), children: vec![], ns: None };
+    let mut archive = base_archive(tree, vec![]);
+    let tile = |t: u64, a: &str, key: bool| {
+        let json = format!(r#"[{t},"tile",{{"epoch":0,"id":5,"w":64,"h":32,"a":"{a}"{}}}]"#, if key { r#","key":true,"codec":"vp09.00.21.08.01.06.06.06.00""# } else { "" });
+        serde_json::from_str::<DcastEvent>(&json).unwrap()
+    };
+    for (i, t) in [0u64, 100, 2000, 2100, 2200, 4000].into_iter().enumerate() {
+        archive.doc.events.push(tile(t, &format!("{i:016x}"), t % 2000 == 0));
+    }
+    archive.doc.events.push(serde_json::from_str(r#"[50,"media",{"epoch":0,"id":9,"k":"play","ct":1.0,"p":false,"r":2.0}]"#).unwrap());
+    archive.doc.events.push(DcastEvent::new(5000, EventPayload::Mark(MarkEvent { name: "end".into(), label: None, id: None, sel: None, data: None })));
+    archive.doc.events.sort_by_key(|e| e.t);
+
+    let tiles_at0 = |a: &DcastArchive| -> Vec<String> {
+        a.doc.events.iter().filter(|e| e.t == 0).filter_map(|e| match &e.payload {
+            EventPayload::Tile(t) => t.a.clone(),
+            _ => None,
+        }).collect()
+    };
+    // Trim from 2150: the chain is the key at 2000 plus the delta at 2100.
+    let out = edit(&archive, &EditOpts { trim: Some((2150, 5000)), ..Default::default() }).unwrap();
+    assert_eq!(tiles_at0(&out), vec![format!("{:016x}", 2), format!("{:016x}", 3)]);
+    let media = out.doc.events.iter().find_map(|e| match &e.payload {
+        EventPayload::Media(m) if e.t == 0 => Some(m.ct),
+        _ => None,
+    });
+    assert!((media.unwrap() - (1.0 + 2.1 * 2.0)).abs() < 1e-9, "ct advanced to the cut: {media:?}");
+
+    // Cut [150, 2150]: the bridge at 150 carries the same chain.
+    let out = edit(&archive, &EditOpts { cuts: vec![(150, 2150)], ..Default::default() }).unwrap();
+    let at150: Vec<String> = out.doc.events.iter().filter(|e| e.t == 150).filter_map(|e| match &e.payload {
+        EventPayload::Tile(t) => t.a.clone(),
+        _ => None,
+    }).collect();
+    assert_eq!(at150, vec![format!("{:016x}", 2), format!("{:016x}", 3)]);
+}
+
+/// The library's trim is the intersection with the recording too.
+#[test]
+fn trim_past_the_end_ends_at_the_end() {
+    let tree = DomNode::Element { id: 1, tag: "#doc".into(), attrs: BTreeMap::new(), children: vec![], ns: None };
+    let a = base_archive(tree, vec![]);
+    let d = a.doc.computed_duration_ms();
+    assert!(d > 10);
+    let out = edit(&a, &EditOpts { trim: Some((d / 2, 999_000)), ..Default::default() }).unwrap();
+    assert_eq!(out.doc.meta.duration_ms, d - d / 2);
+    assert!(edit(&a, &EditOpts { trim: Some((d + 1, d + 5)), ..Default::default() }).is_err());
 }

@@ -32,6 +32,29 @@ domcast opt clean.dcast -o opt.dcast
 domcast export opt.dcast -o demo.html
 ```
 
+### Freeze One Moment as a Static Page
+For a docs page, an issue, or a crawlable snapshot, export the DOM itself at one instant: no
+player, no script, no network, text selectable, assets inlined.
+```bash
+domcast export opt.dcast --at 3.2s -o page.html --json   # report: viewport, scroll, approximations
+```
+Open it at the reported `viewport` to match the recording exactly. Inner scrolled elements open at
+scroll 0 (listed in `approximations`).
+
+### Experimental: Another Viewport or Theme
+```bash
+domcast export opt.dcast -o mobile.html --viewport 390x844 --theme dark          # player bundle
+domcast export opt.dcast --at 3.2s -o mobile-page.html --viewport 390x844 --theme dark
+```
+Layout reflows live for the new size and evaluates `prefers-color-scheme` for the new theme.
+Recorded scroll offsets are applied as-is and the cursor follows its target element, so both are
+approximate. In code:
+```js
+import { retarget, retargetCursor } from "@domcast/player/extras";
+const player = await createPlayer(el, { src, transform: retarget({ viewport: { w: 390, h: 844 }, colorScheme: "dark" }) });
+const cur = retargetCursor(player); // cur.cursor() follows the pointer's target element
+```
+
 ## 3. Programmatic Search & Copy Mode (`@domcast/player`)
 
 Build custom docs chrome around real DOM search:

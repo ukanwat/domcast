@@ -5,6 +5,7 @@
 **/.turbo
 *.dcast
 !bench/fixtures/*.dcast
+!crates/*/tests/fixtures/*.dcast
 !site/rec/*.dcast
 .DS_Store
 .worktrees
@@ -14,3 +15,5 @@
 *.gif
 !docs/media/*.gif
 /tmp
+
+!packages/core/tests/fixtures/*.dcast

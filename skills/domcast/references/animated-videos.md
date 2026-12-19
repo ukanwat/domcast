@@ -135,7 +135,7 @@ window.__domcastRender = async (ms) => {
 ## 5. Preview & Export Checklist
 
 1. Verify PII is stripped first: `domcast patch raw.dcast -o clean.dcast --spec patches.json --verify-no-pii`.
-2. Preview locally with auto-reload: `domcast play clean.dcast --wrapper ./scene.html --port 4173`.
+2. Preview locally with auto-reload: `domcast play clean.dcast --browser --watch --wrapper ./scene.html --port 4173`.
 3. Render final output:
    ```bash
    domcast export clean.dcast -o launch.mp4 --wrapper ./scene.html --fps 60 --dpr 2

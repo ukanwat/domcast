@@ -157,6 +157,11 @@ export interface PtrPayload {
   label?: string;
   hover?: number[];
   focus?: number;
+  /** The focused element matches `:focus-visible`. */
+  fv?: boolean;
+  tx?: number;
+  ty?: number;
+  loc?: unknown;
 }
 
 export interface SelPayload {
@@ -173,6 +178,32 @@ export interface CanPayload {
   asset: string;
   w: number;
   h: number;
+}
+
+/** One coded frame of an element's pixel tile track (asset `a`; `codec` on key frames is the WebCodecs codec string). */
+export interface TilePayload {
+  epoch: number;
+  id: number;
+  w: number;
+  h: number;
+  /** Content box `[w, h]` in CSS px (key frames). */
+  box?: [number, number];
+  a?: string;
+  key?: boolean;
+  codec?: string;
+  drm?: boolean;
+}
+
+/** Full playback state of a media element whose bytes are packed; `k` is the reason. */
+export interface MediaPayload {
+  epoch: number;
+  id: number;
+  k: "play" | "pause" | "seeked" | "rate" | "vol" | "ended" | "time";
+  ct: number;
+  p: boolean;
+  r?: number;
+  vol?: number;
+  muted?: boolean;
 }
 
 export interface NavPayload {
@@ -216,6 +247,8 @@ export type DcastEvent =
   | [number, "sel", SelPayload]
   | [number, "vp", DcastViewport]
   | [number, "can", CanPayload]
+  | [number, "tile", TilePayload]
+  | [number, "media", MediaPayload]
   | [number, "nav", NavPayload]
   | [number, "log", LogPayload]
   | [number, "net", NetPayload]
@@ -227,6 +260,19 @@ export interface DcastDocument {
   assets: Record<string, AssetEntry>;
   audio?: AudioTrack[];
   events: DcastEvent[];
+  annotations?: DcastAnnotation[];
+}
+
+/** Data-only timeline annotation (SCHEMA.md §2). The player exposes it, never paints it. */
+export interface DcastAnnotation {
+  id: string;
+  t: number;
+  dur?: number;
+  kind: "note" | "chapter" | "callout" | (string & {});
+  text: string;
+  /** Node id in the epoch active at `t` and/or a CSS selector. */
+  target?: { id?: number; sel?: string };
+  meta?: unknown;
 }
 
 export interface DecodedDcast {
@@ -255,6 +301,13 @@ export interface PlayerOptions {
   loop?: boolean;
   rate?: number;
   muted?: boolean;
+  /** Inflate cap for the file's JSON section (default 512 MiB; it is also capped at 64× its compressed size). */
+  maxJsonBytes?: number;
+  /** Rewrites the decoded document before anything renders (e.g. `retarget()` from
+   *  `@domcast/player/extras`). Must return a valid document; the original is not reused. */
+  transform?: (doc: DcastDocument) => DcastDocument;
+  /** URL of `media.min.js` (pixel tiles + synced media), loaded only for recordings that need it. Default: next to the player script. */
+  mediaModule?: string;
 }
 
 export interface ScreenBox {
@@ -348,10 +401,20 @@ export interface StateEvent {
 export interface TimeEvent {
   ms: number;
   durationMs: number;
+  /** Set when playback (not a seek) moved time continuously from `from` to `ms`. */
+  from?: number;
+}
+
+/** A recorded link was clicked in the replay. Replays never navigate; the embedder decides. */
+export interface LinkEvent {
+  ms: number;
+  href: string;
+  nodeId?: number;
 }
 
 export interface PlayerEventMap {
   click: ClickEvent;
+  link: LinkEvent;
   navigate: NavigateEvent;
   marker: MarkerEvent;
   console: ConsoleEvent;
@@ -402,5 +465,7 @@ export interface DomcastPlayer {
     fn: (payload: PlayerEventMap[K]) => void,
   ): () => void;
   meta(): PlayerMeta;
+  /** The decoded (and transformed) document being played. Treat as read-only. */
+  doc(): DcastDocument;
   destroy(): void;
 }

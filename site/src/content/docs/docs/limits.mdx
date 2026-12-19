@@ -8,8 +8,13 @@ description: What domcast can't do, and answers to common questions.
 - **Recording is Chromium-only.** domcast reads pages through the Chrome DevTools protocol, so it records
   in Chrome, Chromium, or anything that exposes CDP. Playback is plain browser JavaScript.
   {/* TODO(verify): test playback in Firefox and Safari and say so here. */}
-- **DRM video can't be captured.** Canvas is stored as image snapshots, not DOM.
-  {/* TODO(merge): video tiles for canvas / WebGL / MSE video land from w3-tiles. */}
+- **Some elements are pixels.** Canvas, WebGL and video without a file (MSE, `blob:`) have no DOM to
+  record, so the CLI stores them as VP9 video tiles cut from Chrome's own compositor, and the player
+  decodes them with WebCodecs (`media.min.js`, loaded only when a recording has them). Video with a
+  real file plays the file itself, in sync. Builds without the `tiles` feature, and the WebAssembly
+  engine, store canvases as WebP snapshots instead.
+- **DRM video can't be captured.** Its pixels are protected, so the player shows a labelled
+  placeholder in its box.
 - **A replay is a document, not the app.** Page scripts don't run, so you can't click into a recording
   and keep using it.
 - **Only what loaded is in the file.** An image the page never fetched (say, lazy-loaded below the fold)

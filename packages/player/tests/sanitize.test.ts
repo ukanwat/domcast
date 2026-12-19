@@ -12,6 +12,7 @@ import {
 } from "../src/sanitize";
 import type { DcastDocument } from "../src/types";
 import { makeDoc, makeFrame } from "./helpers";
+import { mapStatePseudos } from "../src/sanitize";
 
 describe("Zero-trust sanitizer & XSS torture suite", () => {
   let mount: HTMLDivElement | null = null;
@@ -32,6 +33,7 @@ describe("Zero-trust sanitizer & XSS torture suite", () => {
 
     expect(isForbiddenAttr("onclick")).toBe(true);
     expect(isForbiddenAttr("ONERROR")).toBe(true);
+    expect(isForbiddenAttr("autofocus")).toBe(true);
     expect(isForbiddenAttr("srcdoc")).toBe(true);
     expect(isForbiddenAttr("class")).toBe(false);
 
@@ -244,5 +246,34 @@ describe("Zero-trust sanitizer & XSS torture suite", () => {
     expect(doc.getElementById("mut-div")?.textContent).toBe("hi");
 
     player.destroy();
+  });
+});
+
+describe("mapStatePseudos", () => {
+  it("rewrites state pseudo-classes in style-rule selectors only", () => {
+    expect(mapStatePseudos("a:hover,b:FOCUS-within>i:focus{color:red}")).toBe(
+      "a.dc-hover,b.dc-focus-within>i.dc-focus{color:red}",
+    );
+    expect(mapStatePseudos(".x{&:active{color:red}a:hover{b:c}}")).toBe(".x{&.dc-active{color:red}a.dc-hover{b:c}}");
+    expect(mapStatePseudos(":not(:defined){}x:defined{}")).toBe(":not(:not([data-dc-undefined])){}x:not([data-dc-undefined]){}");
+    expect(mapStatePseudos(":is(a:focus-visible):hover::before{}")).toBe(":is(a.dc-focus-visible).dc-hover::before{}");
+  });
+
+  it("leaves at-rules, declarations, strings, comments, escapes and pseudo-element states alone", () => {
+    const keep = [
+      "@media (hover:hover) and (any-hover:hover){a{color:red}}",
+      "@supports selector(:hover){}",
+      '[title=":hover"]{}',
+      "/* a:hover{} */",
+      ".hover\\:bg:focus-x{}",
+      "::-webkit-scrollbar-thumb:hover{}",
+      "::part(x):hover{}",
+      "a{background:url(data:image/svg+xml;utf8,<svg>a:hover{}</svg>)}",
+      "a{color:red}",
+      "color:red",
+    ];
+    for (const css of keep) expect(mapStatePseudos(css)).toBe(css);
+    expect(mapStatePseudos(".hover\\:u:hover{}")).toBe(".hover\\:u.dc-hover{}");
+    expect(mapStatePseudos("::-webkit-scrollbar:hover,a:hover{}")).toBe("::-webkit-scrollbar:hover,a.dc-hover{}");
   });
 });

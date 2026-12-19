@@ -1,6 +1,6 @@
 use domcast_format::{
     AudioKind, AudioTrack, DcastArchive, DcastError, DcastEvent, EventPayload, FLAG_HAS_AUDIO,
-    FLAG_HAS_TRACE, FLAG_SANITIZED, KfEvent, Result, reconstruct_at,
+    FLAG_HAS_TRACE, FLAG_SANITIZED, KfEvent, Result, reconstruct_at, retime_annotations,
 };
 
 #[derive(Debug, Clone)]
@@ -29,15 +29,26 @@ pub struct EditOpts {
     pub audio_additions: Vec<AudioAddition>,
 }
 
+/// `compress_idle` setting for a pause threshold: pauses longer than `threshold_ms`
+/// collapse to a third of it, capped at 500ms.
+pub fn compress_idle_opts(threshold_ms: u64) -> (u64, u64) {
+    (threshold_ms, (threshold_ms / 3).min(500))
+}
+
 /// Applies trim, cut, idle compression, speed scaling, and audio additions to an archive.
 pub fn edit(archive: &DcastArchive, opts: &EditOpts) -> Result<DcastArchive> {
     let mut out = archive.clone();
 
     // 1. Trim to [start, end].
     if let Some((start, end)) = opts.trim {
-        if start > end {
+        // The part of the request inside the recording; never extended past its end.
+        let duration = out.doc.computed_duration_ms();
+        let (start, end) = (start.min(duration), end.min(duration));
+        if start >= end {
             return Err(DcastError::InvalidSelector(format!(
-                "invalid trim range {start}..{end}"
+                "trim range {}..{} does not overlap the recording (0..{duration})",
+                opts.trim.unwrap().0,
+                opts.trim.unwrap().1
             )));
         }
         apply_trim(&mut out, start, end)?;
@@ -108,7 +119,9 @@ fn apply_trim(archive: &mut DcastArchive, start: u64, end: u64) -> Result<()> {
 
     let mut kept = Vec::new();
     if let Some(kf) = start_kf {
+        let epoch = kf.payload.epoch().unwrap_or(0);
         kept.push(kf);
+        kept.extend(carried_state(&archive.doc.events, start, epoch, 0));
     }
     for mut ev in std::mem::take(&mut archive.doc.events) {
         if ev.t >= start && ev.t <= end {
@@ -148,6 +161,12 @@ fn apply_trim(archive: &mut DcastArchive, start: u64, end: u64) -> Result<()> {
         }
     });
 
+    retime_annotations(
+        &mut archive.doc.annotations,
+        |t| t >= start && t <= end,
+        |t| t.clamp(start, end) - start,
+    );
+
     // Update audio tracks.
     for track in &mut archive.doc.audio {
         if track.start_ms < start {
@@ -161,6 +180,40 @@ fn apply_trim(archive: &mut DcastArchive, start: u64, end: u64) -> Result<()> {
 
     archive.doc.meta.duration_ms = end - start;
     Ok(())
+}
+
+/// State that a synthesized keyframe at `at` does not carry, restamped to `new_t`: each pixel
+/// tile's decode chain (its last key frame up to its last frame at or before `at`; a delta
+/// frame alone is undecodable) and each media element's playback state, advanced to `at`.
+fn carried_state(events: &[DcastEvent], at: u64, epoch: u32, new_t: u64) -> Vec<DcastEvent> {
+    use std::collections::BTreeMap;
+    let mut chains: BTreeMap<u32, Vec<DcastEvent>> = BTreeMap::new();
+    let mut media: BTreeMap<u32, DcastEvent> = BTreeMap::new();
+    for ev in events.iter().filter(|e| e.t <= at && e.payload.epoch() == Some(epoch)) {
+        match &ev.payload {
+            EventPayload::Tile(t) => {
+                let chain = chains.entry(t.id).or_default();
+                if t.key {
+                    chain.clear();
+                }
+                chain.push(DcastEvent::new(new_t, ev.payload.clone()));
+            }
+            EventPayload::Media(m) => {
+                let mut m = m.clone();
+                if !m.p {
+                    m.ct += (at - ev.t) as f64 / 1000.0 * m.r;
+                }
+                media.insert(m.id, DcastEvent::new(new_t, EventPayload::Media(m)));
+            }
+            _ => {}
+        }
+    }
+    chains
+        .into_values()
+        .filter(|c| c.first().is_some_and(|e| matches!(&e.payload, EventPayload::Tile(t) if t.key)))
+        .flatten()
+        .chain(media.into_values())
+        .collect()
 }
 
 fn apply_cut(archive: &mut DcastArchive, start: u64, end: u64) -> Result<()> {
@@ -180,13 +233,15 @@ fn apply_cut(archive: &mut DcastArchive, start: u64, end: u64) -> Result<()> {
     let has_events_after = archive.doc.events.iter().any(|e| e.t >= end);
     let bridge_kf = if has_events_after && !has_kf_at_end {
         reconstruct_at(&archive.doc, end).ok().map(|dom| {
-            DcastEvent::new(
+            let mut bridge = vec![DcastEvent::new(
                 start,
                 EventPayload::Kf(KfEvent {
                     epoch: dom.epoch,
                     frame: dom.to_frame_snapshot(),
                 }),
-            )
+            )];
+            bridge.extend(carried_state(&archive.doc.events, end, dom.epoch, start));
+            bridge
         })
     } else {
         None
@@ -199,8 +254,8 @@ fn apply_cut(archive: &mut DcastArchive, start: u64, end: u64) -> Result<()> {
             kept.push(ev);
         } else if ev.t >= end {
             if !inserted_bridge {
-                if let Some(kf) = bridge_kf.clone() {
-                    kept.push(kf);
+                if let Some(bridge) = bridge_kf.clone() {
+                    kept.extend(bridge);
                 }
                 inserted_bridge = true;
             }
@@ -230,6 +285,11 @@ fn apply_cut(archive: &mut DcastArchive, start: u64, end: u64) -> Result<()> {
             false
         }
     });
+    retime_annotations(
+        &mut archive.doc.annotations,
+        |t| t < start || t >= end,
+        |t| if t < start { t } else if t >= end { t - cut_len } else { start },
+    );
     for track in &mut archive.doc.audio {
         if track.start_ms >= end {
             track.start_ms -= cut_len;
@@ -281,6 +341,7 @@ fn apply_compress_idle(archive: &mut DcastArchive, threshold_ms: u64, target_ms:
     for a in &mut archive.doc.audio {
         a.start_ms = map_t(a.start_ms);
     }
+    retime_annotations(&mut archive.doc.annotations, |_| true, map_t);
     // Trailing idle (after the last event) is an idle gap too.
     let mut new_duration = map_t(duration);
     let tail = duration.saturating_sub(prev_t);
@@ -362,6 +423,7 @@ fn apply_speed(
     for a in &mut archive.doc.audio {
         a.start_ms = map_t(a.start_ms);
     }
+    retime_annotations(&mut archive.doc.annotations, |_| true, map_t);
     archive.doc.meta.duration_ms = map_t(max_t);
     Ok(())
 }
@@ -436,6 +498,15 @@ pub fn concat(archives: Vec<DcastArchive>) -> Result<DcastArchive> {
         for mut marker in part.doc.meta.markers {
             marker.t = marker.t.saturating_add(t_offset);
             base.doc.meta.markers.push(marker);
+        }
+        for mut ann in part.doc.annotations {
+            ann.t = ann.t.saturating_add(t_offset);
+            // Annotation ids are unique per file; a clashing id from a later part gets the
+            // part's epoch bump as a suffix.
+            if base.doc.annotations.iter().any(|a| a.id == ann.id) {
+                ann.id = format!("{}-{part_epoch_bump}", ann.id);
+            }
+            base.doc.annotations.push(ann);
         }
 
         // Merge events with timestamp offset + bumped epoch.

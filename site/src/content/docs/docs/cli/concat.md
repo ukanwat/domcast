@@ -2,7 +2,7 @@
 title: concat
 description: Join recordings.
 sidebar:
-  order: 7
+  order: 9
 ---
 
 Joins recordings into one timeline, in order. Each input keeps its own pages; the result's

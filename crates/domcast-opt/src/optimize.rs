@@ -1,4 +1,4 @@
-use crate::css::{collect_used_font_families, prune_unused_font_faces, rewrite_css_asset_urls, rewrite_pseudo_states};
+use crate::css::{collect_used_font_families, prune_unused_font_faces, rewrite_css_asset_urls};
 use crate::font::{collect_used_codepoints, is_font_asset, subset_font};
 use domcast_format::{
     ASSET_URL_PREFIX, AssetEntry, DcastArchive, DcastDocument, DcastEvent, DomNode, EventPayload,
@@ -20,8 +20,6 @@ pub struct OptimizeOpts {
     pub subset_fonts: bool,
     /// Prune unused `@font-face` rules.
     pub prune_font_faces: bool,
-    /// Augment `:hover`/`:focus`/`:active` selectors with `.dc-hover`/`.dc-focus`/`.dc-active`.
-    pub rewrite_pseudo_states: bool,
     /// Transcode raster PNG/JPEG assets to WebP when smaller.
     pub transcode_webp: bool,
 }
@@ -33,7 +31,6 @@ impl Default for OptimizeOpts {
             keyframe_every_ms: 5000,
             subset_fonts: true,
             prune_font_faces: true,
-            rewrite_pseudo_states: true,
             transcode_webp: true,
         }
     }
@@ -57,7 +54,6 @@ pub struct OptimizeStats {
 
 /// Optimizes a `.dcast` archive:
 /// - prunes unused `@font-face` blocks
-/// - rewrites `:hover`/`:focus`/`:active` pseudo-states for virtual cursor replay
 /// - garbage-collects unreferenced assets & deduplicates by SHA-256
 /// - transcodes PNG/JPEG raster assets to WebP when smaller
 /// - subsets TTF/OTF/WOFF1/WOFF2 font assets to the exact rendered Unicode codepoints
@@ -81,23 +77,21 @@ pub fn optimize(archive: &DcastArchive, opts: &OptimizeOpts) -> Result<(DcastArc
         stats.font_faces_pruned = pruned;
     }
 
-    // 2. Augment :hover / :focus / :active selectors for virtual cursor replay.
-    if opts.rewrite_pseudo_states {
-        map_all_css(&mut out.doc, |css| (rewrite_pseudo_states(css), 0));
-    }
+    // Interaction pseudo-classes (`:hover`, ...) stay as written: the player maps them onto the
+    // recorded state at replay (SCHEMA §5).
 
-    // 3. Garbage-collect unreferenced assets.
+    // 2. Garbage-collect unreferenced assets.
     let gc1 = gc_unreferenced_assets(&mut out);
     stats.gc_removed_assets += gc1;
 
-    // 4. SHA-256 deduplicate remaining assets (in case identical bytes exist under different keys).
+    // 3. SHA-256 deduplicate remaining assets (in case identical bytes exist under different keys).
     let (dedup_count, dedup_map) = dedup_assets_by_sha256(&mut out);
     stats.deduped_assets += dedup_count;
     if !dedup_map.is_empty() {
         apply_asset_remap(&mut out.doc, &dedup_map);
     }
 
-    // 5. Transcode PNG/JPEG raster assets to WebP when strictly smaller.
+    // 4. Transcode PNG/JPEG raster assets to WebP when strictly smaller.
     let mut replace_map: HashMap<String, String> = HashMap::new();
     if opts.transcode_webp {
         let keys: Vec<String> = out.doc.assets.keys().cloned().collect();
@@ -129,7 +123,7 @@ pub fn optimize(archive: &DcastArchive, opts: &OptimizeOpts) -> Result<(DcastArc
         }
     }
 
-    // 6. Native Rust Unicode font subsetting.
+    // 5. Native Rust Unicode font subsetting.
     if opts.subset_fonts {
         let used_chars = collect_used_codepoints(&out.doc);
         let keys: Vec<String> = out.doc.assets.keys().cloned().collect();
@@ -158,16 +152,16 @@ pub fn optimize(archive: &DcastArchive, opts: &OptimizeOpts) -> Result<(DcastArc
         }
     }
 
-    // 7. Second GC pass to drop old pre-transcode / pre-subset assets.
+    // 6. Second GC pass to drop old pre-transcode / pre-subset assets.
     let gc2 = gc_unreferenced_assets(&mut out);
     stats.gc_removed_assets += gc2;
 
-    // 8. Rebalance periodic keyframes for O(1) backward seek.
+    // 7. Rebalance periodic keyframes for O(1) backward seek.
     if opts.keyframe_every_ms > 0 {
         stats.keyframes_inserted = rebalance_keyframes(&mut out.doc, opts.keyframe_every_ms)?;
     }
 
-    // 9. Re-run sanitizer so output is guaranteed clean.
+    // 8. Re-run sanitizer so output is guaranteed clean.
     out.sanitize();
     out.rebuild_asset_offsets()?;
 
@@ -227,6 +221,10 @@ pub fn collect_referenced_assets(doc: &DcastDocument) -> BTreeSet<String> {
                         extract_asset_hashes(v, &mut refs);
                     }
                 }
+                // Text changes of <style> elements can carry asset URLs.
+                for (_id, text) in &m.txt {
+                    extract_asset_hashes(text, &mut refs);
+                }
             }
             EventPayload::Css(c) => {
                 if let Some(css) = &c.css {
@@ -238,6 +236,9 @@ pub fn collect_referenced_assets(doc: &DcastDocument) -> BTreeSet<String> {
             }
             EventPayload::Can(can) => {
                 refs.insert(can.asset.clone());
+            }
+            EventPayload::Tile(tile) => {
+                refs.extend(tile.a.clone());
             }
             _ => {}
         }
@@ -397,6 +398,11 @@ fn apply_asset_remap(doc: &mut DcastDocument, hash_map: &HashMap<String, String>
             EventPayload::Can(can) => {
                 if let Some(new_h) = hash_map.get(&can.asset) {
                     can.asset = new_h.clone();
+                }
+            }
+            EventPayload::Tile(tile) => {
+                if let Some(new_h) = tile.a.as_ref().and_then(|a| hash_map.get(a)) {
+                    tile.a = Some(new_h.clone());
                 }
             }
             _ => {}
