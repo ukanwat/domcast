@@ -865,6 +865,7 @@ async fn cmd_rec(
         "self_check": report.self_check,
         "capture": report.reads,
         "unresolved_refs": report.unresolved.len(),
+        "frames_loading_at_stop": report.frames_loading_at_stop,
     });
     if !faithful {
         return Err(CliError::policy(
@@ -2063,6 +2064,7 @@ async fn cmd_verify_live(args: VerifyArgs, json_mode: bool) -> Result<(), CliErr
         "self_check": report.self_check,
         "capture": report.reads,
         "unresolved_refs": report.unresolved.len(),
+        "frames_loading_at_stop": report.frames_loading_at_stop,
         "violations": violations,
     });
     if json_mode {

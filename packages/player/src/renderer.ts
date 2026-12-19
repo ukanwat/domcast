@@ -1049,6 +1049,9 @@ export class DcastRenderer {
           continue;
         }
 
+        // An add of a node id that already exists is a move: the live node (and any live
+        // node of the added subtree) leaves its old place first, so nothing is ever duplicated.
+        this.detachExisting(n);
         const parentEl = parent.nodeType === 1 ? (parent as Element) : null;
         const pNs = parentEl?.namespaceURI === SVG_NS && parentEl.tagName.toLowerCase() !== "foreignobject"
           ? "svg"
@@ -1508,6 +1511,25 @@ export class DcastRenderer {
   private registerNode(id: number, node: Node): void {
     this.nodeMap.set(id, node);
     this.nodeToId.set(node, id);
+  }
+
+  private detachExisting(n: DomNode): void {
+    const stack: DomNode[] = [n];
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      const live = this.nodeMap.get(cur[0]);
+      if (live && live.nodeType !== 11) {
+        this.unregisterSubtree(live);
+        live.parentNode?.removeChild(live);
+      }
+      if (cur[1] === "#s") {
+        const kids = (cur as [number, "#s", string, number[]?, DomNode[]?])[4];
+        if (kids) stack.push(...kids);
+      } else if (cur[1] !== "#t" && cur[1] !== "#c" && cur[1] !== "#d" && cur[1] !== "#f") {
+        const kids = (cur as [number, string, Record<string, string>?, DomNode[]?])[3];
+        if (kids) stack.push(...kids);
+      }
+    }
   }
 
   private unregisterSubtree(node: Node): void {

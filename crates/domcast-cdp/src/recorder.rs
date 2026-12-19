@@ -103,6 +103,9 @@ impl CdpTransport for WsTransport {
 pub struct RecordReport {
     pub self_check: Option<crate::engine::SelfCheck>,
     pub reads: crate::engine::ReadStats,
+    /// Frames still mid-navigation when the recording stopped (after waiting up to 3 s): the
+    /// final state includes their partial documents.
+    pub frames_loading_at_stop: usize,
     /// References in the document the browser never loaded (stripped, not fetched).
     pub unresolved: Vec<String>,
     /// The final engine state read (the instant the recording ends).
@@ -252,6 +255,13 @@ impl CdpRecorder {
     pub async fn stop_with_report(mut self) -> Result<(DcastArchive, RecordReport), RecorderError> {
         // Let in-flight events land, then stop the event loop; `finish` does a final state read.
         tokio::time::sleep(Duration::from_millis(100)).await;
+        // End on a consistent state: frames mid-navigation get (bounded) time to settle; any
+        // still loading are reported, never silently counted.
+        let settle = Instant::now() + Duration::from_secs(3);
+        while self.session.loading_frames().await > 0 && Instant::now() < settle {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let frames_loading_at_stop = self.session.loading_frames().await;
         for t in self.tasks.drain(..) {
             t.abort();
         }
@@ -269,6 +279,7 @@ impl CdpRecorder {
             return Err(RecorderError::NoKeyframe);
         }
         let report = RecordReport {
+            frames_loading_at_stop,
             self_check: pending.self_check.clone(),
             reads: self.session.read_stats().await,
             final_frame: pending.final_frame.clone(),

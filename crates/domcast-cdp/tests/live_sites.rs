@@ -298,6 +298,8 @@ struct SiteResult {
     /// first keyframe, e.g. lazy sections).
     t0_word_ratio: f64,
     ssim: f64,
+    /// No drift, no late reads, no unreadable frame (what `rec` requires to exit 0).
+    faithful: bool,
     self_check: String,
     reads: String,
     side_png: PathBuf,
@@ -430,6 +432,7 @@ html, body {{ margin: 0; padding: 0; width: {W}px; height: {H}px; overflow: hidd
         },
         t0_word_ratio: t0.word_ratio(&truth),
         ssim: ssim(&live_png, &end_png),
+        faithful: r.drift == 0 && r.late_reads == 0 && r.unreadable_frames == 0,
         self_check: check
             .map(|c| format!("{} ({}/{})", if c.ok { "ok" } else { "DRIFT" }, c.replayed_nodes, c.expected_nodes))
             .unwrap_or_else(|| "-".into()),
@@ -479,7 +482,7 @@ async fn live_site_fidelity() {
         );
         eprintln!("{row}");
         rows.push(row);
-        if r.element_ratio < 1.0 || r.word_ratio < 1.0 || r.t0_kf_ratio < 1.0 || !r.self_check.starts_with("ok") {
+        if r.element_ratio < 1.0 || r.word_ratio < 1.0 || r.t0_kf_ratio < 1.0 || !r.self_check.starts_with("ok") || !r.faithful {
             failures.push(r.name.clone());
         }
     }

@@ -505,6 +505,8 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     last_release_t: u64,
 
     captured: HashSet<String>,
+    /// Frames (page frames, and `session|frame` of child sessions) currently loading.
+    loading_frames: HashSet<String>,
     /// The main-frame navigation failed (URL and reason).
     nav_error: Option<String>,
     /// Child sessions given up as unreadable (until they attach again).
@@ -638,6 +640,7 @@ impl<S: EventSink> RecorderEngine<S> {
             unsuccessful: HashSet::new(),
             unreadable: HashSet::new(),
             nav_error: None,
+            loading_frames: HashSet::new(),
             pending_requests: HashMap::new(),
             net: HashMap::new(),
         }
@@ -738,6 +741,11 @@ impl<S: EventSink> RecorderEngine<S> {
                 CdpCommand::new("Page.navigate", json!({ "url": url }), Followup::Navigate).required()
             })
             .collect()
+    }
+
+    /// Frames still loading (a document mid-navigation is not a consistent state to end on).
+    pub fn loading_frames(&self) -> usize {
+        self.loading_frames.len()
     }
 
     /// A main-frame navigation failed (DNS, connection, TLS, ...): the page shown is the
@@ -1222,6 +1230,14 @@ impl<S: EventSink> RecorderEngine<S> {
                     self.doc_started = now_ms;
                 }
                 self.trigger(now_ms);
+                Vec::new()
+            }
+            "Page.frameStartedLoading" => {
+                self.loading_frames.insert(str_at(p, "/frameId"));
+                Vec::new()
+            }
+            "Page.frameStoppedLoading" => {
+                self.loading_frames.remove(&str_at(p, "/frameId"));
                 Vec::new()
             }
             "Page.loadEventFired" => {
@@ -2243,6 +2259,19 @@ impl<S: EventSink> RecorderEngine<S> {
     /// Diff of a subtree read: only `units` are serialized and diffed (each replaces its
     /// counterpart in the shown tree), and `alone` nodes only by their own content.
     fn emit_subtree_diff(&mut self, units: &[u32], alone: &[u32], t: u64) {
+        // Decided before anything is touched: a unit missing from the shown tree or the state,
+        // or units nested in the shown tree (a move the shown tree does not reflect yet), diff
+        // the whole document instead.
+        let consistent = self.shown.as_ref().is_some_and(|shown| {
+            units.iter().all(|u| self.mirror.nodes.contains_key(u))
+                && units.iter().all(|u| {
+                    let Some(node) = find(&shown.tree, *u) else { return false };
+                    units.iter().all(|v| v == u || find(node, *v).is_none())
+                })
+        });
+        if !consistent {
+            return self.emit_diff(t, false);
+        }
         let vp = self.vp();
         let ctx = Ctx {
             sheets: &self.sheets,
@@ -2297,8 +2326,21 @@ impl<S: EventSink> RecorderEngine<S> {
             }
         }
         if whole {
-            // A unit outside the shown tree (should not happen): diff the whole document.
+            // A unit the state cannot serialize: diff the whole document.
             return self.emit_diff(t, false);
+        }
+        // An added node still live elsewhere in the shown tree moved (its old parent is not
+        // re-read in this batch): remove the stale instance, in the shown tree and in the
+        // mutation (`rem` applies before `add`), so nothing is ever shown twice.
+        let mut added = HashSet::new();
+        for a in &m.add {
+            collect_ids(&a.n, &mut added);
+        }
+        if !added.is_empty() {
+            let fresh: HashSet<u32> = units.iter().copied().collect();
+            for id in remove_stale(&mut shown.tree, &added, &fresh) {
+                m.rem.push(id);
+            }
         }
         m.rem.sort_unstable();
         m.rem.dedup();
@@ -3184,7 +3226,9 @@ impl<S: EventSink> RecorderEngine<S> {
     }
 
     fn on_detached(&mut self, p: &Value, now_ms: u64) -> Vec<CdpCommand> {
-        self.unreadable.remove(&str_at(p, "/sessionId"));
+        let session = str_at(p, "/sessionId");
+        self.loading_frames.retain(|f| !f.starts_with(&format!("{session}|")));
+        self.unreadable.remove(&session);
         if let Some(frame) = self.child_sessions.remove(&str_at(p, "/sessionId")) {
             if let Some(old) = self.child_frames.remove(&frame) {
                 for id in old.nodes.keys() {
@@ -3236,6 +3280,14 @@ impl<S: EventSink> RecorderEngine<S> {
                 self.read_sheet(&sid)
             }
             "CSS.styleSheetChanged" | "CSS.styleSheetRemoved" => self.handle_event_from(None, method, p, now_ms),
+            "Page.frameStartedLoading" => {
+                self.loading_frames.insert(format!("{session}|{}", str_at(p, "/frameId")));
+                Vec::new()
+            }
+            "Page.frameStoppedLoading" => {
+                self.loading_frames.remove(&format!("{session}|{}", str_at(p, "/frameId")));
+                Vec::new()
+            }
             "Network.responseReceived" => {
                 let req = format!("{session}|{}", str_at(p, "/requestId"));
                 let url = str_at(p, "/response/url");
@@ -3674,6 +3726,40 @@ pub(crate) fn is_sensitive_field(mirror: &Mirror, id: u32) -> bool {
 
 /// Auto-attach child targets (out-of-process iframes) flattened onto this connection, paused
 /// until their capture setup ran.
+/// Ids of a `.dcast` subtree (frame documents excluded: they have their own id space use).
+fn collect_ids(n: &DomNode, out: &mut HashSet<u32>) {
+    let mut stack = vec![n];
+    while let Some(n) = stack.pop() {
+        out.insert(n.id());
+        if let DomNode::Element { children, .. } | DomNode::ShadowRoot { children, .. } = n {
+            stack.extend(children);
+        }
+    }
+}
+
+/// Detaches (topmost) nodes whose id is in `ids` but which lie outside the subtrees rooted at
+/// `fresh` ids; returns their ids.
+fn remove_stale(root: &mut DomNode, ids: &HashSet<u32>, fresh: &HashSet<u32>) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut stack: Vec<&mut DomNode> = vec![root];
+    while let Some(n) = stack.pop() {
+        if fresh.contains(&n.id()) {
+            continue;
+        }
+        if let DomNode::Element { children, .. } | DomNode::ShadowRoot { children, .. } = n {
+            children.retain(|c| {
+                let stale = ids.contains(&c.id()) && !fresh.contains(&c.id());
+                if stale {
+                    out.push(c.id());
+                }
+                !stale
+            });
+            stack.extend(children.iter_mut());
+        }
+    }
+    out
+}
+
 /// Elements with live values a subtree read must read (value, checked, selection, currentSrc).
 fn is_value_bearing(tag: &str) -> bool {
     matches!(

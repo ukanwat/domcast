@@ -255,6 +255,18 @@ impl Mirror {
         removed
     }
 
+    fn unlink_child(&mut self, parent: u32, child: u32) {
+        if let Some(p) = self.nodes.get_mut(&parent) {
+            p.children.retain(|c| *c != child);
+            if let Kind::Element { shadow, content_doc, .. } = &mut p.kind {
+                shadow.retain(|c| *c != child);
+                if *content_doc == Some(child) {
+                    *content_doc = None;
+                }
+            }
+        }
+    }
+
     /// Keeps a node that left the state for describing late-resolved interaction targets.
     pub fn remember_removed(&mut self, id: u32, n: MNode) {
         if self.removed.len() >= REMOVED_KEPT {
@@ -282,9 +294,14 @@ impl Mirror {
     /// replaced root first, so nodes moved between replaced subtrees are not lost.
     pub fn merge_subtree(&mut self, id: u32, part: Mirror) {
         let parent = self.nodes.get(&id).and_then(|n| n.parent);
+        let in_part: std::collections::HashSet<u32> = part.nodes.keys().copied().collect();
         for (nid, mut n) in part.nodes {
             if nid == id {
                 n.parent = parent;
+            } else if let Some(old_parent) = self.nodes.get(&nid).and_then(|o| o.parent).filter(|p| !in_part.contains(p)) {
+                // Live elsewhere (its old parent was not re-read): it moved. Unlink it there,
+                // so no node is ever listed under two parents.
+                self.unlink_child(old_parent, nid);
             }
             self.nodes.insert(nid, n);
         }

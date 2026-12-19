@@ -318,3 +318,85 @@ fn heartbeat_rereads_sheets_and_top_layer() {
     assert!(methods.iter().any(|m| m == "CSS.getStyleSheetText"), "sheets re-read: {methods:?}");
     assert!(methods.iter().any(|m| m == "DOM.getTopLayerElements"), "top layer re-read: {methods:?}");
 }
+
+/// A move whose two DOM events are read in separate reads (insertion first) is a move in the
+/// stream: never an `add` of a live node, never a duplicate or a loss in the replay.
+#[test]
+fn a_move_read_in_two_batches_is_never_duplicated() {
+    use domcast_format::{DcastArchive, verify_mutation_consistency};
+    // body > div#a(10) > section(30) > "x"(31), div#b(20); then the section moves into #b.
+    let doc = |in_a: bool| {
+        let section = json!({ "nodeId": 30, "backendNodeId": 30, "nodeType": 1, "localName": "section", "nodeName": "SECTION", "children": [
+            { "nodeId": 31, "backendNodeId": 31, "nodeType": 3, "nodeValue": "x" }] });
+        let a = json!({ "nodeId": 10, "backendNodeId": 10, "nodeType": 1, "localName": "div", "nodeName": "DIV", "attributes": ["id", "a"], "children": if in_a { vec![section.clone()] } else { vec![] } });
+        let b = json!({ "nodeId": 20, "backendNodeId": 20, "nodeType": 1, "localName": "div", "nodeName": "DIV", "attributes": ["id", "b"], "children": if in_a { vec![] } else { vec![section] } });
+        json!({ "root": { "nodeId": 1, "backendNodeId": 1, "nodeType": 9, "nodeName": "#document", "documentURL": "https://app.test/", "children": [
+            { "nodeId": 2, "backendNodeId": 2, "nodeType": 1, "localName": "html", "nodeName": "HTML", "children": [
+                { "nodeId": 6, "backendNodeId": 6, "nodeType": 1, "localName": "body", "nodeName": "BODY", "children": [a, b] }] }] } })
+    };
+    let in_a = std::cell::Cell::new(true);
+    let run = |engine: &mut RecorderEngine<Collect>, cmds: Vec<CdpCommand>, now: u64| {
+        let mut q = cmds;
+        while !q.is_empty() {
+            let cmd = q.remove(0);
+            let d = doc(in_a.get());
+            let r = match &cmd.followup {
+                Followup::StructureA => Some(d),
+                Followup::Values => Some(json!({ "strings": [], "documents": [] })),
+                Followup::Metrics | Followup::SubtreeStructureDone => Some(json!({})),
+                Followup::ReadyState => Some(json!({ "result": { "value": "complete" } })),
+                Followup::Fonts | Followup::SubtreeDone | Followup::Scrollbar => Some(json!({ "result": { "value": 0 } })),
+                Followup::Subtree { root } => find_node(&d["root"], u64::from(*root)).map(|n| json!({ "node": n })),
+                _ => None,
+            };
+            let more = match &r {
+                Some(r) => engine.handle_response(cmd.followup, Ok(r), now),
+                None => engine.handle_response(cmd.followup, Err(()), now),
+            };
+            for (i, c) in more.into_iter().enumerate() {
+                q.insert(i, c);
+            }
+        }
+    };
+    let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    let setup = engine.setup_commands();
+    run(&mut engine, setup, 0);
+    let c = engine.tick(10);
+    run(&mut engine, c, 10);
+    let c = engine.tick(60);
+    run(&mut engine, c, 60);
+    assert!(engine.has_keyframe());
+
+    in_a.set(false);
+    // Only the insertion is known when the next read starts.
+    let ins = json!({ "parentNodeId": 20, "previousNodeId": 0, "node": { "nodeId": 30, "backendNodeId": 30, "nodeType": 1, "localName": "section", "childNodeCount": 1 } });
+    engine.handle_event("DOM.childNodeInserted", &ins, 100);
+    let c = engine.tick(150);
+    run(&mut engine, c, 150);
+    engine.handle_event("DOM.childNodeRemoved", &json!({ "parentNodeId": 10, "nodeId": 30 }), 160);
+    let c = engine.tick(200);
+    run(&mut engine, c, 200);
+    let fin = engine.finalize_commands();
+    run(&mut engine, fin, 300);
+    engine.end(300);
+
+    let sink = engine.sink();
+    let doc_ = domcast_format::DcastDocument {
+        v: 1,
+        meta: sink.meta.clone().unwrap(),
+        assets: Default::default(),
+        audio: Vec::new(),
+        events: sink.events.clone(),
+    };
+    let violations = verify_mutation_consistency(&doc_);
+    let muts: Vec<String> = sink.events.iter().filter(|e| matches!(e.payload, EventPayload::Mut(_))).map(|e| serde_json::to_string(e).unwrap()).collect();
+    assert!(violations.is_empty(), "{violations:?}\n{muts:#?}");
+    for t in [150, 200, 300] {
+        let vd = domcast_format::reconstruct_at(&doc_, engine.timeline_ms(t)).unwrap();
+        let html = vd.to_html(vd.root_id, 32);
+        assert_eq!(html.matches("<section").count(), 1, "@{t}: {html}");
+        assert!(html.contains(r#"<div id="b"><section>"#), "@{t}: {html}");
+    }
+    let _ = DcastArchive::new;
+}

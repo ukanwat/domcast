@@ -30,5 +30,5 @@ pub use state::{
     ClickSummary, ConsoleErrorSummary, CursorState, FailedNetSummary, InputDiff, InspectAtOpts,
     InspectAtResult, InvariantViolation, SearchHit, SizeStats, TimelineDiff, TimelineSummary,
     VNode, VirtualDom, format_diff, format_summary, generate_playwright_test, inspect_at,
-    inspect_diff, inspect_summary, reconstruct_at, search_timeline, verify_invariants,
+    inspect_diff, inspect_summary, reconstruct_at, search_timeline, verify_invariants, verify_mutation_consistency,
 };
