@@ -1,9 +1,9 @@
 # domcast-stream
 
-Live streaming for `domcast`, built on top of the core: the recording's events go out over a WebSocket as they are produced, so a tee'd `.dcast` holds the same events. The core crates don't depend on it; the CLI includes it through its `stream` cargo feature (on by default; `cargo build -p domcast-cli --no-default-features` builds without `--stream` and `domcast live`).
+Live streaming for `domcast`, built on top of the core: the recording's events go out over a WebSocket as they are produced. The stream observes the recording and never changes it: `rec --stream -o f` saves the same file as `rec -o f`. The core crates don't depend on it; the CLI includes it through its `stream` cargo feature (on by default; `cargo build -p domcast-cli --no-default-features` builds without `--stream` and `domcast live`).
 
 ```sh
-domcast rec https://example.com --stream                      # ws://127.0.0.1:4174/ (loopback, no token)
+domcast rec https://example.com --stream                      # ws://127.0.0.1:4174/?t=<random token>
 domcast rec https://example.com --stream 0.0.0.0:4174 --token T --control-token C -o run.dcast
 domcast play 'ws://127.0.0.1:4174/?t=T'                       # local viewer page
 ```
@@ -15,14 +15,14 @@ In a page: `import "@domcast/player/live"`, then `createPlayer(el, { src: "ws://
 ## Pipeline
 
 ```text
-engine ──▶ ArchiveSink ──Tap──▶ StreamTap ──▶ Publisher ──▶ Hub ──▶ StreamServer ──▶ viewers
-              ▲                                   │
-              └──────── published events ─────────┘   (the file is built from these)
+engine ──▶ ArchiveSink ──▶ .dcast (packed and `patch`ed with the --redact rules at stop)
+              │
+              └─Tap──▶ StreamTap ──▶ Publisher ──▶ Hub ──▶ StreamServer ──▶ viewers
 ```
 
-- **`Publisher`** (sans-IO) turns raw engine events into published ones. It applies `patch` redaction rules event by event (`domcast_opt::LivePatch`, which gives the same results as `patch` on the finished file). It masks sensitive inputs: `type=password`, or an `autocomplete` of `cc-*`, `current-password`, `new-password` or `one-time-code`. Both the `value` attribute and the live value are masked, in keyframes, mutations and `inp` events. It packs known asset URLs as `dcast://a/<hash>` with the archive packer's own rewrite functions, then sanitizes. A reference to bytes that haven't arrived yet stays pending; when the bytes come, a fix-up `mut`/`css` event re-points it.
+- **`Publisher`** (sans-IO) turns raw engine events into published ones. It applies `patch` redaction rules event by event and to text assets (`domcast_opt::LivePatch`: `patch`'s code, without reaching back; see STREAM.md for the two rules that make that safe). Sensitive inputs arrive masked by the engine. It packs known asset URLs as `dcast://a/<hash>` with the archive packer's own rewrite functions, then sanitizes. A reference to bytes that haven't arrived yet stays pending; when the bytes come, a fix-up `mut`/`css` event re-points it.
 - **`Hub`** (sans-IO) assigns the seq and keeps a 60 s ring of frames, the current state (`VirtualDom`), the asset store, one send queue per viewer, and the controller.
-- **`StreamServer`** (tokio-tungstenite) handles token auth, one writer and one reader per viewer, and a PING every second. It doesn't check Host or Origin, because preview proxies rewrite Host. Without `--token` it refuses any non-loopback address.
+- **`StreamServer`** (tokio-tungstenite) handles auth, one writer and one reader per viewer, and a PING every second. A token is always required (random when not given); the control token is a separate one. A browser page may connect only from the stream's own host or an `--allow-origin` origin.
 
 ## Wire format
 
@@ -57,17 +57,17 @@ Every frame is `[u8 type][u32 seq LE][payload]`. A JSON payload is gzipped when 
 
 ## Takeover
 
-Live control is local-first: the viewer's pointer, hover, selection, typing echo and wheel scroll show at once in the replica, and the page's acked state reconciles them (STREAM.md, "Local-first replica: rules and invariants"). Input is dispatched with state reads paused, so each read is wholly before or after it, and `ACK` names the first read after the page reacted. `domcast live` and `rec --stream --control-token` record with `ReadPacing::INTERACTIVE` and smooth scrolling off.
+Live control is local-first: the viewer's pointer, hover, selection, typing echo and wheel scroll show at once in the replica, and the page's acked state reconciles them (STREAM.md, "Local-first replica: rules and invariants"). Input is dispatched with state reads paused, so each read is wholly before or after it, and `ACK` names the first read after the page reacted. `domcast live` records with `ReadPacing::INTERACTIVE` and smooth scrolling off; `rec` records the same whatever its stream flags.
 
 The `--control-token` scope allows one controller at a time. Only `Input.dispatchMouseEvent`, `Input.dispatchKeyEvent` and `Input.insertText` with validated fields reach CDP. Grants and releases are recorded as `mark` events named `control`, and also printed to stderr.
 
 ## Tests
 
-- **Unit tests** (`cargo test -p domcast-stream --lib`): framing, gzip sniffing, chunking, redaction across events (including selectors that match only through ancestors, nodes added later, and elements that start matching), sensitive-input masking, late-asset fix-ups, late join with `HAVE`, ring resume and its fallback, backpressure bounds with exact catch-up state, frames passing assets, asset pacing, refresh keyframes as diffs, the single controller, and token scopes.
+- **Unit tests** (`cargo test -p domcast-stream --lib`): framing, gzip sniffing, chunking, redaction across events (including selectors that match only through ancestors, nodes added later, and elements that start matching), masking left to the engine, late-asset fix-ups, late join with `HAVE`, ring resume and its fallback, backpressure bounds with exact catch-up state, frames passing assets, asset pacing, refresh keyframes as diffs, the single controller, and token scopes, origins and random tokens. `tests/tee.rs` (sans-IO): the same events give byte-identical files with and without a stream, and a viewer gets no seeded secret, not even a typed prefix.
 - **`tests/live_e2e.rs`** runs in headless Chrome and writes artifacts to `target/stream-e2e/`. It checks:
   - the viewer's DOM matches the stream state at the same seq, mid-run;
   - the viewer, the hub head and the live page all match at the end;
-  - the tee'd file and the stream end in the same state, and every file event is streamed in order (refresh keyframes travel as their diff);
+  - the file and the stream end in the same state;
   - a takeover can type into the page;
   - passwords, card numbers and redacted text never reach the wire or the file;
   - a late `<domcast-player>` joins correctly.

@@ -1,0 +1,1 @@
+{"ops":[{"op":"redact","match":"re:/S3CRETZQ-[a-z0-9]+/"},{"op":"redact","selector":".secret"}]}

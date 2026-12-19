@@ -1,6 +1,12 @@
 //! The WebSocket endpoint: token auth, one writer and one reader per viewer, PING every second.
-//! Host and Origin are not checked (preview proxies rewrite Host); the token is the access
-//! control, and without one the server only binds to loopback.
+//!
+//! Access control: every connection needs a token (the viewer token, or the control token,
+//! which also allows watching); there is no open mode, on loopback or anywhere. Browsers let any
+//! page open a WebSocket to any host, and only the server can tell who asked, so a browser's
+//! upgrade must also come from the server's own host (`Origin` host equal to the `Host` it
+//! connected to; ports may differ, as `play` and `live` serve their viewer pages on their own
+//! ports) or from an origin the person allowed. Clients that send no `Origin` (the CLI, Node,
+//! Rust) are not browsers driven by a third-party page.
 
 use crate::control::{Input, Nav, PageControl, viewport_size};
 use crate::frame::{self, Have, Resume};
@@ -20,21 +26,25 @@ use tokio_tungstenite::tungstenite::{Bytes, Message};
 #[derive(Debug, Clone)]
 pub struct ServerOpts {
     pub addr: SocketAddr,
-    /// Viewer token. Without one, anyone who can reach the (loopback-only) port may watch.
-    pub token: Option<String>,
-    /// Control-scope token (also allows watching). Without one, takeover is off.
+    /// Viewer token, always required (see [`random_token`]).
+    pub token: String,
+    /// Control-scope token (also allows watching); it must differ from the viewer token.
+    /// Without one, takeover is off.
     pub control_token: Option<String>,
+    /// Browser origins allowed besides the server's own host (exact `scheme://host[:port]`).
+    pub allow_origins: Vec<String>,
     pub ping_every: Duration,
     /// How long to wait for the viewer's opening `RESUME`/`HAVE` before sending the state.
     pub join_wait: Duration,
 }
 
 impl ServerOpts {
-    pub fn new(addr: SocketAddr) -> Self {
+    pub fn new(addr: SocketAddr, token: String) -> Self {
         Self {
             addr,
-            token: None,
+            token,
             control_token: None,
+            allow_origins: Vec::new(),
             ping_every: Duration::from_secs(1),
             join_wait: Duration::from_secs(1),
         }
@@ -50,11 +60,12 @@ pub struct StreamServer {
 
 impl StreamServer {
     pub async fn bind(opts: ServerOpts, hub: Arc<Mutex<Hub>>, control: SharedControl) -> std::io::Result<Self> {
-        if opts.token.is_none() && !opts.addr.ip().is_loopback() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("refusing to stream on {} without --token (only loopback is open)", opts.addr),
-            ));
+        let invalid = |m: &str| Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, m.to_string()));
+        if opts.token.is_empty() || opts.control_token.as_ref().is_some_and(|c| c.is_empty()) {
+            return invalid("stream tokens must not be empty");
+        }
+        if opts.control_token.as_ref() == Some(&opts.token) {
+            return invalid("the control token must differ from the viewer token");
         }
         let listener = TcpListener::bind(opts.addr).await?;
         let local_addr = listener.local_addr()?;
@@ -75,20 +86,50 @@ impl Drop for StreamServer {
     }
 }
 
+/// A fresh 128-bit token from the OS CSPRNG (hex). Fails when the OS has no randomness to give:
+/// a guessable token would be no access control at all.
+pub fn random_token() -> std::io::Result<String> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|e| std::io::Error::other(format!("no OS randomness for a stream token: {e}")))?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
 fn eq_ct(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 /// `Some(can_control)` if the offered credentials allow watching.
 fn authorize(opts: &ServerOpts, offered: &[String]) -> Option<bool> {
-    let has = |t: &Option<String>| t.as_ref().is_some_and(|t| offered.iter().any(|o| eq_ct(o, t)));
-    if has(&opts.control_token) {
+    let has = |t: &str| offered.iter().any(|o| eq_ct(o, t));
+    if opts.control_token.as_deref().is_some_and(has) {
         Some(true)
-    } else if opts.token.is_none() || has(&opts.token) {
+    } else if has(&opts.token) {
         Some(false)
     } else {
         None
     }
+}
+
+/// The host of a `Host` header or of an origin's authority, without port or userinfo.
+fn host_only(authority: &str) -> String {
+    let a = authority.rsplit('@').next().unwrap_or("");
+    let h = if let Some(rest) = a.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        a.split(':').next().unwrap_or("")
+    };
+    h.to_ascii_lowercase()
+}
+
+/// Whether a browser upgrade with this `Origin` may connect (see the module docs).
+fn origin_allowed(opts: &ServerOpts, origin: Option<&str>, host: Option<&str>) -> bool {
+    let Some(origin) = origin.map(|o| o.trim().trim_end_matches('/')) else { return true };
+    if opts.allow_origins.iter().any(|a| a.trim().trim_end_matches('/').eq_ignore_ascii_case(origin)) {
+        return true;
+    }
+    let Some((scheme, authority)) = origin.split_once("://") else { return false };
+    let own = host.map(host_only).filter(|h| !h.is_empty());
+    matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") && own.is_some_and(|h| host_only(authority) == h)
 }
 
 fn query_param(query: &str, key: &str) -> Option<String> {
@@ -121,6 +162,12 @@ fn percent_decode(s: &str) -> String {
 async fn handle(tcp: TcpStream, opts: Arc<ServerOpts>, hub: Arc<Mutex<Hub>>, control: SharedControl) {
     let mut scope = None;
     let callback = |req: &Request, mut resp: Response| -> Result<Response, ErrorResponse> {
+        let header = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok());
+        if !origin_allowed(&opts, header("origin"), header("host")) {
+            let mut r = ErrorResponse::new(Some("domcast stream: this page's origin may not connect (see --allow-origin)\n".into()));
+            *r.status_mut() = StatusCode::FORBIDDEN;
+            return Err(r);
+        }
         // Token: `?t=`/`?token=`, a `Sec-WebSocket-Protocol` entry, or `Authorization: Bearer`.
         let mut offered = Vec::new();
         if let Some(q) = req.uri().query() {
@@ -441,15 +488,41 @@ mod tests {
 
     #[test]
     fn token_scopes() {
-        let mut o = ServerOpts::new("127.0.0.1:0".parse().unwrap());
-        assert_eq!(authorize(&o, &[]), Some(false), "no token: open on loopback, view only");
+        let mut o = ServerOpts::new("127.0.0.1:0".parse().unwrap(), "view".into());
+        assert_eq!(authorize(&o, &[]), None, "no token, no stream (loopback included)");
+        assert_eq!(authorize(&o, &["ctl".into()]), None);
         o.control_token = Some("ctl".into());
         assert_eq!(authorize(&o, &["ctl".into()]), Some(true));
-        o.token = Some("view".into());
         assert_eq!(authorize(&o, &[]), None);
         assert_eq!(authorize(&o, &["nope".into()]), None);
         assert_eq!(authorize(&o, &["domcast".into(), "view".into()]), Some(false));
         assert_eq!(authorize(&o, &["ctl".into()]), Some(true));
         assert_eq!(query_param("a=1&t=x%2By+z", "t").as_deref(), Some("x+y z"));
+    }
+
+    #[test]
+    fn random_tokens() {
+        let (a, b) = (random_token().unwrap(), random_token().unwrap());
+        assert_eq!(a.len(), 32);
+        assert_ne!(a, b);
+        assert_ne!(a, "0".repeat(32));
+    }
+
+    #[test]
+    fn origins() {
+        let mut o = ServerOpts::new("127.0.0.1:0".parse().unwrap(), "view".into());
+        let ok = |o: &ServerOpts, origin: Option<&str>, host: &str| origin_allowed(o, origin, Some(host));
+        assert!(ok(&o, None, "127.0.0.1:4174"), "no Origin: not a browser page");
+        assert!(ok(&o, Some("http://127.0.0.1:4173"), "127.0.0.1:4174"), "`play`'s page on the same host");
+        assert!(ok(&o, Some("http://LOCALHOST:4175/"), "localhost:4174"));
+        assert!(ok(&o, Some("https://[::1]:9"), "[::1]:4174"));
+        assert!(!ok(&o, Some("https://evil.example"), "127.0.0.1:4174"));
+        assert!(!ok(&o, Some("http://127.0.0.1.evil.example"), "127.0.0.1:4174"));
+        assert!(!ok(&o, Some("null"), "127.0.0.1:4174"));
+        assert!(!ok(&o, Some("file://"), "127.0.0.1:4174"));
+        assert!(!origin_allowed(&o, Some("http://127.0.0.1:1"), None), "no Host: nothing is own");
+        o.allow_origins.push("https://docs.example".into());
+        assert!(ok(&o, Some("https://docs.example"), "127.0.0.1:4174"));
+        assert!(!ok(&o, Some("https://docs.example.evil"), "127.0.0.1:4174"));
     }
 }

@@ -3,7 +3,8 @@
 //! in the live player, and check
 //! - the viewer's DOM equals the stream's state at the same seq (mid-run), and the hub's head
 //!   state and the live page at the end (exact elements, ids, text, input values);
-//! - the tee'd file equals the stream, event for event;
+//! - the saved file is what the recorder captured, unchanged by the stream, and it ends in the
+//!   same state as the stream (both redacted with the same rules);
 //! - takeover: INPUT frames type into the page; controller changes are marks in the file;
 //! - sensitive inputs (password, `autocomplete=cc-number`) never leave the machine, neither
 //!   their `value` attribute in the HTML nor typed text; nor does redacted text;
@@ -131,10 +132,9 @@ fn norm_frame(f: &FrameSnapshot) -> String {
                     out.push_str(i);
                 }
                 out.push('>');
-                let sensitive = domcast_stream::publish::is_sensitive_input(
-                    attrs.get("type").map(|s| s.as_str()).unwrap_or(""),
-                    attrs.get("autocomplete").map(|s| s.as_str()).unwrap_or(""),
-                );
+                // The fields the page's DOM shows in clear and the engine masks (`#pw`, `#cc`).
+                let sensitive = attrs.get("type").is_some_and(|t| t.eq_ignore_ascii_case("password"))
+                    || attrs.get("autocomplete").is_some_and(|a| a.contains("cc-"));
                 if t == "input" && !sensitive {
                     let v = values.get(id).cloned().or_else(|| attrs.get("value").cloned()).unwrap_or_default();
                     out.push_str(&format!("[value={}]", serde_json::to_string(&v).unwrap()));
@@ -386,10 +386,10 @@ async fn live_stream_end_to_end() {
     }
     let site = EphemeralServer::start(site()).await.unwrap();
 
-    let mut opts = StreamOpts::new("127.0.0.1:0".parse().unwrap());
-    opts.server.token = Some("view-tok".into());
+    let mut opts = StreamOpts::new("127.0.0.1:0".parse().unwrap(), "view-tok".into());
     opts.server.control_token = Some("ctl-tok".into());
-    opts.publish.redact = Some(serde_json::from_value(json!({ "ops": [{ "op": "redact", "match": "TOPSECRET" }] })).unwrap());
+    let rules: domcast_opt::PatchSpec = serde_json::from_value(json!({ "ops": [{ "op": "redact", "match": "TOPSECRET" }] })).unwrap();
+    opts.publish.redact = Some(rules.clone());
     let (live, tap) = LiveStream::new(opts).await.unwrap();
     let addr = live.local_addr();
 
@@ -581,8 +581,10 @@ async fn live_stream_end_to_end() {
     side.save(&png_path).unwrap();
     eprintln!("side-by-side screenshot: {}", png_path.display());
 
-    // Stop: the tee'd file equals the stream.
-    let (archive, rep) = recorder.stop_with_report().await.unwrap();
+    // Stop: the file (redacted at stop with the same rules, as `rec --stream --redact -o` does)
+    // ends where the stream ends.
+    let (mut archive, rep) = recorder.stop_with_report().await.unwrap();
+    domcast_opt::patch(&mut archive, &rules, &Default::default()).unwrap();
     live.drain(Duration::from_secs(3)).await;
     let _ = tokio::time::timeout(Duration::from_secs(5), raw_task).await;
     let file = DcastArchive::decode(&archive.encode().unwrap()).unwrap();
@@ -597,9 +599,8 @@ async fn live_stream_end_to_end() {
     assert_eq!(frames.lock().unwrap().last().map(|f| f.0), Some(frame::END), "END received");
     let seqs: Vec<u32> = frames.lock().unwrap().iter().filter(|f| f.0 != frame::END).map(|f| f.1).collect();
     assert_eq!(seqs, (1..=seqs.len() as u32).collect::<Vec<_>>(), "every seq, in order, from the start");
-    // The stream is the file's state sequence. Every file event is streamed, in order, except
-    // a refresh keyframe of the document connected viewers already show: that one is sent as
-    // the events that reproduce it exactly. Both end in the same state.
+    // The stream and the file are the same engine events, each packed and redacted when it can
+    // be (the stream as it goes, the file at the end): they end in the same state.
     let replay = |evs: &[DcastEvent]| {
         let mut vd: Option<VirtualDom> = None;
         for e in evs {
@@ -613,24 +614,6 @@ async fn live_stream_end_to_end() {
         vd.map(|v| v.to_frame_snapshot())
     };
     assert_eq!(replay(&file.doc.events), replay(&streamed), "file and stream end in the same state");
-    let mut epoch = None;
-    let mut at = 0usize;
-    let mut refreshes = 0;
-    for (i, e) in file.doc.events.iter().enumerate() {
-        if let EventPayload::Kf(k) = &e.payload {
-            let same_doc = epoch == Some(k.epoch);
-            epoch = Some(k.epoch);
-            if same_doc {
-                refreshes += 1;
-                continue;
-            }
-        }
-        let want = serde_json::to_value(e).unwrap();
-        let found = streamed[at..].iter().position(|b| serde_json::to_value(b).unwrap() == want);
-        assert!(found.is_some(), "file event {i} not streamed in order: {want}");
-        at += found.unwrap() + 1;
-    }
-    report["refresh_keyframes_as_diffs"] = json!(refreshes);
     assert!(rep.self_check.as_ref().is_some_and(|c| c.ok), "self-check: {:?}", rep.self_check);
     // Every asset a streamed event references is in the file.
     let text = serde_json::to_string(&streamed).unwrap();
