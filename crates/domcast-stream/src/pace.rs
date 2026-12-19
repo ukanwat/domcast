@@ -87,7 +87,23 @@ impl Pacer {
     fn rtt_sample(&mut self, rtt: f64, size: u64, now: f64) {
         let min = self.min_rtt();
         self.rtts.push_back((now, rtt, size));
+        // The path's round trip is the minimum over the window, never one sample: an expired
+        // sample goes only if the window's others agree with a jump. A round trip more than
+        // twice the old one needs samples at least a second apart (a later ProbeRTT); the
+        // samples one stall inflates (the write it caught, a ping) land together, and a stall
+        // never becomes the round trip (A15: an 11 s sample would have made the cap 14 MB).
+        let link = self.link_rate();
+        let fix = |&(_, r, size): &(f64, f64, u64)| corrected(r, size, link);
         while self.rtts.len() > 1 && self.rtts.front().is_some_and(|&(t, _, _)| now - t > RTT_WINDOW_MS) {
+            let old = fix(&self.rtts[0]);
+            let rest: Vec<(f64, f64)> = self.rtts.iter().skip(1).map(|x| (x.0, fix(x))).collect();
+            let rest_min = rest.iter().map(|x| x.1).fold(f64::INFINITY, f64::min);
+            if rest_min > 2.0 * old {
+                let (first, last) = rest.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| (a.min(x.0), b.max(x.0)));
+                if last - first < 1000.0 {
+                    break;
+                }
+            }
             self.rtts.pop_front();
         }
         // A queue is building: slow start ends.
@@ -181,10 +197,7 @@ impl Pacer {
     /// in flight, ~40 KB/s for 30 s).
     fn min_rtt(&self) -> f64 {
         let link = self.link_rate();
-        self.rtts
-            .iter()
-            .map(|&(_, r, size)| if link > 0.0 { (r - size as f64 / link).max(0.5 * r).max(1.0) } else { r })
-            .fold(f64::INFINITY, f64::min)
+        self.rtts.iter().map(|&(_, r, size)| corrected(r, size, link)).fold(f64::INFINITY, f64::min)
     }
 
     /// Size of the next bulk piece: about 20 ms of the link, 4-64 KB. Small pieces keep the
@@ -231,6 +244,11 @@ impl Pacer {
     }
 }
 
+/// A round-trip sample less its write's own transmission at the link's rate (at most half).
+fn corrected(r: f64, size: u64, link: f64) -> f64 {
+    if link > 0.0 { (r - size as f64 / link).max(0.5 * r).max(1.0) } else { r }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,12 +259,19 @@ mod tests {
     /// pacer, the worst queueing delay a small frame written after `settle` ms would see, and
     /// the bytes delivered in each 100 ms.
     fn simulate(rate: f64, owd: f64, ms: f64, settle: f64) -> (Pacer, f64, Vec<u64>) {
-        simulate_with(rate, owd, ms, settle, false)
+        simulate_with(rate, owd, ms, settle, false, None).0
     }
 
     /// `batched`: the viewer acknowledges as the player does, every 16 KB or 20 ms after the
     /// first unacknowledged byte.
-    fn simulate_with(rate: f64, owd: f64, ms: f64, settle: f64, batched: bool) -> (Pacer, f64, Vec<u64>) {
+    /// `stall`: `(from, ms)`, the link delivers nothing either way meanwhile (what arrives in
+    /// it arrives at its end). Also returns the largest cap seen after the stall.
+    fn simulate_with(rate: f64, owd: f64, ms: f64, settle: f64, batched: bool, stall: Option<(f64, f64)>) -> ((Pacer, f64, Vec<u64>), u64) {
+        let held = |t: f64| match stall {
+            Some((s, d)) if t >= s && t < s + d => s + d,
+            _ => t,
+        };
+        let mut cap_after = 0u64;
         let mut p = Pacer::default();
         let mut unacked_since: Option<f64> = None;
         let mut acked_n = 0u64;
@@ -267,6 +292,9 @@ mod tests {
             arrivals.push_back((link_free_at + owd, p.sent));
         }
         while now < ms {
+            if stall.is_some_and(|(s, d)| now > s + d) {
+                cap_after = cap_after.max(p.cap());
+            }
             while acks.front().is_some_and(|&(t, _)| t <= now) {
                 let (_, n) = acks.pop_front().unwrap();
                 p.on_got(n, now, true);
@@ -279,7 +307,7 @@ mod tests {
                     got_n = n;
                     unacked_since.get_or_insert(t);
                     if got_n - acked_n >= 16 * 1024 {
-                        acks.push_back((t + owd, got_n));
+                        acks.push_back((held(t + owd), got_n));
                         acked_n = got_n;
                         unacked_since = None;
                     }
@@ -288,7 +316,7 @@ mod tests {
                 }
             }
             if let Some(since) = unacked_since.filter(|&s| now >= s + 20.0) {
-                acks.push_back((since + 20.0 + owd, got_n));
+                acks.push_back((held(since + 20.0 + owd), got_n));
                 acked_n = got_n;
                 unacked_since = None;
             }
@@ -297,7 +325,7 @@ mod tests {
                 p.on_rtt(t - sent, now);
             }
             if now >= next_ping {
-                pongs.push_back((link_free_at.max(now) + 2.0 * owd, now));
+                pongs.push_back((held(link_free_at.max(now) + 2.0 * owd), now));
                 next_ping += 1000.0;
             }
             if now > settle {
@@ -308,12 +336,12 @@ mod tests {
                 let piece = p.piece();
                 p.on_write(piece, now);
                 link_free_at = link_free_at.max(now) + piece as f64 / rate;
-                arrivals.push_back((link_free_at + owd, p.sent));
+                arrivals.push_back((held(link_free_at + owd), p.sent));
             } else {
                 now += 1.0;
             }
         }
-        (p, worst, delivered)
+        ((p, worst, delivered), cap_after)
     }
 
     #[test]
@@ -357,7 +385,7 @@ mod tests {
             // log2(BDP / 16 KB) round trips of doubling, the join's probe, one for the ack
             // batching, and two of slack.
             let gate = (((rate * rtt_ms) / MIN_CAP as f64).log2().max(0.0) + 5.0) * rtt_ms;
-            let (p, _, delivered) = simulate_with(rate, owd, 6000.0, gate, true);
+            let ((p, _, delivered), _) = simulate_with(rate, owd, 6000.0, gate, true, None);
             let (est, rtt, cap, _) = p.state();
             let from = (gate / 100.0).ceil() as usize;
             let per = (rtt_ms / 100.0).ceil() as usize;
@@ -366,6 +394,29 @@ mod tests {
             assert!(low >= 0.7, "{kbps} KB/s: {:.0}% of the link after {gate:.0} ms", low * 100.0);
             assert!(rtt >= 0.5 * rtt_ms, "{kbps} KB/s: round trip estimate {rtt:.0} ms on a {rtt_ms} ms link");
             assert!(cap >= MIN_CAP);
+        }
+    }
+
+    /// A15: the link (the proxy) delivered nothing either way for ~11 s. The write it caught
+    /// had nothing ahead of it: one "exact" 11 s round-trip sample (and a ping as late). The
+    /// path's round trip is the windowed minimum: the stall never becomes it, so the cap
+    /// stays about two bandwidth-delay products.
+    #[test]
+    fn a_stall_never_becomes_the_round_trip() {
+        for (kbps, owd) in [(1_000.0, 45.0), (10_000.0, 45.0)] {
+            let rate = kbps * 1024.0 / 1000.0;
+            let rtt_ms = 2.0 * owd;
+            // The stall starts past the 10 s window, so the old samples have expired by its end.
+            let ((p, _, delivered), cap_after) = simulate_with(rate, owd, 30_000.0, 0.0, true, Some((12_000.0, 11_000.0)));
+            let (est, rtt, cap, _) = p.state();
+            let bdp = rate * rtt_ms;
+            eprintln!("{kbps} KB/s: after the stall cap at most {} KB (2 BDP {} KB), now cap {} KB, rtt est {rtt:.0}, rate est {:.0} KB/s", cap_after / 1024, (2.0 * bdp) as u64 / 1024, cap / 1024, est / 1024.0);
+            assert!((cap_after as f64) < 3.0 * bdp + MIN_CAP as f64, "{kbps} KB/s: cap {} KB after the stall", cap_after / 1024);
+            assert!(rtt < 2.0 * rtt_ms, "{kbps} KB/s: round trip {rtt:.0} ms");
+            // And it carries the link again after it.
+            let after = (25_000 / 100)..(29_000 / 100);
+            let mean = delivered[after.clone()].iter().sum::<u64>() as f64 / (after.len() as f64 * rate * 100.0);
+            assert!(mean > 0.8, "{kbps} KB/s: {:.0}% of the link after the stall", mean * 100.0);
         }
     }
 
