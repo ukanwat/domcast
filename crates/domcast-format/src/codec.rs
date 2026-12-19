@@ -190,6 +190,8 @@ impl DcastArchive {
         let (pack, table) = self.pack_assets_internal()?;
         let mut doc_clone = self.doc.clone();
         doc_clone.v = FORMAT_VERSION;
+        // `meta.markers` is an index of the `mark` events, rebuilt on every write.
+        doc_clone.meta.markers = doc_clone.markers();
         doc_clone.assets = table;
 
         let json_bytes = serde_json::to_vec(&doc_clone)?;
@@ -262,7 +264,7 @@ impl DcastArchive {
             return Err(DcastError::InflateLimit { declared: json_bytes.len() as u64, limit: declared });
         }
         // Deep DOMs nest two JSON levels per DOM level: no recursion limit.
-        let doc: DcastDocument = {
+        let mut doc: DcastDocument = {
             use serde::Deserialize;
             let mut de = serde_json::Deserializer::from_slice(&json_bytes);
             de.disable_recursion_limit();
@@ -271,6 +273,7 @@ impl DcastArchive {
         if doc.v != FORMAT_VERSION {
             return Err(DcastError::UnsupportedVersion(doc.v));
         }
+        doc.upgrade_index_only_markers();
 
         let mut assets = HashMap::with_capacity(doc.assets.len());
         for (key, entry) in &doc.assets {

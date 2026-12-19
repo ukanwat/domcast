@@ -853,9 +853,17 @@ fn one_mark_is_one_marker() {
     ));
     let s = inspect_summary(&doc);
     assert_eq!(s.markers.len(), 1, "{:?}", s.markers);
-    // Index-only files (no mark events) still list their markers.
+    // Writing rebuilds the index from the events: it can never disagree with them.
+    doc.meta.markers.push(MarkerEntry { t: 999, name: "stale".into(), label: None, target_id: None, data: None });
+    let back = DcastArchive::decode(&DcastArchive::new(doc.clone()).encode().unwrap()).unwrap();
+    assert_eq!(back.doc.meta.markers, back.doc.markers());
+    assert_eq!(back.doc.meta.markers.len(), 1);
+    // An index-only file (no mark events) is upgraded to mark events when read.
     doc.events.pop();
-    assert_eq!(inspect_summary(&doc).markers.len(), 1);
+    doc.meta.markers.truncate(1);
+    let mut legacy = doc.clone();
+    legacy.upgrade_index_only_markers();
+    assert_eq!(inspect_summary(&legacy).markers.len(), 1);
 }
 
 /// REVIEW-W25 M8: a 408 KB file whose JSON inflates to 400 MB of whitespace must fail cleanly,

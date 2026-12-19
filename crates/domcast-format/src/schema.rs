@@ -99,6 +99,44 @@ pub struct DcastDocument {
 }
 
 impl DcastDocument {
+    /// The recording's markers: its `mark` events (the one source of truth; `meta.markers` is
+    /// only an index of them, rebuilt on every write).
+    pub fn markers(&self) -> Vec<MarkerEntry> {
+        self.events
+            .iter()
+            .filter_map(|e| match &e.payload {
+                EventPayload::Mark(m) => Some(MarkerEntry {
+                    t: e.t,
+                    name: m.name.clone(),
+                    label: m.label.clone(),
+                    target_id: m.id,
+                    data: m.data.clone(),
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A file that has markers only in `meta.markers` (no `mark` events) gets them as events,
+    /// so readers never need a second source.
+    pub fn upgrade_index_only_markers(&mut self) {
+        if self.meta.markers.is_empty() || self.events.iter().any(|e| matches!(e.payload, EventPayload::Mark(_))) {
+            return;
+        }
+        for m in self.meta.markers.clone() {
+            let at = self.events.partition_point(|e| e.t <= m.t);
+            self.events.insert(
+                at,
+                DcastEvent::new(
+                    m.t,
+                    EventPayload::Mark(MarkEvent { name: m.name, label: m.label, id: m.target_id, sel: None, data: m.data }),
+                ),
+            );
+        }
+    }
+}
+
+impl DcastDocument {
     /// Returns true if the document contains any console or network trace events.
     pub fn has_trace(&self) -> bool {
         self.events

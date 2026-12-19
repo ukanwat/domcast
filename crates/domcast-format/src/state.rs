@@ -910,9 +910,8 @@ pub fn inspect_summary(doc: &DcastDocument) -> TimelineSummary {
     let mut clicks = Vec::new();
     let mut console_errors = Vec::new();
     let mut failed_network = Vec::new();
-    // Markers come from the `mark` events (the record); `meta.markers` is only an index of
-    // them, used when a file has no `mark` events.
-    let mut markers = Vec::new();
+    // Markers come only from the `mark` events (the one source of truth).
+    let markers = doc.markers();
     let mut keyframes = 0usize;
 
     for ev in &doc.events {
@@ -944,22 +943,10 @@ pub fn inspect_summary(doc: &DcastDocument) -> TimelineSummary {
                     dur_ms: net.dur_ms,
                 });
             }
-            EventPayload::Mark(m) => {
-                markers.push(MarkerEntry {
-                    t: ev.t,
-                    name: m.name.clone(),
-                    label: m.label.clone(),
-                    target_id: m.id,
-                    data: m.data.clone(),
-                });
-            }
             _ => {}
         }
     }
 
-    if markers.is_empty() {
-        markers = doc.meta.markers.clone();
-    }
     let total_asset_bytes: u64 = doc.assets.values().map(|a| a.len).sum();
     TimelineSummary {
         title: doc.meta.title.clone(),
