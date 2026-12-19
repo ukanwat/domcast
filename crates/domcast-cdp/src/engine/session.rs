@@ -17,8 +17,9 @@ pub enum SessionError {
 
 /// Runtime-agnostic async driver: owns a [`CdpTransport`] and a [`RecorderEngine`], sends the
 /// engine's commands and feeds results and events back. No timers or spawning: the host calls
-/// [`run`](Self::run) (or [`handle_event`](Self::handle_event) per event) and
-/// [`tick`](Self::tick) every ~100-250 ms.
+/// [`run`](Self::run) (or [`handle_event`](Self::handle_event) per event),
+/// [`tick`](Self::tick) every ~100-250 ms and [`pump`](Self::pump) whenever
+/// [`work_queued`](Self::work_queued) resolves.
 pub struct RecordingSession<T: CdpTransport, S: EventSink = ArchiveSink> {
     transport: T,
     engine: Mutex<RecorderEngine<S>>,
@@ -31,6 +32,8 @@ pub struct RecordingSession<T: CdpTransport, S: EventSink = ArchiveSink> {
     /// CDP commands sent and not answered yet: (method, sent at), by send order.
     in_flight: Mutex<std::collections::BTreeMap<u64, (String, u64)>>,
     sends: std::sync::atomic::AtomicU64,
+    /// Wakes the host's [`Self::work_queued`] when a read is queued for [`Self::pump`].
+    pump_waker: Mutex<Option<std::task::Waker>>,
 }
 
 impl<T: CdpTransport> RecordingSession<T, ArchiveSink> {
@@ -59,6 +62,7 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
             background: Mutex::new(std::collections::VecDeque::new()),
             in_flight: Mutex::new(Default::default()),
             sends: Default::default(),
+            pump_waker: Mutex::new(None),
         }
     }
 
@@ -131,6 +135,26 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
         n
     }
 
+    /// Resolves once [`Self::pump`] has work: a notification from the queueing side, not a poll.
+    /// The host's pump loop is `loop { work_queued().await; pump().await; }`.
+    pub fn work_queued(&self) -> impl std::future::Future<Output = ()> + '_ {
+        std::future::poll_fn(move |cx| {
+            // Registered before the check: a read queued in between still wakes this task.
+            *self.pump_waker.lock().unwrap_or_else(|e| e.into_inner()) = Some(cx.waker().clone());
+            let empty = self.sheets.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+                && self.background.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+            if empty { std::task::Poll::Pending } else { std::task::Poll::Ready(()) }
+        })
+    }
+
+    /// Resolves once every event the browser sent before this call was handled by the event
+    /// loop: a no-op command's response comes after every earlier event on the connection (a
+    /// CDP round-trip barrier; see [`CdpTransport::send_ordered`]). Fails if the browser is gone,
+    /// when no further event can arrive either.
+    pub async fn barrier(&self) -> Result<(), TransportError> {
+        self.transport.send_ordered(None, "Page.getFrameTree", Value::Object(Default::default())).await.map(|_| ())
+    }
+
     /// Queues `cmd` for [`Self::pump`] if it reads no tree state; otherwise hands it back.
     fn defer(&self, cmd: CdpCommand) -> Option<CdpCommand> {
         if cmd.is_sheet_read() {
@@ -139,6 +163,9 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
             self.background.lock().unwrap_or_else(|e| e.into_inner()).push_back(cmd);
         } else {
             return Some(cmd);
+        }
+        if let Some(w) = self.pump_waker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            w.wake();
         }
         None
     }

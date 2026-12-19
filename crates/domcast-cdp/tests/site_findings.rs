@@ -237,8 +237,8 @@ async fn rendered_lazy_images_and_fonts_are_packed() {
 
 /// A keyframe is the full state: each one is followed (same instant) by every canvas's pixels
 /// from its one source (a key `tile` frame with tiles, else the latest `can` bitmap), and by the
-/// focus with its `:focus-visible` state (`fv`), so seeking past it never loses canvas pixels or
-/// the keyboard focus ring.
+/// focus with its `:focus-visible` state (`fv`) and the hover chain, so seeking past it never
+/// loses canvas pixels, the keyboard focus ring or a hover (REVIEW-V1 M4).
 #[tokio::test]
 async fn keyframes_restate_canvas_pixels_and_focus_visible() {
     if find_chrome_binary().is_err() {
@@ -286,6 +286,12 @@ async fn keyframes_restate(tiles: bool) {
         .unwrap();
     }
     tokio::time::sleep(Duration::from_millis(1600)).await;
+    // Hover: the pointer comes to rest on the first button.
+    let at = eval(&user, "(() => { const r = document.getElementById('first').getBoundingClientRect(); return [r.x + 5, r.y + 5]; })()").await;
+    user.call("Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": at[0], "y": at[1] }))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1600)).await;
     let (archive, _) = recorder.stop_with_report().await.expect("stop");
 
     let end = reconstruct_at(&archive.doc, archive.doc.meta.duration_ms).unwrap();
@@ -321,6 +327,22 @@ async fn keyframes_restate(tiles: bool) {
     assert!(focus.iter().any(|f| f.1 == Some(second) && f.2.is_none()), "pointer focus is not: {focus:?}");
     for t in later_kfs.iter().filter(|t| focus.iter().any(|f| f.0 < **t)) {
         assert!(focus.iter().any(|f| f.0 == *t), "keyframe at {t} re-states the focus");
+    }
+    let hovers: Vec<(u64, Vec<u32>)> = events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::Ptr(p) => p.hover.clone().map(|h| (e.t, h)),
+            _ => None,
+        })
+        .collect();
+    let hovered = hovers.iter().find(|h| h.1.first() == Some(&first)).expect("the first button is hovered").0;
+    let after: Vec<&u64> = later_kfs.iter().filter(|t| **t > hovered).collect();
+    assert!(!after.is_empty(), "keyframes after the hover: {later_kfs:?}");
+    for t in after {
+        assert!(
+            hovers.iter().any(|h| h.0 == *t && h.1.first() == Some(&first)),
+            "keyframe at {t} re-states the hover chain: {hovers:?}"
+        );
     }
 }
 
@@ -694,4 +716,118 @@ async fn cross_site_navigations_are_separate_documents() {
     let bytes = archive.encode().unwrap();
     let browser = domcast_cdp::verify_in_browser(&archive, &bytes, include_str!("../../domcast-cli/assets/player.min.js")).await.unwrap();
     assert!(browser.passed, "{browser:?}");
+}
+
+/// Hover is state: what is under a still pointer changes when the page swaps the element there
+/// or scrolls, and the recording re-reads it then (REVIEW-V1 M5, core.rs hover probe): no move
+/// is needed, and moves faster than a hit test are never left without their hover.
+#[tokio::test]
+async fn hover_is_reread_under_a_still_pointer() {
+    if find_chrome_binary().is_err() {
+        return;
+    }
+    let rows: String = (0..60).map(|i| format!("<div id=r{i} style='height:40px'>row {i}</div>")).collect();
+    let page = format!(
+        r#"<!doctype html><title>hover</title><body style="margin:0"><div id=slot><div id=a style="height:40px">A</div></div>{rows}
+<script>
+window.swap = () => {{ const b = document.createElement('div'); b.id = 'b'; b.style.height = '40px'; b.textContent = 'B'; a.replaceWith(b); }};
+</script></body>"#
+    );
+    let server = EphemeralServer::start(routes(&[("/", "text/html; charset=utf-8", &page)])).await.unwrap();
+    let recorder = CdpRecorder::start(RecordOpts {
+        url: Some(format!("{}/", server.base_url)),
+        viewport_w: 800,
+        viewport_h: 600,
+        ..Default::default()
+    })
+    .await
+    .expect("start");
+    let user = user_of(&recorder).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    user.call("Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": 20, "y": 20 }))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    eval(&user, "swap()").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    eval(&user, "scrollTo(0, 400)").await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let (archive, _) = recorder.stop_with_report().await.expect("stop");
+    let end = reconstruct_at(&archive.doc, archive.doc.meta.duration_ms).unwrap();
+    let id_of = |sel: &str| end.query_selector_all(sel).unwrap()[0];
+    let hovered: Vec<u32> = archive
+        .doc
+        .events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::Ptr(p) => p.hover.as_ref().and_then(|h| h.first().copied()),
+            _ => None,
+        })
+        .collect();
+    let (b, r9) = (id_of("#b"), id_of("#r9"));
+    assert!(hovered.contains(&b), "the swapped-in element is hovered without a move: {hovered:?}");
+    // Scrolled 400 px under y=20: row 9 (rows start at 40 px: 40 + 9 * 40 = 400..440 holds 420).
+    assert_eq!(hovered.last(), Some(&r9), "the scrolled-in row is hovered without a move: {hovered:?}");
+}
+
+/// Values set by script raise no event: every read (and an idle tick) reads every form field,
+/// so each value a tick saw is recorded, not one per heartbeat (REVIEW-V1 M6, priv-repro
+/// type.html: `input.value` set 14 times over 1.7 s).
+#[tokio::test]
+async fn script_set_values_are_recorded_at_tick_rate() {
+    if find_chrome_binary().is_err() {
+        return;
+    }
+    let page = r#"<!doctype html><title>t</title><input id="a"><textarea id="b"></textarea>
+<script>
+const s = 'ABCDEFGHIJKLMN'; let i = 0;
+setTimeout(() => { const iv = setInterval(() => { a.value = s.slice(0, ++i); if (i >= s.length) clearInterval(iv); }, 120); }, 600);
+</script>"#;
+    let server = EphemeralServer::start(routes(&[("/", "text/html; charset=utf-8", page)])).await.unwrap();
+    let recorder = CdpRecorder::start(RecordOpts {
+        url: Some(format!("{}/", server.base_url)),
+        viewport_w: 800,
+        viewport_h: 600,
+        ..Default::default()
+    })
+    .await
+    .expect("start");
+    tokio::time::sleep(Duration::from_millis(2800)).await;
+    let (archive, _) = recorder.stop_with_report().await.expect("stop");
+    let vals: Vec<String> = archive
+        .doc
+        .events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::Inp(i) => i.val.clone(),
+            _ => None,
+        })
+        .collect();
+    let want: Vec<String> = (1..=14).map(|n| "ABCDEFGHIJKLMN"[..n].to_string()).collect();
+    let missing: Vec<&String> = want.iter().filter(|w| !vals.contains(w)).collect();
+    assert!(missing.is_empty(), "every script-set value is recorded; missing {missing:?} of {vals:?}");
+}
+
+/// A stylesheet edited through the CSSOM before the recorder attached is recorded as the CSSOM
+/// has it: the source text is compared with the live rules one by one (`cssText`), not by count
+/// (an edited declaration keeps the count; REVIEW-V1 M7).
+#[tokio::test]
+async fn cssom_edits_made_before_attach_are_recorded() {
+    if find_chrome_binary().is_err() {
+        return;
+    }
+    let page = r#"<!doctype html><title>cssom</title><style id=s>p { color: rgb(0, 0, 255); }</style><p>text</p>
+<script>document.getElementById('s').sheet.cssRules[0].style.color = 'rgb(255, 0, 0)';</script>"#;
+    let server = EphemeralServer::start(routes(&[("/", "text/html; charset=utf-8", page)])).await.unwrap();
+    let chrome = domcast_cdp::launch_chrome(&domcast_cdp::ChromeLaunchOpts { initial_url: Some(format!("{}/", server.base_url)), ..Default::default() })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let recorder = CdpRecorder::start(RecordOpts { cdp_endpoint: Some(chrome.http_base_url()), ..Default::default() }).await.expect("attach");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let (archive, _) = recorder.stop_with_report().await.expect("stop");
+    chrome.shutdown().await;
+    let json = serde_json::to_string(&archive.doc).unwrap();
+    assert!(json.contains("rgb(255, 0, 0)"), "the CSSOM's rule, not the source's");
+    assert!(!json.contains("rgb(0, 0, 255)"), "the overwritten source rule is not shown");
 }

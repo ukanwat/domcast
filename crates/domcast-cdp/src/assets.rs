@@ -217,13 +217,8 @@ pub fn collect_external_subresource_urls(archive: &DcastArchive) -> HashSet<Stri
                                 urls.insert(abs);
                             }
                         } else if lower == "srcset" {
-                            for part in v.split(',') {
-                                if let Some(u) = part.split_whitespace().next()
-                                    && let Some(abs) = resolve_url(u, base)
-                                {
-                                    urls.insert(abs);
-                                }
-                            }
+                            // One srcset parser everywhere: a URL may hold commas (`w_300,h_200`).
+                            urls.extend(parse_srcset(v).into_iter().filter_map(|c| resolve_url(&c.url, base)));
                         }
                     }
                 }
@@ -656,6 +651,25 @@ mod tests {
         assert!(out.contains(r#"@import "https://cdn.test/css/base.css" screen;"#), "{out}");
         assert!(out.contains(r#"url("https://cdn.test/css/img/a.png")"#), "{out}");
         assert!(out.contains("url(data:image/png;base64,AA)"), "{out}");
+    }
+
+    /// A `srcset` set by a mutation is parsed like any other: a URL with commas in it
+    /// (Cloudinary-style `w_300,h_200`) is one URL, not two (REVIEW-V1 m4).
+    #[test]
+    fn mutated_srcset_urls_keep_their_commas() {
+        let doc: domcast_format::DcastDocument = serde_json::from_value(serde_json::json!({
+            "v": 1,
+            "meta": { "createdAt": "2026-12-21T00:00:00Z", "generator": "t", "title": "t", "url": "https://e.test/",
+                "viewport": { "w": 800, "h": 600, "dpr": 1 }, "colorScheme": "light", "durationMs": 1000,
+                "pages": [{ "t": 0, "url": "https://e.test/", "title": "t", "epoch": 0 }] },
+            "assets": {},
+            "events": [[500, "mut", { "epoch": 0, "attr": [[5, "srcset", "https://res.test/image/upload/w_300,h_200/x.jpg 1x, /y.jpg 2x"]] }]]
+        }))
+        .unwrap();
+        let urls = collect_external_subresource_urls(&DcastArchive::new(doc));
+        let mut got: Vec<&str> = urls.iter().map(String::as_str).collect();
+        got.sort();
+        assert_eq!(got, ["https://e.test/y.jpg", "https://res.test/image/upload/w_300,h_200/x.jpg"]);
     }
 
     #[test]

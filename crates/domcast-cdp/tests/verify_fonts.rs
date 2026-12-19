@@ -36,3 +36,35 @@ async fn only_packed_font_bytes_that_do_not_load_fail_verify() {
     assert_eq!(report.failed_fonts, ["Broken"], "{report:?}");
     assert!(!report.passed);
 }
+
+/// `verify --browser` waits for each seek's frame to complete (`seek()` resolution), not a time
+/// window, and reports a frame that can't be (REVIEW-V1 M5): an image whose packed bytes don't
+/// decode is `unpainted`, with the seek that failed and its node.
+#[tokio::test]
+async fn images_that_cannot_be_painted_fail_verify() {
+    use base64::Engine;
+    if find_chrome_binary().is_err() {
+        eprintln!("skipping: Chrome not found");
+        return;
+    }
+    let png = base64::engine::general_purpose::STANDARD
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+        .unwrap();
+    let mut routes = HashMap::new();
+    routes.insert("/".to_string(), ("text/html; charset=utf-8".to_string(), b"<!doctype html><img src=/a.png width=40 height=40>".to_vec()));
+    routes.insert("/a.png".to_string(), ("image/png".to_string(), png));
+    let server = EphemeralServer::start(routes).await.unwrap();
+    let recorder = CdpRecorder::start(RecordOpts { url: Some(format!("{}/", server.base_url)), ..Default::default() }).await.expect("start");
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let archive = recorder.stop().await.expect("stop");
+    server.shutdown();
+    let good = verify_in_browser(&archive, &archive.encode().unwrap(), PLAYER).await.expect("verify");
+    assert!(good.passed && good.unpainted.is_empty(), "{good:?}");
+
+    let mut bad = archive.clone();
+    let key = bad.doc.assets.iter().find(|(_, a)| a.mime == "image/png").map(|(k, _)| k.clone()).expect("the image is packed");
+    bad.assets.insert(key, b"not a png".repeat(8));
+    let report = verify_in_browser(&bad, &bad.encode().unwrap(), PLAYER).await.expect("verify");
+    assert!(!report.passed, "{report:?}");
+    assert!(report.unpainted.iter().any(|u| u.contains("could not be shown")), "{report:?}");
+}

@@ -102,7 +102,6 @@ fn answer(engine: &mut RecorderEngine<Collect>, page: &mut Page, cmds: Vec<CdpCo
             Followup::ValueRead { .. } => Some(json!({ "result": { "value": { "v": page.input_value, "x": 0, "y": 0 } } })),
             Followup::SubtreeDone | Followup::Scrollbar => Some(json!({ "result": { "value": 0 } })),
             Followup::ReadyState => Some(json!({ "result": { "value": "complete" } })),
-            Followup::Fonts => Some(json!({ "result": { "value": "loaded" } })),
             Followup::FrameTree => Some(json!({ "frameTree": { "frame": { "id": "top" } } })),
             Followup::ResponseBody { .. } => Some(json!({ "body": "iVBORw0KGgo=", "base64Encoded": true })),
             _ => None,
@@ -139,7 +138,7 @@ fn state_reads_stream_kf_diffs_and_self_check() {
         &json!({ "context": { "id": 7, "name": "domcast", "auxData": { "frameId": "" } } }),
         5,
     );
-    // Fonts become ready while the first state read is in flight: that read is the keyframe.
+    // Loaded, no font loading: the first state read is the keyframe.
     assert_eq!(tick(&mut engine, &mut page, 10), 1, "first state read");
     assert!(engine.has_keyframe(), "ready page: first state read is the keyframe");
 
@@ -212,8 +211,7 @@ fn archive_sink_self_check_replays_to_final_state() {
                 Followup::StructureA => Some(page.document()),
                 Followup::Values => Some(page.snapshot()),
                 Followup::ReadyState => Some(json!({ "result": { "value": "complete" } })),
-                Followup::Fonts => Some(json!({ "result": { "value": "loaded" } })),
-                _ => None,
+                    _ => None,
             };
             let more = match &r {
                 Some(r) => engine.handle_response(cmd.followup, Ok(r), now),
@@ -354,7 +352,7 @@ fn a_move_read_in_two_batches_is_never_duplicated() {
                 Followup::Values => Some(json!({ "strings": [], "documents": [] })),
                 Followup::Metrics | Followup::SubtreeStructureDone => Some(json!({})),
                 Followup::ReadyState => Some(json!({ "result": { "value": "complete" } })),
-                Followup::Fonts | Followup::SubtreeDone | Followup::Scrollbar => Some(json!({ "result": { "value": 0 } })),
+                Followup::SubtreeDone | Followup::Scrollbar => Some(json!({ "result": { "value": 0 } })),
                 Followup::Subtree { root } => find_node(&d["root"], u64::from(*root)).map(|n| json!({ "node": n })),
                 _ => None,
             };
@@ -502,7 +500,6 @@ fn a_continuously_changing_sheet_never_starves_the_state_read() {
                 Followup::SubtreeDone => engine.handle_response(cmd.followup, Ok(&json!({ "result": { "value": 0 } })), now),
                 Followup::Values => engine.handle_response(cmd.followup, Ok(&page.snapshot()), now),
                 Followup::SheetSource { .. } => engine.handle_response(cmd.followup, Ok(&json!({ "text": format!("p{{color:#{:06x}}}", now) })), now),
-                Followup::Fonts => engine.handle_response(cmd.followup, Ok(&json!({ "result": { "value": "loaded" } })), now),
                 f => engine.handle_response(f, Err(()), now),
             };
             for (i, c) in more.into_iter().enumerate() {
@@ -728,9 +725,6 @@ fn answer_never_ready(engine: &mut RecorderEngine<Collect>, page: &mut Page, cmd
                 answer_never_ready(engine, page, more, now, scroll_y);
             }
             Followup::ReadyState => {
-                engine.handle_response(cmd.followup, Ok(&json!({ "result": { "value": "loading" } })), now);
-            }
-            Followup::Fonts => {
                 engine.handle_response(cmd.followup, Ok(&json!({ "result": { "value": "loading" } })), now);
             }
             _ => {
@@ -965,4 +959,60 @@ fn a_same_document_navigation_is_the_url_of_later_keyframes() {
     for (what, url) in &urls[1..] {
         assert_eq!(url, "https://app.test/results?q=x", "{what} after the pushState: {urls:?}");
     }
+}
+
+/// An event belongs to the document it came from: a read in flight when the main frame commits a
+/// new document answers with the new document's nodes, which must never be emitted as mutations
+/// of the old epoch (replays got the new `<head>` content under the old root, before the new
+/// keyframe). The new keyframe is the truth for them.
+#[test]
+fn a_read_racing_a_navigation_never_adds_to_the_old_epoch() {
+    let mut page = Page { body: vec![(10, "p", "first site".into())], input_value: String::new() };
+    let mut engine = shown_engine(&mut page);
+    let old_epoch = engine.sink().events.iter().find_map(|e| match &e.payload { EventPayload::Kf(k) => Some(k.epoch), _ => None }).unwrap();
+    // A change is read as a subtree; while that read is in flight, the main frame commits.
+    engine.handle_event("DOM.childNodeInserted", &json!({ "parentNodeId": 6, "previousNodeId": 10, "node": { "nodeId": 30, "backendNodeId": 30, "nodeType": 1, "localName": "p", "nodeName": "P" } }), 150);
+    let in_flight = engine.tick(160);
+    assert!(engine.read_in_flight(), "a subtree read is in flight");
+    engine.handle_event("Page.frameNavigated", &json!({ "frame": { "id": "main", "url": "https://other.test/", "loaderId": "L2" } }), 170);
+    // The read answers with the new document's content.
+    page.body = vec![(40, "meta", String::new()), (41, "title", "second".into()), (42, "p", "second site".into())];
+    answer(&mut engine, &mut page, in_flight, 180);
+    engine.handle_event("Page.loadEventFired", &json!({}), 190);
+    for t in [200u64, 260, 320, 400] {
+        tick(&mut engine, &mut page, t);
+    }
+    let sink = engine.sink();
+    // (A read is stamped at its start, before the commit: what it read is still not the old
+    // document's.)
+    let late: Vec<String> = sink
+        .events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::Mut(m) if m.epoch == old_epoch && m.add.iter().any(|a| [40, 41, 42].contains(&a.n.id())) => Some(format!("{:?}", m.add)),
+            _ => None,
+        })
+        .collect();
+    assert!(late.is_empty(), "the old epoch gains no nodes after the commit: {late:?}");
+    let kfs: Vec<u32> = sink.events.iter().filter_map(|e| match &e.payload { EventPayload::Kf(k) => Some(k.epoch), _ => None }).collect();
+    assert!(kfs.len() >= 2 && kfs.last() != Some(&old_epoch), "the new document has its own keyframe: {kfs:?}");
+}
+
+/// Font readiness is the engine's network state, not page JS: a font request of the document in
+/// flight holds its first keyframe (text in a fallback font reflows), and its end releases it.
+#[test]
+fn a_loading_font_holds_the_first_keyframe_until_it_lands() {
+    let mut page = Page { body: vec![(10, "p", "a".into())], input_value: String::new() };
+    let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    let setup = engine.setup_commands();
+    engine.handle_event("Network.requestWillBeSent", &json!({ "requestId": "f1", "type": "Font", "frameId": "", "request": { "url": "https://app.test/a.woff2", "method": "GET" } }), 1);
+    answer(&mut engine, &mut page, setup, 0);
+    for t in [10u64, 60, 110] {
+        tick(&mut engine, &mut page, t);
+    }
+    assert!(!engine.has_keyframe(), "a font still loading holds the first keyframe");
+    engine.handle_event("Network.loadingFinished", &json!({ "requestId": "f1", "encodedDataLength": 10 }), 150);
+    tick(&mut engine, &mut page, 160);
+    assert!(engine.has_keyframe(), "its end releases it");
 }
