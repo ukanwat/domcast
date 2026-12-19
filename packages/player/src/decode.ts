@@ -26,7 +26,7 @@ function isDcastDocument(src: unknown): src is DcastDocument {
 
 function assertValidDoc(doc: unknown): asserts doc is DcastDocument {
   if (!isDcastDocument(doc) || typeof doc.meta !== "object" || typeof doc.assets !== "object" || !doc.meta || !doc.assets) {
-    throw new Error("Invalid .dcast document payload: expected v=1 with meta, assets and events");
+    throw new Error("Invalid .dcast document: expected v=1 with meta, assets and events");
   }
 }
 

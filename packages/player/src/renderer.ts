@@ -1445,11 +1445,11 @@ export class DcastRenderer {
     if (p.k === "d") {
       this.#cursorState.down = true;
       this.#cursorState.clicking = false;
-      if (!this.#localPointer) this.#setActive(p.id ?? null);
+      if (!this.#localPointer) this.#setState("dc-active", this.#chain(p.id));
     } else if (p.k === "u") {
       this.#cursorState.down = false;
       this.#cursorState.clicking = false;
-      if (!this.#localPointer) this.#setActive(null);
+      if (!this.#localPointer) this.#setState("dc-active", []);
     } else if (p.k === "c") {
       this.#cursorState.clicking = true;
       if (emit && this.#emitEvent) {
@@ -1486,10 +1486,9 @@ export class DcastRenderer {
     }
   }
 
-  /** The element and its flat-tree ancestors (`:active` and `:focus-within` match the whole chain). */
-  #chain(id: number | null | undefined): Element[] {
+  /** The element and its flat-tree ancestors (`:hover`, `:active` and `:focus-within` match the whole chain). */
+  #chain(id: number | null | undefined, n: Node | undefined | null = id == null ? null : this.#nodeMap.get(id)): Element[] {
     const out: Element[] = [];
-    let n: Node | undefined | null = id == null ? null : this.#nodeMap.get(id);
     while (n) {
       if (n.nodeType === 1) out.push(n as Element);
       n = n.parentNode || (n as ShadowRoot).host;
@@ -1504,8 +1503,12 @@ export class DcastRenderer {
     this.#stateEls.set(cls, els);
   }
 
-  #setActive(id: number | null): void {
-    this.#setState("dc-active", this.#chain(id));
+  /** The viewer's own pointer (live control) is over `n`, a button down or not: the same state a
+   *  recorded pointer sets, so `:hover` and `:active` follow it at once. */
+  pointer(n: Node | null, down: boolean): void {
+    const c = this.#chain(0, n);
+    this.#setState("dc-hover", c);
+    this.#setState("dc-active", down ? c : []);
   }
 
   #applySelection(sel: SelPayload): void {

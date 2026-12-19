@@ -49,10 +49,12 @@ domcast.createLivePlayer($("stage"), { src, fit: "contain" }).then((p) => {
   p.onControl(({ you }) => { ctl.dataset.on = you ? "1" : "0"; ctl.textContent = you ? "In control" : "Control"; });
   ctl.onclick = () => (p.hasControl() ? p.releaseControl() : p.requestControl());
   if (p.canControl()) p.requestControl();
-  $("back").onclick = () => p.back();
-  $("fwd").onclick = () => p.forward();
+  // Toolbar buttons never take the keyboard: it stays with the page, as in a browser.
+  for (const b of document.querySelectorAll(".bar button")) b.onmousedown = (e) => e.preventDefault();
+  $("back").onclick = () => { p.back(); $("stage").focus(); };
+  $("fwd").onclick = () => { p.forward(); $("stage").focus(); };
   // Reload turns into Stop while a navigation is loading, as in a browser.
-  $("reload").onclick = () => (p.loading() ? p.stop() : p.reload());
+  $("reload").onclick = () => { p.loading() ? p.stop() : p.reload(); $("stage").focus(); };
   const url = $("url");
   url.onfocus = () => { editing = true; url.select(); };
   url.onblur = () => { editing = false; };

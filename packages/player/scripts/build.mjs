@@ -19,9 +19,9 @@ rmSync(distDir, { recursive: true, force: true });
 // only listed if every property access to it in src/ is `this.<name>` (checked below), so no
 // DOM, public-API or recorded-data property can be renamed.
 const PRIVATE = "jumpMatch runSearch syncAttributes teardown toggleSearch".split(" ");
-// Renderer methods only player.ts calls (DcastRenderer is not exported, and none of these names is
-// part of the public API or the format): `this.` or `renderer.` accesses only.
-const RENDERER = "getDoc getViewport getCursor getCurrentMs syncPlaybackState".split(" ");
+// Renderer methods only player.ts and live.ts call (DcastRenderer is not exported, and none of
+// these names is part of the public API or the format): `this.` or `renderer.` accesses only.
+const RENDERER = "getDoc getViewport getCursor getCurrentMs syncPlaybackState pointer".split(" ");
 {
   const srcDir = path.join(root, "src");
   const bad = [];

@@ -1,5 +1,6 @@
 import { decodeAssetBytes } from "./decode";
 import { LateAssets } from "./live-assets";
+import { LiveState } from "./live-state";
 import { type LiveHooks, createPlayer, mountPlayer } from "./player";
 import type { DcastDocument, DcastEvent, DecodedDcast, DomcastPlayer, PlayerOptions } from "./types";
 
@@ -380,6 +381,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   let ackNext: { s: number; seq: number } | null = null;
   const pstats: PredictionStats = { recent: [], edits: { made: 0, checked: 0, corrected: 0 }, scrolls: { made: 0, checked: 0, corrected: 0 }, pending: 0 };
 
+  const state = new LiveState();
   const track = (e: DcastEvent): void => {
     if (e[1] === "kf") {
       const f = e[2].frame;
@@ -519,9 +521,19 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     return /^(text|search|email|url|tel|password|)$/.test(i.type) && !i.readOnly && !i.disabled;
   };
 
-  const append = (evs: DcastEvent[], seq: number, bytes: number, measure: boolean): void => {
+  const append = (got: DcastEvent[], seq: number, bytes: number, measure: boolean): void => {
     const now = wallNow();
+    // A keyframe of the document shown patches the replica in place (see LiveState); the
+    // replica is rebuilt only for a new document or what events cannot say.
+    const patched = new Set<DcastEvent>();
+    const evs = got.flatMap((e) => {
+      const d = e[1] === "kf" && e[2].epoch === epoch && player ? state.asEvents(e) : null;
+      if (!d) return [e];
+      for (const x of d) patched.add(x);
+      return d;
+    });
     for (const e of evs) {
+      if (!patched.has(e)) state.apply(e);
       // A new document commits when its keyframe is applied (with its render-blocking closure):
       // the `nav` that heralds it comes first, in its own frame, and the bar and the page change
       // together. A same-document navigation commits with its `nav`.
@@ -837,6 +849,9 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     Object.assign(kb.style, { position: "absolute", left: "0", top: "0", width: "1px", height: "1px", opacity: "0", border: "0", padding: "0", resize: "none", pointerEvents: "none" });
     mountEl.appendChild(kb);
     keyboard = kb;
+    // Focus given to the player (after the address bar or a toolbar button) is the page's: keys
+    // go to the remote page, as a browser's do after Enter in its address bar.
+    mountEl.addEventListener("focus", () => kb.focus({ preventScroll: true }));
 
     // Replica events are in the replica's CSS px, which are the page's (same viewport).
     let move: { x: number; y: number; buttons: number; mods: number } | null = null;
@@ -871,6 +886,16 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       return el.isContentEditable || /^(INPUT|TEXTAREA|SELECT|OPTION)$/.test(el.tagName);
     };
     let down = false;
+    // The local pointer, in replica coordinates (null: outside it).
+    let pt: { x: number; y: number; down: boolean } | null = null;
+    // The page changed under a still pointer: what is under it now is hovered, as in a browser.
+    const hoverAt = (): void => {
+      const rd = mountEl.querySelector("iframe")?.contentDocument;
+      if (!pt || !rd) return;
+      let el = rd.elementFromPoint(pt.x, pt.y);
+      for (let inner; el?.shadowRoot && (inner = el.shadowRoot.elementFromPoint(pt.x, pt.y)) && inner !== el; ) el = inner;
+      player?.renderer.pointer(el, pt.down);
+    };
     // A press says what it was aimed at: the node under the pointer and where in its box, so
     // the page can be hit there even if its layout differs from the replica's (it is loading).
     const press = (t: "mousePressed" | "mouseReleased", e: MouseEvent): void => {
@@ -938,7 +963,10 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       const o = { capture: true, signal: ac.signal };
       const w = rd.defaultView ?? rd;
       const r = (type: string, fn: (e: never) => void, passive = true): void => w.addEventListener(type, fn as EventListener, { ...o, passive });
+      // Hover and :active are where the viewer's pointer is: local state, at once.
       r("mousemove", (e: MouseEvent) => {
+        pt = { x: e.clientX, y: e.clientY, down: e.buttons > 0 };
+        player?.renderer.pointer(origin(e), pt.down);
         if (!hasControl) return;
         move = { x: e.clientX, y: e.clientY, buttons: e.buttons, mods: mods(e) };
         later();
@@ -946,6 +974,8 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       r(
         "mousedown",
         (e: MouseEvent) => {
+          pt = { x: e.clientX, y: e.clientY, down: true };
+          player?.renderer.pointer(origin(e), true);
           if (!hasControl) return;
           down = true;
           // Native selection and :active stay local. Editing focus only where typing is
@@ -958,6 +988,8 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       r(
         "mouseup",
         (e: MouseEvent) => {
+          pt = { x: e.clientX, y: e.clientY, down: false };
+          player?.renderer.pointer(origin(e), false);
           if (!hasControl || !down) return;
           down = false;
           press("mouseReleased", e);
@@ -965,6 +997,11 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         },
         false,
       );
+      r("mouseout", (e: MouseEvent) => {
+        if (e.relatedTarget) return;
+        pt = null;
+        player?.renderer.pointer(null, false);
+      });
       // Default actions that would change the replica's state: the page decides those.
       for (const t of ["click", "auxclick", "dblclick", "contextmenu", "dragstart", "drop", "submit"])
         r(t, (e: Event) => hasControl && e.preventDefault(), false);
@@ -1095,7 +1132,10 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       if (you) sizeToViewer();
     });
     bindReplica();
-    afterApply = bindReplica;
+    afterApply = () => {
+      bindReplica();
+      hoverAt();
+    };
   }
 
   // A navigation is a prediction like typing: the address bar shows it at once and adopts

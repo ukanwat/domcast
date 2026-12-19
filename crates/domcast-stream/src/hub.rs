@@ -1063,6 +1063,10 @@ fn kf_as_diff(vd: &VirtualDom, t: u64, kf: &KfEvent) -> Option<Vec<DcastEvent>> 
         return None;
     }
     let epoch = kf.epoch;
+    // A transition that has ended is not state (the engine's keyframes leave those out), and no
+    // event removes one: compare without them.
+    let mut vd = vd.clone();
+    vd.trans.retain(|_, tr| tr.t + tr.delay + tr.d > t as f64);
     let old = vd.to_frame_snapshot();
     // Both sides in the state's normal form (defaults filled in the same way).
     let new = VirtualDom::from_frame(epoch, &kf.frame).to_frame_snapshot();
@@ -1073,6 +1077,7 @@ fn kf_as_diff(vd: &VirtualDom, t: u64, kf: &KfEvent) -> Option<Vec<DcastEvent>> 
         || old.sheets != new.sheets
         || old.adopted_sheets != new.adopted_sheets
         || old.scrollbar != new.scrollbar
+        || old.scrollbars != new.scrollbars
         || old.opaque != new.opaque
     {
         return None;
@@ -1082,6 +1087,29 @@ fn kf_as_diff(vd: &VirtualDom, t: u64, kf: &KfEvent) -> Option<Vec<DcastEvent>> 
     if old.top_layer != new.top_layer {
         m.top = Some(new.top_layer.clone());
     }
+    // Engine state that rides on mutations: changed and dropped entries.
+    for &(id, w, h) in &new.sizes {
+        if !old.sizes.contains(&(id, w, h)) {
+            m.size.push((id, Some((w, h))));
+        }
+    }
+    for &(id, _, _) in &old.sizes {
+        if !new.sizes.iter().any(|s| s.0 == id) {
+            m.size.push((id, None));
+        }
+    }
+    for (id, name, start, rate) in &new.anims {
+        if !old.anims.iter().any(|a| a.0 == *id && a.1 == *name && a.2 == *start && a.3 == *rate) {
+            m.anim.push((*id, name.clone(), Some((*start, *rate))));
+        }
+    }
+    for (id, name, _, _) in &old.anims {
+        if !new.anims.iter().any(|a| a.0 == *id && a.1 == *name) {
+            m.anim.push((*id, name.clone(), None));
+        }
+    }
+    m.tr.extend(new.trans.iter().filter(|tr| !old.trans.contains(tr)).cloned());
+    m.vstyle.extend(new.vstyle.iter().filter(|v| !old.vstyle.contains(v)).cloned());
     if !m.is_empty() {
         evs.push(DcastEvent::new(t, EventPayload::Mut(m)));
     }
@@ -1093,7 +1121,7 @@ fn kf_as_diff(vd: &VirtualDom, t: u64, kf: &KfEvent) -> Option<Vec<DcastEvent>> 
     if old.scroll != new.scroll {
         evs.push(DcastEvent::new(t, EventPayload::Scr(ScrEvent { epoch, id: 0, x: new.scroll[0], y: new.scroll[1] })));
     }
-    let mut probe = vd.clone();
+    let mut probe = vd;
     for e in &evs {
         probe.apply_event(e);
     }
@@ -1164,6 +1192,34 @@ mod tests {
         assert_eq!(types(&drain(&c)), vec![frame::EVENTS, frame::EVENTS]);
         assert_eq!((hub.stats().kf_as_diff, hub.stats().kf_kept), (1, 0));
         assert_eq!(hub.head().1.unwrap().tree, mk_frame(page("dcast://a/00000000000000aa"), vec![], vec![]).tree, "state equals the keyframe");
+    }
+
+    #[test]
+    fn a_refresh_keyframe_is_a_diff_whatever_engine_state_changed() {
+        // The state holds what mutations carried: a transition (a focus ring, 150 ms), an
+        // animation and a box size. The engine's next keyframe of the same document no longer has
+        // the ended transition or the stopped animation, and has a new size: still a diff, so
+        // the viewer's replica (focus, caret, typed text) is updated in place.
+        let (mut hub, c) = joined_hub();
+        hub.publish(&[kf(0, mk_frame(page(""), vec![], vec![]))]);
+        let tr = domcast_format::Transition { id: 3, p: "boxShadow".into(), t: 10.0, d: 150.0, delay: 0.0, e: String::new(), from: "a".into(), to: "b".into() };
+        let m = MutEvent { epoch: 1, tr: vec![tr], anim: vec![(2, "spin".into(), Some((0.0, 1.0)))], size: vec![(2, Some((10.0, 20.0)))], ..Default::default() };
+        hub.publish(&[DcastEvent::new(10, EventPayload::Mut(m))]);
+        drain(&c);
+        let mut f = mk_frame(page(""), vec![], vec![]);
+        f.sizes = vec![(2, 30.0, 40.0)];
+        hub.publish(&[kf(5000, f)]);
+        assert_eq!(types(&drain(&c)), vec![frame::EVENTS]);
+        assert_eq!((hub.stats().kf_as_diff, hub.stats().kf_kept), (1, 0));
+        // A transition still running at the keyframe is state: dropping it needs the keyframe.
+        let tr = domcast_format::Transition { id: 3, p: "color".into(), t: 5000.0, d: 10_000.0, delay: 0.0, e: String::new(), from: "a".into(), to: "b".into() };
+        hub.publish(&[DcastEvent::new(5001, EventPayload::Mut(MutEvent { epoch: 1, tr: vec![tr], ..Default::default() }))]);
+        drain(&c);
+        let mut f = mk_frame(page(""), vec![], vec![]);
+        f.sizes = vec![(2, 30.0, 40.0)];
+        hub.publish(&[kf(6000, f)]);
+        assert_eq!(types(&drain(&c)), vec![frame::KF]);
+        assert_eq!(hub.stats().kf_kept, 1);
     }
 
     #[test]
