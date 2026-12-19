@@ -40,7 +40,7 @@ const d=document.querySelector("#a iframe").contentDocument;document.title="RESU
 </script>`);
 const chrome = process.env.CHROME || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const run = (file, extra) => {
-  const args = ["--headless=new", "--disable-gpu", "--no-first-run", `--user-data-dir=${tmp}/prof-${extra.length}`, `--window-size=${W},${H}`, "--virtual-time-budget=5000", ...extra, "--dump-dom", `file://${tmp}/${file}`];
+  const args = ["--headless=new", "--mute-audio", "--disable-gpu", "--no-first-run", `--user-data-dir=${tmp}/prof-${extra.length}`, `--window-size=${W},${H}`, "--virtual-time-budget=5000", ...extra, "--dump-dom", `file://${tmp}/${file}`];
   if (process.env.CHROME_NO_SANDBOX) args.unshift("--no-sandbox");
   const out = execFileSync(chrome, args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
   const m = out.match(/<title>RESULT ([^<]*)/); if (!m) { console.error(file, "no result:", out.match(/<title>[^<]*/)?.[0]); process.exit(1); }

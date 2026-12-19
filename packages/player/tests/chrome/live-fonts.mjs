@@ -51,7 +51,7 @@ const chrome = process.env.CHROME || "/Applications/Google Chrome.app/Contents/M
 // over CDP and wait for the page's result.
 const { spawn } = await import("node:child_process");
 const port = 9700 + Math.floor(Math.random() * 200);
-const args = ["--headless=new", "--disable-gpu", "--no-first-run", `--user-data-dir=${tmp}/prof`, "--window-size=800,400", `--remote-debugging-port=${port}`, `file://${tmp}/page.html`];
+const args = ["--headless=new", "--mute-audio", "--disable-gpu", "--no-first-run", `--user-data-dir=${tmp}/prof`, "--window-size=800,400", `--remote-debugging-port=${port}`, `file://${tmp}/page.html`];
 if (process.env.CHROME_NO_SANDBOX) args.unshift("--no-sandbox");
 const proc = spawn(chrome, args, { stdio: "ignore" });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

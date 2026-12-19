@@ -54,7 +54,7 @@ for (const name of ["chromium", "firefox", "webkit"]) {
   try {
     b = name === "chromium"
       ? await pw.chromium.launch({ executablePath: CHROME, args: process.env.CHROME_NO_SANDBOX ? ["--no-sandbox"] : [] })
-      : await pw[name].launch({ env });
+      : await pw[name].launch({ env, ...(name === "firefox" && { firefoxUserPrefs: { "media.volume_scale": "0.0" } }) }); // muted (Chromium: --mute-audio by default)
   } catch (e) {
     console.log(`SKIP video ${name}: ${String(e.message).split("\n")[0]}`);
     continue;

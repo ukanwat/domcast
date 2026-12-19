@@ -557,7 +557,7 @@ export async function mountPlayer(
     return /^(tile|can|media)$/.test(c) || !!(q.trans || q.tr || q.vstyle || q.anims || q.anim);
   })) {
     const m = await loadMedia(opts.mediaModule);
-    if (m && !destroyed) renderer.media = m.create({ doc, assetUrls, byId: (id) => renderer.byId(id) });
+    if (m && !destroyed) renderer.media = m.create({ doc, assetUrls, byId: (id) => renderer.byId(id), anims: () => renderer.animations() });
     // Never drop pixels silently: without the module canvases and videos replay empty.
     else if (!m) console.error("domcast: media.min.js not loaded (no pixels)");
   }

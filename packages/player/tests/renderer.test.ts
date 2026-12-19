@@ -330,10 +330,13 @@ describe("DcastRenderer & deterministic seek()", () => {
     const player = await createPlayer(mount, { src: doc, syncAnimations: true });
     const idoc = mount.querySelector("iframe")!.contentDocument!;
 
+    // A CSS animation always has its element as the effect's target (on the document's timeline).
     const mockAnim = {
       currentTime: 0,
       playState: "running",
       playbackRate: 1,
+      effect: { target: idoc.body },
+      timeline: (idoc as Document & { timeline?: unknown }).timeline,
       pause: vi.fn(),
       play: vi.fn(),
     } as unknown as Animation;

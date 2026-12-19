@@ -93,7 +93,7 @@ export function launchChromePipe({ args: extraArgs = [], downloadDir } = {}) {
   const proc = spawn(
     CHROME,
     [
-      "--headless=new", "--no-sandbox", "--remote-debugging-pipe", "--enable-unsafe-extension-debugging",
+      "--headless=new", "--no-sandbox", "--mute-audio", "--remote-debugging-pipe", "--enable-unsafe-extension-debugging",
       `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--window-size=1280,800",
       ...extraArgs, "about:blank",
     ],

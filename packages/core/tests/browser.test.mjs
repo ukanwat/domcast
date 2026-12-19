@@ -45,7 +45,7 @@ test("web build runs in headless Chrome and matches Node", { skip: !existsSync(C
   const profile = mkdtempSync(join(tmpdir(), "domcast-core-chrome-"));
   const png = process.env.SMOKE_PNG || join(profile, "smoke.png");
   const chrome = spawn(CHROME, [
-    "--headless=new", "--no-sandbox", "--disable-gpu", "--no-first-run",
+    "--headless=new", "--mute-audio", "--no-sandbox", "--disable-gpu", "--no-first-run",
     `--user-data-dir=${profile}`, "--window-size=1100,1300",
     "--virtual-time-budget=30000", `--screenshot=${png}`, url,
   ], { stdio: "ignore" });

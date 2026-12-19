@@ -50,7 +50,7 @@ describe("media sync", () => {
 
   it("reproduces the recorded state at any time, incl. backward seeks", () => {
     const el = fakeMedia();
-    const ext = create({ doc: doc(events), assetUrls: new Map(), byId: (id) => (id === 4 ? (el as unknown as Node) : null) });
+    const ext = create({ doc: doc(events), assetUrls: new Map(), byId: (id) => (id === 4 ? (el as unknown as Node) : null), anims: () => [] });
 
     ext.sync(1500, false, 1, false); // paused player: exact position, element paused
     expect(el.currentTime).toBeCloseTo(2.5);
@@ -74,7 +74,7 @@ describe("media sync", () => {
 
   it("lets a playing element run and corrects only real drift", () => {
     const el = fakeMedia();
-    const ext = create({ doc: doc(events), assetUrls: new Map(), byId: () => el as unknown as Node });
+    const ext = create({ doc: doc(events), assetUrls: new Map(), byId: () => el as unknown as Node, anims: () => [] });
     ext.sync(1000, true, 1, false);
     el.currentTime = 2.1; // element ahead by 100 ms: left alone
     ext.sync(1000, true, 1, false);
@@ -87,7 +87,7 @@ describe("media sync", () => {
   it("follows events appended after creation (live streams)", () => {
     const el = fakeMedia();
     const live = doc([kf]);
-    const ext = create({ doc: live, assetUrls: new Map(), byId: () => el as unknown as Node });
+    const ext = create({ doc: live, assetUrls: new Map(), byId: () => el as unknown as Node, anims: () => [] });
     ext.sync(100, true, 1, false);
     expect(el.paused).toBe(true);
     live.events.push([200, "media", { epoch: 0, id: 4, k: "play", ct: 0, p: false, r: 1 }]);

@@ -770,42 +770,74 @@ window.swap = () => {{ const b = document.createElement('div'); b.id = 'b'; b.st
     assert_eq!(hovered.last(), Some(&r9), "the scrolled-in row is hovered without a move: {hovered:?}");
 }
 
-/// Values set by script raise no event: every read (and an idle tick) reads every form field,
-/// so each value a tick saw is recorded, not one per heartbeat (REVIEW-V1 M6, priv-repro
-/// type.html: `input.value` set 14 times over 1.7 s).
+/// What a test sees of the recording as it is made: the values recorded so far and the number
+/// of state reads completed.
+#[derive(Clone, Default)]
+struct Reads(std::sync::Arc<std::sync::Mutex<(u64, Vec<String>)>>);
+
+impl domcast_cdp::engine::Tap for Reads {
+    fn on_event(&mut self, e: &domcast_format::DcastEvent) {
+        if let EventPayload::Inp(i) = &e.payload
+            && let Some(v) = &i.val
+        {
+            self.0.lock().unwrap().1.push(v.clone());
+        }
+    }
+    fn on_asset(&mut self, _: &str, _: &str, _: &[u8]) {}
+    fn on_end(&mut self, _: &domcast_format::DcastMeta, _: Option<&(u32, domcast_format::FrameSnapshot)>) {}
+    fn on_read_result(&mut self, _: u64, done: bool) {
+        if done {
+            self.0.lock().unwrap().0 += 1;
+        }
+    }
+}
+
+/// Values set by script raise no event: every state read reads every form field, so a value a
+/// field holds when a read begins is recorded by that read (REVIEW-V1 M6, priv-repro type.html:
+/// `input.value` set 14 times over 1.7 s). A value the page replaced before any read began was
+/// in the field at no read, and no recording of state can show it: the test sets each value and
+/// then waits for a read that began after it, so what it checks does not depend on how fast the
+/// reads come (under load a read can take longer than the page's 120 ms between values).
 #[tokio::test]
-async fn script_set_values_are_recorded_at_tick_rate() {
+async fn script_set_values_are_recorded_by_the_next_read() {
     if find_chrome_binary().is_err() {
         return;
     }
-    let page = r#"<!doctype html><title>t</title><input id="a"><textarea id="b"></textarea>
-<script>
-const s = 'ABCDEFGHIJKLMN'; let i = 0;
-setTimeout(() => { const iv = setInterval(() => { a.value = s.slice(0, ++i); if (i >= s.length) clearInterval(iv); }, 120); }, 600);
-</script>"#;
+    let page = r#"<!doctype html><title>t</title><input id="a"><textarea id="b"></textarea>"#;
     let server = EphemeralServer::start(routes(&[("/", "text/html; charset=utf-8", page)])).await.unwrap();
-    let recorder = CdpRecorder::start(RecordOpts {
-        url: Some(format!("{}/", server.base_url)),
-        viewport_w: 800,
-        viewport_h: 600,
-        ..Default::default()
-    })
+    let reads = Reads::default();
+    let recorder = CdpRecorder::start_with_tap(
+        RecordOpts { url: Some(format!("{}/", server.base_url)), viewport_w: 800, viewport_h: 600, ..Default::default() },
+        Some(Box::new(reads.clone())),
+    )
     .await
     .expect("start");
-    tokio::time::sleep(Duration::from_millis(2800)).await;
+    let user = user_of(&recorder).await;
+    let s = "ABCDEFGHIJKLMN";
+    for n in 1..=s.len() {
+        let (field, v) = (if n % 2 == 0 { "b" } else { "a" }, &s[..n]);
+        eval(&user, &format!("{field}.value = {v:?}")).await;
+        // Reads run one at a time: the second to complete from now began after the value was set.
+        let after = reads.0.lock().unwrap().0;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while reads.0.lock().unwrap().0 < after + 2 {
+            assert!(tokio::time::Instant::now() < deadline, "the recorder completed no state read in 20 s");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let vals = reads.0.lock().unwrap().1.clone();
+        assert!(vals.iter().any(|x| x == v), "{field}.value = {v:?} held at a read is recorded by it: {vals:?}");
+    }
     let (archive, _) = recorder.stop_with_report().await.expect("stop");
-    let vals: Vec<String> = archive
-        .doc
-        .events
-        .iter()
-        .filter_map(|e| match &e.payload {
-            EventPayload::Inp(i) => i.val.clone(),
+    let end = reconstruct_at(&archive.doc, archive.doc.meta.duration_ms).unwrap();
+    let field_val = |sel: &str| {
+        let id = end.query_selector_all(sel).unwrap()[0];
+        archive.doc.events.iter().rev().find_map(|e| match &e.payload {
+            EventPayload::Inp(i) if i.id == id => i.val.clone(),
             _ => None,
         })
-        .collect();
-    let want: Vec<String> = (1..=14).map(|n| "ABCDEFGHIJKLMN"[..n].to_string()).collect();
-    let missing: Vec<&String> = want.iter().filter(|w| !vals.contains(w)).collect();
-    assert!(missing.is_empty(), "every script-set value is recorded; missing {missing:?} of {vals:?}");
+    };
+    assert_eq!(field_val("#a").as_deref(), Some(&s[..13]), "the file ends with #a's last value");
+    assert_eq!(field_val("#b").as_deref(), Some(s), "the file ends with #b's last value");
 }
 
 /// A stylesheet edited through the CSSOM before the recorder attached is recorded as the CSSOM

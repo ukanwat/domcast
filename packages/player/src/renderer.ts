@@ -232,6 +232,10 @@ export class DcastRenderer {
   #nodeMap = new Map<number, Node>();
   #nodeToId = new WeakMap<Node, number>();
   #frameDocs = new Map<number, Document>();
+  /** Shadow roots built this epoch: `getAnimations()` of a document leaves out theirs. */
+  #shadows = new Set<ShadowRoot>();
+  /** Every animation the replay has had this epoch that still applies (see animations()). */
+  #anims = new Set<Animation>();
   #sheetMap = new Map<number, CSSStyleSheet | HTMLStyleElement>();
   #sheetCssText = new Map<number, string>();
   /** `<style>` elements: their text children's ids and recorded values, in order. */
@@ -554,6 +558,8 @@ export class DcastRenderer {
   #resetEpochState(): void {
     this.#nodeMap.clear();
     this.#frameDocs.clear();
+    this.#shadows.clear();
+    this.#anims.clear();
     this.#sheetMap.clear();
     this.#sheetCssText.clear();
     this.#barSheets = new WeakMap();
@@ -817,6 +823,7 @@ export class DcastRenderer {
     this.#registerNode(sId, target);
     this.#buildInto(doc, target, sChildren, undefined, isRoot, pendingFrames, adoptedMap);
     if (isShadowRoot(target)) {
+      this.#shadows.add(target);
       this.#barsInto(target);
       if (sheetIds?.length) this.#applyAdoptedSheets(target, target, sheetIds, adoptedMap, isRoot);
     }
@@ -1474,16 +1481,27 @@ export class DcastRenderer {
     this.#vpChanged?.(this.#viewport);
   }
 
-  #scrubAnimations(ms: number): void {
-    const doc = this.getDoc()!;
-    let anims: Animation[];
+  /**
+   * Every animation in the replay that still applies, finished ones included: getAnimations()
+   * drops an animation once it has finished, and a playback frame can run one past its end
+   * before the player times it (the last frame of playUntil() stops short of the frame's clock),
+   * so only this set can bring it back for an earlier time. One whose style no longer applies is
+   * cancelled ("idle") and dropped. A document's getAnimations() has none of its frames' or
+   * shadow trees': each is asked itself (or theirs would run on the viewer's clock).
+   */
+  animations(): Animation[] {
     try {
-      // (No document yet, or no getAnimations: jsdom.)
-      anims = doc.getAnimations();
+      for (const r of [this.getDoc()!, ...this.#frameDocs.values(), ...this.#shadows]) for (const a of r.getAnimations()) this.#anims.add(a);
     } catch {
-      return;
+      return []; // (No document yet, or no getAnimations: jsdom.)
     }
-    for (const anim of anims) {
+    for (const a of this.#anims) if (a.playState === "idle" || !(a.effect as KeyframeEffect | null)?.target?.isConnected) this.#anims.delete(a);
+    return [...this.#anims];
+  }
+
+  #scrubAnimations(ms: number): void {
+    for (const anim of this.animations()) {
+      const target = (anim.effect as KeyframeEffect).target!;
       // From when its element last changed on the timeline (added, or its or an ancestor's
       // attributes), or the keyframe that built it: the same on every path, never when this replay
       // saw it first. One the page paused itself (`animation-play-state`) stays as it is. Recorded
@@ -1492,9 +1510,9 @@ export class DcastRenderer {
       // zero rate is not current, so getAnimations() would drop it and no later seek could time it.
       // Only an animation on the document timeline has a time: a scroll- or view-driven one
       // (`animation-timeline: scroll()/view()`) follows the scroll state, so it is left alone.
-      if (anim.timeline !== doc.timeline || (anim.playState === "paused" && !this.#frozen.has(anim))) continue;
+      if (anim.timeline !== target.ownerDocument.timeline || (anim.playState === "paused" && !this.#frozen.has(anim))) continue;
       let start = 0;
-      for (let n: Node | null = (anim.effect as KeyframeEffect | null)?.target || null; n; n = n.parentNode || (n as ShadowRoot).host) start = Math.max(start, this.#touched.get(n) ?? 0);
+      for (let n: Node | null = target; n; n = n.parentNode || (n as ShadowRoot).host) start = Math.max(start, this.#touched.get(n) ?? 0);
       try {
         this.#frozen.add(anim);
         if (this.#playing) {

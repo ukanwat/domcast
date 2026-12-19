@@ -40,7 +40,7 @@ rec() { # rec <name> <url> <scene> [extra rec flags]
 # 1. An agent's run, the way an agent records: start, mark each step, stop.
 port=9333
 profile="$(mktemp -d)"
-"$chrome" --headless=new ${CHROME_NO_SANDBOX:+--no-sandbox} --remote-debugging-port=$port \
+"$chrome" --headless=new --mute-audio ${CHROME_NO_SANDBOX:+--no-sandbox} --remote-debugging-port=$port \
   --user-data-dir="$profile" --window-size=1280,800 --no-first-run about:blank >/dev/null 2>&1 &
 chrome_pid=$!
 trap 'kill $chrome_pid 2>/dev/null || true' EXIT
@@ -62,7 +62,7 @@ cut=$("$domcast" inspect "$out/stripe.dcast" --json | node -e '
 #     and the same file patched later without re-recording.
 port=9335
 profile="$(mktemp -d)"
-"$chrome" --headless=new ${CHROME_NO_SANDBOX:+--no-sandbox} --remote-debugging-port=$port \
+"$chrome" --headless=new --mute-audio ${CHROME_NO_SANDBOX:+--no-sandbox} --remote-debugging-port=$port \
   --user-data-dir="$profile" --window-size=1280,800 --no-first-run about:blank >/dev/null 2>&1 &
 chrome_pid=$!
 sleep 2

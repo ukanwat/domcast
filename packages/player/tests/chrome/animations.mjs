@@ -79,3 +79,26 @@ expect("animations scroll-timeline", scroll.result, {
   forward: [300, 0.75, "running"],
   play2: [300, 0.75, "running"],
 });
+
+// Every animation of the replay is timed, wherever it is and whatever state the viewer's clock
+// left it in (verify --browser: "playback and seek reach different DOM"):
+// - #sh runs `fade` inside a shadow root (a document's getAnimations() leaves those out): at
+//   t=800 it is 0.8 on every path, not wherever the viewer's clock got it;
+// - #short gets a class at t=500 that runs `fade` over 100 ms with no fill. Played at a rate
+//   where one frame passes its end, the engine finishes it (and getAnimations() drops it) before
+//   the frame clamped at t=550 times it: it must come back to 0.5, as a seek shows it.
+const shadowCss = "@keyframes fade{from{opacity:0}to{opacity:1}}i{display:block;width:9px;height:9px;animation:fade 1000ms linear both}";
+const tree2 = [0, "#doc", {}, [[1, "#d", "html"], [2, "html", {}, [[3, "head", {}, [[5, "style", {}, [[6, "#t", "@keyframes fade{from{opacity:0}to{opacity:1}}#short.go{animation:fade 100ms linear}"]]]]], [4, "body", {}, [
+  [10, "x-host", {}, [[11, "#s", "open", [], [[12, "style", {}, [[13, "#t", shadowCss]]], [14, "i", { id: "sh" }, []]]]]],
+  [20, "div", { id: "short" }, []],
+]]]]]];
+const doc2 = makeDoc({ tree: tree2 }, [[500, "mut", { epoch: 0, attr: [[20, "class", "go"]] }]], 2000);
+const every = await run({
+  file: dcast(doc2),
+  body: `const o=(e)=>Math.round(parseFloat(w.getComputedStyle(e).opacity)*100)/100;
+const sh=()=>d.querySelector("x-host").shadowRoot.getElementById("sh"),short=()=>d.getElementById("short");
+await p.seek(0);await p.playUntil(800);r.shadow=[o(sh())];await p.seek(2000);await p.seek(800);r.shadow.push(o(sh()));
+await p.seek(500);p.setRate(1000);await p.playUntil(550);p.setRate(1);r.short=[o(short())];
+await p.seek(2000);await p.seek(550);r.short.push(o(short()));`,
+});
+expect("animations everywhere", every.result, { shadow: [0.8, 0.8], short: [0.5, 0.5] });
