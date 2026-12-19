@@ -217,6 +217,22 @@ fn iframe_documents(n: &Value, out: &mut Vec<Value>) {
     }
 }
 
+/// |live - replay| per pixel (max over RGB), amplified x8, on black.
+fn heatmap(a: &Path, b: &Path, out: &Path) {
+    let (a, b) = (image::open(a).unwrap().to_rgba8(), image::open(b).unwrap().to_rgba8());
+    let (w, h) = (a.width().min(b.width()), a.height().min(b.height()));
+    let mut img = image::RgbaImage::new(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            let (pa, pb) = (a.get_pixel(x, y), b.get_pixel(x, y));
+            let d = (0..3).map(|i| (pa[i] as i32 - pb[i] as i32).unsigned_abs()).max().unwrap_or(0);
+            let v = (d * 8).min(255) as u8;
+            img.put_pixel(x, y, image::Rgba([v, v / 2, 0, 255]));
+        }
+    }
+    img.save(out).unwrap();
+}
+
 /// Mean SSIM over 8x8 windows of the luma channel (1.0 = identical).
 fn ssim(a: &Path, b: &Path) -> f64 {
     let (a, b) = (image::open(a).unwrap().to_luma8(), image::open(b).unwrap().to_luma8());
@@ -314,6 +330,12 @@ async fn run_site(site: &Site, out: &Path) -> SiteResult {
     .unwrap();
     tokio::time::sleep(Duration::from_millis(3000)).await;
 
+    // Freeze the page (no script, no animation progress), so the live screenshot and the
+    // recorder's final state read show the identical instant.
+    user.call("Emulation.setScriptExecutionDisabled", json!({ "value": true })).await.unwrap();
+    user.call("Animation.enable", json!({})).await.unwrap();
+    user.call("Animation.setPlaybackRate", json!({ "playbackRate": 0 })).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
     let live_png = out.join(format!("{}.live.png", site.name));
     screenshot(&user, &live_png).await;
     let (archive, report) = recorder.stop_with_report().await.expect("stop");
@@ -368,6 +390,7 @@ html, body {{ margin: 0; padding: 0; width: {W}px; height: {H}px; overflow: hidd
 
     let side_png = out.join(format!("{}.side.png", site.name));
     side_by_side(&[live_png.clone(), t0_png, end_png.clone()], &side_png);
+    heatmap(&live_png, &end_png, &out.join(format!("{}.heat.png", site.name)));
 
     // Reference = the recorder's final engine state read (the instant the recording ends).
     let mut truth = Metrics::default();

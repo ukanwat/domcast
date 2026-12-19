@@ -100,6 +100,9 @@ pub enum Followup {
     Metrics,
     /// State read, step 4: structure again; accepted only if identical to step 1.
     StructureB,
+    /// Reserved vertical scrollbar gutter in the page layout (0 = none: overlay/hidden
+    /// scrollbars without `scrollbar-gutter`).
+    Scrollbar,
     /// State read, step 5: which custom-element tags are undefined in the page's registry.
     Defined,
     TopLayer,
@@ -243,6 +246,8 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     values: Values,
     win_scroll: (f64, f64),
     measured_vp: Option<Viewport>,
+    /// Vertical scrollbar width in the page layout (0 = overlay/hidden).
+    scrollbar_w: Option<u32>,
     top_layer: Vec<TopLayerState>,
     /// Custom-element tags not defined in the page's registry (state for `:defined`).
     undefined_tags: HashSet<String>,
@@ -350,6 +355,7 @@ impl<S: EventSink> RecorderEngine<S> {
             values: Values::default(),
             win_scroll: (0.0, 0.0),
             measured_vp: None,
+            scrollbar_w: None,
             top_layer: Vec::new(),
             undefined_tags: HashSet::new(),
             synth: SynthIds::default(),
@@ -610,6 +616,7 @@ impl<S: EventSink> RecorderEngine<S> {
             tree,
             inputs: self.values.inputs.values().cloned().collect(),
             top_layer: self.top_layer.clone(),
+            scrollbar: self.scrollbar_w,
         })
     }
 
@@ -1124,8 +1131,13 @@ impl<S: EventSink> RecorderEngine<S> {
     }
 
     /// One state read: structure, values, metrics, structure again (consistency check).
-    fn state_read_cmds() -> Vec<CdpCommand> {
+    fn state_read_cmds(&self) -> Vec<CdpCommand> {
+        let mut sb = json!({ "expression": "(() => { const h = document.documentElement; const g = Math.max(innerWidth - h.clientWidth, innerWidth - h.getBoundingClientRect().width); return g > 0 && g <= 30 ? Math.round(g) : 0; })()", "returnByValue": true });
+        if let Some(ctx) = self.iso_ctx {
+            sb["contextId"] = json!(ctx);
+        }
         vec![
+            CdpCommand::new("Runtime.evaluate", sb, Followup::Scrollbar),
             CdpCommand::new("DOM.getDocument", json!({ "depth": -1, "pierce": true }), Followup::StructureA),
             CdpCommand::new(
                 "DOMSnapshot.captureSnapshot",
@@ -1146,7 +1158,7 @@ impl<S: EventSink> RecorderEngine<S> {
             values: None,
             accepted: None,
         });
-        Self::state_read_cmds()
+        self.state_read_cmds()
     }
 
     /// Is the current document ready for its first keyframe?
@@ -1411,6 +1423,12 @@ impl<S: EventSink> RecorderEngine<S> {
                 }
                 Vec::new()
             }
+            Followup::Scrollbar => {
+                if let Some(w) = result.ok().and_then(|r| r.pointer("/result/value")).and_then(|v| v.as_f64()) {
+                    self.scrollbar_w = Some(w.round() as u32);
+                }
+                Vec::new()
+            }
             Followup::Metrics => {
                 if let Ok(r) = result {
                     self.apply_metrics(r);
@@ -1432,7 +1450,7 @@ impl<S: EventSink> RecorderEngine<S> {
                         // The DOM changed while values were read: read again.
                         self.stats.retries += 1;
                         self.read = Some(ReadInFlight { attempt: 1, first_hash: None, values: None, accepted: None, ..read });
-                        return Self::state_read_cmds();
+                        return self.state_read_cmds();
                     }
                     // Still moving: use the newer structure; values of changed nodes may lag
                     // one read (the next read is already triggered by the DOM events).
@@ -2046,6 +2064,7 @@ impl<S: EventSink> RecorderEngine<S> {
                 tree: el(0, "#doc", vec![el(1, "html", vec![el(2, "body", Vec::new())])]),
                 inputs: Vec::new(),
                 top_layer: Vec::new(),
+                scrollbar: None,
             };
             self.emit(DcastEvent::new(now, EventPayload::Kf(KfEvent { epoch: 0, frame })));
         }

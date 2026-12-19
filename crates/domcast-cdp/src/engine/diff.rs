@@ -251,6 +251,7 @@ mod tests {
             tree,
             inputs: Vec::new(),
             top_layer: Vec::new(),
+            scrollbar: None,
         }
     }
 

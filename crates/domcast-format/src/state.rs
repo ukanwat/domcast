@@ -467,6 +467,7 @@ impl VirtualDom {
             tree,
             inputs,
             top_layer: self.top_layer.clone(),
+            scrollbar: None,
         }
     }
 

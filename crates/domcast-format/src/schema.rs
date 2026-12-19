@@ -554,6 +554,10 @@ pub struct FrameSnapshot {
     pub inputs: Vec<InputState>,
     #[serde(rename = "topLayer", default, skip_serializing_if = "Vec::is_empty")]
     pub top_layer: Vec<TopLayerState>,
+    /// Width in CSS px of the vertical scrollbar gutter the recorded layout reserved (0 = none,
+    /// e.g. overlay or hidden scrollbars). Replays reproduce it so the layout width matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrollbar: Option<u32>,
 }
 
 /// A single timeline event serialized as `[t_ms, code, payload]`.

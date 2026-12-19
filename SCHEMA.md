@@ -139,6 +139,7 @@ export interface FrameSnapshot {
   tree: DomNode;               // root document container: [0, "#doc", {}, [doctype, html]]
   inputs?: InputState[];
   topLayer?: TopLayerState[];
+  scrollbar?: number;          // vertical scrollbar gutter (CSS px) the layout reserved; 0 = none (overlay/hidden)
 }
 ```
 

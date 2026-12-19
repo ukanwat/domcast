@@ -147,6 +147,7 @@ fn make_sample_archive(with_pii: bool) -> DcastArchive {
             sel: None,
         }],
         top_layer: vec![],
+        scrollbar: None,
     };
 
     let mut archive = DcastArchive::new(DcastDocument {
