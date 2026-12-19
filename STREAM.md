@@ -35,7 +35,7 @@ Every frame is `[u8 type][u32 seq LE][payload]`. Payload is gzip JSON (events/me
 - `0x01 HELLO` (server→client): `{v:1, meta, serverTime, seqHead}`.
 - `0x02 KF`: a keyframe event (same JSON as in `.dcast`).
 - `0x03 EVENTS`: a batch `[[t, code, payload], ...]`, coalesced per frame (≤16–50 ms, adaptive).
-- `0x04 ASSET`: `{hash, mime}` + bytes. Always sent before the first event that references `dcast://a/<hash>`. Deduped per connection.
+- `0x04 ASSET`: `{hash, mime}` + bytes (`sub`: a font subset standing in for `hash`; `0x0A FONT` is the same, in frame order). Always sent before the first event that references `dcast://a/<hash>`. Deduped per connection.
 - `0x05 PING` / `0x06 PONG`: `{serverTime}` / `{serverTime, clientTime}`, for clock offset + RTT.
 - `0x07 END`: the recording stopped (`durationMs`).
 - `0x10 RESUME` (client→server): `{lastSeq}`.
@@ -305,6 +305,16 @@ Some of what a user sees is drawn by the browser, not the page: it is never in t
 - **Pacing at join (BBR startup).** The cap is 2.885 x rate x round trip until the rate stops growing (25% in two rounds), then 1.25 x. With the former fixed 2 x, on this path's loaded round trip (about twice the bare one) each round delivered about what the last did: a new viewer stayed at 9-90 KB/s for seconds. The steady 1.25 x (was 2 x) bounds the bulk in flight a new keyframe waits behind.
 - **Measured** (Mac to FRA, 20 navigations per round, interleaved; stage median / p90 ms; bbc919d 5 rounds, this branch 4): remote paint -> captured 224/1130 -> 158/536; remote paint -> published 430/1794 -> 314/1292. The first navigation of a new connection (Wikipedia keyframe): published -> arrived 1018, 1066, 3031, 8834, 430 ms (5 rounds) -> 246, 715, 270, 934 ms (4 rounds). Bulk in flight when a new keyframe is queued: p90 57 KB before, 70 KB with the final pacer (2 rounds; 220 KB in the 2 rounds with an ack-aggregation term in the cap, which was dropped). The link's own variance dominates the later stages.
 - Diagnostics: `DOMCAST_STREAM_LOG=1` (or `DOMCAST_ENGINE_TRACE=1`) also logs the engine's read milestones (`commit`, `painted`, `frb`/`fr` read begin/end, `sheetsready`, `abandon`), CDP commands over 10 ms, engine time and lock waits per answer, event bursts and the tap's publish time.
+
+### From applied to shown: fonts and child frames (23 Dec, fix/live-shown)
+- **The first paint waits once, not twice.** The gate used to look for the fonts of visible text only after the last stylesheet was in, so their request started a round trip later. It now looks on every pass and asks (`WANT`) while stylesheets are still coming. Under a partial stylesheet that is a guess, made again as each one lands; stylesheets still go first.
+- **Platform fonts go as subsets first.** The state (and the file) always references the whole font file, 300 KB to 2 MB. A viewer without it gets a subset in its place: `ASSET` with `sub: <version>` and the whole file's hash. Sandbox fonts, gzip: Liberation Sans 207 -> 32 KB, Inter 223 -> 70 KB.
+  - *Same drawing.* The subset keeps every layout table, metric and glyph id (`domcast_opt::subset_font`), and every glyph the page's text can need: all characters of the state and its stylesheets (escapes in `content` too), their upper and lower case, their composed and decomposed forms, what counter styles, `text-transform` and right-to-left mirroring write, and a fixed set (ASCII, Latin-1, punctuation, list and disclosure markers).
+  - *New text.* One subset per font holds everything shown so far. When a frame brings a character the font has and the subset lacks, the hub sends a larger subset as `0x0A FONT` (payload as `ASSET`, whole) in the frame lane just before it, so it is in use before the frame is applied.
+  - *The whole file* goes when nothing else waits. Only that is cached and announced (`HAVE`), so later pages and sessions need no font bytes.
+  - *In the replica* the newer face is loaded beside the old one, then the old rule goes: no frame shows text in another font (`live-font-subset`: widths on every frame, and pixels against the whole file).
+  - *Not covered:* a character outside Latin-1 that the user types, that the page has not shown, before the whole file is here. The local echo of it may use a fallback font until the page's own frame, with the larger subset, arrives (about a round trip).
+- **Child frames are read side by side.** A read sends every child frame's commands at once (each answers in its own process) and handles the answers in order, so ids and the one atomic frame are as before; it costs its slowest frame, not the sum.
 
 ## Real-time media lane (live video and sound, 23 Dec)
 - Tile frames and `aud` runs are a continuous track, worthless once late. They have their own lane: after state frames, before every other asset, paced like bulk (the pacer's cap). Sound goes ahead of queued pictures. A track's key frame drops its queued, unstarted frames (they are obsolete); media waiting longer than `max_queue_age` is dropped whole (each track resumes at its next key frame). Media assets live in the hub only as long as the ring.
