@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 domcast-format = { path = "../domcast-format" }
-domcast-opt = { path = "../domcast-opt" }
+domcast-opt = { path = "../domcast-opt", features = ["harfbuzz"] }
 domcast-cdp = { path = "../domcast-cdp", default-features = false, features = ["native"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -19,6 +19,8 @@ futures-util.workspace = true
 getrandom.workspace = true
 sha2.workspace = true
 hex.workspace = true
+ttf-parser.workspace = true
+icu_normalizer = { version = "2.2", default-features = false, features = ["compiled_data"] }
 
 [dev-dependencies]
 tempfile.workspace = true

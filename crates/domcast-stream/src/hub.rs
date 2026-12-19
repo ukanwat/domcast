@@ -4,6 +4,7 @@
 
 use crate::frame::{self, Resume};
 use crate::pace::Pacer;
+use crate::subset::Subsets;
 use domcast_cdp::engine::diff_trees;
 use domcast_format::{
     CSS_MIME, CanEvent, DcastArchive, DcastEvent, SheetTexts, EventPayload, FrameSnapshot, InpEvent, KfEvent, NavKind, PtrEvent, PtrKind, ScrEvent, VirtualDom,
@@ -52,9 +53,23 @@ struct Asset {
     /// Assets a stylesheet text references (its fonts, images): a frame that uses the
     /// stylesheet needs them too.
     refs: Arc<Vec<String>>,
+    /// A font's subset, standing in for the file `hash` (its version).
+    sub: Option<u32>,
+    /// Sent once nothing else waits: a font file whose subset is in use.
+    late: bool,
 }
 
 impl Asset {
+    /// What it blocks (`layout_class`); 3: nothing.
+    fn class(&self) -> u8 {
+        if self.late { 3 } else { layout_class(&self.mime) }
+    }
+
+    /// Names these bytes (a subset's hash is the whole file's).
+    fn key(&self) -> String {
+        self.sub.map_or_else(|| self.hash.clone(), |v| format!("{}#{v}", self.hash))
+    }
+
     fn new(hash: String, mime: String, raw: Vec<u8>) -> Self {
         let refs = Arc::new(if mime == CSS_MIME {
             frame::referenced_assets(&String::from_utf8_lossy(&raw), &[]).into_iter().collect()
@@ -76,10 +91,10 @@ impl Asset {
             if gz.write_all(&raw).is_ok()
                 && let Ok(bytes) = gz.finish()
             {
-                return Self { hash, mime, enc: Some(domcast_format::ENC_GZIP), bytes: Arc::new(bytes), refs: Arc::default() };
+                return Self { hash, mime, enc: Some(domcast_format::ENC_GZIP), bytes: Arc::new(bytes), refs: Arc::default(), sub: None, late: false };
             }
         }
-        Self { hash, mime, enc: None, bytes: Arc::new(raw), refs: Arc::default() }
+        Self { hash, mime, enc: None, bytes: Arc::new(raw), refs: Arc::default(), sub: None, late: false }
     }
 }
 
@@ -128,6 +143,11 @@ struct Lanes {
     /// a viewer that has received less has it still on the way.
     ends: HashMap<String, u64>,
     queued: HashSet<String>,
+    /// Fonts the viewer has, or gets next, as a subset: its version (0: an older one than it
+    /// needs).
+    subs: HashMap<String, u32>,
+    /// The whole files of those fonts, sent when nothing else waits.
+    later: VecDeque<Asset>,
     /// Fell behind: new frames are dropped until the queue drains, then it gets the state.
     behind: bool,
     /// The highest ack dropped with a backlog; sent with the catch-up state.
@@ -192,7 +212,7 @@ impl Lanes {
         if self.asset_off > 0
             && let Some(a) = self.assets.front()
         {
-            self.paused.insert(a.hash.clone(), self.asset_off);
+            self.paused.insert(a.key(), self.asset_off);
             self.asset_off = 0;
         }
     }
@@ -219,7 +239,7 @@ impl Lanes {
 
     /// Bulk bytes wait for the pacer: assets, or a large frame at the front.
     fn bulk_waiting(&self) -> bool {
-        !self.assets.is_empty() || !self.media.is_empty() || self.frames.front().is_some_and(|f| f.bytes.len() > SMALL_FRAME)
+        !self.assets.is_empty() || !self.later.is_empty() || !self.media.is_empty() || self.frames.front().is_some_and(|f| f.bytes.len() > SMALL_FRAME)
     }
 
     /// What to write next: control first; then state frames in order (small ones whole, large
@@ -264,7 +284,7 @@ impl Lanes {
             let piece = self.pacer.piece();
             let a = &m.a;
             let off = self.media_off;
-            let chunk = frame::asset_chunk_sized(0, &a.hash, &a.mime, a.enc, &a.bytes, off, piece);
+            let chunk = frame::asset_chunk_sized(0, &a.hash, &a.mime, a.enc, None, &a.bytes, off, piece);
             self.media_off = (off + piece).min(a.bytes.len());
             if self.media_off >= a.bytes.len() {
                 self.media.pop_front();
@@ -273,22 +293,30 @@ impl Lanes {
             self.media_sent += chunk.len() as u64;
             return Some(Bytes::from(chunk));
         }
+        if self.assets.is_empty() {
+            let a = self.later.pop_front()?;
+            self.queued.insert(a.hash.clone());
+            self.assets.push_back(a);
+        }
         let a = self.assets.front().cloned()?;
         if self.asset_off == 0
-            && let Some(off) = self.paused.remove(&a.hash)
+            && let Some(off) = self.paused.remove(&a.key())
         {
             self.asset_off = off;
         }
         let off = self.asset_off;
         let piece = self.pacer.piece();
-        let chunk = frame::asset_chunk_sized(0, &a.hash, &a.mime, a.enc, &a.bytes, off, piece);
+        let chunk = frame::asset_chunk_sized(0, &a.hash, &a.mime, a.enc, a.sub, &a.bytes, off, piece);
         self.asset_off = (off + piece).min(a.bytes.len());
         if self.asset_off >= a.bytes.len() {
             self.assets.pop_front();
             self.asset_off = 0;
             self.queued.remove(&a.hash);
             self.ends.insert(a.hash.clone(), self.pacer.written() + chunk.len() as u64);
-            self.sent.insert(a.hash);
+            if a.sub.is_none() {
+                self.subs.remove(&a.hash);
+                self.sent.insert(a.hash);
+            }
         }
         Some(Bytes::from(chunk))
     }
@@ -421,7 +449,8 @@ impl Client {
         }
         // Drop queued copies it now has (not the one being chunked).
         let busy = if l.asset_off > 0 { l.assets.front().map(|a| a.hash.clone()) } else { None };
-        let Lanes { assets, sent, queued, .. } = &mut *l;
+        let Lanes { assets, sent, queued, later, .. } = &mut *l;
+        later.retain(|a| !sent.contains(&a.hash));
         assets.retain(|a| Some(&a.hash) == busy.as_ref() || !sent.contains(&a.hash));
         queued.retain(|h| assets.iter().any(|a| &a.hash == h));
         self.notify.notify_one();
@@ -446,8 +475,11 @@ impl Client {
     fn abandon_document(&self, dead: Option<u32>) {
         let mut l = self.lanes.lock().unwrap();
         l.set_aside();
-        l.assets.clear();
+        for a in std::mem::take(&mut l.assets).iter().filter(|a| a.sub.is_some()) {
+            l.subs.remove(&a.hash);
+        }
         l.queued.clear();
+        l.later.clear();
         if let Some(epoch) = dead {
             let old = std::mem::take(&mut l.doc);
             l.stale.extend(old);
@@ -475,8 +507,8 @@ impl Client {
         // of a later class, as in `queue_assets`.
         // Assets only a dead document uses are not sent.
         let current = |l: &Lanes, h: &String| !l.stale.contains(h);
-        let first = hashes.iter().find(|h| current(&l, h)).and_then(|h| hub.assets.get(h)).map(|a| layout_class(&a.mime));
-        if first.is_some_and(|c| l.assets.front().is_some_and(|f| layout_class(&f.mime) > c)) {
+        let first = hashes.iter().find(|h| current(&l, h)).and_then(|h| hub.assets.get(h)).map(Asset::class);
+        if first.is_some_and(|c| l.assets.front().is_some_and(|f| f.class() > c)) {
             l.set_aside();
         }
         let keep = usize::from(l.asset_off > 0);
@@ -487,16 +519,20 @@ impl Client {
                 continue;
             }
             if let (Some(n), Some(&end)) = (received, l.ends.get(h))
-                && l.sent.contains(h)
+                && (l.sent.contains(h) || l.subs.contains_key(h))
                 && end > n
             {
                 continue;
             }
             l.sent.remove(h);
             if let Some(i) = l.assets.iter().position(|a| &a.hash == h) {
-                front.extend(l.assets.remove(i));
-            } else if let Some(a) = hub.assets.get(h) {
+                front.extend(l.assets.remove(i).map(|a| Asset { late: false, ..a }));
+            } else if let Some(a) = hub.subsets.get(h).or_else(|| hub.assets.get(h)) {
                 l.queued.insert(h.clone());
+                if let Some(v) = a.sub {
+                    l.subs.insert(h.clone(), v);
+                    hub.queue_later(&mut l, h);
+                }
                 front.push(a.clone());
             } else {
                 missing.push(h.clone());
@@ -505,8 +541,8 @@ impl Client {
         // Each goes to the front of its class: what blocks the first paint (stylesheets, then
         // fonts) stays ahead of the rest, whatever order the viewer asks in.
         for c in 0..=2 {
-            let at = keep + l.assets.iter().skip(keep).take_while(|q| layout_class(&q.mime) < c).count();
-            for (i, a) in front.iter().filter(|a| layout_class(&a.mime) == c).enumerate() {
+            let at = keep + l.assets.iter().skip(keep).take_while(|q| q.class() < c).count();
+            for (i, a) in front.iter().filter(|a| a.class() == c).enumerate() {
                 l.assets.insert(at + i, a.clone());
             }
         }
@@ -590,6 +626,8 @@ pub struct Hub {
     state: Option<VirtualDom>,
     last_t: u64,
     assets: HashMap<String, Asset>,
+    /// Current subsets of platform fonts, by their font's hash (see `subset`).
+    subsets: HashMap<String, Asset>,
     clients: HashMap<u64, Arc<Client>>,
     next_client: u64,
     t0: Option<f64>,
@@ -645,23 +683,32 @@ pub struct WirePrep {
     texts: SheetTexts,
     /// Stylesheet texts already prepared (by hash).
     seen: std::collections::HashSet<String>,
+    subsets: Subsets,
 }
 
 impl WirePrep {
     pub fn events(&mut self, events: &[DcastEvent]) -> (Vec<DcastEvent>, Prepared) {
         let mut ready = Vec::new();
-        let seen = &mut self.seen;
+        let (seen, subsets) = (&mut self.seen, &mut self.subsets);
         let wire = on_the_wire(events, &mut self.texts, |text| {
             let hash = DcastArchive::asset_hash(text.as_bytes());
             if seen.insert(hash.clone()) {
+                subsets.css(text);
                 ready.push(Asset::new(hash.clone(), CSS_MIME.into(), text.as_bytes().to_vec()));
             }
             Some(hash)
         });
+        for s in self.subsets.events(&wire, || serde_json::to_string(&wire).unwrap_or_default()) {
+            ready.push(Asset { sub: Some(s.version), ..Asset::encoded(s.hash, s.mime, s.bytes) });
+        }
         (wire, Prepared(ready))
     }
 
     pub fn asset(&mut self, hash: String, mime: String, bytes: Vec<u8>) -> Prepared {
+        self.subsets.font(&hash, &mime, &bytes);
+        if mime == CSS_MIME {
+            self.subsets.css(&String::from_utf8_lossy(&bytes));
+        }
         Prepared(vec![Asset::new(hash, mime, bytes)])
     }
 }
@@ -690,6 +737,7 @@ impl Hub {
             state: None,
             last_t: 0,
             assets: HashMap::new(),
+            subsets: HashMap::new(),
             clients: HashMap::new(),
             next_client: 1,
             t0: None,
@@ -753,6 +801,10 @@ impl Hub {
     /// Adds assets encoded by a [`WirePrep`].
     pub fn insert(&mut self, ready: Prepared) {
         for a in ready.0 {
+            if a.sub.is_some() {
+                self.subsets.insert(a.hash.clone(), a);
+                continue;
+            }
             if is_media_mime(&a.mime) {
                 self.media_assets.push_back((Instant::now(), a.hash.clone()));
             }
@@ -1041,6 +1093,7 @@ impl Hub {
             l.supersede();
         }
         l.uses(&out.needs);
+        self.fonts_first(&mut l, if out.doc { Some(&out.needs) } else { None });
         self.queue_assets(&mut l, &out.needs);
         l.frame_bytes += out.bytes.len();
         l.frames.push_back(out);
@@ -1056,6 +1109,13 @@ impl Hub {
             // whose link carries less than a keyframe per `max_queue_age` (a slow spell, the old
             // page's bulk still in flight) would get a fresh keyframe cut off again and again,
             // never one whole (stripe.com: 12 s with no frame).
+            // (A font subset dropped is sent anew, ahead of the state.)
+            let Lanes { frames, subs, .. } = &mut *l;
+            for f in frames.iter().filter(|f| f.off == 0 && f.bytes[0] == frame::FONT) {
+                if let Ok((h, _)) = frame::decode_asset(&f.bytes[frame::HEADER_LEN..]) {
+                    subs.insert(h.hash, 0);
+                }
+            }
             l.frames.retain(|f| f.off > 0);
             l.frame_bytes = l.frames.iter().map(|f| f.bytes.len()).sum();
             l.behind = true;
@@ -1094,22 +1154,67 @@ impl Hub {
                 l.queue_media(a, info, self.cfg.max_queue_age);
                 continue;
             }
+            let subset = self.subsets.get(h);
+            if subset.is_some() && l.subs.contains_key(h) {
+                self.queue_later(l, h);
+                continue;
+            }
             if !l.sent.contains(h)
                 && !l.queued.contains(h)
-                && let Some(a) = self.assets.get(h)
+                && let Some(a) = subset.or_else(|| self.assets.get(h))
             {
-                l.queued.insert(h.clone());
-                let class = layout_class(&a.mime);
-                if class < 2 {
-                    if l.assets.front().is_some_and(|f| layout_class(&f.mime) > class) {
-                        l.set_aside();
-                    }
-                    let at = l.assets.iter().take_while(|q| layout_class(&q.mime) <= class).count();
-                    l.assets.insert(at, a.clone());
-                } else {
-                    l.assets.push_back(a.clone());
+                if let Some(v) = a.sub {
+                    l.subs.insert(h.clone(), v);
+                    self.queue_later(l, h);
                 }
+                l.queued.insert(h.clone());
+                // (Images go in order behind a part-sent one, ahead of a font file for later.)
+                let class = a.class();
+                if l.assets.front().is_some_and(|f| f.class() > class) {
+                    l.set_aside();
+                }
+                let at = l.assets.iter().take_while(|q| q.class() <= class).count();
+                l.assets.insert(at, a.clone());
             }
+        }
+    }
+
+    /// The whole file of a font the viewer has a subset of, once nothing else waits: later pages
+    /// and sessions then need no font bytes, and text typed or added next no larger subset.
+    fn queue_later(&self, l: &mut Lanes, h: &str) {
+        if !l.sent.contains(h)
+            && !l.later.iter().any(|a| a.hash == h)
+            && !l.assets.iter().any(|a| a.hash == h && a.late)
+            && let Some(a) = self.assets.get(h)
+        {
+            l.later.push_back(Asset { late: true, ..a.clone() });
+        }
+    }
+
+    /// Before a frame: the larger subsets of fonts it can draw with (the document's, or for a new
+    /// document `needs`) that the viewer has too small a subset of. In the frame lane, so they
+    /// are in use before the frame is applied. One not all sent yet is only exchanged: the
+    /// frame's text waits for the font anyway.
+    fn fonts_first(&self, l: &mut Lanes, needs: Option<&[String]>) {
+        let due: Vec<&Asset> = self
+            .subsets
+            .values()
+            .filter(|a| l.subs.get(&a.hash).is_some_and(|v| Some(*v) < a.sub))
+            .filter(|a| needs.map_or(l.doc.contains(&a.hash), |n| n.contains(&a.hash)))
+            .collect();
+        for a in due {
+            l.subs.insert(a.hash.clone(), a.sub.expect("a subset"));
+            if let Some(i) = l.assets.iter().position(|q| q.hash == a.hash && q.sub.is_some()) {
+                l.assets[i] = a.clone();
+                if i == 0 {
+                    l.asset_off = 0;
+                }
+                continue;
+            }
+            let mut bytes = frame::asset_chunk_sized(self.seq, &a.hash, &a.mime, a.enc, a.sub, &a.bytes, 0, a.bytes.len());
+            bytes[0] = frame::FONT;
+            l.frame_bytes += bytes.len();
+            l.frames.push_back(Out { bytes: Bytes::from(bytes), off: 0, needs: Vec::new(), at: Instant::now(), ack: None, doc: false });
         }
     }
 
@@ -1178,6 +1283,7 @@ impl Hub {
             let json = serde_json::to_string(&part[0]).unwrap_or_default();
             let (needs, missing) = self.needs(&json, &part);
             l.uses(&needs);
+            self.fonts_first(&mut l, Some(&needs));
             self.queue_assets(&mut l, &needs);
             let bytes = Bytes::from(frame::encode_json_bytes(frame::KF, self.seq, json.as_bytes()));
             l.frame_bytes += bytes.len();
@@ -2280,5 +2386,93 @@ mod tests {
         assert!(!whole.is_empty(), "the keyframe arrives whole: {whole:?}");
         let cut = parts.iter().filter(|(s, (got, total))| got < total && !whole.contains(s)).count();
         assert!(cut <= 1, "no keyframe is cut off (but the one still on its way): {parts:?}");
+    }
+
+    const FONTS: [&str; 3] = ["/System/Library/Fonts/Supplemental/Arial.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"];
+
+    /// What a viewer gets, in order: `kf`, `ev`, `font#v` (the whole file: `font`), `FONT#v`
+    /// (one ahead of a frame), `img`; pieces of one asset once.
+    fn order(c: &Client, font: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for (mut ty, _, mut p) in drain(c) {
+            // The first piece of a large frame names it.
+            if ty == frame::FRAME_PART && p[..4] == [0; 4] {
+                ty = p[8];
+                p.drain(..8 + frame::HEADER_LEN);
+            }
+            let name = match ty {
+                frame::KF => "kf".to_string(),
+                frame::EVENTS => "ev".to_string(),
+                frame::ASSET | frame::FONT => {
+                    let h = decode_asset(&p).unwrap().0;
+                    let n = if h.hash != font { "img" } else if ty == frame::FONT { "FONT" } else { "font" };
+                    h.sub.map_or(n.to_string(), |v| format!("{n}#{v}"))
+                }
+                _ => continue,
+            };
+            if out.last() != Some(&name) {
+                out.push(name);
+            }
+        }
+        out
+    }
+
+    fn font_page(epoch: u32, font: &str, img: &str, text: &str) -> DcastEvent {
+        let body = vec![el(3, "img", &[("src", &format!("dcast://a/{img}"))], vec![]), el(4, "p", &[], vec![DomNode::text(5, text)])];
+        let mut f = mk_frame(el(1, "html", &[], vec![el(2, "body", &[], body)]), vec![], vec![]);
+        f.fonts = Some(format!("@font-face{{font-family:\"X\";src:url(\"dcast://a/{font}\")}}"));
+        DcastEvent::new(1, EventPayload::Kf(domcast_format::KfEvent { epoch, frame: f, extra: Default::default() }))
+    }
+
+    /// A platform font goes as its subset, ahead of images, and whole when nothing else waits.
+    /// Text with a character the subset lacks follows the larger subset, never leads it; a new
+    /// document that needs nothing more gets no font bytes before its images; a viewer that has
+    /// the whole file gets no subset.
+    #[test]
+    fn a_platform_font_goes_as_its_subset_first_and_a_larger_one_ahead_of_the_text_that_needs_it() {
+        let Some(bytes) = FONTS.iter().find_map(|p| std::fs::read(p).ok()) else {
+            return; // a host without fonts
+        };
+        let (font, img) = (DcastArchive::asset_hash(&bytes), "00000000000000a0".to_string());
+        let (mut hub, c) = joined_hub();
+        drain(&c);
+        let mut prep = WirePrep::default();
+        let whole = bytes.len();
+        hub.insert(prep.asset(font.clone(), "font/ttf".into(), bytes));
+        hub.insert(prep.asset(img.clone(), "image/png".into(), vec![2; 100]));
+        let send = |hub: &mut Hub, prep: &mut WirePrep, ev: DcastEvent| {
+            let (wire, ready) = prep.events(&[ev]);
+            hub.insert(ready);
+            hub.publish(&wire);
+        };
+        send(&mut hub, &mut prep, font_page(1, &font, &img, "Hello"));
+        assert!(hub.subsets[&font].bytes.len() * 3 < whole, "{} of {whole}", hub.subsets[&font].bytes.len());
+        // Before the whole file went: text the subset covers, then text it does not.
+        send(&mut hub, &mut prep, mutation(2, 10, "World \u{201c}caf\u{e9}\u{201d}"));
+        assert_eq!(order(&c, &font), ["kf", "ev", "font#1", "img", "font"]);
+
+        // The same, with the whole file not there yet.
+        let slow = hub.connect(false);
+        hub.join(&slow, Resume::default());
+        let sent = |c: &Client, v: u32| c.lanes.lock().unwrap().subs.get(&font) == Some(&v);
+        while slow.lanes.lock().unwrap().assets.iter().any(|a| a.sub.is_some()) || !sent(&slow, 1) {
+            let Poll::Send(_) = slow.poll_next() else { panic!("the subset is not sent") };
+        }
+        send(&mut hub, &mut prep, mutation(3, 20, "\u{416}"));
+        assert_eq!(order(&slow, &font), ["FONT#2", "ev", "img", "font"]);
+        assert_eq!(order(&c, &font), ["ev"], "a viewer with the whole file needs no subset");
+
+        // A new document: its text needs nothing more.
+        let next = hub.connect(false);
+        hub.join(&next, Resume::default());
+        while next.lanes.lock().unwrap().assets.iter().any(|a| a.sub.is_some()) || !sent(&next, 2) {
+            let Poll::Send(_) = next.poll_next() else { panic!("the subset is not sent") };
+        }
+        send(&mut hub, &mut prep, font_page(2, &font, &img, "Next \u{416}"));
+        assert_eq!(order(&next, &font), ["kf", "img", "font"]);
+        // A viewer that announced it.
+        let has = hub.connect(false);
+        hub.join(&has, Resume { last_seq: None, have: vec![font.clone()] });
+        assert_eq!(order(&has, &font), ["kf", "img"]);
     }
 }

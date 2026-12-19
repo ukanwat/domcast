@@ -21,6 +21,7 @@ pub mod journal;
 pub mod pace;
 pub mod publish;
 pub mod server;
+mod subset;
 
 pub use control::{Input, PageControl};
 pub use hub::{ControlChange, Hub, HubConfig, HubStats, WirePrep};

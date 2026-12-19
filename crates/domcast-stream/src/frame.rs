@@ -27,6 +27,9 @@ pub const END: u8 = 0x07;
 /// S->C: a piece of a large frame, `[u32 off LE][u32 total LE][bytes]` of that frame's full
 /// encoding; the viewer reassembles it by seq and handles the whole frame.
 pub const FRAME_PART: u8 = 0x09;
+/// S->C: a font subset (payload as `ASSET`, whole), in order with the state frames: the larger
+/// one the frame after it needs.
+pub const FONT: u8 = 0x0A;
 // Client -> server.
 pub const RESUME: u8 = 0x10;
 pub const HAVE: u8 = 0x11;
@@ -147,11 +150,16 @@ pub struct AssetHeader {
     pub total: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enc: Option<String>,
+    /// These bytes stand in for the font `hash` until its whole file comes: its subset, version
+    /// `sub` (a higher one replaces it). Not `hash`'s bytes: a viewer never caches or announces
+    /// them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub: Option<u32>,
 }
 
 /// `ASSET` frame for `bytes[off..off+CHUNK]`.
 pub fn asset_chunk(seq: u32, hash: &str, mime: &str, bytes: &[u8], off: usize) -> Vec<u8> {
-    asset_chunk_sized(seq, hash, mime, None, bytes, off, CHUNK)
+    asset_chunk_sized(seq, hash, mime, None, None, bytes, off, CHUNK)
 }
 
 /// A piece of a large frame (`frame` is its full encoding).
@@ -165,7 +173,8 @@ pub fn frame_part(frame: &[u8], off: usize, size: usize) -> Vec<u8> {
     encode(FRAME_PART, seq, &p)
 }
 
-pub fn asset_chunk_sized(seq: u32, hash: &str, mime: &str, enc: Option<&str>, bytes: &[u8], off: usize, size: usize) -> Vec<u8> {
+#[allow(clippy::too_many_arguments)]
+pub fn asset_chunk_sized(seq: u32, hash: &str, mime: &str, enc: Option<&str>, sub: Option<u32>, bytes: &[u8], off: usize, size: usize) -> Vec<u8> {
     let end = (off + size).min(bytes.len());
     let header = serde_json::to_vec(&AssetHeader {
         hash: hash.to_string(),
@@ -173,6 +182,7 @@ pub fn asset_chunk_sized(seq: u32, hash: &str, mime: &str, enc: Option<&str>, by
         off,
         total: bytes.len(),
         enc: enc.map(String::from),
+        sub,
     })
     .unwrap_or_default();
     let mut payload = Vec::with_capacity(4 + header.len() + end - off);

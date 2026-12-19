@@ -30,3 +30,7 @@ cc = { version = "1", optional = true }
 
 [dev-dependencies]
 flate2.workspace = true
+
+[[example]]
+name = "subset"
+required-features = ["harfbuzz"]

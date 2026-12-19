@@ -298,3 +298,79 @@ export class LateAssets implements AssetTracker {
     return this.texts.size;
   }
 }
+
+/**
+ * Platform fonts that come as a subset first (domcast-stream's `subset`), then as larger ones or the
+ * whole file, each drawing the same and more. The replica's `@font-face` rules keep the bytes
+ * they were written with: changing one makes the browser load its sheet's faces anew, and text is
+ * drawn in another font meanwhile. Newer bytes go on top of the rule as a loaded face of the
+ * same descriptors, which takes the rule's place at once.
+ */
+export class FontSubsets {
+  /** The newest bytes of each font that came as a subset (`v`: Infinity for the whole file). */
+  private newest = new Map<string, { v: number; bytes: Uint8Array; url: string }>();
+  /** Every blob URL a rule may have been written with, and its font. */
+  private urls = new Map<string, string>();
+  private over = new WeakMap<Document, Map<string, { v: number; face: FontFace }>>();
+
+  /** The font's version here: undefined if it never came as a subset. */
+  version(hash: string): number | undefined {
+    return this.newest.get(hash)?.v;
+  }
+
+  put(hash: string, v: number, bytes: Uint8Array, url: string): void {
+    this.newest.set(hash, { v, bytes, url });
+    this.urls.set(url, hash);
+  }
+
+  /** Puts the newest bytes over the rules of `doc` written with older ones, and drops the faces
+   *  whose rule is gone. A rule the viewer's own copy of the font serves (`local()`) stays. */
+  async sync(doc: Document): Promise<void> {
+    if (!this.urls.size) return;
+    const have = this.over.get(doc) ?? new Map<string, { v: number; face: FontFace }>();
+    const next = new Map<string, { v: number; face: FontFace }>();
+    const add: Array<() => void> = [];
+    const Face = (doc.defaultView as unknown as { FontFace: typeof FontFace }).FontFace;
+    const work: Array<Promise<void>> = [];
+    for (const sheet of doc.styleSheets) {
+      let rules: CSSRuleList;
+      try {
+        rules = sheet.cssRules;
+      } catch {
+        continue;
+      }
+      for (const r of rules) {
+        if (r.constructor.name !== "CSSFontFaceRule") continue;
+        const d = (n: string): string => (r as CSSFontFaceRule).style.getPropertyValue(n);
+        const src = d("src");
+        const url = [...src.matchAll(/blob:[^"')]+/g)].map((m) => m[0]).find((u) => this.urls.has(u));
+        if (!url) continue;
+        const hash = this.urls.get(url)!;
+        const now = this.newest.get(hash)!;
+        const desc = { weight: d("font-weight") || "normal", style: d("font-style") || "normal", stretch: d("font-stretch") || "normal", unicodeRange: d("unicode-range") || "U+0-10FFFF" };
+        const family = d("font-family");
+        const key = [hash, family, ...Object.values(desc)].join("|");
+        const cur = have.get(key);
+        if (cur?.v === now.v) next.set(key, cur);
+        else if (cur || url !== now.url) {
+          const local = src.match(/local\((?:"[^"]*"|'[^']*'|[^)]*)\)/)?.[0];
+          const put = (): void => {
+            const face = new Face(family.replace(/^["']|["']$/g, ""), now.bytes as BufferSource, desc);
+            add.push(() => doc.fonts.add(face));
+            next.set(key, { v: now.v, face });
+          };
+          if (cur || !local) put();
+          else work.push(new Face("dc-local", local).load().then(() => {}, put));
+        }
+      }
+    }
+    if (work.length) await Promise.all(work);
+    for (const f of add) f();
+    for (const [k, o] of have) if (next.get(k) !== o) doc.fonts.delete(o.face);
+    this.over.set(doc, next);
+  }
+
+  dispose(): void {
+    for (const u of this.urls.keys()) URL.revokeObjectURL(u);
+  }
+}
