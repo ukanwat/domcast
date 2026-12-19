@@ -170,7 +170,7 @@ impl VirtualDom {
             epoch,
             url: frame.url.clone(),
             title: frame.title.clone(),
-            vp: frame.vp,
+            vp: frame.vp.clone(),
             color_scheme: frame.color_scheme.unwrap_or_default(),
             scrollbar: frame.scrollbar,
             scrollbars: frame.scrollbars,
@@ -323,6 +323,7 @@ impl VirtualDom {
                                     media: None,
                                     disabled: None,
                                     adopted: Some(c.owner_id.is_some()),
+                                    extra: Default::default(),
                                 },
                             );
                         }
@@ -339,6 +340,7 @@ impl VirtualDom {
                                     media: None,
                                     disabled: None,
                                     adopted: None,
+                                    extra: Default::default(),
                                 });
                         }
                     }
@@ -350,6 +352,7 @@ impl VirtualDom {
                                 media: None,
                                 disabled: None,
                                 adopted: None,
+                                extra: Default::default(),
                             });
                             if !sheet.css.is_empty() {
                                 sheet.css.push('\n');
@@ -398,6 +401,7 @@ impl VirtualDom {
                     val: None,
                     chk: None,
                     sel: None,
+                    extra: Default::default(),
                 });
                 if inp.val.is_some() {
                     entry.val = inp.val.clone();
@@ -452,6 +456,7 @@ impl VirtualDom {
                     w: vp.w,
                     h: vp.h,
                     dpr: vp.dpr,
+                    extra: Default::default(),
                 };
             }
             EventPayload::Can(can) => {
@@ -476,7 +481,8 @@ impl VirtualDom {
             EventPayload::Net(net) => {
                 self.net.push((event.t, net.clone()));
             }
-            EventPayload::Mark(_) => {}
+            // A newer writer's event says nothing this state knows of.
+            EventPayload::Mark(_) | EventPayload::Unknown(_) => {}
         }
     }
 
@@ -542,7 +548,7 @@ impl VirtualDom {
         FrameSnapshot {
             url: self.url.clone(),
             title: self.title.clone(),
-            vp: self.vp,
+            vp: self.vp.clone(),
             color_scheme: Some(self.color_scheme),
             scroll: self.scroll,
             sheets,
@@ -557,6 +563,7 @@ impl VirtualDom {
             anims: self.anims.iter().filter(|((id, _), _)| self.nodes.contains_key(id)).map(|((id, n), (t, r))| (*id, n.clone(), *t, *r)).collect(),
             trans: self.trans.iter().filter(|((id, _), _)| self.nodes.contains_key(id)).map(|(_, tr)| tr.clone()).collect(),
             vstyle: self.vstyle.iter().filter(|(id, _)| self.nodes.contains_key(id)).map(|(id, c)| (*id, c.clone())).collect(),
+            extra: Default::default(),
         }
     }
 
@@ -1037,7 +1044,7 @@ pub fn inspect_summary(doc: &DcastDocument) -> TimelineSummary {
         url: doc.meta.url.clone(),
         generator: doc.meta.generator.clone(),
         duration_ms: doc.computed_duration_ms(),
-        viewport: doc.meta.viewport,
+        viewport: doc.meta.viewport.clone(),
         color_scheme: doc.meta.color_scheme,
         pages: doc.meta.pages.clone(),
         clicks,

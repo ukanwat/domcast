@@ -4,6 +4,7 @@
 pub mod boot;
 mod core;
 mod diff;
+mod ids;
 mod mirror;
 mod session;
 pub mod sink;

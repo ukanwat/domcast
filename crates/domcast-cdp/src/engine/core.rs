@@ -3,7 +3,8 @@ use super::boot::{
     READ_MEDIA_FN, READ_SHEET_FN, READ_TRANSITION_FN, READ_VALUE_FN, READ_VIDEO_STYLE_FN, VERIFY_SHEET_FN,
 };
 use super::diff::{diff_attrs, diff_subtree_into, diff_trees, find, find_mut};
-use super::mirror::{Kind, Mirror, SerializeCtx, SynthIds, walk_pushed};
+use super::ids::{MAIN, NodeIds};
+use super::mirror::{Kind, Mirror, SerializeCtx, walk_pushed};
 use super::sink::{ArchiveSink, EventSink};
 use crate::assets::{absolutize_css_urls, decode_data_url, infer_mime};
 use base64::Engine;
@@ -87,7 +88,6 @@ pub struct RecordOpts {
     /// user sees it (the recorded viewport is then measured).
     pub emulate: bool,
     pub trace: bool,
-    pub rolling_ms: Option<u64>,
     pub keyframe_interval_ms: u64,
     pub canvas_fps: u32,
     /// Capture pixel-only elements (canvas, video without a fetchable source) as video tiles
@@ -119,7 +119,6 @@ impl Default for RecordOpts {
             color_scheme: ColorScheme::Light,
             emulate: true,
             trace: false,
-            rolling_ms: None,
             keyframe_interval_ms: 5000,
             canvas_fps: 5,
             tiles: true,
@@ -337,6 +336,9 @@ pub struct ReadStats {
 #[derive(Debug, Clone)]
 struct Sheet {
     num: u32,
+    /// Owner element: its target's frame and `backendNodeId`, and its node id once a structure
+    /// read has seen it (CSS events can name an owner before any read does).
+    owner_key: Option<(String, u64)>,
     owner: Option<u32>,
     constructed: bool,
     source_url: String,
@@ -344,42 +346,28 @@ struct Sheet {
     text: Option<String>,
     /// Changed through the CSSOM (`CSS.styleSheetChanged`): its source text is stale.
     mutated: bool,
-    /// Child session the sheet lives in (`None` = page) and its owner's raw backend id there.
+    /// Child session the sheet lives in (`None` = page).
     session: Option<String>,
-    raw_owner: Option<u32>,
 }
 
-/// First id of the space child-target node ids are remapped into (backendNodeIds are per
-/// renderer process, so an out-of-process frame's ids could collide with the page's).
-const CHILD_ID_BASE: u32 = 1_000_000_000;
-
-/// Stable mapping of (frame id, raw backendNodeId) -> combined-tree id for child targets.
-#[derive(Default)]
-struct IdMap {
-    ids: HashMap<(String, u32), u32>,
-    raw: HashMap<u32, (String, u32)>,
-    next: u32,
+/// A report about a page node no structure read has seen yet. Only structure reads hand out
+/// node ids (in document order), so a report that races them never decides an id: it waits
+/// for the read that sees its node, and is dropped if none does.
+struct Deferred {
+    backend: u64,
+    /// Structure reads left to wait.
+    reads: u8,
+    msg: DeferredMsg,
 }
 
-impl IdMap {
-    fn get_or_alloc(&mut self, frame: &str, raw: u32) -> u32 {
-        if let Some(id) = self.ids.get(&(frame.to_string(), raw)) {
-            return *id;
-        }
-        if self.next == 0 {
-            self.next = CHILD_ID_BASE;
-        }
-        let id = self.next;
-        self.next += 1;
-        self.ids.insert((frame.to_string(), raw), id);
-        self.raw.insert(id, (frame.to_string(), raw));
-        id
-    }
-
-    fn get(&self, frame: &str, raw: u32) -> Option<u32> {
-        self.ids.get(&(frame.to_string(), raw)).copied()
-    }
+enum DeferredMsg {
+    Animation(Value, u64),
+    Response(Followup, Value, u64),
 }
+
+/// How many structure reads a deferred report waits for, and how many wait at most.
+const DEFER_READS: u8 = 3;
+const DEFER_MAX: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum KfReason {
@@ -495,7 +483,7 @@ struct ReadInFlight {
 /// Sans-IO, state-based recorder. CDP events are only *triggers*; the recorded timeline comes
 /// from atomic state reads: `DOM.getDocument(pierce)` (structure) + `DOMSnapshot` (live values),
 /// verified consistent by a second `getDocument`. Keyframes serialize a state; mutations are
-/// the diff between successive states keyed by `backendNodeId`. No clock, runtime, network or
+/// the diff between successive states keyed by node id (`ids`: the engine's, never Chrome's). No clock, runtime, network or
 /// filesystem: the host passes `now_ms` everywhere.
 pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     sink: S,
@@ -535,7 +523,9 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     child_sessions: BTreeMap<String, String>,
     /// Latest state of each child frame document, by frame id (ids remapped).
     child_frames: HashMap<String, Mirror>,
-    id_map: IdMap,
+    /// The `.dcast` node id space (see `ids`).
+    ids: NodeIds,
+    deferred: Vec<Deferred>,
     /// Custom-element tags not defined in the page's registry (state for `:defined`).
     undefined_tags: HashSet<String>,
     /// Custom-element tags whose definedness is known.
@@ -547,7 +537,6 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     /// show the document. Not a change: once the document is shown it is moot, so it never puts
     /// a full read in front of the changes that follow the first keyframe.
     ready_kick: bool,
-    synth: SynthIds,
     shown: Option<Shown>,
     read: Option<ReadInFlight>,
     subtree: Option<SubtreeRead>,
@@ -575,10 +564,10 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     child_values: Option<Value>,
     dirty: Dirty,
     /// DOM agent `nodeId` -> `backendNodeId` of the page (valid since the last `getDocument`).
-    node_ids: HashMap<u64, u32>,
+    node_ids: HashMap<u64, u64>,
     /// The ids bound before the last `getDocument` (events still in flight use them; node ids
     /// are monotonic, so the two never collide).
-    prev_node_ids: HashMap<u64, u32>,
+    prev_node_ids: HashMap<u64, u64>,
     /// Events produced while a read is in flight; emitted after the read's own events so the
     /// timeline stays ordered (reads are stamped at their start).
     held: Vec<DcastEvent>,
@@ -677,7 +666,7 @@ impl SerializeCtx for Ctx<'_> {
     }
 
     fn frame_vp(&self) -> Viewport {
-        self.vp
+        self.vp.clone()
     }
 
     fn undefined_element(&self, tag: &str) -> bool {
@@ -733,8 +722,8 @@ impl<S: EventSink> RecorderEngine<S> {
             ready_kick: false,
             child_sessions: BTreeMap::new(),
             child_frames: HashMap::new(),
-            id_map: IdMap::default(),
-            synth: SynthIds::default(),
+            ids: NodeIds::default(),
+            deferred: Vec::new(),
             shown: None,
             read: None,
             subtree: None,
@@ -1032,18 +1021,23 @@ impl<S: EventSink> RecorderEngine<S> {
         self.dirty.since.get_or_insert(now_ms);
     }
 
-    fn backend_of(&self, node_id: Option<u64>) -> Option<u32> {
+    /// The node id of DOM agent node `node_id`: `None` if the agent never pushed it,
+    /// `Some(None)` if no structure read has seen it yet (it was inserted since, and its
+    /// insertion marked an ancestor that was read).
+    fn backend_of(&self, node_id: Option<u64>) -> Option<Option<u32>> {
         let n = node_id?;
-        self.node_ids.get(&n).or_else(|| self.prev_node_ids.get(&n)).copied()
+        let b = self.node_ids.get(&n).or_else(|| self.prev_node_ids.get(&n)).copied()?;
+        Some(self.ids.get(MAIN, b))
     }
 
     /// The children of DOM agent node `node_id` changed: re-read its subtree.
     fn mark_tree(&mut self, node_id: Option<u64>, now_ms: u64) {
         match self.backend_of(node_id) {
-            Some(id) => {
+            Some(Some(id)) => {
                 self.dirty.trees.insert(id);
                 self.dirty.since.get_or_insert(now_ms);
             }
+            Some(None) => {}
             // A node the agent reported but we never saw: only a full read is safe.
             None => self.trigger(now_ms),
         }
@@ -1052,10 +1046,11 @@ impl<S: EventSink> RecorderEngine<S> {
     /// The attributes / text of DOM agent node `node_id` changed.
     fn mark_node(&mut self, node_id: Option<u64>, now_ms: u64) {
         match self.backend_of(node_id) {
-            Some(id) => {
+            Some(Some(id)) => {
                 self.dirty.nodes.insert(id);
                 self.dirty.since.get_or_insert(now_ms);
             }
+            Some(None) => {}
             None => self.trigger(now_ms),
         }
     }
@@ -1174,14 +1169,15 @@ impl<S: EventSink> RecorderEngine<S> {
 
     fn vp(&self) -> Viewport {
         if !self.opts.emulate
-            && let Some(vp) = self.measured_vp
+            && let Some(vp) = &self.measured_vp
         {
-            return vp;
+            return vp.clone();
         }
         Viewport {
             w: self.opts.viewport_w,
             h: self.opts.viewport_h,
             dpr: self.opts.dpr,
+            extra: Default::default(),
         }
     }
 
@@ -1198,13 +1194,14 @@ impl<S: EventSink> RecorderEngine<S> {
         }
         let dpr = self.vp().dpr;
         let m = &self.mirror;
-        let mut targets: Vec<Target> = m.elements_by_tag("canvas").into_iter().map(|id| Target { id, video: false }).collect();
+        let target = |id, video| Some(Target { id, backend: self.page_backend(id)?, video });
+        let mut targets: Vec<Target> = m.elements_by_tag("canvas").into_iter().filter_map(|id| target(id, false)).collect();
         // The same rule as `opaque`: a video is pixels unless it plays a fetchable (packed) source.
         targets.extend(
             m.elements_by_tag("video")
                 .into_iter()
                 .filter(|&id| !self.media_source(id).is_some_and(is_http))
-                .map(|id| Target { id, video: true }),
+                .filter_map(|id| target(id, true)),
         );
         let Some(tc) = self.tiles.as_mut() else { return };
         let cmds = tc.set_targets(&targets, self.iso_ctx, dpr, f64::from(self.scrollbar_w.unwrap_or(0)), now_ms);
@@ -1240,6 +1237,7 @@ impl<S: EventSink> RecorderEngine<S> {
                     key: f.key,
                     codec: f.codec,
                     drm: f.drm,
+                    extra: Default::default(),
                 }),
             );
         }
@@ -1276,7 +1274,7 @@ impl<S: EventSink> RecorderEngine<S> {
             children: &self.child_frames,
             vp: self.vp(),
         };
-        self.mirror.serialize(root, &ctx, &mut self.synth, None)
+        self.mirror.serialize(root, &ctx, &mut self.ids, None)
     }
 
     /// The full frame for the current state (keyframes and the final self-check).
@@ -1295,6 +1293,7 @@ impl<S: EventSink> RecorderEngine<S> {
                 media: None,
                 disabled: s.disabled.then_some(true),
                 adopted: Some(true),
+                extra: Default::default(),
             })
             .collect();
         sheets.sort_by_key(|s| s.id);
@@ -1341,6 +1340,7 @@ impl<S: EventSink> RecorderEngine<S> {
                 self.scrollbar_w.map(|w| if w == 0 { Scrollbars::Kind(ScrollbarKind::Overlay) } else { Scrollbars::Gutter { gutter: w } })
             },
             opaque: self.opaque_ids(),
+            extra: Default::default(),
         })
     }
 
@@ -1390,7 +1390,7 @@ impl<S: EventSink> RecorderEngine<S> {
                     return Vec::new();
                 }
                 let sid = str_at(&h, "/styleSheetId");
-                let owner = h.get("ownerNode").and_then(|o| o.as_u64()).map(|o| o as u32);
+                let owner = h.get("ownerNode").and_then(|o| o.as_u64()).map(|o| (MAIN.to_string(), o));
                 let constructed = h.get("isConstructed").and_then(|b| b.as_bool()).unwrap_or(false);
                 let disabled = h.get("disabled").and_then(|b| b.as_bool()).unwrap_or(false);
                 self.ensure_sheet(&sid, owner, constructed, &str_at(&h, "/sourceURL"), disabled);
@@ -1467,7 +1467,7 @@ impl<S: EventSink> RecorderEngine<S> {
                     .collect::<Vec<_>>()
                     .join(" ");
                 let t = self.stamp(now_ms);
-                self.push(t, EventPayload::Log(LogEvent { lvl, text }));
+                self.push(t, EventPayload::Log(LogEvent { lvl, text, extra: Default::default() }));
                 Vec::new()
             }
             "Runtime.exceptionThrown" if self.opts.trace => {
@@ -1477,7 +1477,7 @@ impl<S: EventSink> RecorderEngine<S> {
                     text = str_at(&d, "/text");
                 }
                 let t = self.stamp(now_ms);
-                self.push(t, EventPayload::Log(LogEvent { lvl: LogLevel::Error, text }));
+                self.push(t, EventPayload::Log(LogEvent { lvl: LogLevel::Error, text, extra: Default::default() }));
                 Vec::new()
             }
             "Network.requestWillBeSent" => {
@@ -1524,6 +1524,7 @@ impl<S: EventSink> RecorderEngine<S> {
                             res_bytes,
                             req_body: None,
                             res_body: None,
+                            extra: Default::default(),
                         }),
                     );
                 }
@@ -1589,7 +1590,7 @@ impl<S: EventSink> RecorderEngine<S> {
                     let t = self.stamp(now_ms);
                     let title = self.mirror.title();
                     let epoch = self.epoch;
-                    self.push(t, EventPayload::Nav(NavEvent { epoch, url, title, kind: NavKind::Spa }));
+                    self.push(t, EventPayload::Nav(NavEvent { epoch, url, title, kind: NavKind::Spa, extra: Default::default() }));
                 }
                 // The DOM changes of a same-document navigation arrive as DOM events.
                 Vec::new()
@@ -1598,10 +1599,11 @@ impl<S: EventSink> RecorderEngine<S> {
         }
     }
 
-    fn ensure_sheet(&mut self, sid: &str, owner: Option<u32>, constructed: bool, source_url: &str, disabled: bool) {
+    fn ensure_sheet(&mut self, sid: &str, owner_key: Option<(String, u64)>, constructed: bool, source_url: &str, disabled: bool) {
         if sid.is_empty() {
             return;
         }
+        let owner = owner_key.as_ref().and_then(|(f, b)| self.ids.get(f, *b));
         match self.sheets.get_mut(sid) {
             None => {
                 let num = self.next_sheet_num;
@@ -1610,6 +1612,7 @@ impl<S: EventSink> RecorderEngine<S> {
                     sid.to_string(),
                     Sheet {
                         num,
+                        owner_key,
                         owner,
                         constructed,
                         source_url: source_url.to_string(),
@@ -1617,12 +1620,12 @@ impl<S: EventSink> RecorderEngine<S> {
                         text: None,
                         mutated: false,
                         session: None,
-                        raw_owner: None,
                     },
                 );
             }
             Some(s) => {
-                if owner.is_some() {
+                if owner_key.is_some() {
+                    s.owner_key = owner_key;
                     s.owner = owner;
                 }
                 if !source_url.is_empty() {
@@ -1650,7 +1653,7 @@ impl<S: EventSink> RecorderEngine<S> {
 
     fn resolve_sheet_node(&self, sid: &str, verify: Option<String>) -> Option<CdpCommand> {
         let (node, index) = self.sheet_node(sid)?;
-        let (session, raw) = self.raw_target(node);
+        let (session, raw) = self.raw_target(node)?;
         let mut params = json!({ "backendNodeId": raw, "objectGroup": OBJECT_GROUP });
         if session.is_none()
             && let Some(ctx) = self.iso_ctx
@@ -1667,15 +1670,61 @@ impl<S: EventSink> RecorderEngine<S> {
         )
     }
 
-    /// Session and raw `backendNodeId` of a combined-tree node id.
-    fn raw_target(&self, id: u32) -> (Option<String>, u32) {
-        match self.id_map.raw.get(&id) {
-            Some((frame, raw)) => (
-                self.child_sessions.iter().find(|(_, f)| *f == frame).map(|(s, _)| s.clone()),
-                *raw,
-            ),
-            None => (None, id),
+    /// Session (`None` = the page) and `backendNodeId` of a `.dcast` node id.
+    fn raw_target(&self, id: u32) -> Option<(Option<String>, u64)> {
+        let (frame, raw) = self.ids.backend(id)?;
+        if frame == MAIN {
+            return Some((None, raw));
         }
+        let session = self.child_sessions.iter().find(|(_, f)| *f == frame).map(|(s, _)| s.clone())?;
+        Some((Some(session), raw))
+    }
+
+    /// The page's `backendNodeId` of a `.dcast` node id (`None` for nodes of child targets).
+    fn page_backend(&self, id: u32) -> Option<u64> {
+        self.ids.backend(id).filter(|(f, _)| *f == MAIN).map(|(_, b)| b)
+    }
+
+    fn defer(&mut self, backend: u64, msg: DeferredMsg) {
+        if self.deferred.len() >= DEFER_MAX {
+            self.deferred.remove(0);
+        }
+        self.deferred.push(Deferred { backend, reads: DEFER_READS, msg });
+    }
+
+    /// A structure read handed out ids: sheets bind to their owners, and the reports that waited
+    /// for these nodes are handled now (in their order; their events keep their own times).
+    fn ids_assigned(&mut self) -> Vec<CdpCommand> {
+        for (sid, s) in self.sheets.iter_mut() {
+            if s.owner.is_none()
+                && let Some((f, b)) = &s.owner_key
+                && let Some(id) = self.ids.get(f, *b)
+            {
+                s.owner = Some(id);
+                self.sheet_by_owner.insert(id, sid.clone());
+            }
+        }
+        let mut cmds = Vec::new();
+        for mut d in std::mem::take(&mut self.deferred) {
+            if self.ids.get(MAIN, d.backend).is_none() {
+                d.reads -= 1;
+                if d.reads > 0 {
+                    self.deferred.push(d);
+                }
+                continue;
+            }
+            cmds.extend(match d.msg {
+                DeferredMsg::Animation(a, now_ms) => self.on_animation(&a, now_ms),
+                DeferredMsg::Response(f, r, now_ms) => self.handle_response(f, Ok(&r), now_ms),
+            });
+        }
+        cmds
+    }
+
+    /// Session (`None` = the page) and `backendNodeId` of a `.dcast` node id, for hosts that
+    /// address the node over CDP (tiles, live control). The map itself stays private.
+    pub fn node_backend(&self, id: u32) -> Option<(Option<String>, u64)> {
+        self.raw_target(id)
     }
 
     fn sheet_session(&self, sid: &str) -> Option<String> {
@@ -1751,6 +1800,7 @@ impl<S: EventSink> RecorderEngine<S> {
                         rule: None,
                         owner_id: None,
                         sheet_ids: None,
+                        extra: Default::default(),
                     }),
                 );
             }
@@ -1816,6 +1866,7 @@ impl<S: EventSink> RecorderEngine<S> {
                             ty: None,
                             loc: None,
                             fv: None,
+                            extra: Default::default(),
                         }),
                     );
                     return Vec::new();
@@ -1987,8 +2038,9 @@ impl<S: EventSink> RecorderEngine<S> {
             label: label.clone(),
             target_id: id,
             data: data.clone(),
+            extra: Default::default(),
         });
-        self.push(t, EventPayload::Mark(MarkEvent { name, label, id, sel, data }));
+        self.push(t, EventPayload::Mark(MarkEvent { name, label, id, sel, data, extra: Default::default() }));
     }
 
     /// Reserved scrollbar gutter (layout fact; no CDP method reports it).
@@ -2023,7 +2075,7 @@ impl<S: EventSink> RecorderEngine<S> {
         match self.mirror.root.filter(|_| !self.need_get_document && !self.node_ids.is_empty()) {
             Some(root) => CdpCommand::new(
                 "DOM.describeNode",
-                json!({ "backendNodeId": root, "depth": READ_DEPTH, "pierce": true }),
+                json!({ "backendNodeId": self.page_backend(root), "depth": READ_DEPTH, "pierce": true }),
                 Followup::StructureA,
             ),
             None => CdpCommand::new("DOM.getDocument", json!({ "depth": READ_DEPTH, "pierce": true }), Followup::StructureA),
@@ -2081,7 +2133,7 @@ impl<S: EventSink> RecorderEngine<S> {
             .elements_by_tag("video")
             .into_iter()
             .map(|id| {
-                let mut params = json!({ "backendNodeId": id, "objectGroup": OBJECT_GROUP });
+                let mut params = json!({ "backendNodeId": self.page_backend(id), "objectGroup": OBJECT_GROUP });
                 if let Some(ctx) = self.iso_ctx {
                     params["executionContextId"] = json!(ctx);
                 }
@@ -2192,13 +2244,13 @@ impl<S: EventSink> RecorderEngine<S> {
             .map(|r| {
                 CdpCommand::new(
                     "DOM.describeNode",
-                    json!({ "backendNodeId": r, "depth": READ_DEPTH, "pierce": true }),
+                    json!({ "backendNodeId": self.page_backend(*r), "depth": READ_DEPTH, "pierce": true }),
                     Followup::Subtree { root: *r },
                 )
             })
             .collect();
         cmds.extend(content.iter().map(|id| {
-            CdpCommand::new("DOM.describeNode", json!({ "backendNodeId": id, "depth": 0 }), Followup::NodeContent { id: *id })
+            CdpCommand::new("DOM.describeNode", json!({ "backendNodeId": self.page_backend(*id), "depth": 0 }), Followup::NodeContent { id: *id })
         }));
         if self.top_dirty {
             self.top_dirty = false;
@@ -2214,7 +2266,7 @@ impl<S: EventSink> RecorderEngine<S> {
         }
         cmds.extend(self.video_style_cmds());
         let boxes: Vec<u32> = self.values.sizes.keys().copied().filter(|id| self.mirror.nodes.contains_key(id)).collect();
-        cmds.extend(boxes.into_iter().map(|id| CdpCommand::new("DOM.getBoxModel", json!({ "backendNodeId": id }), Followup::BoxSize { id })));
+        cmds.extend(boxes.into_iter().map(|id| CdpCommand::new("DOM.getBoxModel", json!({ "backendNodeId": self.page_backend(id) }), Followup::BoxSize { id })));
         cmds.push(CdpCommand::new("Page.getLayoutMetrics", json!({}), Followup::SubtreeStructureDone));
         self.stats.started += 1;
         self.subtree = Some(SubtreeRead {
@@ -2280,8 +2332,8 @@ impl<S: EventSink> RecorderEngine<S> {
                 }
             }
             if let Some(v) = v {
-                let map = &self.id_map;
-                let part = self.parse_values(&m, &v, &|b| map.get(&frame, b));
+                let ids = &self.ids;
+                let part = self.parse_values(&m, &v, &|b| ids.get(&frame, b));
                 self.values.inputs.extend(part.inputs);
                 self.values.current_src.extend(part.current_src);
                 self.values.media_src.extend(part.media_src);
@@ -2309,7 +2361,7 @@ impl<S: EventSink> RecorderEngine<S> {
             for id in &value_nodes {
                 cmds.push(CdpCommand::new(
                     "DOM.resolveNode",
-                    json!({ "backendNodeId": id, "executionContextId": ctx, "objectGroup": OBJECT_GROUP }),
+                    json!({ "backendNodeId": self.page_backend(*id), "executionContextId": ctx, "objectGroup": OBJECT_GROUP }),
                     Followup::ValueObject { id: *id },
                 ));
             }
@@ -2432,6 +2484,7 @@ impl<S: EventSink> RecorderEngine<S> {
             r: num("r").unwrap_or(1.0),
             vol: num("vol"),
             muted: v.get("muted").and_then(|x| x.as_bool()),
+            extra: Default::default(),
         };
         if matches!(k, MediaKind::Pause | MediaKind::Seeked) {
             // The presented frame settles a moment later: read it again.
@@ -2484,7 +2537,7 @@ impl<S: EventSink> RecorderEngine<S> {
             .map(|id| {
                 CdpCommand::new(
                     "DOM.resolveNode",
-                    json!({ "backendNodeId": id, "executionContextId": ctx, "objectGroup": OBJECT_GROUP }),
+                    json!({ "backendNodeId": self.page_backend(id), "executionContextId": ctx, "objectGroup": OBJECT_GROUP }),
                     Followup::MediaObject { id, t: now_ms },
                 )
             })
@@ -2513,6 +2566,7 @@ impl<S: EventSink> RecorderEngine<S> {
                 ty: None,
                 loc: None,
                 fv,
+                extra: Default::default(),
             }),
         );
     }
@@ -2522,7 +2576,7 @@ impl<S: EventSink> RecorderEngine<S> {
     fn unexplained(&self, changed: &HashSet<u32>) -> bool {
         // Synthetic nodes (sheet text, frame wrappers) are tracked by their own events (CSS,
         // child sessions), not DOM events.
-        let changed: Vec<u32> = changed.iter().copied().filter(|c| *c < super::mirror::SYNTHETIC_ID_BASE).collect();
+        let changed: Vec<u32> = changed.iter().copied().filter(|c| !self.ids.is_synthetic(*c)).collect();
         let marks: Vec<u32> = self
             .dirty
             .trees
@@ -2551,8 +2605,12 @@ impl<S: EventSink> RecorderEngine<S> {
         let (Some(aid), Some(node)) = (a.get("id").and_then(|i| i.as_str()), a.pointer("/source/backendNodeId").and_then(|n| n.as_u64())) else {
             return Vec::new();
         };
+        let Some(node) = self.ids.get(MAIN, node) else {
+            self.defer(node, DeferredMsg::Animation(a.clone(), now_ms));
+            return Vec::new();
+        };
         if kind == "CSSTransition" {
-            return self.on_transition(a, node as u32, now_ms);
+            return self.on_transition(a, node, now_ms);
         }
         if kind != "CSSAnimation" {
             return Vec::new();
@@ -2563,7 +2621,7 @@ impl<S: EventSink> RecorderEngine<S> {
         // document timeline are timed.
         if a.get("viewOrScrollTimeline").is_some_and(|v| !v.is_null()) {
             self.anim_keys.remove(aid);
-            if self.anims.remove(&(node as u32, name)).is_some() {
+            if self.anims.remove(&(node, name)).is_some() {
                 self.dirty.other = true;
                 self.dirty.since.get_or_insert(now_ms);
             }
@@ -2579,7 +2637,7 @@ impl<S: EventSink> RecorderEngine<S> {
         } else {
             (ms(now_ms as f64 - ct.unwrap_or(0.0) / rate), rate)
         };
-        let key = (node as u32, name);
+        let key = (node, name);
         self.anim_keys.insert(aid.to_string(), key.clone());
         if self.anims.get(&key) != Some(&state) {
             self.anims.insert(key, state);
@@ -2605,8 +2663,9 @@ impl<S: EventSink> RecorderEngine<S> {
             e: String::new(),
             from: String::new(),
             to: String::new(),
+            extra: Default::default(),
         };
-        let mut params = json!({ "backendNodeId": node, "objectGroup": OBJECT_GROUP });
+        let mut params = json!({ "backendNodeId": self.page_backend(node), "objectGroup": OBJECT_GROUP });
         if let Some(ctx) = self.iso_ctx {
             params["executionContextId"] = json!(ctx);
         }
@@ -2638,17 +2697,17 @@ impl<S: EventSink> RecorderEngine<S> {
             "input" | "textarea" => {
                 let ty = self.mirror.attr(id, "type").unwrap_or("").to_ascii_lowercase();
                 if let Some(c) = v.get("c").and_then(|c| c.as_bool()) {
-                    self.values.inputs.insert(id, InputState { id, val: None, chk: Some(c), sel: None });
+                    self.values.inputs.insert(id, InputState { id, val: None, chk: Some(c), sel: None, extra: Default::default() });
                 } else if let Some(val) = v.get("v").and_then(|s| s.as_str())
                     && ty != "hidden"
                 {
                     let val = if is_sensitive_field(&self.mirror, id) { MASK.to_string() } else { val.to_string() };
-                    self.values.inputs.insert(id, InputState { id, val: Some(val), chk: None, sel: None });
+                    self.values.inputs.insert(id, InputState { id, val: Some(val), chk: None, sel: None, extra: Default::default() });
                 }
             }
             "select" => match v.get("s").and_then(|s| s.as_i64()).filter(|s| *s >= 0) {
                 Some(i) => {
-                    self.values.inputs.insert(id, InputState { id, val: None, chk: None, sel: Some(i as usize) });
+                    self.values.inputs.insert(id, InputState { id, val: None, chk: None, sel: Some(i as usize), extra: Default::default() });
                 }
                 None => {
                     self.values.inputs.remove(&id);
@@ -2706,12 +2765,12 @@ impl<S: EventSink> RecorderEngine<S> {
         }
         let mut merged = values
             .as_ref()
-            .map(|v| self.parse_values(&self.mirror, v, &|b| Some(b)))
+            .map(|v| self.parse_values(&self.mirror, v, &|b| self.ids.get(MAIN, b)))
             .unwrap_or_default();
         for (frame, v) in &child_values {
             if let Some(m) = self.child_frames.get(frame) {
-                let map = &self.id_map;
-                let part = self.parse_values(m, v, &|b| map.get(frame, b));
+                let ids = &self.ids;
+                let part = self.parse_values(m, v, &|b| ids.get(frame, b));
                 merged.inputs.extend(part.inputs);
                 merged.current_src.extend(part.current_src);
                 merged.media_src.extend(part.media_src);
@@ -2781,6 +2840,7 @@ impl<S: EventSink> RecorderEngine<S> {
                         url: frame.url.clone(),
                         title: frame.title.clone(),
                         kind: NavKind::Load,
+                        extra: Default::default(),
                     }),
                 );
             }
@@ -2789,6 +2849,7 @@ impl<S: EventSink> RecorderEngine<S> {
                 url: frame.url.clone(),
                 title: frame.title.clone(),
                 epoch: self.epoch,
+                extra: Default::default(),
             });
         }
         let epoch = self.epoch;
@@ -2804,13 +2865,13 @@ impl<S: EventSink> RecorderEngine<S> {
             vstyle: self.vstyle.clone(),
             win_scroll: self.win_scroll,
             top_layer: self.top_layer.clone(),
-            vp: frame.vp,
+            vp: frame.vp.clone(),
         });
-        self.push(t, EventPayload::Kf(KfEvent { epoch, frame }));
+        self.push(t, EventPayload::Kf(KfEvent { epoch, frame, extra: Default::default() }));
         // Element scroll offsets are not part of a frame snapshot; replay them after it.
         let scrolls: Vec<(u32, (f64, f64))> = self.values.el_scroll.iter().map(|(k, v)| (*k, *v)).collect();
         for (id, (x, y)) in scrolls {
-            self.push(t, EventPayload::Scr(ScrEvent { epoch, id, x, y }));
+            self.push(t, EventPayload::Scr(ScrEvent { epoch, id, x, y, extra: Default::default() }));
         }
         // A keyframe is the full state: canvas pixels, focus and media playback are not in the
         // tree, so they are re-stated right after it (seeking to any later time never depends on
@@ -2828,7 +2889,7 @@ impl<S: EventSink> RecorderEngine<S> {
             .collect();
         canvases.sort_by_key(|(id, _)| *id);
         for (id, (asset, w, h)) in canvases {
-            self.push(t, EventPayload::Can(domcast_format::CanEvent { epoch, id, asset, w, h }));
+            self.push(t, EventPayload::Can(domcast_format::CanEvent { epoch, id, asset, w, h, extra: Default::default() }));
         }
         if self.focus.is_some() {
             self.emit_focus(t);
@@ -2916,7 +2977,7 @@ impl<S: EventSink> RecorderEngine<S> {
                 DomNode::Element { ns: Some(Namespace::Math), tag, .. } if tag != "math" => Some(Namespace::Math),
                 _ => None,
             };
-            let Some(next) = self.mirror.serialize(u, &ctx, &mut self.synth, parent_ns) else {
+            let Some(next) = self.mirror.serialize(u, &ctx, &mut self.ids, parent_ns) else {
                 whole = true;
                 break;
             };
@@ -3052,11 +3113,11 @@ impl<S: EventSink> RecorderEngine<S> {
             scrolls.push((0, self.win_scroll.0, self.win_scroll.1));
         }
         let vp_changed = shown.vp != vp;
-        shown.vp = vp;
+        shown.vp = vp.clone();
 
         self.last_t = self.last_t.max(t);
         if vp_changed {
-            self.push(t, EventPayload::Vp(VpEvent { w: vp.w, h: vp.h, dpr: vp.dpr }));
+            self.push(t, EventPayload::Vp(VpEvent { w: vp.w, h: vp.h, dpr: vp.dpr, extra: Default::default() }));
         }
         if !m.is_empty() {
             self.muts_since_kf += 1;
@@ -3064,12 +3125,12 @@ impl<S: EventSink> RecorderEngine<S> {
             self.push(t, EventPayload::Mut(m));
         }
         for i in inputs {
-            self.push(t, EventPayload::Inp(InpEvent { epoch, id: i.id, val: i.val, chk: i.chk, sel: i.sel }));
+            self.push(t, EventPayload::Inp(InpEvent { epoch, id: i.id, val: i.val, chk: i.chk, sel: i.sel, extra: Default::default() }));
         }
         // The offsets read are the state after the last scroll the page reported before this read.
         let st = self.read_scroll_t.take().filter(|s| *s < t).unwrap_or(t);
         for (id, x, y) in scrolls {
-            self.push(st, EventPayload::Scr(ScrEvent { epoch, id, x, y }));
+            self.push(st, EventPayload::Scr(ScrEvent { epoch, id, x, y, extra: Default::default() }));
         }
     }
 
@@ -3188,7 +3249,7 @@ impl<S: EventSink> RecorderEngine<S> {
         {
             self.last_canvas_t = now_ms;
             for id in self.mirror.elements_by_tag("canvas").into_iter().take(16) {
-                let mut params = json!({ "backendNodeId": id, "objectGroup": OBJECT_GROUP });
+                let mut params = json!({ "backendNodeId": self.page_backend(id), "objectGroup": OBJECT_GROUP });
                 if let Some(ctx) = self.iso_ctx {
                     params["executionContextId"] = json!(ctx);
                 }
@@ -3448,7 +3509,7 @@ impl<S: EventSink> RecorderEngine<S> {
                     .into_iter()
                     .flatten()
                     .filter_map(|n| n.as_u64())
-                    .filter_map(|n| self.node_ids.get(&n).copied())
+                    .filter_map(|n| self.node_ids.get(&n).and_then(|b| self.ids.get(MAIN, *b)))
                     .map(|id| TopLayerState {
                         id,
                         kind: if self.mirror.tag(id).is_some_and(|t| t.eq_ignore_ascii_case("dialog")) {
@@ -3456,6 +3517,7 @@ impl<S: EventSink> RecorderEngine<S> {
                         } else {
                             TopLayerKind::Popover
                         },
+                        extra: Default::default(),
                     })
                     .collect();
                 if top != self.top_layer {
@@ -3479,7 +3541,7 @@ impl<S: EventSink> RecorderEngine<S> {
                     };
                 };
                 if let Some(s) = self.sheets.get(&sheet)
-                    && s.owner.is_none()
+                    && s.owner_key.is_none()
                     && !s.constructed
                 {
                     // `@import`ed sheet: inlined into its importer at pack time.
@@ -3601,7 +3663,7 @@ impl<S: EventSink> RecorderEngine<S> {
                     .ok()
                     .and_then(|r| r.get("backendNodeId"))
                     .and_then(|b| b.as_u64())
-                    .map(|b| b as u32)
+                    .and_then(|b| self.ids.get(MAIN, b))
                     .filter(|b| self.mirror.nodes.contains_key(b));
                 self.pointer_on(t, k, x, y, id, false)
             }
@@ -3617,7 +3679,7 @@ impl<S: EventSink> RecorderEngine<S> {
                 match event.id.filter(|_| event.k == PtrKind::Click) {
                     Some(id) => vec![CdpCommand::new(
                         "Accessibility.getPartialAXTree",
-                        json!({ "backendNodeId": id, "fetchRelatives": true }),
+                        json!({ "backendNodeId": self.page_backend(id), "fetchRelatives": true }),
                         Followup::PointerAx { t, event },
                     )],
                     None => {
@@ -3674,8 +3736,11 @@ impl<S: EventSink> RecorderEngine<S> {
                 )]
             }
             Followup::MediaNode { t, k, state } => {
-                if let Some(id) = result.ok().and_then(|r| r.pointer("/node/backendNodeId")).and_then(|n| n.as_u64()) {
-                    self.media_sampled(id as u32, t, k, &state);
+                if let Some(b) = result.ok().and_then(|r| r.pointer("/node/backendNodeId")).and_then(|n| n.as_u64()) {
+                    match self.ids.get(MAIN, b) {
+                        Some(id) => self.media_sampled(id, t, k, &state),
+                        None => self.defer(b, DeferredMsg::Response(Followup::MediaNode { t, k, state }, result.cloned().unwrap_or_default(), now_ms)),
+                    }
                 }
                 Vec::new()
             }
@@ -3698,11 +3763,13 @@ impl<S: EventSink> RecorderEngine<S> {
                 )]
             }
             Followup::Node { t, purpose } => {
-                let id = result
-                    .ok()
-                    .and_then(|r| r.pointer("/node/backendNodeId"))
-                    .and_then(|n| n.as_u64())
-                    .map(|n| n as u32);
+                let backend = result.ok().and_then(|r| r.pointer("/node/backendNodeId")).and_then(|n| n.as_u64());
+                let id = backend.and_then(|b| self.ids.get(MAIN, b));
+                if let Some(b) = backend.filter(|_| id.is_none() && !matches!(purpose, Purpose::Ptr { .. })) {
+                    // A pointer target must be in the state; anything else waits for its node.
+                    self.defer(b, DeferredMsg::Response(Followup::Node { t, purpose }, result.cloned().unwrap_or_default(), now_ms));
+                    return Vec::new();
+                }
                 match purpose {
                     Purpose::Mark { name, label, sel, data } => {
                         self.record_mark(t, name, label, sel, id, data);
@@ -3737,7 +3804,7 @@ impl<S: EventSink> RecorderEngine<S> {
                         let epoch = self.epoch;
                         self.push(
                             t,
-                            EventPayload::Sel(SelEvent { epoch, a_id: anchor, a_off: ao, f_id: id.unwrap_or(0), f_off: fo }),
+                            EventPayload::Sel(SelEvent { epoch, a_id: anchor, a_off: ao, f_id: id.unwrap_or(0), f_off: fo, extra: Default::default() }),
                         );
                         Vec::new()
                     }
@@ -3781,7 +3848,7 @@ impl<S: EventSink> RecorderEngine<S> {
                 self.canvas_latest.insert(id, (key.clone(), w, h));
                 let t = self.stamp(now_ms);
                 let epoch = self.epoch;
-                self.push(t, EventPayload::Can(domcast_format::CanEvent { epoch, id, asset: key, w, h }));
+                self.push(t, EventPayload::Can(domcast_format::CanEvent { epoch, id, asset: key, w, h, extra: Default::default() }));
                 Vec::new()
             }
         }
@@ -3804,13 +3871,10 @@ impl<S: EventSink> RecorderEngine<S> {
             pushes = cut.into_iter().map(Self::push_children).collect();
         }
         let frame = slot.session().and_then(|s| self.child_sessions.get(s)).cloned();
-        let mut mirror = match &frame {
-            None => Mirror::from_document(root),
-            Some(f) => {
-                let map = &mut self.id_map;
-                Mirror::from_document_mapped(root, &mut |b| map.get_or_alloc(f, b))
-            }
-        };
+        let ids = &mut self.ids;
+        let f = frame.as_deref().unwrap_or(MAIN);
+        let mut mirror = Mirror::from_document(root, &mut |b| ids.node(f, b));
+        pushes.extend(self.ids_assigned());
         let truncated = std::mem::take(&mut mirror.truncated);
         if truncated.is_empty() {
             pushes.extend(self.structure_done(slot, mirror, now_ms));
@@ -3824,7 +3888,7 @@ impl<S: EventSink> RecorderEngine<S> {
     fn expand_cmds(&self, slot: &Slot, ids: &[u32]) -> Vec<CdpCommand> {
         ids.iter()
             .map(|id| {
-                let raw = self.id_map.raw.get(id).map(|(_, r)| *r).unwrap_or(*id);
+                let raw = self.ids.backend(*id).map_or(0, |(_, r)| r);
                 CdpCommand::new(
                     "DOM.describeNode",
                     json!({ "backendNodeId": raw, "depth": READ_DEPTH, "pierce": true }),
@@ -3841,13 +3905,10 @@ impl<S: EventSink> RecorderEngine<S> {
             return Vec::new();
         };
         match result.and_then(|r| r.get("node")) {
-            Some(node) => match &frame {
-                None => mirror.graft(node, &mut |b| b),
-                Some(f) => {
-                    let map = &mut self.id_map;
-                    mirror.graft(node, &mut |b| map.get_or_alloc(f, b));
-                }
-            },
+            Some(node) => {
+                let (ids, f) = (&mut self.ids, frame.as_deref().unwrap_or(MAIN));
+                mirror.graft(node, &mut |b| ids.node(f, b));
+            }
             // The node went away mid-read: the structure is not settled.
             None => mirror.hash ^= 0x5eed,
         }
@@ -3856,6 +3917,7 @@ impl<S: EventSink> RecorderEngine<S> {
         *pending += more.len();
         let done = *pending == 0;
         let mut cmds = self.expand_cmds(&slot, &more);
+        cmds.extend(self.ids_assigned());
         if done
             && let Some((slot, mirror, _)) = self.building.take()
         {
@@ -4073,14 +4135,12 @@ impl<S: EventSink> RecorderEngine<S> {
                     return Vec::new();
                 }
                 let sid = str_at(&h, "/styleSheetId");
-                let raw = h.get("ownerNode").and_then(|o| o.as_u64()).map(|o| o as u32);
-                let owner = raw.map(|r| self.id_map.get_or_alloc(&frame, r));
+                let owner = h.get("ownerNode").and_then(|o| o.as_u64()).map(|r| (frame.clone(), r));
                 let constructed = h.get("isConstructed").and_then(|b| b.as_bool()).unwrap_or(false);
                 let disabled = h.get("disabled").and_then(|b| b.as_bool()).unwrap_or(false);
                 self.ensure_sheet(&sid, owner, constructed, &str_at(&h, "/sourceURL"), disabled);
                 if let Some(sheet) = self.sheets.get_mut(&sid) {
                     sheet.session = Some(session.to_string());
-                    sheet.raw_owner = raw;
                 }
                 self.read_sheet(&sid)
             }
@@ -4167,12 +4227,13 @@ impl<S: EventSink> RecorderEngine<S> {
             ty: None,
             loc: None,
             fv: self.focus_visible,
+            extra: Default::default(),
         };
         match id {
             // The target's box gives the element-relative offset (tx/ty).
             Some(id) => vec![CdpCommand::new(
                 "DOM.getBoxModel",
-                json!({ "backendNodeId": id }),
+                json!({ "backendNodeId": self.page_backend(id) }),
                 Followup::PointerBox { t, event: Box::new(event), center: kb },
             )],
             None => {
@@ -4228,7 +4289,7 @@ impl<S: EventSink> RecorderEngine<S> {
         let target = cur
             .and_then(|n| n.get("backendDOMNodeId"))
             .and_then(|b| b.as_u64())
-            .map(|b| b as u32)
+            .and_then(|b| self.ids.get(MAIN, b))
             .filter(|b| self.mirror.nodes.contains_key(b))
             .unwrap_or(id);
         let attr = |k: &str| self.mirror.attr(target, k).map(|s| s.to_string()).filter(|s| !s.is_empty());
@@ -4240,6 +4301,7 @@ impl<S: EventSink> RecorderEngine<S> {
             text,
             test_id: attr("data-testid").or_else(|| attr("data-test-id")).or_else(|| attr("data-test")),
             css: self.mirror.selector_for(target).unwrap_or_default(),
+            extra: Default::default(),
         }
     }
 
@@ -4296,12 +4358,12 @@ impl<S: EventSink> RecorderEngine<S> {
         let dev_w = r.pointer("/contentSize/width").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let dpr = if css_w > 0.0 && dev_w > 0.0 { dev_w / css_w } else { self.opts.dpr };
         if w > 0.0 && h > 0.0 {
-            self.measured_vp = Some(Viewport { w: w.round() as u32, h: h.round() as u32, dpr });
+            self.measured_vp = Some(Viewport { w: w.round() as u32, h: h.round() as u32, dpr, extra: Default::default() });
         }
     }
 
     /// Live values from `DOMSnapshot.captureSnapshot`, keyed by `backendNodeId`.
-    fn parse_values(&self, mirror: &Mirror, r: &Value, map: &dyn Fn(u32) -> Option<u32>) -> Values {
+    fn parse_values(&self, mirror: &Mirror, r: &Value, map: &dyn Fn(u64) -> Option<u32>) -> Values {
         let strings: Vec<&str> = r
             .get("strings")
             .and_then(|s| s.as_array())
@@ -4317,10 +4379,10 @@ impl<S: EventSink> RecorderEngine<S> {
         let mut sizes: Vec<(u32, f64, f64)> = Vec::new();
         for doc in r.get("documents").and_then(|d| d.as_array()).into_iter().flatten() {
             let nodes = &doc["nodes"];
-            let backends: Vec<u32> = nodes
+            let backends: Vec<u64> = nodes
                 .get("backendNodeId")
                 .and_then(|b| b.as_array())
-                .map(|a| a.iter().map(|b| b.as_u64().unwrap_or(0) as u32).collect())
+                .map(|a| a.iter().map(|b| b.as_u64().unwrap_or(0)).collect())
                 .unwrap_or_default();
             let id_of = |idx: &Value| {
                 idx.as_u64()
@@ -4392,17 +4454,17 @@ impl<S: EventSink> RecorderEngine<S> {
                 continue;
             }
             let val = if is_sensitive_field(mirror, id) { MASK.to_string() } else { val };
-            out.inputs.insert(id, InputState { id, val: Some(val), chk: None, sel: None });
+            out.inputs.insert(id, InputState { id, val: Some(val), chk: None, sel: None, extra: Default::default() });
         }
         for id in mirror.elements_by_tag("input") {
             let ty = mirror.attr(id, "type").unwrap_or("").to_ascii_lowercase();
             if matches!(ty.as_str(), "checkbox" | "radio") {
-                out.inputs.insert(id, InputState { id, val: None, chk: Some(checked.contains(&id)), sel: None });
+                out.inputs.insert(id, InputState { id, val: None, chk: Some(checked.contains(&id)), sel: None, extra: Default::default() });
             }
         }
         for select in mirror.elements_by_tag("select") {
             if let Some(i) = Self::options_of(mirror, select).iter().position(|o| selected.contains(o)) {
-                out.inputs.insert(select, InputState { id: select, val: None, chk: None, sel: Some(i) });
+                out.inputs.insert(select, InputState { id: select, val: None, chk: None, sel: Some(i), extra: Default::default() });
             }
         }
         for (id, url) in sources {
@@ -4497,7 +4559,7 @@ impl<S: EventSink> RecorderEngine<S> {
             p.t = p.t.saturating_sub(origin);
         }
         if pages.is_empty() {
-            pages.push(PageEntry { t: 0, url: url.clone(), title: title.clone(), epoch: 0 });
+            pages.push(PageEntry { t: 0, url: url.clone(), title: title.clone(), epoch: 0, extra: Default::default() });
         }
         let mut markers = std::mem::take(&mut self.markers);
         for m in &mut markers {
@@ -4513,6 +4575,7 @@ impl<S: EventSink> RecorderEngine<S> {
             duration_ms: now.saturating_sub(origin).max(self.last_emit_t),
             pages,
             markers,
+            extra: Default::default(),
         };
         let epoch = self.epoch;
         // The final state is clipped as the events were, so the self-check compares like with like.

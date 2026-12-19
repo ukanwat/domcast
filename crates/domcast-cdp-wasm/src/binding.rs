@@ -109,7 +109,6 @@ struct Options {
     trace: Option<bool>,
     keyframe_interval_ms: Option<u64>,
     canvas_fps: Option<u32>,
-    rolling_ms: Option<u64>,
 }
 
 impl Options {
@@ -125,7 +124,6 @@ impl Options {
             trace: self.trace.unwrap_or(false),
             keyframe_interval_ms: self.keyframe_interval_ms.unwrap_or(d.keyframe_interval_ms),
             canvas_fps: self.canvas_fps.unwrap_or(d.canvas_fps),
-            rolling_ms: self.rolling_ms,
             ..d
         }
     }

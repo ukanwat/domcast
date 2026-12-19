@@ -9,11 +9,11 @@ fn el(id: u32, tag: &str, attrs: &[(&str, &str)], children: Vec<DomNode>) -> Dom
 }
 
 fn doc(tree: DomNode, sheets: Vec<StyleSheetRecord>) -> DcastDocument {
-    let vp = Viewport { w: 800, h: 600, dpr: 1.0 };
+    let vp = Viewport { w: 800, h: 600, dpr: 1.0, extra: Default::default() };
     let frame = FrameSnapshot {
         url: "https://example.com/".into(),
         title: "t".into(),
-        vp,
+        vp: vp.clone(),
         color_scheme: None,
         scroll: [0.0, 0.0],
         sheets,
@@ -28,6 +28,7 @@ fn doc(tree: DomNode, sheets: Vec<StyleSheetRecord>) -> DcastDocument {
         anims: vec![],
         trans: vec![],
         vstyle: vec![],
+        extra: Default::default(),
     };
     DcastDocument {
         v: 1,
@@ -41,11 +42,13 @@ fn doc(tree: DomNode, sheets: Vec<StyleSheetRecord>) -> DcastDocument {
             duration_ms: 100,
             pages: vec![],
             markers: vec![],
+            extra: Default::default(),
         },
         assets: BTreeMap::new(),
         audio: vec![],
         annotations: vec![],
-        events: vec![DcastEvent::new(0, EventPayload::Kf(KfEvent { epoch: 0, frame }))],
+        events: vec![DcastEvent::new(0, EventPayload::Kf(KfEvent { epoch: 0, frame, extra: Default::default() }))],
+        extra: Default::default(),
     }
 }
 
@@ -69,11 +72,12 @@ fn encode_writes_only_what_the_timeline_references() {
             media: None,
             disabled: None,
             adopted: Some(true),
+            extra: Default::default(),
         }];
     }
     a.doc.events.push(DcastEvent::new(
         10,
-        EventPayload::Can(CanEvent { epoch: 0, id: 1, asset: canvas.clone(), w: 1, h: 1 }),
+        EventPayload::Can(CanEvent { epoch: 0, id: 1, asset: canvas.clone(), w: 1, h: 1, extra: Default::default() }),
     ));
 
     let back = DcastArchive::decode(&a.encode().unwrap()).unwrap();

@@ -368,7 +368,7 @@ fn asset_bytes_only_redacted_nodes_used_are_not_in_the_output_file() {
     );
     for (hash, bytes) in [("1111111111111111", &secret_bytes), ("2222222222222222", &public_bytes), ("3333333333333333", &secret_bytes)] {
         a.assets.insert(hash.into(), bytes.clone());
-        a.doc.assets.insert(hash.into(), domcast_format::AssetEntry { off: 0, len: 0, mime: "image/png".into(), orig_url: None, enc: None });
+        a.doc.assets.insert(hash.into(), domcast_format::AssetEntry { off: 0, len: 0, mime: "image/png".into(), orig_url: None, enc: None, extra: Default::default() });
     }
     a.rebuild_asset_offsets().unwrap();
     patch(&mut a, &redact(".secret"), &PatchOpts::default()).unwrap();
@@ -436,7 +436,7 @@ fn redaction_drops_tile_tracks_and_media_state_and_prunes_their_bytes() {
     for (n, mime) in [('1', "video/x-dcast-tile"), ('2', "video/x-dcast-tile"), ('3', "video/x-dcast-tile"), ('4', "video/mp4")] {
         let hash = h(n);
         a.assets.insert(hash.clone(), format!("BYTES-{n}").into_bytes());
-        a.doc.assets.insert(hash, domcast_format::AssetEntry { off: 0, len: 0, mime: mime.into(), orig_url: None, enc: None });
+        a.doc.assets.insert(hash, domcast_format::AssetEntry { off: 0, len: 0, mime: mime.into(), orig_url: None, enc: None, extra: Default::default() });
     }
     a.rebuild_asset_offsets().unwrap();
     assert!(domcast_format::verify_invariants(&a).is_empty(), "{:?}", domcast_format::verify_invariants(&a));

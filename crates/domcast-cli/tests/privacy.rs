@@ -319,6 +319,12 @@ async fn sigkill_mid_session_leaves_no_secret_on_disk() {
         .collect();
     let _ = std::fs::remove_dir_all(&profile);
     assert_eq!(leaked, Vec::<String>::new(), "files left by a killed recorder with the page's secrets");
+    // What it left is the journal (M9), and the recording recovered from it is redacted too.
+    let journal = out.join("k.dcast.journal");
+    assert!(journal.exists() && !out.join("k.dcast").exists(), "{left:?}");
+    let o = domcast().args(["repair", journal.to_str().unwrap(), "--json"]).output().unwrap();
+    assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert_eq!(hits(&file_text(&out.join("k.dcast"))), Vec::<String>::new(), "the recovered file");
 }
 
 /// M1: `patch --redact-regex` reaches every channel of the seeded recording (keyframe URL, asset

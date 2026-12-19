@@ -14,7 +14,7 @@ Little-endian binary framing:
 |---:|---:|---|---|
 | `0` | `8` | `[u8; 8]` | Magic + version: `b"DCAST\x01\x00\x00"` (`[0x44, 0x43, 0x41, 0x53, 0x54, 0x01, 0x00, 0x00]`) |
 | `8` | `4` | `u32 LE` | `meta_len`: exact byte length of the gzip-compressed UTF-8 JSON payload immediately following the 16-byte header |
-| `12` | `4` | `u32 LE` | `flags`: bit `0` (`0x01`) = `has_audio`, bit `1` (`0x02`) = `has_trace`, bit `2` (`0x04`) = `sanitized` (MUST be `1` on published files), bits `3..31` = reserved `0` |
+| `12` | `4` | `u32 LE` | `flags`: bit `0` (`0x01`) = `has_audio`, bit `1` (`0x02`) = `has_trace`, bit `2` (`0x04`) = `sanitized` (MUST be `1` on published files), bits `3..15` = reserved (writers write `0`, readers ignore them), bits `16..31` = **must-understand** features (v1 defines none: a reader refuses a file with a must-understand bit it does not implement, `UNSUPPORTED_FEATURE`; see §4.3) |
 | `16` | `meta_len` | `bytes` | Standard RFC 1952 gzip stream inflating to UTF-8 JSON (`DcastDocument`) |
 | `16 + meta_len` | `rest` | `bytes` | Concatenated raw binary asset pack referenced by `assets[hash].off` + `assets[hash].len` |
 
@@ -50,7 +50,8 @@ const assetPack = new Uint8Array(buf, 16 + metaLen);
 export interface DcastDocument {
   v: 1;
   meta: DcastMeta;
-  /** Asset table keyed by 16-hex-char lowercase SHA-256 prefix (64-bit collision-safe for single archive; full 64-hex also valid). */
+  /** Asset table keyed by the lowercase hex SHA-256 of the raw bytes: its 16-hex (64-bit) prefix, or the full 64 hex when
+   *  the prefix already names different bytes in the file (writers compare bytes; an asset never stands in for another). */
   assets: Record<string, AssetEntry>;
   /** Optional audio tracks referencing keys in `assets`. Empty/omitted when silent. */
   audio?: AudioTrack[];
@@ -124,7 +125,7 @@ export interface Locator {
 ```
 
 ### Asset encoding
-- An asset's key is the hash of its **raw** bytes; dedup, `HAVE` and redaction work on raw bytes.
+- An asset's key is the hash of its **raw** bytes; dedup, `HAVE` and redaction work on raw bytes. The key is the 16-hex prefix unless that prefix already names other bytes in the file, then the full 64-hex hash.
 - Writers store text-like assets gzip-encoded (`enc: "gzip"`): every mime `text/*`, `*+xml` (e.g. `image/svg+xml`), `*+json`, `application/json`, `application/javascript`, `application/xml`, `application/wasm`. The mime decides, with no size threshold. Already-compressed formats (WebP, PNG, JPEG, WOFF2, video, audio) stay identity.
 - Readers decode by `enc` (unknown encoding = error). Files without `enc` are identity, so older files stay valid.
 - Streams send the same encoded bytes in `ASSET` frames with `enc` in the chunk header.
@@ -206,6 +207,15 @@ export interface Transition {  // a CSS transition as the engine ran it
 }
 ```
 
+### 3.0 Node ids
+
+Node ids are the writer's own: positive integers, unique and stable for a node's life in the
+recording, and unrelated to any browser's internal ids. The recorder hands them out 1, 2, 3, … in
+the order its structure reads first see each node (document order for a document read whole; a
+report about a node no read has seen yet waits for the read), so the same page recorded by any
+host gives the same ids. `0` is never a node (`scr` uses it for the window, `ptr.focus` for
+"nothing focused").
+
 ### 3.1 Stylesheet text is a `text/css` asset
 
 Every stylesheet text value is stored as an asset with mime `text/css` (its UTF-8 bytes, keyed by hash like any asset), and the value is exactly `dcast://a/<hash>`. One rule, no size threshold, in files and streams alike. The values are:
@@ -274,6 +284,31 @@ A `<video>`/`<audio>` with a fetchable source keeps its `src` (packed as `dcast:
 - Recorders emit a `k: "time"` sample per media element right after every `kf` (so seeks and stream joins need no earlier events) and on every play/pause/seeked/ratechange/volumechange/ended. While paused, `ct` should be the media time of the **presented** frame (`requestVideoFrameCallback` `mediaTime`): just after `pause()` the shown frame can be one frame ahead of `currentTime`.
 - Players set the element's position exactly when paused. While playing they let it run and correct only drift above ~0.3 s.
 - A replay presents a `<video>` as an `<img>` with the video's id (pixels in a replay are images; and a `<video>` in a document that runs no script shows the engine's native media controls in some engines, which are browser chrome, not page content, so a replay never shows them). The player plays the file host-side, sets the image to the frame it shows (so `object-fit`/`object-position` apply) and plays the sound from there. Page rules written for `video` don't match the image, so it carries the video's computed box styles: `FrameSnapshot.vstyle` `[[id, "prop:value;..."], ...]`, read from the engine at every state read, and their changes in `mut.vstyle`. Its media attributes (`src`, `controls`, `autoplay`, ...) don't apply; `poster` is its image until the first frame. An element with packed media shows them, not any pixel tiles of it.
+
+### 4.3 Forward compatibility
+
+v1 is frozen; later writers add to it only in ways a v1 reader survives, and v1 readers keep what
+they don't understand, so an older tool never erases a newer writer's data.
+
+- **Unknown event codes.** Readers MUST accept an event `[t, code, payload]` whose `code` they
+  don't know (`payload` any JSON value), skip it when playing or building state, and write it back
+  unchanged (code, payload and its place in the timeline) on every rewrite: `opt`, `patch`,
+  `annotate`, `edit`, `concat`. Timeline edits move its `t` like any event's and drop it when its
+  time is cut away. A text rule (`patch --redact-regex`, `--replace`) reaches its strings too.
+- **Unknown object fields.** Every object of the format (the document, `meta`, asset entries,
+  audio tracks, annotations, frames and their records, every event payload) may carry fields a
+  reader doesn't know. Readers MUST keep them and write them back unchanged with the object they
+  belong to. A rewrite that drops an object drops its unknown fields with it. (A stylesheet text
+  asset's entry keeps them while its text is unchanged.) DOM node tuples (§3) are positional
+  and closed: new node data goes in a new event or object field, never a new tuple position.
+- **Enumerations** (`k`, `op`, `lvl`, ...) are closed: a new value is a new event code or field,
+  so a v1 reader never mis-reads an event it thinks it knows.
+- **Time.** `t` never decreases along `events`; `verify` reports a regression
+  (`NON_MONOTONIC_TIMESTAMP`) and fails.
+- **Must-understand features.** A feature an older reader would silently misplay (rather than
+  skip) sets one of header bits `16..31` (§1) and is defined with its bit. A reader that sees a
+  must-understand bit it does not implement refuses the file with `UNSUPPORTED_FEATURE` and
+  writes nothing. Bits `3..15` are for features an older reader can safely ignore.
 
 ---
 

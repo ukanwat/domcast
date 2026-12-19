@@ -31,6 +31,7 @@ fn ann(t: u64, kind: &str, text: &str) -> Annotation {
         text: text.into(),
         target: None,
         meta: None,
+        extra: Default::default(),
     }
 }
 
@@ -45,7 +46,7 @@ fn annotations_add_list_remove() {
     assert_eq!(add_annotation(&mut doc, ann(1000, "note", "First")).unwrap(), "a2");
     let mut callout = ann(2000, "callout", "Click Go");
     callout.dur = Some(500);
-    callout.target = Some(AnnotationTarget { id: Some(10), sel: Some("#go".into()) });
+    callout.target = Some(AnnotationTarget { id: Some(10), sel: Some("#go".into()), extra: Default::default() });
     assert_eq!(add_annotation(&mut doc, callout).unwrap(), "a3");
     // Sorted by t regardless of insertion order.
     let order: Vec<&str> = doc.annotations.iter().map(|a| a.id.as_str()).collect();
@@ -75,11 +76,11 @@ fn annotations_validate() {
     past_end.dur = Some(2000);
     assert_eq!(err(&mut doc, past_end).code, "INVALID_TIMESTAMP");
     let mut bad_node = ann(0, "note", "x");
-    bad_node.target = Some(AnnotationTarget { id: Some(999), sel: None });
+    bad_node.target = Some(AnnotationTarget { id: Some(999), sel: None, extra: Default::default() });
     let e = err(&mut doc, bad_node);
     assert_eq!((e.kind, e.code), (OpErrorKind::NotFound, "NODE_NOT_FOUND"));
     let mut bad_sel = ann(0, "note", "x");
-    bad_sel.target = Some(AnnotationTarget { id: None, sel: Some("[[".into()) });
+    bad_sel.target = Some(AnnotationTarget { id: None, sel: Some("[[".into()), extra: Default::default() });
     assert_eq!(err(&mut doc, bad_sel).code, "INVALID_SELECTOR");
     let mut named = ann(0, "note", "x");
     named.id = "intro".into();
@@ -190,7 +191,7 @@ fn diff_assets_by_hash_and_original_url() {
             json!([{"id": 1, "css": "body{color:red}"}]),
             json!([]),
         );
-        d.assets.insert(hash.into(), AssetEntry { off: 0, len, mime: "image/png".into(), orig_url: Some(url.into()), enc: None });
+        d.assets.insert(hash.into(), AssetEntry { off: 0, len, mime: "image/png".into(), orig_url: Some(url.into()), enc: None, extra: Default::default() });
         d
     };
     let a = mk("aaaaaaaaaaaaaaaa", "https://cdn.test/logo.png", 10);
@@ -240,7 +241,7 @@ fn freeze_is_script_free_offline_and_sanitized() {
         json!([{"id": 1, "css": "@import 'https://cdn.test/x.css'; .x{background:url(dcast://a/aaaaaaaaaaaaaaaa)} .y{width:expression(alert(1))}"}]),
         json!([]),
     );
-    doc.assets.insert("aaaaaaaaaaaaaaaa".into(), AssetEntry { off: 0, len: 3, mime: "image/png".into(), orig_url: None, enc: None });
+    doc.assets.insert("aaaaaaaaaaaaaaaa".into(), AssetEntry { off: 0, len: 3, mime: "image/png".into(), orig_url: None, enc: None, extra: Default::default() });
     let assets = HashMap::from([("aaaaaaaaaaaaaaaa".to_string(), vec![1u8, 2, 3])]);
     let (html, report) = freeze(&doc, &assets, FreezeOpts::default());
     assert!(html.starts_with("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none';"));

@@ -11,7 +11,7 @@ fn el(id: u32, tag: &str, attrs: &[(&str, &str)], children: Vec<DomNode>) -> Dom
 }
 
 fn kf(t: u64, tree: DomNode) -> DcastEvent {
-    let vp = Viewport { w: 800, h: 600, dpr: 1.0 };
+    let vp = Viewport { w: 800, h: 600, dpr: 1.0, extra: Default::default() };
     let frame = FrameSnapshot {
         url: "https://example.com/".into(),
         title: "t".into(),
@@ -30,8 +30,9 @@ fn kf(t: u64, tree: DomNode) -> DcastEvent {
         anims: vec![],
         trans: vec![],
         vstyle: vec![],
+        extra: Default::default(),
     };
-    DcastEvent::new(t, EventPayload::Kf(KfEvent { epoch: 0, frame }))
+    DcastEvent::new(t, EventPayload::Kf(KfEvent { epoch: 0, frame, extra: Default::default() }))
 }
 
 fn txt(t: u64, id: u32, s: &str) -> DcastEvent {
@@ -47,16 +48,18 @@ fn archive(events: Vec<DcastEvent>) -> DcastArchive {
             generator: "test".into(),
             title: "t".into(),
             url: "https://example.com/".into(),
-            viewport: Viewport { w: 800, h: 600, dpr: 1.0 },
+            viewport: Viewport { w: 800, h: 600, dpr: 1.0, extra: Default::default() },
             color_scheme: ColorScheme::Light,
             duration_ms,
             pages: vec![],
             markers: vec![],
+            extra: Default::default(),
         },
         assets: BTreeMap::new(),
         audio: vec![],
         annotations: vec![],
         events,
+        extra: Default::default(),
     })
 }
 
@@ -71,7 +74,7 @@ fn page(img_src: &str, text: &str) -> DomNode {
 /// bytes, so a packed copy of a `data:` URL compares equal to it.
 fn state(a: &DcastArchive, t: u64) -> String {
     let vd = reconstruct_at(&a.doc, t).unwrap();
-    let mut ev = DcastEvent::new(t, EventPayload::Kf(KfEvent { epoch: vd.epoch, frame: vd.to_frame_snapshot() }));
+    let mut ev = DcastEvent::new(t, EventPayload::Kf(KfEvent { epoch: vd.epoch, frame: vd.to_frame_snapshot(), extra: Default::default() }));
     DataUrls::default().visit_event(&mut ev, &mut |u: &str| {
         decode_data_url(u).map(|(_, b)| DcastArchive::asset_url(&DcastArchive::asset_hash(&b)))
     });

@@ -1,14 +1,14 @@
 //! One state read of the page DOM, built from a single `DOM.getDocument({depth:-1, pierce:true})`
-//! result. Node ids are Blink `backendNodeId`s, stable for a node's lifetime, so successive
-//! states can be diffed by id. Synthetic ids for nodes that only exist in the `.dcast` tree
-//! (`#f` wrappers, stylesheet text) start at [`SYNTHETIC_ID_BASE`] and are stable per owner.
+//! result. Node ids are the engine's `.dcast` ids ([`NodeIds`]), mapped from Blink
+//! `backendNodeId`s, which are stable for a node's lifetime, so successive states can be diffed
+//! by id. Nodes that only exist in the `.dcast` tree (`#f` wrappers, stylesheet text) get ids
+//! from the same allocator, stable per owner.
 
+use super::ids::NodeIds;
 use domcast_format::{DomNode, FrameSnapshot, Namespace, ShadowMode};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
-
-pub(crate) const SYNTHETIC_ID_BASE: u32 = 2_000_000_000;
 
 #[derive(Debug, Clone)]
 pub(crate) enum Kind {
@@ -56,27 +56,6 @@ pub(crate) trait SerializeCtx {
     }
 }
 
-/// Stable synthetic ids, kept across state reads.
-#[derive(Default)]
-pub(crate) struct SynthIds {
-    ids: HashMap<(u32, u8), u32>,
-    next: u32,
-}
-
-impl SynthIds {
-    fn get(&mut self, owner: u32, slot: u8) -> u32 {
-        if self.next == 0 {
-            self.next = SYNTHETIC_ID_BASE;
-        }
-        let next = &mut self.next;
-        *self.ids.entry((owner, slot)).or_insert_with(|| {
-            let id = *next;
-            *next = next.saturating_add(1);
-            id
-        })
-    }
-}
-
 const SYNTH_FRAME: u8 = 0;
 const SYNTH_CSS_TEXT: u8 = 1;
 
@@ -101,14 +80,8 @@ pub(crate) struct Mirror {
 const REMOVED_KEPT: usize = 50_000;
 
 impl Mirror {
-    /// Builds a state from a `DOM.getDocument` root (ids = `backendNodeId`).
-    pub fn from_document(root: &Value) -> Self {
-        Self::from_document_mapped(root, &mut |b| b)
-    }
-
-    /// Builds a state with ids mapped from `backendNodeId` (child processes have their own id
-    /// space, so their ids are remapped to stay unique in the combined tree).
-    pub fn from_document_mapped(root: &Value, map: &mut dyn FnMut(u32) -> u32) -> Self {
+    /// Builds a state from a `DOM.getDocument` root, with ids mapped from `backendNodeId`.
+    pub fn from_document(root: &Value, map: &mut dyn FnMut(u64) -> u32) -> Self {
         let mut m = Mirror::default();
         let mut h = std::collections::hash_map::DefaultHasher::new();
         m.root = m.ingest(root, None, &mut h, map);
@@ -116,8 +89,8 @@ impl Mirror {
         m
     }
 
-    fn ingest(&mut self, v: &Value, parent: Option<u32>, h: &mut impl Hasher, map: &mut dyn FnMut(u32) -> u32) -> Option<u32> {
-        let id = map(v.get("backendNodeId")?.as_u64()? as u32);
+    fn ingest(&mut self, v: &Value, parent: Option<u32>, h: &mut impl Hasher, map: &mut dyn FnMut(u64) -> u32) -> Option<u32> {
+        let id = map(v.get("backendNodeId")?.as_u64()?);
         let node_type = v.get("nodeType").and_then(|t| t.as_u64()).unwrap_or(0);
         let kind = match node_type {
             1 => Kind::Element {
@@ -223,8 +196,8 @@ impl Mirror {
 
     /// Grafts a `DOM.describeNode` subtree onto the node it describes (which was cut off by
     /// the read's depth bound), folding it into the structure hash.
-    pub fn graft(&mut self, v: &Value, map: &mut dyn FnMut(u32) -> u32) {
-        let Some(id) = v.get("backendNodeId").and_then(|b| b.as_u64()).map(|b| map(b as u32)) else {
+    pub fn graft(&mut self, v: &Value, map: &mut dyn FnMut(u64) -> u32) {
+        let Some(id) = v.get("backendNodeId").and_then(|b| b.as_u64()).map(&mut *map) else {
             return;
         };
         let parent = self.nodes.get(&id).and_then(|n| n.parent);
@@ -474,7 +447,7 @@ impl Mirror {
     }
 
     /// Serializes the subtree at `id` into a `.dcast` tuple node.
-    pub fn serialize(&self, id: u32, ctx: &dyn SerializeCtx, synth: &mut SynthIds, parent_ns: Option<Namespace>) -> Option<DomNode> {
+    pub fn serialize(&self, id: u32, ctx: &dyn SerializeCtx, synth: &mut NodeIds, parent_ns: Option<Namespace>) -> Option<DomNode> {
         let node = self.nodes.get(&id)?;
         match &node.kind {
             Kind::Document { .. } => Some(DomNode::Element {
@@ -525,7 +498,7 @@ impl Mirror {
                         tag: "style".into(),
                         attrs: out_attrs,
                         children: vec![DomNode::Text {
-                            id: synth.get(id, SYNTH_CSS_TEXT),
+                            id: synth.synth(id, SYNTH_CSS_TEXT),
                             text: css,
                         }],
                         ns: None,
@@ -545,7 +518,7 @@ impl Mirror {
                             _ => String::new(),
                         };
                         children.push(DomNode::Frame {
-                            id: synth.get(id, SYNTH_FRAME),
+                            id: synth.synth(id, SYNTH_FRAME),
                             frame: Box::new(FrameSnapshot {
                                 sizes: Vec::new(),
                                 anims: Vec::new(),
@@ -564,6 +537,7 @@ impl Mirror {
                                 scrollbar: None,
                                 scrollbars: None,
                                 opaque: Vec::new(),
+                                extra: Default::default(),
                             }),
                         });
                     }
@@ -573,7 +547,7 @@ impl Mirror {
                 {
                     // Out-of-process iframe: its own target's state, nested like a same-process one.
                     children.push(DomNode::Frame {
-                        id: synth.get(id, SYNTH_FRAME),
+                        id: synth.synth(id, SYNTH_FRAME),
                         frame: Box::new(FrameSnapshot {
                             sizes: Vec::new(),
                             anims: Vec::new(),
@@ -592,6 +566,7 @@ impl Mirror {
                             scrollbar: None,
                             scrollbars: None,
                             opaque: Vec::new(),
+                            extra: Default::default(),
                         }),
                     });
                 } else {
@@ -643,7 +618,7 @@ impl Mirror {
         attrs
     }
 
-    fn serialize_children(&self, ids: &[u32], ctx: &dyn SerializeCtx, synth: &mut SynthIds, ns: Option<Namespace>) -> Vec<DomNode> {
+    fn serialize_children(&self, ids: &[u32], ctx: &dyn SerializeCtx, synth: &mut NodeIds, ns: Option<Namespace>) -> Vec<DomNode> {
         ids.iter().filter_map(|c| self.serialize(*c, ctx, synth, ns)).collect()
     }
 
@@ -745,7 +720,7 @@ pub(crate) fn is_sensitive(ty: Option<&str>, autocomplete: Option<&str>) -> bool
 /// Adopted stylesheet ids of a document or shadow-root `DOM.Node`.
 /// Walks a CDP `Node` payload (events, `requestChildNodes` results): calls `seen(nodeId,
 /// backendNodeId)` for every node and `cut(nodeId)` for nodes whose children were not included.
-pub(crate) fn walk_pushed(v: &Value, seen: &mut dyn FnMut(u64, u32), cut: &mut dyn FnMut(u64)) {
+pub(crate) fn walk_pushed(v: &Value, seen: &mut dyn FnMut(u64, u64), cut: &mut dyn FnMut(u64)) {
     let mut stack = vec![v];
     while let Some(v) = stack.pop() {
         let (Some(node_id), Some(backend)) = (
@@ -754,7 +729,7 @@ pub(crate) fn walk_pushed(v: &Value, seen: &mut dyn FnMut(u64, u32), cut: &mut d
         ) else {
             continue;
         };
-        seen(node_id, backend as u32);
+        seen(node_id, backend);
         let node_type = v.get("nodeType").and_then(|t| t.as_u64()).unwrap_or(0);
         let declared = v.get("childNodeCount").and_then(|c| c.as_u64()).unwrap_or(0);
         if v.get("children").is_none() && declared > 0 && matches!(node_type, 1 | 9 | 11) {
@@ -814,6 +789,13 @@ fn parse_attrs(v: &Value) -> BTreeMap<String, String> {
 mod tests {
     use super::*;
 
+    impl Mirror {
+        /// A state whose ids are the backend ids (for readable tests).
+        fn from_document_raw(root: &Value) -> Self {
+            Self::from_document(root, &mut |b| b as u32)
+        }
+    }
+
     struct NoCtx;
     impl SerializeCtx for NoCtx {
         fn owned_sheet_css(&self, _: u32) -> Option<String> {
@@ -826,7 +808,7 @@ mod tests {
             None
         }
         fn frame_vp(&self) -> domcast_format::Viewport {
-            domcast_format::Viewport { w: 800, h: 600, dpr: 1.0 }
+            domcast_format::Viewport { w: 800, h: 600, dpr: 1.0, extra: Default::default() }
         }
     }
 
@@ -844,11 +826,11 @@ mod tests {
 
     #[test]
     fn mirrors_closed_shadow_css_owner_by_backend_id() {
-        let m = Mirror::from_document(&doc("secret"));
+        let m = Mirror::from_document_raw(&doc("secret"));
         assert_eq!(m.root, Some(10));
         assert_eq!(m.adopted_of(70), ["s-1".to_string()]);
         assert_eq!(m.by_node_id.get(&8), Some(&80));
-        let tree = m.serialize(10, &NoCtx, &mut SynthIds::default(), None).unwrap();
+        let tree = m.serialize(10, &NoCtx, &mut NodeIds::default(), None).unwrap();
         let json = serde_json::to_string(&tree).unwrap();
         assert!(json.contains(r##"[70,"#s","closed""##), "{json}");
         assert!(json.contains("p{color:red}"));
@@ -867,8 +849,8 @@ mod tests {
 
     #[test]
     fn structure_hash_tracks_content() {
-        let a = Mirror::from_document(&doc("one")).hash;
-        assert_eq!(a, Mirror::from_document(&doc("one")).hash);
-        assert_ne!(a, Mirror::from_document(&doc("two")).hash);
+        let a = Mirror::from_document_raw(&doc("one")).hash;
+        assert_eq!(a, Mirror::from_document_raw(&doc("one")).hash);
+        assert_ne!(a, Mirror::from_document_raw(&doc("two")).hash);
     }
 }

@@ -67,6 +67,19 @@ domcast stop [--session s1] [--json]
 ```
 *Why this matters for agents:* Agents don't have to juggle background subshells, `SIGINT`, or timing races — just `start` → drive browser → `mark` → `stop`.
 
+**A killed recorder loses at most its last moments.** While it records, `rec -o demo.dcast` journals
+the recording to `demo.dcast.journal` (a background session: `<sessions dir>/<id>.dcast.journal`):
+the events and assets as a live stream would send them, already redacted with the `--redact` rules.
+A normal stop writes `demo.dcast` and removes the journal. After a kill (`SIGKILL`, an agent's
+timeout, a crash), recover it:
+```bash
+domcast repair demo.dcast.journal [-o demo.dcast] [--json]
+# -> { "ok": true, "file": "demo.dcast", "recovered": { "complete": false, "events": 412, "end_ms": 9870, ... } }
+```
+The recovered file passes `domcast verify` (or nothing is written); its redaction is the stream's
+(each event as it was made), not the whole-recording pass a normal stop runs. `rec` refuses to start
+over a journal left at its output (`OUTPUT_EXISTS`, exit 4) unless `--force`.
+
 ---
 
 ### 2.2 Transform (Pure File-Level `.dcast` → `.dcast`)

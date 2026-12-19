@@ -86,6 +86,8 @@ enum Commands {
     Edit(EditArgs),
     /// Concatenate multiple .dcast recordings into one seamless timeline
     Concat(ConcatArgs),
+    /// Recover the .dcast of an interrupted recording from its journal (`<out>.dcast.journal`)
+    Repair(RepairArgs),
     /// Token-safe 3-level recording inspection, diff, search, and Playwright export
     Inspect(InspectArgs),
     /// Semantic diff between two recordings (or two moments): elements, text, assets, styles
@@ -135,9 +137,6 @@ struct RecArgs {
     /// Enable console & network trace capture (auth/cookie headers stripped)
     #[arg(long)]
     trace: bool,
-    /// Retain only the last N duration (e.g. 30s)
-    #[arg(long)]
-    rolling: Option<String>,
     /// Optional audio file to attach after recording
     #[arg(long)]
     audio: Option<PathBuf>,
@@ -204,9 +203,6 @@ struct StartArgs {
     /// Enable console & network trace capture
     #[arg(long)]
     trace: bool,
-    /// Rolling buffer duration (e.g. 30s)
-    #[arg(long)]
-    rolling: Option<String>,
 }
 
 #[derive(Args)]
@@ -368,6 +364,15 @@ struct ConcatArgs {
     /// Output merged .dcast path
     #[arg(short, long)]
     out: PathBuf,
+}
+
+#[derive(Args)]
+struct RepairArgs {
+    /// The journal a killed `rec` left (`<out>.dcast.journal`)
+    input: PathBuf,
+    /// Output .dcast path (default: the journal's path without `.journal`)
+    #[arg(short, long)]
+    out: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -626,8 +631,6 @@ struct DaemonArgs {
     color_scheme: String,
     #[arg(long)]
     trace: bool,
-    #[arg(long)]
-    rolling_ms: Option<u64>,
 }
 
 /// Stack for the runtime's threads: recording, diffing and replaying walk the DOM tree, and real
@@ -723,6 +726,7 @@ async fn run(cli: Cli, cfg: CliConfig, json_mode: bool) -> Result<(), CliError> 
         Commands::Patch(args) => cmd_patch(args, force, quiet, json_mode),
         Commands::Edit(args) => cmd_edit(args, force, quiet, json_mode),
         Commands::Concat(args) => cmd_concat(args, force, json_mode),
+        Commands::Repair(args) => cmd_repair(args, force, json_mode),
         Commands::Inspect(args) => cmd_inspect(args, json_mode).await,
         Commands::Diff(args) => primitives::cmd_diff(args, json_mode),
         Commands::Annotate(args) => primitives::cmd_annotate(args, force, json_mode),
@@ -762,7 +766,6 @@ async fn run(cli: Cli, cfg: CliConfig, json_mode: bool) -> Result<(), CliError> 
                     dpr: args.dpr,
                     color_scheme: scheme,
                     trace: args.trace,
-                    rolling_ms: args.rolling_ms,
                     headless: true,
                     ..Default::default()
                 },
@@ -897,10 +900,6 @@ fn rec_record_opts(args: &RecArgs, cfg: &CliConfig, url: Option<String>) -> Resu
         .or(cfg.color_scheme.as_deref())
         .unwrap_or("light");
     let color_scheme = parse_color_scheme(scheme_str)?;
-    let rolling_ms = match args.rolling {
-        Some(ref r) => Some(parse_duration_ms(r)?),
-        None => None,
-    };
     let emulate = args.cdp.is_none() && cfg.cdp.is_none()
         || args.viewport.is_some()
         || args.dpr.is_some()
@@ -924,7 +923,6 @@ fn rec_record_opts(args: &RecArgs, cfg: &CliConfig, url: Option<String>) -> Resu
         dpr,
         color_scheme,
         trace,
-        rolling_ms,
         headless: !args.headed,
         allow_error_pages: args.allow_error_pages,
         ..Default::default()
@@ -942,8 +940,15 @@ async fn cmd_rec(
     let (url, out_path) = resolve_url_and_out(&args.pos, args.out.clone(), "recording.dcast");
     // `--stream` without an output streams only; with one, the recording is also saved.
     let write_file = args.stream.is_none() || explicit_out;
+    let journal = domcast_stream::journal::journal_path(&out_path);
     if write_file {
         check_output_path(&out_path, force, false)?;
+        if !force && journal.exists() {
+            let mut e = CliError::exists(&journal.display().to_string());
+            e.hint = format!("A recording was interrupted there: recover it with `domcast repair {}`, or pass --force to start over.", journal.display());
+            e.next_commands = vec![format!("domcast repair {}", journal.display())];
+            return Err(e);
+        }
     }
 
     let max_dur_ms = match args.duration {
@@ -972,14 +977,32 @@ async fn cmd_rec(
     // The file is redacted at stop, with or without a stream (which redacts what it sends with
     // the same rules as it goes): what is recorded never depends on who watches.
     let redact = args.redact.as_deref().map(stream::read_rules).transpose()?;
-    let (live, tap) = match live {
-        Some((l, t)) => (Some(l), Some(Box::new(t) as Box<dyn domcast_cdp::engine::Tap>)),
-        None => (None, None),
+    let mut taps: Vec<Box<dyn domcast_cdp::engine::Tap>> = Vec::new();
+    // The journal: what a killed recorder leaves to recover (`domcast repair`). It holds the
+    // published (redacted) events, never the raw ones.
+    if write_file {
+        let created_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let opts = domcast_stream::PublishOpts { redact: redact.clone() };
+        let tap = domcast_stream::journal::JournalTap::create(&journal, opts, &created_at, &format!("domcast/{}", env!("CARGO_PKG_VERSION")))
+            .map_err(|e| CliError::bad_args("IO_ERROR", format!("cannot write the journal '{}': {e}", journal.display()), "Check the output directory."))?;
+        taps.push(Box::new(tap));
+    }
+    let live = match live {
+        Some((l, t)) => {
+            taps.push(Box::new(t));
+            Some(l)
+        }
+        None => None,
     };
+    let tap = (!taps.is_empty()).then(|| Box::new(taps) as Box<dyn domcast_cdp::engine::Tap>);
 
-    let recorder = CdpRecorder::start_with_tap(record_opts, tap)
-    .await
-    .map_err(session::recorder_start_error)?;
+    let recorder = match CdpRecorder::start_with_tap(record_opts, tap).await {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = std::fs::remove_file(&journal);
+            return Err(session::recorder_start_error(e));
+        }
+    };
     // Progress (stderr, also in --json mode): the first keyframe is captured, so anything that
     // happens from now on is recorded. Scripts driving the page can wait for this line.
     if !quiet && recorder.has_keyframe().await {
@@ -1085,6 +1108,8 @@ async fn cmd_rec(
     }
 
     let bytes = write_archive(&out_path, &archive)?;
+    // The file holds everything now (redacted with the whole recording known).
+    let _ = std::fs::remove_file(&journal);
     let summary = inspect_summary(&archive.doc);
     let duration_ms = archive.doc.meta.duration_ms.max(summary.duration_ms);
 
@@ -1177,10 +1202,6 @@ async fn cmd_start(args: StartArgs, cfg: &CliConfig, json_mode: bool) -> Result<
         .or(cfg.color_scheme.as_deref())
         .unwrap_or("light");
     let color_scheme = parse_color_scheme(scheme_str)?;
-    let rolling_ms = match args.rolling {
-        Some(ref r) => Some(parse_duration_ms(r)?),
-        None => None,
-    };
     // Attaching to a user's tab keeps its real viewport unless one is asked for explicitly.
     let emulate = args.cdp.is_none() && cfg.cdp.is_none()
         || args.viewport.is_some()
@@ -1208,7 +1229,6 @@ async fn cmd_start(args: StartArgs, cfg: &CliConfig, json_mode: bool) -> Result<
             dpr,
             color_scheme,
             trace,
-            rolling_ms,
             ..Default::default()
         },
     )
@@ -1723,6 +1743,50 @@ fn cmd_concat(args: ConcatArgs, force: bool, json_mode: bool) -> Result<(), CliE
             args.out.display(),
             bytes,
             merged.doc.computed_duration_ms() as f64 / 1000.0
+        );
+    }
+    Ok(())
+}
+
+/// A journal holds the published events and assets up to the kill (redacted as a stream sends
+/// them); the `.dcast` made from it must pass `verify`, or nothing is written.
+fn cmd_repair(args: RepairArgs, force: bool, json_mode: bool) -> Result<(), CliError> {
+    let out = args.out.clone().unwrap_or_else(|| match args.input.to_str().and_then(|s| s.strip_suffix(".journal")) {
+        Some(s) => PathBuf::from(s),
+        None => args.input.with_extension("dcast"),
+    });
+    check_output_path(&out, force, false)?;
+    let bytes = std::fs::read(&args.input).map_err(|e| {
+        CliError::not_found("FILE_NOT_FOUND", format!("cannot read journal '{}': {e}", args.input.display()), "Pass the `.journal` file a killed `domcast rec` left next to its output.")
+    })?;
+    let (archive, rep) = domcast_stream::journal::recover(&bytes).map_err(|e| {
+        CliError::bad_args("INVALID_JOURNAL", format!("cannot recover '{}': {e}", args.input.display()), "A journal that ended before the first keyframe holds nothing to recover.")
+    })?;
+    let encoded = archive.encode().map_err(|e| CliError::bad_args("ENCODE_FAILED", e.to_string(), ""))?;
+    let back = DcastArchive::decode(&encoded).map_err(|e| CliError::bad_args("ENCODE_FAILED", e.to_string(), ""))?;
+    let report = verify_archive(&back);
+    if !report.ok {
+        return Err(CliError::policy(
+            "VERIFY_FAILED",
+            format!("the recovered recording does not verify: {:?}", report.violations.iter().map(|v| &v.code).collect::<Vec<_>>()),
+            "Nothing was written. Report the journal (it holds redacted content only).",
+        ));
+    }
+    let written = write_bytes(&out, &encoded)?;
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "ok": true, "file": out.display().to_string(), "bytes": written, "recovered": rep })).unwrap()
+        );
+    } else {
+        let how = if rep.complete { "complete" } else { "interrupted" };
+        println!(
+            "recovered {} ({how}: {} events to {:.2}s, {} assets) -> {} ({written} bytes)",
+            args.input.display(),
+            rep.events,
+            rep.end_ms as f64 / 1000.0,
+            rep.assets,
+            out.display()
         );
     }
     Ok(())

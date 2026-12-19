@@ -17,6 +17,7 @@ fn base_archive(tree: DomNode, sheets: Vec<StyleSheetRecord>) -> DcastArchive {
                 w: 1280,
                 h: 800,
                 dpr: 1.0,
+                extra: Default::default(),
             },
             color_scheme: ColorScheme::Light,
             duration_ms: 12000,
@@ -25,6 +26,7 @@ fn base_archive(tree: DomNode, sheets: Vec<StyleSheetRecord>) -> DcastArchive {
                 url: "https://app.example.com".into(),
                 title: "Opt Test".into(),
                 epoch: 0,
+                extra: Default::default(),
             }],
             markers: vec![MarkerEntry {
                 t: 2000,
@@ -32,7 +34,9 @@ fn base_archive(tree: DomNode, sheets: Vec<StyleSheetRecord>) -> DcastArchive {
                 label: Some("Start".into()),
                 target_id: None,
                 data: None,
+                extra: Default::default(),
             }],
+            extra: Default::default(),
         },
         assets: BTreeMap::new(),
         audio: vec![],
@@ -52,6 +56,7 @@ fn base_archive(tree: DomNode, sheets: Vec<StyleSheetRecord>) -> DcastArchive {
                         w: 1280,
                         h: 800,
                         dpr: 1.0,
+                        extra: Default::default(),
                     },
                     color_scheme: Some(ColorScheme::Light),
                     scroll: [0.0, 0.0],
@@ -63,9 +68,12 @@ fn base_archive(tree: DomNode, sheets: Vec<StyleSheetRecord>) -> DcastArchive {
                     scrollbar: None,
                     scrollbars: None,
                     opaque: Vec::new(),
+                    extra: Default::default(),
                 },
+                extra: Default::default(),
             }),
         )],
+        extra: Default::default(),
     };
     DcastArchive::new(doc)
 }
@@ -119,6 +127,7 @@ fn optimize_dedup_gc_webp_css_fonts_and_keyframes() {
             mime: "image/png".into(),
             orig_url: None,
             enc: None,
+            extra: Default::default(),
         },
     );
 
@@ -198,6 +207,7 @@ fn optimize_dedup_gc_webp_css_fonts_and_keyframes() {
             media: None,
             disabled: None,
             adopted: None,
+            extra: Default::default(),
         }];
     }
 
@@ -364,6 +374,7 @@ fn patch_pii_redaction_remove_set_dry_run_and_verify_no_pii() {
         EventPayload::Log(LogEvent {
             lvl: LogLevel::Info,
             text: "token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U".into(),
+            extra: Default::default(),
         }),
     ));
     archive.doc.events.push(DcastEvent::new(
@@ -377,6 +388,7 @@ fn patch_pii_redaction_remove_set_dry_run_and_verify_no_pii() {
             res_bytes: None,
             req_body: Some("ghp_1234567890abcdefghij123456".into()),
             res_body: Some("aws=AKIAIOSFODNN7EXAMPLE".into()),
+            extra: Default::default(),
         }),
     ));
 
@@ -590,6 +602,7 @@ fn concat_stitches_epochs_timestamps_and_dedups_assets() {
         offset_ms: None,
         gain: None,
         kind: AudioKind::Mic,
+        extra: Default::default(),
     });
     a2.sanitize();
 
@@ -664,6 +677,7 @@ fn edit_piecewise_speed_ranges() {
             id: None,
             sel: None,
             data: None,
+            extra: Default::default(),
         }),
     ));
     archive.doc.events.push(DcastEvent::new(
@@ -674,6 +688,7 @@ fn edit_piecewise_speed_ranges() {
             id: None,
             sel: None,
             data: None,
+            extra: Default::default(),
         }),
     ));
     // 0..4000 at 1x -> 4000ms; 4000..8000 at 4x -> 1000ms; trailing 8000..12000
@@ -715,6 +730,7 @@ fn redact_pii_clears_every_verify_no_pii_finding_and_keeps_non_luhn_digits() {
         EventPayload::Log(LogEvent {
             lvl: LogLevel::Info,
             text: "user alice@secretcorp.com cost $5".into(),
+            extra: Default::default(),
         }),
     ));
     assert_eq!(verify_no_pii(&archive).len(), 4);
@@ -751,7 +767,7 @@ fn optimize_is_idempotent() {
         ns: None,
     };
     let css = ".link, .link:active, .link:focus, .link:hover, .link:link { color: red } a:focus-visible { outline: 2px solid } @media (hover: hover) { .b:hover > .c:focus { x: y } }";
-    let sheets = vec![StyleSheetRecord { id: 1, css: css.into(), media: None, disabled: None, adopted: None }];
+    let sheets = vec![StyleSheetRecord { id: 1, css: css.into(), media: None, disabled: None, adopted: None, extra: Default::default() }];
     let once = optimize(&base_archive(tree, sheets), &OptimizeOpts::default()).unwrap().0;
     let twice = optimize(&once, &OptimizeOpts::default()).unwrap().0;
     assert_eq!(serde_json::to_string(&twice.doc).unwrap(), serde_json::to_string(&once.doc).unwrap());
@@ -770,7 +786,7 @@ fn trim_and_cut_carry_tile_chains_and_media_state() {
         archive.doc.events.push(tile(t, &format!("{i:016x}"), t % 2000 == 0));
     }
     archive.doc.events.push(serde_json::from_str(r#"[50,"media",{"epoch":0,"id":9,"k":"play","ct":1.0,"p":false,"r":2.0}]"#).unwrap());
-    archive.doc.events.push(DcastEvent::new(5000, EventPayload::Mark(MarkEvent { name: "end".into(), label: None, id: None, sel: None, data: None })));
+    archive.doc.events.push(DcastEvent::new(5000, EventPayload::Mark(MarkEvent { name: "end".into(), label: None, id: None, sel: None, data: None, extra: Default::default() })));
     archive.doc.events.sort_by_key(|e| e.t);
 
     let tiles_at0 = |a: &DcastArchive| -> Vec<String> {
@@ -828,10 +844,10 @@ fn redaction_rewrites_css_urls_in_stylesheet_text_stored_as_assets() {
         }],
         ns: None,
     };
-    let sheet = StyleSheetRecord { id: 7, css: css.clone(), media: None, disabled: None, adopted: None };
+    let sheet = StyleSheetRecord { id: 7, css: css.clone(), media: None, disabled: None, adopted: None, extra: Default::default() };
     let mut archive = base_archive(tree, vec![sheet]);
     let css_ev = |op, css: Option<String>, rule: Option<String>| {
-        EventPayload::Css(CssEvent { epoch: 0, op, sheet_id: Some(7), css, idx: rule.as_ref().map(|_| 0), rule, owner_id: None, sheet_ids: None })
+        EventPayload::Css(CssEvent { epoch: 0, op, sheet_id: Some(7), css, idx: rule.as_ref().map(|_| 0), rule, owner_id: None, sheet_ids: None, extra: Default::default() })
     };
     archive.doc.events.push(DcastEvent::new(1000, css_ev(CssOp::Replace, Some(format!("{css}p{{}}")), None)));
     archive.doc.events.push(DcastEvent::new(2000, css_ev(CssOp::Insert, None, Some(css.clone()))));

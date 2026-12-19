@@ -68,6 +68,9 @@ domcast rec demo.dcast -- node scripts/demo-flow.mjs
 domcast start demo.dcast --cdp 9222 [--trace] [--json]
 domcast mark "step-name" --label "Human label" [--selector "#el"]
 domcast stop [--session s1] [--json]
+
+# Killed mid-recording (timeout, SIGKILL)? The journal next to the output recovers it
+domcast repair demo.dcast.journal [--json]
 ```
 
 ### Transform (Immutable by default; use `-o`, `--in-place`, `--dry-run`, `--force`)

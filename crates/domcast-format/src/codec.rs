@@ -1,6 +1,6 @@
 use crate::schema::{
-    ASSET_URL_PREFIX, AssetEntry, ENC_GZIP, compressible_mime, DcastDocument, FLAG_HAS_AUDIO, FLAG_HAS_TRACE, FLAG_SANITIZED,
-    FORMAT_VERSION, MAGIC,
+    ASSET_URL_PREFIX, AssetEntry, ENC_GZIP, Extra, compressible_mime, DcastDocument, FLAG_HAS_AUDIO, FLAG_HAS_TRACE, FLAG_SANITIZED,
+    FLAGS_MUST_UNDERSTAND, FLAGS_UNDERSTOOD, FORMAT_VERSION, MAGIC,
 };
 use flate2::Compression;
 use flate2::read::GzDecoder;
@@ -62,6 +62,8 @@ pub enum DcastError {
     InvalidSelector(String),
     #[error("timestamp {t_ms}ms has no preceding keyframe")]
     NoKeyframe { t_ms: u64 },
+    #[error("the file needs features this reader does not implement (must-understand header flags 0x{bits:08x}); use a newer domcast")]
+    UnsupportedFeature { bits: u32 },
 }
 
 impl DcastError {
@@ -72,6 +74,7 @@ impl DcastError {
             Self::AssetOutOfBounds { .. } => "ASSET_OUT_OF_BOUNDS",
             Self::AssetRangeOverlap { .. } => "ASSET_RANGE_OVERLAP",
             Self::JsonTooDeep { .. } => "JSON_TOO_DEEP",
+            Self::UnsupportedFeature { .. } => "UNSUPPORTED_FEATURE",
             _ => "INVALID_DCAST",
         }
     }
@@ -89,6 +92,9 @@ pub struct DcastArchive {
     pub assets: HashMap<String, Vec<u8>>,
     /// Raw header flags bitfield (`FLAG_HAS_AUDIO`, `FLAG_HAS_TRACE`, `FLAG_SANITIZED`).
     pub flags: u32,
+    /// Unknown fields of the stylesheet-text asset entries `decode` resolved: `encode` re-makes
+    /// those entries, with these fields when it makes the same asset (SCHEMA.md §4.3).
+    pub sheet_asset_extra: BTreeMap<String, Extra>,
 }
 
 impl DcastArchive {
@@ -104,6 +110,7 @@ impl DcastArchive {
             doc,
             assets: HashMap::new(),
             flags,
+            sheet_asset_extra: BTreeMap::new(),
         }
     }
 
@@ -125,19 +132,28 @@ impl DcastArchive {
         hex::encode(&digest[..8])
     }
 
+    /// The key for `bytes` in a store where `taken_by_other(key)` says whether `key` already
+    /// names different bytes: the 16-hex prefix, or on such a clash the full 64-hex SHA-256, so
+    /// one asset never stands in for another (SCHEMA.md §2).
+    pub fn asset_key(bytes: &[u8], taken_by_other: impl Fn(&str) -> bool) -> String {
+        let digest = Sha256::digest(bytes);
+        let short = hex::encode(&digest[..8]);
+        if taken_by_other(&short) { hex::encode(digest) } else { short }
+    }
+
     /// Builds a `dcast://a/<hash>` asset URL.
     pub fn asset_url(hash: &str) -> String {
         format!("{ASSET_URL_PREFIX}{hash}")
     }
 
-    /// Adds a binary asset (deduplicated by 16-hex SHA-256 prefix) and returns its hash key.
+    /// Adds a binary asset (deduplicated by content, see [`Self::asset_key`]) and returns its key.
     pub fn add_asset(
         &mut self,
         bytes: Vec<u8>,
         mime: impl Into<String>,
         orig_url: Option<String>,
     ) -> String {
-        let hash = Self::asset_hash(&bytes);
+        let hash = Self::asset_key(&bytes, |k| self.assets.get(k).is_some_and(|b| *b != bytes));
         let len = bytes.len() as u64;
         let mime = mime.into();
         self.assets.entry(hash.clone()).or_insert(bytes);
@@ -157,6 +173,7 @@ impl DcastArchive {
                         mime,
                         orig_url,
                         enc: None,
+                        extra: Default::default(),
                     },
                 );
             }
@@ -244,7 +261,8 @@ impl DcastArchive {
         let mut css = BTreeMap::new();
         for_each_sheet_text(&mut doc_clone, |v| {
             externalize(v, &mut |text| {
-                let hash = Self::asset_hash(text.as_bytes());
+                let other = |k: &str| [css.get(k), self.assets.get(k)].into_iter().flatten().any(|b| b != text.as_bytes());
+                let hash = Self::asset_key(text.as_bytes(), other);
                 css.entry(hash.clone()).or_insert_with(|| text.as_bytes().to_vec());
                 hash
             })
@@ -258,6 +276,7 @@ impl DcastArchive {
                 mime: CSS_MIME.into(),
                 orig_url: None,
                 enc: None,
+                extra: self.sheet_asset_extra.get(hash).cloned().unwrap_or_default(),
             });
         }
         let mut table = std::mem::take(&mut doc_clone.assets);
@@ -325,6 +344,10 @@ impl DcastArchive {
         }
         let meta_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
         let flags = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+        let unknown = flags & FLAGS_MUST_UNDERSTAND & !FLAGS_UNDERSTOOD;
+        if unknown != 0 {
+            return Err(DcastError::UnsupportedFeature { bits: unknown });
+        }
         let available = bytes.len() - HEADER_LEN;
         if meta_len > available {
             return Err(DcastError::TruncatedMeta {
@@ -360,9 +383,9 @@ impl DcastArchive {
             };
             assets.insert(key.clone(), raw);
         }
-        inline_sheet_texts(&mut doc, &mut assets, &json_bytes);
+        let sheet_asset_extra = inline_sheet_texts(&mut doc, &mut assets, &json_bytes);
 
-        Ok(Self { doc, assets, flags })
+        Ok(Self { doc, assets, flags, sheet_asset_extra })
     }
 
     pub fn read_file(path: impl AsRef<Path>) -> Result<Self> {
@@ -534,7 +557,8 @@ fn asset_ranges(
 /// Resolves stylesheet text references to their text. The assets used only that way leave the
 /// archive (`encode` makes them again from the text, which edits may have changed); a missing
 /// or non-UTF-8 asset leaves its reference in place (`verify` reports it).
-fn inline_sheet_texts(doc: &mut DcastDocument, assets: &mut HashMap<String, Vec<u8>>, json: &[u8]) {
+/// Returns the unknown fields of the asset entries it removed.
+fn inline_sheet_texts(doc: &mut DcastDocument, assets: &mut HashMap<String, Vec<u8>>, json: &[u8]) -> BTreeMap<String, Extra> {
     let mut uses: HashMap<String, usize> = HashMap::new();
     for_each_sheet_text(doc, |v| {
         let Some(hash) = sheet_text_ref(v).map(str::to_owned) else { return };
@@ -543,8 +567,9 @@ fn inline_sheet_texts(doc: &mut DcastDocument, assets: &mut HashMap<String, Vec<
             *uses.entry(hash).or_default() += 1;
         }
     });
+    let mut extra = BTreeMap::new();
     if uses.is_empty() {
-        return;
+        return extra;
     }
     // Every `dcast://a/<hash>` in the document as read: an asset referenced only as stylesheet
     // text has as many of them as it had uses above.
@@ -560,9 +585,12 @@ fn inline_sheet_texts(doc: &mut DcastDocument, assets: &mut HashMap<String, Vec<
     for (hash, n) in uses {
         if refs.get(hash.as_bytes()).copied().unwrap_or(0) == n {
             assets.remove(&hash);
-            doc.assets.remove(&hash);
+            if let Some(e) = doc.assets.remove(&hash).filter(|e| !e.extra.is_empty()) {
+                extra.insert(hash, e.extra);
+            }
         }
     }
+    extra
 }
 
 /// Deterministic gzip (no timestamp or name in the header): the same bytes encode the same.

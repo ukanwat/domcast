@@ -13,6 +13,7 @@ fn make_base_doc(tree: DomNode, sheets: Vec<StyleSheetRecord>) -> DcastDocument 
                 w: 1280,
                 h: 800,
                 dpr: 2.0,
+                extra: Default::default(),
             },
             color_scheme: ColorScheme::Dark,
             duration_ms: 5000,
@@ -21,8 +22,10 @@ fn make_base_doc(tree: DomNode, sheets: Vec<StyleSheetRecord>) -> DcastDocument 
                 url: "https://app.example.com/login".into(),
                 title: "Demo App".into(),
                 epoch: 0,
+                extra: Default::default(),
             }],
             markers: vec![],
+            extra: Default::default(),
         },
         assets: BTreeMap::new(),
         audio: vec![],
@@ -42,6 +45,7 @@ fn make_base_doc(tree: DomNode, sheets: Vec<StyleSheetRecord>) -> DcastDocument 
                         w: 1280,
                         h: 800,
                         dpr: 2.0,
+                        extra: Default::default(),
                     },
                     color_scheme: Some(ColorScheme::Dark),
                     scroll: [0.0, 0.0],
@@ -53,9 +57,12 @@ fn make_base_doc(tree: DomNode, sheets: Vec<StyleSheetRecord>) -> DcastDocument 
                     scrollbar: None,
                     scrollbars: None,
                     opaque: Vec::new(),
+                    extra: Default::default(),
                 },
+                extra: Default::default(),
             }),
         )],
+        extra: Default::default(),
     }
 }
 
@@ -187,6 +194,7 @@ fn binary_roundtrip_and_asset_offsets() {
             media: None,
             disabled: None,
             adopted: Some(true),
+            extra: Default::default(),
         }],
     );
 
@@ -211,12 +219,14 @@ fn binary_roundtrip_and_asset_offsets() {
         offset_ms: None,
         gain: Some(1.0),
         kind: AudioKind::Narration,
+        extra: Default::default(),
     });
     archive.doc.events.push(DcastEvent::new(
         100,
         EventPayload::Log(LogEvent {
             lvl: LogLevel::Info,
             text: "booted".into(),
+            extra: Default::default(),
         }),
     ));
     archive.sanitize();
@@ -238,6 +248,7 @@ fn binary_roundtrip_and_asset_offsets() {
                         id: 20,
                         text: "added".into(),
                     },
+                    extra: Default::default(),
                 }],
                 rem: vec![],
                 txt: vec![(5, "Updated Welcome".into())],
@@ -245,7 +256,9 @@ fn binary_roundtrip_and_asset_offsets() {
                 top: Some(vec![TopLayerState {
                     id: 99,
                     kind: TopLayerKind::DialogModal,
+                    extra: Default::default(),
                 }]),
+                extra: Default::default(),
             }),
         ),
         DcastEvent::new(
@@ -259,6 +272,7 @@ fn binary_roundtrip_and_asset_offsets() {
                 rule: Some(".btn { font-weight: 600; }".into()),
                 owner_id: None,
                 sheet_ids: None,
+                extra: Default::default(),
             }),
         ),
         DcastEvent::new(
@@ -269,6 +283,7 @@ fn binary_roundtrip_and_asset_offsets() {
                 val: Some("alice@example.com".into()),
                 chk: None,
                 sel: None,
+                extra: Default::default(),
             }),
         ),
         DcastEvent::new(
@@ -278,6 +293,7 @@ fn binary_roundtrip_and_asset_offsets() {
                 id: 0,
                 x: 0.0,
                 y: 250.5,
+                extra: Default::default(),
             }),
         ),
         DcastEvent::new(
@@ -296,6 +312,7 @@ fn binary_roundtrip_and_asset_offsets() {
                 ty: None,
                 loc: None,
                 fv: None,
+                extra: Default::default(),
             }),
         ),
         DcastEvent::new(
@@ -306,6 +323,7 @@ fn binary_roundtrip_and_asset_offsets() {
                 a_off: 0,
                 f_id: 5,
                 f_off: 7,
+                extra: Default::default(),
             }),
         ),
         DcastEvent::new(
@@ -314,6 +332,7 @@ fn binary_roundtrip_and_asset_offsets() {
                 w: 1024,
                 h: 768,
                 dpr: 1.0,
+                extra: Default::default(),
             }),
         ),
         DcastEvent::new(
@@ -324,6 +343,7 @@ fn binary_roundtrip_and_asset_offsets() {
                 asset: h_a1.clone(),
                 w: 300,
                 h: 150,
+                extra: Default::default(),
             }),
         ),
         DcastEvent::new(
@@ -333,6 +353,7 @@ fn binary_roundtrip_and_asset_offsets() {
                 url: "https://app.example.com/dashboard".into(),
                 title: "Dashboard".into(),
                 kind: NavKind::Spa,
+                extra: Default::default(),
             }),
         ),
         DcastEvent::new(
@@ -346,6 +367,7 @@ fn binary_roundtrip_and_asset_offsets() {
                 res_bytes: Some(128),
                 req_body: None,
                 res_body: Some("Internal Error".into()),
+                extra: Default::default(),
             }),
         ),
         DcastEvent::new(
@@ -356,6 +378,7 @@ fn binary_roundtrip_and_asset_offsets() {
                 id: Some(8),
                 sel: Some("#save-btn".into()),
                 data: Some(serde_json::json!({ "ok": false })),
+                extra: Default::default(),
             }),
         ),
     ];
@@ -560,6 +583,7 @@ fn xss_torture_test_sanitizer_and_verifier() {
             media: None,
             disabled: None,
             adopted: None,
+            extra: Default::default(),
         }],
     );
 
@@ -595,6 +619,7 @@ fn virtual_dom_reconstruct_diff_search_playwright() {
             val: Some("a".into()),
             chk: None,
             sel: None,
+            extra: Default::default(),
         }),
     ));
     doc.events.push(DcastEvent::new(
@@ -605,6 +630,7 @@ fn virtual_dom_reconstruct_diff_search_playwright() {
             val: Some("alice@acme.dev".into()),
             chk: None,
             sel: None,
+            extra: Default::default(),
         }),
     ));
     doc.events.push(DcastEvent::new(
@@ -623,6 +649,7 @@ fn virtual_dom_reconstruct_diff_search_playwright() {
             ty: None,
             loc: None,
             fv: None,
+            extra: Default::default(),
         }),
     ));
     doc.events.push(DcastEvent::new(
@@ -636,6 +663,7 @@ fn virtual_dom_reconstruct_diff_search_playwright() {
             res_bytes: None,
             req_body: None,
             res_body: None,
+            extra: Default::default(),
         }),
     ));
     doc.events.push(DcastEvent::new(
@@ -643,6 +671,7 @@ fn virtual_dom_reconstruct_diff_search_playwright() {
         EventPayload::Log(LogEvent {
             lvl: LogLevel::Error,
             text: "Boom!".into(),
+            extra: Default::default(),
         }),
     ));
     doc.events.push(DcastEvent::new(
@@ -666,11 +695,13 @@ fn virtual_dom_reconstruct_diff_search_playwright() {
                     }],
                     ns: None,
                 },
+                extra: Default::default(),
             }],
             rem: vec![],
             txt: vec![(5, "Acme Error".into())],
             attr: vec![],
             top: None,
+            extra: Default::default(),
         }),
     ));
     doc.events.push(DcastEvent::new(
@@ -680,6 +711,7 @@ fn virtual_dom_reconstruct_diff_search_playwright() {
             url: "https://app.example.com/error".into(),
             title: "Error".into(),
             kind: NavKind::Spa,
+            extra: Default::default(),
         }),
     ));
 
@@ -764,6 +796,7 @@ fn verifier_catches_external_subresources_and_non_monotonic_events() {
             media: None,
             disabled: None,
             adopted: None,
+            extra: Default::default(),
         }],
     );
     doc.events.push(DcastEvent::new(
@@ -774,6 +807,7 @@ fn verifier_catches_external_subresources_and_non_monotonic_events() {
             id: None,
             sel: None,
             data: None,
+            extra: Default::default(),
         }),
     ));
     doc.events.push(DcastEvent::new(
@@ -784,6 +818,7 @@ fn verifier_catches_external_subresources_and_non_monotonic_events() {
             id: None,
             sel: None,
             data: None,
+            extra: Default::default(),
         }),
     ));
     let archive = DcastArchive::new(doc);
@@ -845,17 +880,17 @@ fn diff_text_formats_input_changes_without_debug_output() {
             InputDiff {
                 node_id: 7,
                 before: None,
-                after: Some(InputState { id: 7, val: Some("say \"hi\"".into()), chk: None, sel: None }),
+                after: Some(InputState { id: 7, val: Some("say \"hi\"".into()), chk: None, sel: None, extra: Default::default() }),
             },
             InputDiff {
                 node_id: 8,
-                before: Some(InputState { id: 8, val: None, chk: Some(false), sel: None }),
-                after: Some(InputState { id: 8, val: None, chk: Some(true), sel: None }),
+                before: Some(InputState { id: 8, val: None, chk: Some(false), sel: None, extra: Default::default() }),
+                after: Some(InputState { id: 8, val: None, chk: Some(true), sel: None, extra: Default::default() }),
             },
             InputDiff {
                 node_id: 9,
-                before: Some(InputState { id: 9, val: None, chk: None, sel: Some(0) }),
-                after: Some(InputState { id: 9, val: None, chk: None, sel: Some(2) }),
+                before: Some(InputState { id: 9, val: None, chk: None, sel: Some(0), extra: Default::default() }),
+                after: Some(InputState { id: 9, val: None, chk: None, sel: Some(2), extra: Default::default() }),
             },
         ],
         network_calls: Vec::new(),
@@ -874,15 +909,15 @@ fn diff_text_formats_input_changes_without_debug_output() {
 #[test]
 fn one_mark_is_one_marker() {
     let mut doc = make_base_doc(simple_tree(), vec![]);
-    doc.meta.markers = vec![MarkerEntry { t: 100, name: "step".into(), label: Some("Step 1".into()), target_id: None, data: None }];
+    doc.meta.markers = vec![MarkerEntry { t: 100, name: "step".into(), label: Some("Step 1".into()), target_id: None, data: None, extra: Default::default() }];
     doc.events.push(DcastEvent::new(
         100,
-        EventPayload::Mark(MarkEvent { name: "step".into(), label: Some("Step 1".into()), id: None, sel: None, data: None }),
+        EventPayload::Mark(MarkEvent { name: "step".into(), label: Some("Step 1".into()), id: None, sel: None, data: None, extra: Default::default() }),
     ));
     let s = inspect_summary(&doc);
     assert_eq!(s.markers.len(), 1, "{:?}", s.markers);
     // Writing rebuilds the index from the events: it can never disagree with them.
-    doc.meta.markers.push(MarkerEntry { t: 999, name: "stale".into(), label: None, target_id: None, data: None });
+    doc.meta.markers.push(MarkerEntry { t: 999, name: "stale".into(), label: None, target_id: None, data: None, extra: Default::default() });
     let back = DcastArchive::decode(&DcastArchive::new(doc.clone()).encode().unwrap()).unwrap();
     assert_eq!(back.doc.meta.markers, back.doc.markers());
     assert_eq!(back.doc.meta.markers.len(), 1);
@@ -931,8 +966,8 @@ fn verifier_flags_unpacked_urls_in_image_set_import_and_src() {
         r#"@font-face { font-family: F; src: src("/fonts/f.woff2") }"#,
         r#".b { background: -webkit-image-set('/rel.png' 1x) }"#,
     ] {
-        let doc = make_base_doc(simple_tree(), vec![StyleSheetRecord { id: 1, css: css.into(), media: None, disabled: None, adopted: None }]);
-        let archive = DcastArchive { flags: FLAG_SANITIZED, doc, assets: Default::default() };
+        let doc = make_base_doc(simple_tree(), vec![StyleSheetRecord { id: 1, css: css.into(), media: None, disabled: None, adopted: None, extra: Default::default() }]);
+        let archive = DcastArchive { flags: FLAG_SANITIZED, doc, assets: Default::default(), sheet_asset_extra: Default::default() };
         let v = verify_invariants(&archive);
         assert!(v.iter().any(|v| v.code == "EXTERNAL_CSS_URL"), "{css}: {v:?}");
     }
@@ -1049,6 +1084,7 @@ fn focus_at_t_is_the_last_focus_or_blur_in_its_document() {
             ty: None,
             loc: None,
             fv: focus.filter(|f| *f != 0).map(|_| true),
+            extra: Default::default(),
         })
     };
     for (t, p) in [

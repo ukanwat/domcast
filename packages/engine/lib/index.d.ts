@@ -23,7 +23,6 @@ export interface RecordOptions {
   trace?: boolean;
   keyframeIntervalMs?: number;
   canvasFps?: number;
-  rollingMs?: number;
 }
 
 /** Element and word counts of a page state (as the real-site fidelity harness counts them). */

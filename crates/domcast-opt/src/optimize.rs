@@ -595,6 +595,7 @@ pub fn rebalance_keyframes(doc: &mut DcastDocument, every_ms: u64) -> Result<usi
                 EventPayload::Kf(KfEvent {
                     epoch: dom.epoch,
                     frame: dom.to_frame_snapshot(),
+                    extra: Default::default(),
                 }),
             );
             insertions.push((idx + 1, kf_ev));

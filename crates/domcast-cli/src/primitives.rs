@@ -189,8 +189,9 @@ pub fn cmd_annotate(args: AnnotateArgs, force: bool, json_mode: bool) -> Result<
                 kind,
                 text,
                 target: (node.is_some() || selector.is_some())
-                    .then_some(AnnotationTarget { id: node, sel: selector }),
+                    .then_some(AnnotationTarget { id: node, sel: selector, extra: Default::default() }),
                 meta,
+                extra: Default::default(),
             };
             let new_id = add_annotation(&mut archive.doc, ann).map_err(|e| {
                 op_error(e, "Check --at/--dur against the recording, --kind (note|chapter|callout) and --target.")

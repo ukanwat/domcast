@@ -66,6 +66,8 @@ pub struct Publisher {
     base: String,
     last_t: u64,
     url_to_hash: HashMap<String, String>,
+    /// Full SHA-256 (hex) of the bytes behind each asset key handed out (see `asset_key`).
+    keys: HashMap<String, String>,
     css_by_url: HashMap<String, String>,
     style_text_ids: HashSet<u32>,
     slots: HashMap<Slot, SlotVal>,
@@ -81,6 +83,7 @@ impl Publisher {
             base: String::new(),
             last_t: 0,
             url_to_hash: HashMap::new(),
+            keys: HashMap::new(),
             css_by_url: HashMap::new(),
             style_text_ids: HashSet::new(),
             slots: HashMap::new(),
@@ -91,18 +94,29 @@ impl Publisher {
                     generator: String::new(),
                     title: String::new(),
                     url: String::new(),
-                    viewport: Viewport { w: 0, h: 0, dpr: 1.0 },
+                    viewport: Viewport { w: 0, h: 0, dpr: 1.0, extra: Default::default() },
                     color_scheme: ColorScheme::default(),
                     duration_ms: 0,
                     pages: Vec::new(),
                     markers: Vec::new(),
+                    extra: Default::default(),
                 },
                 assets: Default::default(),
                 audio: Vec::new(),
                 annotations: Vec::new(),
                 events: Vec::new(),
+                extra: Default::default(),
             },
         })
+    }
+
+    /// The asset key of `bytes` (`DcastArchive::asset_key`): different bytes never share one.
+    pub fn asset_key(&mut self, bytes: &[u8]) -> String {
+        use sha2::Digest;
+        let full = hex::encode(sha2::Sha256::digest(bytes));
+        let key = DcastArchive::asset_key(bytes, |k| self.keys.get(k).is_some_and(|f| *f != full));
+        self.keys.entry(key.clone()).or_insert(full);
+        key
     }
 
     /// Hash of the bytes captured for `url`, if any.
@@ -141,7 +155,7 @@ impl Publisher {
             }
             None => bytes,
         };
-        let hash = DcastArchive::asset_hash(bytes);
+        let hash = self.asset_key(bytes);
         if mime.starts_with("text/css")
             && let Ok(text) = std::str::from_utf8(bytes)
         {
@@ -376,6 +390,12 @@ impl Publisher {
                     can.asset = hash.to_string();
                 }
             }
+            // A tile frame's bytes arrive (as `tile:<key>`) just before its event.
+            EventPayload::Tile(tile) => {
+                if let Some(hash) = tile.a.as_ref().and_then(|a| map.get(a)) {
+                    tile.a = Some(hash.clone());
+                }
+            }
             _ => {}
         }
     }
@@ -433,6 +453,7 @@ impl Publisher {
                         rule: None,
                         owner_id: None,
                         sheet_ids: None,
+                        extra: Default::default(),
                     }),
                 )),
             }
@@ -478,7 +499,7 @@ pub(crate) mod tests {
         FrameSnapshot {
             url: "http://site.test/page".into(),
             title: "t".into(),
-            vp: Viewport { w: 800, h: 600, dpr: 1.0 },
+            vp: Viewport { w: 800, h: 600, dpr: 1.0, extra: Default::default() },
             color_scheme: None,
             scroll: [0.0, 0.0],
             sheets,
@@ -493,11 +514,12 @@ pub(crate) mod tests {
             anims: Vec::new(),
             trans: Vec::new(),
             vstyle: Vec::new(),
+            extra: Default::default(),
         }
     }
 
     pub fn kf(t: u64, f: FrameSnapshot) -> DcastEvent {
-        DcastEvent::new(t, EventPayload::Kf(KfEvent { epoch: 1, frame: f }))
+        DcastEvent::new(t, EventPayload::Kf(KfEvent { epoch: 1, frame: f, extra: Default::default() }))
     }
 
     fn page() -> DomNode {
@@ -529,12 +551,26 @@ pub(crate) mod tests {
         }
     }
 
+    /// A tile frame names the packed asset its bytes became (they arrive as `tile:<key>`, just
+    /// before the event), as in a file.
+    #[test]
+    fn tile_frames_name_their_packed_asset() {
+        let mut p = Publisher::new(PublishOpts::default()).unwrap();
+        p.event(kf(0, frame(page(), vec![], vec![])));
+        let (asset, _) = p.asset("tile:0011223344556677", "video/x-dcast-tile", b"frame bytes");
+        let hash = asset.unwrap().hash;
+        let tile = domcast_format::TileEvent { epoch: 1, id: 6, w: 2, h: 2, css_box: Some([1.0, 1.0]), a: Some("tile:0011223344556677".into()), key: true, codec: Some("vp09.00.10.08.01.06.06.06.00".into()), drm: false, extra: Default::default() };
+        let out = p.event(DcastEvent::new(10, EventPayload::Tile(tile)));
+        let EventPayload::Tile(t) = &out[0].payload else { panic!("{out:?}") };
+        assert_eq!(t.a.as_deref(), Some(hash.as_str()));
+    }
+
     /// Sensitive inputs are masked in one place, the engine (M2): the publisher has no second
     /// copy of that rule and no switch for it, so what it is given is what it sends.
     #[test]
     fn masking_is_the_engines_alone() {
         let mut p = Publisher::new(PublishOpts::default()).unwrap();
-        let inputs = vec![InputState { id: 3, val: Some("as-given".into()), chk: None, sel: None }];
+        let inputs = vec![InputState { id: 3, val: Some("as-given".into()), chk: None, sel: None, extra: Default::default() }];
         let out = p.event(kf(0, frame(page(), vec![], inputs)));
         let f = kf_of(&out);
         assert_eq!(f.inputs[0].val.as_deref(), Some("as-given"));
@@ -555,12 +591,12 @@ pub(crate) mod tests {
         let out = p.event(DcastEvent::new(9, EventPayload::Mut(MutEvent { epoch: 1, txt: vec![(5, "card 5555".into())], ..Default::default() })));
         assert!(!serde_json::to_string(&out).unwrap().contains("5555"));
         // Pattern rule on new text anywhere.
-        let add = MutAdd { p: 2, prev: None, n: el(20, "p", &[], vec![DomNode::text(21, "call 1234-5678")]) };
+        let add = MutAdd { p: 2, prev: None, n: el(20, "p", &[], vec![DomNode::text(21, "call 1234-5678")]), extra: Default::default() };
         let out = p.event(DcastEvent::new(10, EventPayload::Mut(MutEvent { epoch: 1, add: vec![add], ..Default::default() })));
         let s = serde_json::to_string(&out).unwrap();
         assert!(!s.contains("1234-5678") && s.contains("[REDACTED]"), "{s}");
         // `remove` drops a mutation that only adds the removed element.
-        let add = MutAdd { p: 2, prev: None, n: el(30, "div", &[("id", "gone")], vec![]) };
+        let add = MutAdd { p: 2, prev: None, n: el(30, "div", &[("id", "gone")], vec![]), extra: Default::default() };
         assert!(p.event(DcastEvent::new(11, EventPayload::Mut(MutEvent { epoch: 1, add: vec![add], ..Default::default() }))).is_empty());
     }
 
@@ -574,11 +610,11 @@ pub(crate) mod tests {
         let mut send = |p: &mut Publisher, t: u64, m: MutEvent| wire.push_str(&serde_json::to_string(&p.event(DcastEvent::new(t, EventPayload::Mut(m)))).unwrap());
         // Matches only through an ancestor that the added subtree does not contain.
         let li = el(70, "li", &[], vec![el(71, "label", &[], vec![el(72, "span", &[], vec![DomNode::text(73, "Alice Secret")])])]);
-        send(&mut p, 1, MutEvent { epoch: 1, add: vec![MutAdd { p: 50, prev: None, n: li }], ..Default::default() });
+        send(&mut p, 1, MutEvent { epoch: 1, add: vec![MutAdd { p: 50, prev: None, n: li, extra: Default::default() }], ..Default::default() });
         // Later text changes inside the matched node.
         send(&mut p, 2, MutEvent { epoch: 1, txt: vec![(73, "Bob Hidden".into())], ..Default::default() });
         // An existing element that starts matching (class added), then its text changes.
-        send(&mut p, 3, MutEvent { epoch: 1, add: vec![MutAdd { p: 2, prev: None, n: el(60, "div", &[], vec![DomNode::text(61, "public")]) }], ..Default::default() });
+        send(&mut p, 3, MutEvent { epoch: 1, add: vec![MutAdd { p: 2, prev: None, n: el(60, "div", &[], vec![DomNode::text(61, "public")]), extra: Default::default() }], ..Default::default() });
         send(&mut p, 4, MutEvent { epoch: 1, attr: vec![(60, "class".into(), Some("private".into()))], txt: vec![(61, "Carol Private".into())], ..Default::default() });
         send(&mut p, 5, MutEvent { epoch: 1, txt: vec![(61, "Dave Private".into())], ..Default::default() });
         for secret in ["Alice", "Bob", "Carol", "Dave"] {
@@ -590,7 +626,7 @@ pub(crate) mod tests {
     #[test]
     fn packs_known_assets_and_fixes_up_late_ones() {
         let mut p = Publisher::new(PublishOpts::default()).unwrap();
-        let sheet = StyleSheetRecord { id: 50, css: "body{background:url(/bg.png)}".into(), media: None, disabled: None, adopted: None };
+        let sheet = StyleSheetRecord { id: 50, css: "body{background:url(/bg.png)}".into(), media: None, disabled: None, adopted: None, extra: Default::default() };
         let out = p.event(kf(0, frame(page(), vec![sheet], vec![])));
         let f = kf_of(&out);
         // Unknown bytes: no URL, as the file packer's one URL rule has it, until they arrive.
@@ -612,7 +648,7 @@ pub(crate) mod tests {
         assert!(p.asset("http://site.test/bg.png", "image/png", b"\x89PNG-bg").1.is_empty());
 
         // Known before the reference: packed directly, no fix-up needed.
-        let add = MutAdd { p: 2, prev: None, n: el(40, "img", &[("src", "a.png")], vec![]) };
+        let add = MutAdd { p: 2, prev: None, n: el(40, "img", &[("src", "a.png")], vec![]), extra: Default::default() };
         let out = p.event(DcastEvent::new(3, EventPayload::Mut(MutEvent { epoch: 1, add: vec![add], ..Default::default() })));
         assert!(serde_json::to_string(&out).unwrap().contains("dcast://a/"));
     }

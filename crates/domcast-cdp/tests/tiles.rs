@@ -329,7 +329,7 @@ html, body {{ margin: 0; padding: 0; width: {W}px; height: {H}px; overflow: hidd
 
 fn media_ev(t: u64, k: MediaKind, ct: f64, p: bool) -> DcastEvent {
     // Node id is filled in by `inject_media` (the recorded <video>).
-    DcastEvent::new(t, EventPayload::Media(MediaEvent { epoch: 0, id: 0, k, ct, p, r: 1.0, vol: None, muted: Some(true) }))
+    DcastEvent::new(t, EventPayload::Media(MediaEvent { epoch: 0, id: 0, k, ct, p, r: 1.0, vol: None, muted: Some(true), extra: Default::default() }))
 }
 
 /// Stand-in for the recorder's media capture: the observed states as `media` events, and the
@@ -370,7 +370,7 @@ fn inject_media(archive: &mut DcastArchive, mut evs: Vec<DcastEvent>, out: &Path
             m.id = id;
         }
     }
-    evs.insert(0, DcastEvent::new(0, EventPayload::Media(MediaEvent { epoch: 0, id, k: MediaKind::Time, ct: 0.0, p: false, r: 1.0, vol: None, muted: Some(true) })));
+    evs.insert(0, DcastEvent::new(0, EventPayload::Media(MediaEvent { epoch: 0, id, k: MediaKind::Time, ct: 0.0, p: false, r: 1.0, vol: None, muted: Some(true), extra: Default::default() })));
     archive.doc.events.extend(evs);
     archive.doc.events.sort_by_key(|e| e.t);
     archive.rebuild_asset_offsets().unwrap();

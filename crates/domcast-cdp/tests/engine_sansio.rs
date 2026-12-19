@@ -32,8 +32,37 @@ struct Page {
     input_value: String,
 }
 
+thread_local! {
+    /// Added to every `backendNodeId` the fake page reports (another host's Chrome numbers the
+    /// same nodes differently).
+    static BACKEND_SHIFT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn shift_backends(v: &mut Value) {
+    let by = BACKEND_SHIFT.with(|s| s.get());
+    match v {
+        Value::Object(o) => {
+            for (k, x) in o.iter_mut() {
+                match (k.as_str(), &mut *x) {
+                    ("backendNodeId", Value::Number(n)) => *x = json!(n.as_u64().unwrap() + by),
+                    ("backendNodeId", Value::Array(a)) => a.iter_mut().for_each(|n| *n = json!(n.as_u64().unwrap() + by)),
+                    _ => shift_backends(x),
+                }
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(shift_backends),
+        _ => {}
+    }
+}
+
 impl Page {
     fn document(&self) -> Value {
+        let mut doc = self.document_unshifted();
+        shift_backends(&mut doc);
+        doc
+    }
+
+    fn document_unshifted(&self) -> Value {
         let body: Vec<Value> = self
             .body
             .iter()
@@ -61,9 +90,11 @@ impl Page {
 
     fn snapshot(&self) -> Value {
         let input = self.body.iter().find(|(_, tag, _)| *tag == "input").map(|(id, _, _)| *id);
-        json!({ "strings": [self.input_value], "documents": [{ "nodes": {
+        let mut snap = json!({ "strings": [self.input_value], "documents": [{ "nodes": {
             "backendNodeId": input.into_iter().collect::<Vec<_>>(),
-            "inputValue": { "index": if input.is_some() { json!([0]) } else { json!([]) }, "value": [0] } }, "layout": {} }] })
+            "inputValue": { "index": if input.is_some() { json!([0]) } else { json!([]) }, "value": [0] } }, "layout": {} }] });
+        shift_backends(&mut snap);
+        snap
     }
 }
 
@@ -88,16 +119,16 @@ fn answer(engine: &mut RecorderEngine<Collect>, page: &mut Page, cmds: Vec<CdpCo
             }
             Followup::Values => Some(page.snapshot()),
             Followup::Metrics | Followup::SubtreeStructureDone => Some(json!({ "cssVisualViewport": { "pageX": 0, "pageY": 120 } })),
-            Followup::Subtree { root } => {
+            Followup::Subtree { .. } => {
                 reads += 1;
-                find_node(&page.document()["root"], u64::from(root)).map(|n| json!({ "node": n }))
+                cmd.params["backendNodeId"].as_u64().and_then(|b| find_node(&page.document()["root"], b)).map(|n| json!({ "node": n }))
             }
-            Followup::NodeContent { id } => find_node(&page.document()["root"], u64::from(id)).map(|mut n| {
+            Followup::NodeContent { .. } => cmd.params["backendNodeId"].as_u64().and_then(|b| find_node(&page.document()["root"], b)).map(|mut n| {
                 n.as_object_mut().unwrap().remove("children");
                 json!({ "node": n })
             }),
             Followup::Take { .. } => Some(json!({ "result": { "objectId": "handle-20" } })),
-            Followup::Node { .. } => Some(json!({ "node": { "backendNodeId": 20 } })),
+            Followup::Node { .. } => Some(json!({ "node": { "backendNodeId": 20 + BACKEND_SHIFT.with(|s| s.get()) } })),
             Followup::ValueObject { id } => Some(json!({ "object": { "objectId": format!("node-{id}") } })),
             Followup::ValueRead { .. } => Some(json!({ "result": { "value": { "v": page.input_value, "x": 0, "y": 0 } } })),
             Followup::SubtreeDone | Followup::Scrollbar => Some(json!({ "result": { "value": 0 } })),
@@ -116,6 +147,74 @@ fn answer(engine: &mut RecorderEngine<Collect>, page: &mut Page, cmds: Vec<CdpCo
         }
     }
     reads
+}
+
+/// The `.dcast` id the engine gave the page node with `backendNodeId == backend`.
+fn fid(engine: &RecorderEngine<Collect>, backend: u64) -> u32 {
+    (1..100_000).find(|i| engine.node_backend(*i) == Some((None, backend))).expect("a node the engine saw")
+}
+
+/// A short recording of the fake page: keyframe, a text change, an added node, the end.
+fn record_fake_page() -> Vec<String> {
+    let mut page = Page { body: vec![(10, "p", "hello".into()), (20, "input", String::new())], input_value: String::new() };
+    let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    let setup = engine.setup_commands();
+    answer(&mut engine, &mut page, setup, 0);
+    tick(&mut engine, &mut page, 10);
+    page.body[0].2 = "hello world".into();
+    page.body.push((30, "section", "new".into()));
+    let by = BACKEND_SHIFT.with(|s| s.get());
+    engine.handle_event("DOM.characterDataModified", &json!({ "nodeId": 1010 }), 150);
+    let inserted = json!({ "parentNodeId": 6, "previousNodeId": 20, "node": { "nodeId": 30, "backendNodeId": 30 + by, "nodeType": 1, "localName": "section", "childNodeCount": 1 } });
+    let pushes = engine.handle_event("DOM.childNodeInserted", &inserted, 150);
+    answer(&mut engine, &mut page, pushes, 150);
+    tick(&mut engine, &mut page, 200);
+    let fin = engine.finalize_commands(300);
+    answer(&mut engine, &mut page, fin, 300);
+    engine.end(300);
+    engine.sink().events.iter().map(|e| serde_json::to_string(e).unwrap()).collect()
+}
+
+/// The engine owns the id space: ids are handed out in first-seen order, so two Chromes that
+/// number the same nodes differently (and past `u32`) give the same file, with small ids.
+#[test]
+fn node_ids_do_not_depend_on_chromes_backend_ids() {
+    let a = record_fake_page();
+    BACKEND_SHIFT.with(|s| s.set(5_000_000_000));
+    let b = record_fake_page();
+    BACKEND_SHIFT.with(|s| s.set(0));
+    assert_eq!(a, b);
+    let kf = &a[0];
+    assert!(kf.starts_with(r##"[0,"kf",{"epoch":0,"frame":"##), "{kf}");
+    assert!(kf.contains(r##""tree":[1,"#doc""##), "the document is the first node seen: {kf}");
+    assert!(a.iter().any(|e| e.contains("hello world")), "{a:#?}");
+}
+
+/// Only structure reads hand out ids, in document order: a CSS event that names its owner before
+/// the first read (the order of events and responses differs by host) does not decide its id.
+#[test]
+fn a_sheet_owner_named_before_the_first_read_gets_its_document_order_id() {
+    for sheet_first in [false, true] {
+        let mut page = Page { body: vec![(10, "p", "hello".into()), (20, "input", String::new()), (40, "style", "p{}".into())], input_value: String::new() };
+        let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
+        let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+        let sheet = json!({ "header": { "styleSheetId": "s1", "origin": "regular", "ownerNode": 40, "sourceURL": "" } });
+        let setup = engine.setup_commands();
+        if sheet_first {
+            let c = engine.handle_event("CSS.styleSheetAdded", &sheet, 0);
+            answer(&mut engine, &mut page, c, 0);
+        }
+        answer(&mut engine, &mut page, setup, 0);
+        tick(&mut engine, &mut page, 10);
+        if !sheet_first {
+            let c = engine.handle_event("CSS.styleSheetAdded", &sheet, 20);
+            answer(&mut engine, &mut page, c, 20);
+        }
+        // #document, html, head, title, "Sans IO", body, p, "hello", input, style.
+        assert_eq!(fid(&engine, 40), 10, "sheet_first={sheet_first}");
+        assert_eq!(fid(&engine, 1), 1);
+    }
 }
 
 fn tick(engine: &mut RecorderEngine<Collect>, page: &mut Page, now: u64) -> usize {
@@ -176,18 +275,19 @@ fn state_reads_stream_kf_diffs_and_self_check() {
     answer(&mut engine, &mut page, fin, 1600);
     engine.end(1600);
 
+    let (p_text, section, input) = (fid(&engine, 1010), fid(&engine, 30), fid(&engine, 20));
     let sink = engine.sink();
     assert_eq!(sink.events[0].t, 0);
     assert!(matches!(sink.events[0].payload, EventPayload::Kf(_)));
     assert!(sink.events.windows(2).all(|w| w[0].t <= w[1].t), "non-decreasing t");
     let muts: Vec<_> = sink.events.iter().filter_map(|e| match &e.payload { EventPayload::Mut(m) => Some(m.clone()), _ => None }).collect();
-    assert!(muts[0].txt.contains(&(1010, "hello world".to_string())), "{muts:?}");
-    assert!(muts[0].add.iter().any(|a| a.n.id() == 30));
-    assert!(muts.iter().any(|m| m.txt.contains(&(1010, "raced".to_string()))));
+    assert!(muts[0].txt.contains(&(p_text, "hello world".to_string())), "{muts:?}");
+    assert!(muts[0].add.iter().any(|a| a.n.id() == section));
+    assert!(muts.iter().any(|m| m.txt.contains(&(p_text, "raced".to_string()))));
     let first_mut_t = sink.events.iter().find(|e| matches!(e.payload, EventPayload::Mut(_))).unwrap().t;
     assert_eq!(first_mut_t, engine.timeline_ms(200), "stamped at the read's start");
-    assert!(muts.iter().any(|m| m.txt.contains(&(1010, "silent".to_string()))));
-    assert!(sink.events.iter().any(|e| matches!(&e.payload, EventPayload::Inp(i) if i.id == 20 && i.val.as_deref() == Some("typed"))));
+    assert!(muts.iter().any(|m| m.txt.contains(&(p_text, "silent".to_string()))));
+    assert!(sink.events.iter().any(|e| matches!(&e.payload, EventPayload::Inp(i) if i.id == input && i.val.as_deref() == Some("typed"))));
     assert!(sink.events.iter().any(|e| matches!(&e.payload, EventPayload::Scr(s) if s.id == 0 && s.y == 120.0)) || {
         let EventPayload::Kf(kf) = &sink.events[0].payload else { unreachable!() };
         kf.frame.scroll == [0.0, 120.0]
@@ -355,7 +455,7 @@ fn a_move_read_in_two_batches_is_never_duplicated() {
                 Followup::Metrics | Followup::SubtreeStructureDone => Some(json!({})),
                 Followup::ReadyState => Some(json!({ "result": { "value": "complete" } })),
                 Followup::Fonts | Followup::SubtreeDone | Followup::Scrollbar => Some(json!({ "result": { "value": 0 } })),
-                Followup::Subtree { root } => find_node(&d["root"], u64::from(*root)).map(|n| json!({ "node": n })),
+                Followup::Subtree { .. } => cmd.params["backendNodeId"].as_u64().and_then(|b| find_node(&d["root"], b)).map(|n| json!({ "node": n })),
                 _ => None,
             };
             let more = match &r {
@@ -398,6 +498,7 @@ fn a_move_read_in_two_batches_is_never_duplicated() {
         audio: Vec::new(),
         events: sink.events.clone(),
         annotations: Vec::new(),
+        extra: Default::default(),
     };
     let violations = verify_mutation_consistency(&doc_);
     let muts: Vec<String> = sink.events.iter().filter(|e| matches!(e.payload, EventPayload::Mut(_))).map(|e| serde_json::to_string(e).unwrap()).collect();
@@ -437,7 +538,7 @@ fn drift_is_decided_by_event_order_not_time() {
             }
             let r = match cmd.followup {
                 Followup::StructureA => Some(page.document()),
-                Followup::Subtree { root } => find_node(&page.document()["root"], u64::from(root)).map(|n| json!({ "node": n })),
+                Followup::Subtree { .. } => cmd.params["backendNodeId"].as_u64().and_then(|b| find_node(&page.document()["root"], b)).map(|n| json!({ "node": n })),
                 Followup::Values => Some(page.snapshot()),
                 Followup::Metrics | Followup::SubtreeStructureDone => Some(json!({})),
                 Followup::SubtreeDone => Some(json!({ "result": { "value": 0 } })),
@@ -493,9 +594,9 @@ fn a_continuously_changing_sheet_never_starves_the_state_read() {
                     engine.handle_response(cmd.followup, Ok(&page.document()), now)
                 }
                 // A heartbeat chunk (bounded subtree read).
-                Followup::Subtree { root } => {
+                Followup::Subtree { .. } => {
                     reads += 1;
-                    let node = find_node(&page.document()["root"], u64::from(root)).map(|n| json!({ "node": n })).unwrap_or(json!({}));
+                    let node = cmd.params["backendNodeId"].as_u64().and_then(|b| find_node(&page.document()["root"], b)).map(|n| json!({ "node": n })).unwrap_or(json!({}));
                     engine.handle_response(cmd.followup, Ok(&node), now)
                 }
                 Followup::SubtreeStructureDone => engine.handle_response(cmd.followup, Ok(&json!({})), now),
@@ -775,9 +876,10 @@ fn a_page_that_never_becomes_ready_is_still_shown_and_recorded() {
     answer_never_ready(&mut engine, &mut page, fin, end, Some(500.0));
     engine.end(end);
 
+    let p_text = fid(&engine, 1010);
     let sink = engine.sink();
     let has = |f: &dyn Fn(&EventPayload) -> bool| sink.events.iter().any(|e| f(&e.payload));
-    assert!(has(&|p| matches!(p, EventPayload::Mut(m) if m.txt.contains(&(1010, "b".to_string())))), "the mutation");
+    assert!(has(&|p| matches!(p, EventPayload::Mut(m) if m.txt.contains(&(p_text, "b".to_string())))), "the mutation");
     assert!(has(&|p| matches!(p, EventPayload::Log(l) if l.text == "hello")), "the console message");
     assert!(has(&|p| matches!(p, EventPayload::Scr(s) if s.id == 0 && s.y == 500.0)), "the scroll");
 }

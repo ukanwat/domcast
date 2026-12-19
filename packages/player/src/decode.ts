@@ -97,6 +97,8 @@ export async function decodeDcastBuffer(
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const metaLen = view.getUint32(8, true);
   const flags = view.getUint32(12, true);
+  // Bits 16..31 are must-understand features (SCHEMA.md §1); this version knows none.
+  if (flags >>> 16) throw new Error("UNSUPPORTED_FEATURE: needs a newer player");
 
   if (HEADER_SIZE + metaLen > bytes.byteLength) {
     throw new Error(`INVALID_DCAST: meta_len ${metaLen} B past the end`);

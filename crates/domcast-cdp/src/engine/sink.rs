@@ -6,8 +6,8 @@
 //! Invariant: a sink's on-disk bytes are always post-redaction. Events and assets reach a sink
 //! unredacted (redaction rules need the whole recording), so [`ArchiveSink`] holds them in memory
 //! only and writes nothing; the host redacts the finished archive before it writes the file.
-//! Anything that persists a recording while it runs (a journal against a killed recorder) must
-//! write events already redacted, as a stream sends them. A launched browser's own profile is
+//! What persists a recording while it runs (the journal against a killed recorder,
+//! `domcast_stream::journal`) writes events already redacted, as a stream sends them. A launched browser's own profile is
 //! kept off disk too (`--incognito`, see `chrome.rs`).
 
 use super::transport::MaybeSend;
@@ -51,6 +51,22 @@ pub trait Tap: MaybeSend {
     fn on_end(&mut self, meta: &DcastMeta, final_state: Option<&(u32, FrameSnapshot)>);
     /// See [`EventSink::on_read_result`].
     fn on_read_result(&mut self, _index: u64, _done: bool) {}
+}
+
+/// Several consumers, each seeing everything, in order (e.g. the journal and a stream).
+impl Tap for Vec<Box<dyn Tap>> {
+    fn on_event(&mut self, event: &DcastEvent) {
+        self.iter_mut().for_each(|t| t.on_event(event));
+    }
+    fn on_asset(&mut self, key: &str, mime: &str, bytes: &[u8]) {
+        self.iter_mut().for_each(|t| t.on_asset(key, mime, bytes));
+    }
+    fn on_end(&mut self, meta: &DcastMeta, final_state: Option<&(u32, FrameSnapshot)>) {
+        self.iter_mut().for_each(|t| t.on_end(meta, final_state));
+    }
+    fn on_read_result(&mut self, index: u64, done: bool) {
+        self.iter_mut().for_each(|t| t.on_read_result(index, done));
+    }
 }
 
 /// Result of replaying a recording against the page's final state.
@@ -122,7 +138,7 @@ fn self_check(doc: &mut DcastDocument, epoch: u32, frame: FrameSnapshot) -> Self
     };
     check.ok = check.structure_match && check.text_match;
     if !check.ok {
-        doc.events.push(DcastEvent::new(end, EventPayload::Kf(KfEvent { epoch, frame })));
+        doc.events.push(DcastEvent::new(end, EventPayload::Kf(KfEvent { epoch, frame, extra: Default::default() })));
         check.corrected = true;
     }
     check
@@ -173,6 +189,7 @@ impl ArchiveSink {
             audio: Vec::new(),
             events: std::mem::take(&mut self.events),
             annotations: Vec::new(),
+            extra: Default::default(),
         };
         let final_frame = self.final_state.as_ref().map(|(_, f)| f.clone());
         let self_check = self.final_state.take().map(|(epoch, frame)| self_check(&mut doc, epoch, frame));
