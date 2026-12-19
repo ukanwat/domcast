@@ -201,6 +201,16 @@ async fn live_engine_first_record_verify_render_guide() {
     let loc = btn_click.loc.as_ref().expect("click locator");
     assert_eq!((loc.role.as_str(), loc.name.as_str(), loc.css.as_str()), ("button", "Increment", "#btn"), "{loc:?}");
     assert!(doc.events.iter().any(|e| matches!(&e.payload, EventPayload::Can(_))), "canvas frame");
+    let page1_kf = doc
+        .events
+        .iter()
+        .find_map(|e| match &e.payload {
+            EventPayload::Kf(kf) if kf.epoch == 0 => Some(kf.frame.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let canvas_id = reconstruct_at(doc, 0).unwrap().query_selector_all("#c").unwrap()[0];
+    assert!(page1_kf.opaque.contains(&canvas_id), "canvas marked opaque: {:?}", page1_kf.opaque);
     assert!(doc.events.iter().any(|e| matches!(&e.payload, EventPayload::Log(l) if l.text.contains("engine test log"))));
     assert!(doc.meta.markers.iter().any(|m| m.name == "before-nav" && m.target_id.is_some()));
     assert!(doc.events.iter().any(|e| matches!(&e.payload, EventPayload::Nav(n) if n.kind == NavKind::Load && n.epoch == 1)));
@@ -252,4 +262,81 @@ async fn live_engine_first_record_verify_render_guide() {
         assert!(rep.frames >= 1);
         assert_eq!(&std::fs::read(&mp4).unwrap()[4..8], b"ftyp");
     }
+}
+
+/// A cross-site iframe runs in its own renderer (OOPIF): the page's DOM domain cannot see into
+/// it. It must still be recorded as real DOM (own target session, same state reads), nested
+/// under its `<iframe>`, including a nested frame and changes after load, and self-verify.
+#[tokio::test]
+async fn live_cross_site_iframe_is_recorded_as_dom() {
+    if find_chrome_binary().is_err() {
+        eprintln!("skipping live Chrome test: Chrome binary not found");
+        return;
+    }
+    // Child site: served on `localhost` (a different site from the parent's 127.0.0.1).
+    let mut child_routes = HashMap::new();
+    child_routes.insert(
+        "/child".to_string(),
+        (
+            "text/html; charset=utf-8".to_string(),
+            br#"<!doctype html><html><head><style>.c{color:rgb(200,0,0)}</style></head><body>
+<p class="c" id="msg">hello from the child site</p><iframe id="inner" src="/inner"></iframe>
+<script>setTimeout(()=>{document.getElementById('msg').textContent='child updated after load'},1200);</script>
+</body></html>"#
+                .to_vec(),
+        ),
+    );
+    child_routes.insert(
+        "/inner".to_string(),
+        ("text/html; charset=utf-8".to_string(), br#"<!doctype html><body><b>nested inner frame</b></body>"#.to_vec()),
+    );
+    let child = EphemeralServer::start(child_routes).await.unwrap();
+    let child_url = child.base_url.replace("127.0.0.1", "localhost");
+
+    let mut parent_routes = HashMap::new();
+    parent_routes.insert(
+        "/".to_string(),
+        (
+            "text/html; charset=utf-8".to_string(),
+            format!(r#"<!doctype html><html><head><title>Parent</title></head><body><h1>Parent page</h1>
+<iframe id="x" src="{child_url}/child" width="600" height="300"></iframe></body></html>"#)
+            .into_bytes(),
+        ),
+    );
+    let parent = EphemeralServer::start(parent_routes).await.unwrap();
+
+    let recorder = CdpRecorder::start(RecordOpts {
+        url: Some(format!("{}/", parent.base_url)),
+        viewport_w: 900,
+        viewport_h: 600,
+        canvas_fps: 0,
+        ..Default::default()
+    })
+    .await
+    .expect("start");
+    tokio::time::sleep(Duration::from_millis(3000)).await;
+    let (archive, report) = recorder.stop_with_report().await.expect("stop");
+    parent.shutdown();
+    child.shutdown();
+
+    let check = report.self_check.expect("self-check ran");
+    assert!(check.ok, "replay drifted: {check:?}");
+    assert!(verify_invariants(&archive).is_empty());
+    let end = reconstruct_at(&archive.doc, archive.doc.meta.duration_ms).unwrap();
+    let html = end.to_html(end.root_id, 64);
+    let frame = report.final_frame.expect("final frame");
+    let tree = serde_json::to_string(&frame.tree).unwrap();
+    assert!(tree.contains("child updated after load"), "OOPIF content + its change recorded");
+    assert!(tree.contains("nested inner frame"), "nested frame inside the OOPIF recorded");
+    assert!(tree.contains("rgb(200,0,0)") || tree.contains("rgb(200, 0, 0)"), "OOPIF stylesheet recorded");
+    assert!(html.contains("Parent page"));
+    assert!(
+        archive.doc.events.iter().any(|e| matches!(&e.payload, EventPayload::Mut(_))),
+        "the child's change arrived as a diff"
+    );
+
+    // And it replays in the player.
+    let bytes = archive.encode().unwrap();
+    let report = verify_in_browser(&archive, &bytes, PLAYER_MIN_JS).await.expect("verify_in_browser");
+    assert!(report.passed, "browser verify failed: {report:?}");
 }

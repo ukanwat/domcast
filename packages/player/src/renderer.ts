@@ -71,6 +71,17 @@ function sheetCtor(doc: Document): typeof CSSStyleSheet | undefined {
 
 /** Realm-safe ShadowRoot check: replay nodes live in the iframe's realm, so `instanceof
  *  ShadowRoot` (the host page's constructor) is always false for them. */
+/** Player base style: recorded color scheme, copy-mode selection and, when the recorded
+ *  layout had no scrollbar gutter (overlay/hidden scrollbars), no replay scrollbars either so
+ *  the layout width matches. */
+function baseCss(scheme: string, select: string, hideScrollbars: boolean): string {
+  return (
+    `:root{color-scheme:${scheme};scrollbar-gutter:stable;}` +
+    `html,body{user-select:${select};-webkit-user-select:${select};}` +
+    (hideScrollbars ? `html{scrollbar-width:none;}::-webkit-scrollbar{display:none;}` : "")
+  );
+}
+
 function isShadowRoot(n: unknown): n is ShadowRoot {
   return !!n && (n as Node).nodeType === 11 && "host" in (n as object);
 }
@@ -143,6 +154,7 @@ function setElementAttr(
 }
 
 export class DcastRenderer {
+  private hideScrollbars = false;
   readonly iframe: HTMLIFrameElement;
   private readonly dcast: DcastDocument;
   private readonly assetUrls: Map<string, string>;
@@ -425,9 +437,7 @@ export class DcastRenderer {
   private updateBaseStyle(): void {
     if (!this.baseStyleEl) return;
     const select = this.copyMode ? "text" : "none";
-    this.baseStyleEl.textContent =
-      `:root{color-scheme:${this.colorScheme};scrollbar-gutter:stable;}` +
-      `html,body{user-select:${select};-webkit-user-select:${select};}`;
+    this.baseStyleEl.textContent = baseCss(this.colorScheme, select, this.hideScrollbars);
   }
 
   private mountInjectedStyle(id: number, css: string): void {
@@ -521,9 +531,8 @@ export class DcastRenderer {
     baseStyle.setAttribute("data-dc-base", "");
     const scheme = frame.colorScheme || this.colorScheme;
     const select = isRoot && this.copyMode ? "text" : "none";
-    baseStyle.textContent =
-      `:root{color-scheme:${scheme};scrollbar-gutter:stable;}` +
-      `html,body{user-select:${select};-webkit-user-select:${select};}`;
+    if (isRoot) this.hideScrollbars = frame.scrollbar === 0;
+    baseStyle.textContent = baseCss(scheme, select, frame.scrollbar === 0);
     head.appendChild(baseStyle);
     if (isRoot) this.baseStyleEl = baseStyle;
 

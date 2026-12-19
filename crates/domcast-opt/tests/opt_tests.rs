@@ -55,6 +55,8 @@ fn base_archive(tree: DomNode, sheets: Vec<StyleSheetRecord>) -> DcastArchive {
                     tree,
                     inputs: vec![],
                     top_layer: vec![],
+                    scrollbar: None,
+                    opaque: Vec::new(),
                 },
             }),
         )],

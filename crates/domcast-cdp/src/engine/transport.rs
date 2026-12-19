@@ -22,11 +22,13 @@ pub trait MaybeSync {}
 #[cfg(target_arch = "wasm32")]
 impl<T: ?Sized> MaybeSync for T {}
 
-/// One CDP event (`{ method, params }`) already scoped to the recorded page.
+/// One CDP event (`{ method, params }`) of the recorded page (`session: None`) or of one of its
+/// auto-attached child targets (out-of-process iframes), identified by their flat session id.
 #[derive(Debug, Clone)]
 pub struct TransportEvent {
     pub method: String,
     pub params: Value,
+    pub session: Option<String>,
 }
 
 impl TransportEvent {
@@ -34,6 +36,16 @@ impl TransportEvent {
         Self {
             method: method.into(),
             params,
+            session: None,
+        }
+    }
+
+    /// An event from an attached child target session.
+    pub fn child(method: impl Into<String>, params: Value, session: impl Into<String>) -> Self {
+        Self {
+            method: method.into(),
+            params,
+            session: Some(session.into()),
         }
     }
 }
@@ -64,12 +76,15 @@ pub enum TransportError {
 /// - extension: a wasm-bindgen wrapper around `chrome.debugger.sendCommand` /
 ///   `chrome.debugger.onEvent` for one attached tab.
 ///
-/// The transport owns session/tab scoping (flattened `sessionId`, `tabId`) and timeouts;
-/// the engine only ever sees page-level `method`/`params`.
+/// The transport owns page scoping (`tabId`, the page's flat `sessionId`) and timeouts. Child
+/// targets the engine auto-attaches (`Target.setAutoAttach({flatten: true})`, e.g.
+/// out-of-process iframes) are addressed by their flat session id: `session: None` is the page.
 pub trait CdpTransport: MaybeSend + MaybeSync {
-    /// Sends `method` with `params`, resolving to the CDP `result` object.
+    /// Sends `method` with `params` to the page (`session: None`) or a child session,
+    /// resolving to the CDP `result` object.
     fn send(
         &self,
+        session: Option<&str>,
         method: &str,
         params: Value,
     ) -> impl Future<Output = Result<Value, TransportError>> + MaybeSend;

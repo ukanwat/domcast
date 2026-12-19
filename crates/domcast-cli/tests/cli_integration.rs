@@ -147,6 +147,8 @@ fn make_sample_archive(with_pii: bool) -> DcastArchive {
             sel: None,
         }],
         top_layer: vec![],
+        scrollbar: None,
+        opaque: Vec::new(),
     };
 
     let mut archive = DcastArchive::new(DcastDocument {
@@ -841,4 +843,118 @@ fn mcp_stdio_initialize_list_and_call_match_cli_json() {
 
     drop(stdin);
     assert!(child.wait().unwrap().success());
+}
+
+/// domcast records a tab while an agent tool (Playwright over CDP) drives the same tab.
+#[tokio::test]
+async fn live_rec_coexists_with_playwright_on_the_same_tab() {
+    if domcast_cdp::find_chrome_binary().is_err() {
+        eprintln!("skipping coexistence test: Chrome binary not found");
+        return;
+    }
+    let pw_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/playwright");
+    let has_playwright = Command::new("node")
+        .current_dir(&pw_dir)
+        .args(["-e", "require.resolve('playwright')"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !has_playwright {
+        eprintln!("skipping coexistence test: playwright not installed (pnpm install)");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let mut routes = std::collections::HashMap::new();
+    routes.insert(
+        "/flow".into(),
+        (
+            "text/html; charset=utf-8".into(),
+            br#"<!doctype html><html><head><title>Agent Flow</title></head><body>
+<h1>Checkout</h1><input id="name" placeholder="Your name"><button id="go">Continue</button><p id="status">idle</p>
+<script>document.getElementById('go').addEventListener('click',()=>{document.getElementById('status').textContent='Clicked!';});</script>
+</body></html>"#
+                .to_vec(),
+        ),
+    );
+    routes.insert(
+        "/done".into(),
+        (
+            "text/html; charset=utf-8".into(),
+            br#"<!doctype html><html><head><title>Done</title></head><body><h1 id="done">Order placed</h1></body></html>"#.to_vec(),
+        ),
+    );
+    let server = domcast_cdp::EphemeralServer::start(routes).await.unwrap();
+    let chrome = ExternalChrome::launch(&[format!("{}/flow", server.base_url)]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !chrome.pages().await.iter().any(|t| t.url.ends_with("/flow")) {
+        assert!(std::time::Instant::now() < deadline, "flow page never loaded");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    let bin = env!("CARGO_BIN_EXE_domcast");
+    let out_path = tmp.path().join("agent.dcast");
+    let port = chrome.port.to_string();
+    let rec = tokio::process::Command::new(bin)
+        .args(["rec", "--cdp", &port, "--target", "/flow", "-o", out_path.to_str().unwrap(), "--duration", "6s", "--json"])
+        .output();
+    let agent_js = format!(
+        r#"const {{ chromium }} = require('playwright');
+(async () => {{
+  const browser = await chromium.connectOverCDP('http://127.0.0.1:{port}');
+  const page = browser.contexts()[0].pages().find(p => p.url().endsWith('/flow'));
+  await page.click('#go');
+  await page.fill('#name', 'hello agent');
+  const status = await page.textContent('#status');
+  const typed = await page.inputValue('#name');
+  await page.waitForTimeout(800);
+  await page.goto('{base}/done');
+  const done = await page.textContent('#done');
+  console.log(JSON.stringify({{ status, typed, done }}));
+  process.exit(0);
+}})().catch(e => {{ console.error(e); process.exit(1); }});"#,
+        base = server.base_url
+    );
+    let agent = async {
+        // Let domcast attach and take its first keyframe, then drive the tab.
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        tokio::process::Command::new("node")
+            .current_dir(&pw_dir)
+            .args(["-e", &agent_js])
+            .output()
+            .await
+            .unwrap()
+    };
+    let (rec_out, agent_out) = tokio::join!(rec, agent);
+    let rec_out = rec_out.unwrap();
+
+    // The agent's actions were unaffected.
+    assert!(agent_out.status.success(), "agent failed: {}", String::from_utf8_lossy(&agent_out.stderr));
+    let agent: Value = serde_json::from_slice(&agent_out.stdout).unwrap();
+    assert_eq!(agent["status"], "Clicked!");
+    assert_eq!(agent["typed"], "hello agent");
+    assert_eq!(agent["done"], "Order placed");
+
+    // The recording followed the agent across both pages.
+    assert_eq!(rec_out.status.code(), Some(0), "rec stderr: {}", String::from_utf8_lossy(&rec_out.stderr));
+    let report: Value = serde_json::from_slice(&rec_out.stdout).unwrap();
+    assert_eq!(report["self_check"]["ok"], true, "{report}");
+    let archive = DcastArchive::read_file(&out_path).unwrap();
+    let urls: Vec<&str> = archive.doc.meta.pages.iter().map(|p| p.url.as_str()).collect();
+    assert!(urls.iter().any(|u| u.ends_with("/flow")) && urls.iter().any(|u| u.ends_with("/done")), "pages: {urls:?}");
+    assert!(
+        archive.doc.events.iter().any(|e| matches!(&e.payload, EventPayload::Inp(i) if i.val.as_deref() == Some("hello agent"))),
+        "typed value recorded"
+    );
+    let first_page_end = archive.doc.meta.pages.iter().find(|p| p.url.ends_with("/done")).unwrap().t.saturating_sub(1);
+    let before_nav = domcast_format::reconstruct_at(&archive.doc, first_page_end).unwrap();
+    assert!(
+        before_nav.to_html(before_nav.root_id, 16).contains("Clicked!"),
+        "timeline: {:?} report: {report}",
+        archive.doc.events.iter().map(|e| (e.t, e.payload.code())).collect::<Vec<_>>()
+    );
+    let end = domcast_format::reconstruct_at(&archive.doc, archive.doc.meta.duration_ms).unwrap();
+    assert!(end.to_html(end.root_id, 16).contains("Order placed"));
+    let verify = run(&["verify", out_path.to_str().unwrap(), "--json"]);
+    assert_eq!(verify.status.code(), Some(0), "verify: {}", String::from_utf8_lossy(&verify.stdout));
+    server.shutdown();
 }

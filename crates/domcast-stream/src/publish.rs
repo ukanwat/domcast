@@ -634,6 +634,8 @@ pub(crate) mod tests {
             tree,
             inputs,
             top_layer: Vec::new(),
+            scrollbar: None,
+            opaque: Vec::new(),
         }
     }
 

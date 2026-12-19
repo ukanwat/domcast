@@ -238,7 +238,13 @@ impl DcastArchive {
         let mut decoder = GzDecoder::new(gz_slice);
         let mut json_bytes = Vec::new();
         decoder.read_to_end(&mut json_bytes)?;
-        let doc: DcastDocument = serde_json::from_slice(&json_bytes)?;
+        // Deep DOMs nest two JSON levels per DOM level: no recursion limit.
+        let doc: DcastDocument = {
+            use serde::Deserialize;
+            let mut de = serde_json::Deserializer::from_slice(&json_bytes);
+            de.disable_recursion_limit();
+            DcastDocument::deserialize(&mut de)?
+        };
         if doc.v != FORMAT_VERSION {
             return Err(DcastError::UnsupportedVersion(doc.v));
         }

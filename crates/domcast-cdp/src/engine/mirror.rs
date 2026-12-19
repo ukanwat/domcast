@@ -24,6 +24,8 @@ pub(crate) enum Kind {
         shadow: Vec<u32>,
         /// Same-process iframe document.
         content_doc: Option<u32>,
+        /// Frame id of a frame owner (`<iframe>`): links an out-of-process child document.
+        frame_id: Option<String>,
     },
     Shadow { mode: ShadowMode, adopted: Vec<String> },
 }
@@ -44,6 +46,10 @@ pub(crate) trait SerializeCtx {
     /// `currentSrc` of an `<img>` from `DOMSnapshot`.
     fn current_src(&self, id: u32) -> Option<String>;
     fn frame_vp(&self) -> domcast_format::Viewport;
+    /// State of an out-of-process iframe document, by frame id.
+    fn child_document(&self, _frame_id: &str) -> Option<&Mirror> {
+        None
+    }
     /// The custom element tag was not defined in the page when recorded.
     fn undefined_element(&self, _tag: &str) -> bool {
         false
@@ -84,20 +90,28 @@ pub(crate) struct Mirror {
     pub adopted: HashMap<u32, Vec<String>>,
     /// Order-sensitive hash of the structure (ids, types, names, values, attributes).
     pub hash: u64,
+    /// Nodes whose children were cut off by the read's depth bound (to be grafted in).
+    pub truncated: Vec<u32>,
 }
 
 impl Mirror {
-    /// Builds a state from a `DOM.getDocument` root.
+    /// Builds a state from a `DOM.getDocument` root (ids = `backendNodeId`).
     pub fn from_document(root: &Value) -> Self {
+        Self::from_document_mapped(root, &mut |b| b)
+    }
+
+    /// Builds a state with ids mapped from `backendNodeId` (child processes have their own id
+    /// space, so their ids are remapped to stay unique in the combined tree).
+    pub fn from_document_mapped(root: &Value, map: &mut dyn FnMut(u32) -> u32) -> Self {
         let mut m = Mirror::default();
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        m.root = m.ingest(root, None, &mut h);
+        m.root = m.ingest(root, None, &mut h, map);
         m.hash = h.finish();
         m
     }
 
-    fn ingest(&mut self, v: &Value, parent: Option<u32>, h: &mut impl Hasher) -> Option<u32> {
-        let id = v.get("backendNodeId")?.as_u64()? as u32;
+    fn ingest(&mut self, v: &Value, parent: Option<u32>, h: &mut impl Hasher, map: &mut dyn FnMut(u32) -> u32) -> Option<u32> {
+        let id = map(v.get("backendNodeId")?.as_u64()? as u32);
         let node_type = v.get("nodeType").and_then(|t| t.as_u64()).unwrap_or(0);
         let kind = match node_type {
             1 => Kind::Element {
@@ -111,6 +125,7 @@ impl Mirror {
                 svg: v.get("isSVG").and_then(|b| b.as_bool()).unwrap_or(false),
                 shadow: Vec::new(),
                 content_doc: None,
+                frame_id: v.get("frameId").and_then(|f| f.as_str()).map(|f| f.to_string()),
             },
             3 | 4 => Kind::Text(str_field(v, "nodeValue")),
             8 => Kind::Comment(str_field(v, "nodeValue")),
@@ -157,19 +172,23 @@ impl Mirror {
                 children: Vec::new(),
             },
         );
+        let declared = v.get("childNodeCount").and_then(|c| c.as_u64()).unwrap_or(0);
+        if v.get("children").is_none() && declared > 0 && matches!(node_type, 1 | 9 | 11) {
+            self.truncated.push(id);
+        }
         let mut kids = Vec::new();
         for c in v.get("children").and_then(|c| c.as_array()).into_iter().flatten() {
-            if let Some(cid) = self.ingest(c, Some(id), h) {
+            if let Some(cid) = self.ingest(c, Some(id), h, map) {
                 kids.push(cid);
             }
         }
         let mut shadows = Vec::new();
         for s in v.get("shadowRoots").and_then(|s| s.as_array()).into_iter().flatten() {
-            if let Some(sid) = self.ingest(s, Some(id), h) {
+            if let Some(sid) = self.ingest(s, Some(id), h, map) {
                 shadows.push(sid);
             }
         }
-        let content_doc = v.get("contentDocument").and_then(|d| self.ingest(d, Some(id), h));
+        let content_doc = v.get("contentDocument").and_then(|d| self.ingest(d, Some(id), h, map));
         if let Some(n) = self.nodes.get_mut(&id) {
             n.children = kids;
             if let Kind::Element {
@@ -183,6 +202,29 @@ impl Mirror {
             }
         }
         Some(id)
+    }
+
+    /// Drops links to `frame_id` (a frame's own document must not nest itself).
+    pub fn unlink_frame(&mut self, frame_id: &str) {
+        for n in self.nodes.values_mut() {
+            if let Kind::Element { frame_id: f @ Some(_), .. } = &mut n.kind
+                && f.as_deref() == Some(frame_id)
+            {
+                *f = None;
+            }
+        }
+    }
+
+    /// Grafts a `DOM.describeNode` subtree onto the node it describes (which was cut off by
+    /// the read's depth bound), folding it into the structure hash.
+    pub fn graft(&mut self, v: &Value, map: &mut dyn FnMut(u32) -> u32) {
+        let Some(id) = v.get("backendNodeId").and_then(|b| b.as_u64()).map(|b| map(b as u32)) else {
+            return;
+        };
+        let parent = self.nodes.get(&id).and_then(|n| n.parent);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.ingest(v, parent, &mut h, map);
+        self.hash = self.hash.rotate_left(7) ^ h.finish();
     }
 
     pub fn tag(&self, id: u32) -> Option<&str> {
@@ -325,6 +367,7 @@ impl Mirror {
                 svg,
                 shadow,
                 content_doc,
+                frame_id,
             } => {
                 let lower = tag.to_ascii_lowercase();
                 let ns = if *svg {
@@ -357,6 +400,13 @@ impl Mirror {
                     });
                 }
                 let mut attrs = attrs.clone();
+                if lower == "input"
+                    && attrs.contains_key("value")
+                    && is_sensitive(attrs.get("type").map(|s| s.as_str()), attrs.get("autocomplete").map(|s| s.as_str()))
+                {
+                    // Secrets never leave the engine, whichever form they take.
+                    attrs.insert("value".into(), "••••".into());
+                }
                 if !svg && lower.contains('-') && ctx.undefined_element(&lower) {
                     // State for `:defined` (replays run no scripts; the player maps it).
                     attrs.insert("data-dc-undefined".into(), String::new());
@@ -395,9 +445,33 @@ impl Mirror {
                                 tree,
                                 inputs: Vec::new(),
                                 top_layer: Vec::new(),
+                                scrollbar: None,
+                                opaque: Vec::new(),
                             }),
                         });
                     }
+                } else if let Some(child) = frame_id.as_deref().and_then(|f| ctx.child_document(f))
+                    && let Some(child_root) = child.root
+                    && let Some(tree) = child.serialize(child_root, ctx, synth, None)
+                {
+                    // Out-of-process iframe: its own target's state, nested like a same-process one.
+                    children.push(DomNode::Frame {
+                        id: synth.get(id, SYNTH_FRAME),
+                        frame: Box::new(FrameSnapshot {
+                            url: child.document_url(),
+                            title: String::new(),
+                            vp: ctx.frame_vp(),
+                            color_scheme: None,
+                            scroll: [0.0, 0.0],
+                            sheets: Vec::new(),
+                            adopted_sheets: Vec::new(),
+                            tree,
+                            inputs: Vec::new(),
+                            top_layer: Vec::new(),
+                            scrollbar: None,
+                            opaque: Vec::new(),
+                        }),
+                    });
                 } else {
                     children.extend(self.serialize_children(&node.children, ctx, synth, ns));
                 }
@@ -497,6 +571,20 @@ impl Mirror {
     }
 }
 
+/// Whether an input's `type`/`autocomplete` mark it sensitive (password, payment card, one-time
+/// code): its value is masked in the tree attribute and in live values alike.
+pub(crate) fn is_sensitive(ty: Option<&str>, autocomplete: Option<&str>) -> bool {
+    if ty.is_some_and(|t| t.eq_ignore_ascii_case("password")) {
+        return true;
+    }
+    autocomplete.is_some_and(|ac| {
+        ac.split_whitespace().any(|tok| {
+            let tok = tok.to_ascii_lowercase();
+            tok.starts_with("cc-") || matches!(tok.as_str(), "one-time-code" | "current-password" | "new-password")
+        })
+    })
+}
+
 /// Adopted stylesheet ids of a document or shadow-root `DOM.Node`.
 pub(crate) fn adopted_ids(v: &Value) -> Vec<String> {
     v.get("adoptedStyleSheets")
@@ -585,6 +673,15 @@ mod tests {
         assert!(json.contains("p{color:red}"));
         assert!(json.contains(r#""style",{"media":"screen"}"#), "{json}");
         assert_eq!(m.element_chain(80), vec![60, 30, 20]);
+    }
+
+    #[test]
+    fn sensitive_fields_are_recognised() {
+        assert!(is_sensitive(Some("password"), None));
+        assert!(is_sensitive(Some("text"), Some("cc-number")));
+        assert!(is_sensitive(None, Some("section-pay billing cc-csc")));
+        assert!(is_sensitive(Some("text"), Some("one-time-code")));
+        assert!(!is_sensitive(Some("email"), Some("email")));
     }
 
     #[test]

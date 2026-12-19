@@ -31,18 +31,15 @@ impl<T: CdpTransport> RecordingSession<T, ArchiveSink> {
         Self::with_sink(transport, opts, created_at, clock, ArchiveSink::new())
     }
 
-    /// Ends the recording and returns the archive to pack (with the page's fetch hints).
+    /// Ends the recording and returns the archive to pack.
     pub async fn finish(&self) -> PendingArchive {
         self.end().await;
-        let mut engine = self.engine.lock().await;
-        let (cookies, user_agent) = engine.fetch_hints();
-        let mut pending = engine
+        self.engine
+            .lock()
+            .await
             .sink_mut()
             .take()
-            .expect("ArchiveSink receives on_end from RecorderEngine::end");
-        pending.cookies = cookies;
-        pending.user_agent = user_agent;
-        pending
+            .expect("ArchiveSink receives on_end from RecorderEngine::end")
     }
 }
 
@@ -90,7 +87,7 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
     /// Feeds one page event (for push-style transports such as `chrome.debugger.onEvent`).
     pub async fn handle_event(&self, ev: TransportEvent) {
         let now = self.now_ms();
-        let cmds = self.engine.lock().await.handle_event(&ev.method, &ev.params, now);
+        let cmds = self.engine.lock().await.handle_event_from(ev.session.as_deref(), &ev.method, &ev.params, now);
         let _ = self.execute(cmds).await;
     }
 
@@ -136,7 +133,7 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
     async fn execute(&self, cmds: Vec<CdpCommand>) -> Result<(), SessionError> {
         let mut queue: std::collections::VecDeque<CdpCommand> = cmds.into();
         while let Some(cmd) = queue.pop_front() {
-            let res = self.transport.send(&cmd.method, cmd.params).await;
+            let res = self.transport.send(cmd.session.as_deref(), &cmd.method, cmd.params).await;
             if cmd.required
                 && let Err(e) = &res
             {

@@ -47,6 +47,6 @@ pub use recorder::{CdpRecorder, RecordReport, RecorderError, WsTransport};
 #[cfg(feature = "native")]
 pub use render::{RenderError, RenderOpts, RenderReport, VideoFormat, render_video};
 #[cfg(feature = "native")]
-pub use server::EphemeralServer;
+pub use server::{EphemeralServer, RequestLog};
 #[cfg(feature = "native")]
 pub use verify::{BrowserVerifyReport, VerifyBrowserError, verify_in_browser};

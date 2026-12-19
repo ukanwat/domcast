@@ -558,8 +558,22 @@ struct DaemonArgs {
     rolling_ms: Option<u64>,
 }
 
-#[tokio::main]
-async fn main() {
+/// Stack for the runtime's threads: recording, diffing and replaying walk the DOM tree, and real
+/// pages nest 1000+ levels deep. Reserved, not committed, memory.
+const STACK_BYTES: usize = 512 * 1024 * 1024;
+
+fn main() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(STACK_BYTES)
+        .build()
+        .expect("tokio runtime");
+    // The entry future runs on a worker thread so it gets the large stack too.
+    let code = runtime.block_on(async { tokio::spawn(entry()).await.unwrap_or(1) });
+    std::process::exit(code);
+}
+
+async fn entry() -> i32 {
     let cli = Cli::parse();
     let cfg = match CliConfig::load(cli.config.as_deref()) {
         Ok(c) => c,
@@ -882,9 +896,7 @@ async fn cmd_rec(
         eprintln!("finalizing recording...");
     }
 
-    let (mut archive, report) = recorder.stop_with_report().await.map_err(|e| {
-        CliError::browser("RECORD_STOP_FAILED", e.to_string(), "Retry the recording.")
-    })?;
+    let (mut archive, report) = recorder.stop_with_report().await.map_err(recorder_stop_error)?;
     let stream_stats = match &live {
         Some(l) => {
             l.drain(Duration::from_secs(3)).await;
@@ -954,6 +966,7 @@ async fn cmd_rec(
                 "self_check": report.self_check,
                 "capture": report.reads,
                 "stream": stream_stats,
+                "unresolved_refs": report.unresolved.len(),
             }))
             .unwrap()
         );
@@ -2040,6 +2053,18 @@ async fn cmd_play(args: PlayArgs) -> Result<(), CliError> {
     play::run_play_server(args.input, args.wrapper, args.port, args.open, args.watch).await
 }
 
+/// Stop failures: no captured state is its own error (exit 5) rather than an empty file.
+fn recorder_stop_error(e: domcast_cdp::RecorderError) -> CliError {
+    match e {
+        domcast_cdp::RecorderError::NoKeyframe => CliError::browser(
+            "NO_KEYFRAME",
+            e.to_string(),
+            "Check that the URL loads in Chrome (DNS, TLS, auth) and record again.",
+        ),
+        e => CliError::browser("RECORD_STOP_FAILED", e.to_string(), "Retry the recording."),
+    }
+}
+
 /// `domcast verify --live`: record, then check the stream replays to the page's final state.
 async fn cmd_verify_live(args: VerifyArgs, json_mode: bool) -> Result<(), CliError> {
     let url = args.live.clone().filter(|u| !u.is_empty());
@@ -2061,9 +2086,7 @@ async fn cmd_verify_live(args: VerifyArgs, json_mode: bool) -> Result<(), CliErr
     .await
     .map_err(session::recorder_start_error)?;
     tokio::time::sleep(Duration::from_millis(duration)).await;
-    let (archive, report) = recorder.stop_with_report().await.map_err(|e| {
-        CliError::browser("RECORD_STOP_FAILED", e.to_string(), "Retry the verification.")
-    })?;
+    let (archive, report) = recorder.stop_with_report().await.map_err(recorder_stop_error)?;
     let violations = verify_invariants(&archive);
     let replay_ok = report.self_check.as_ref().is_some_and(|c| c.ok);
     let ok = replay_ok && violations.is_empty();
@@ -2075,6 +2098,7 @@ async fn cmd_verify_live(args: VerifyArgs, json_mode: bool) -> Result<(), CliErr
                 "url": archive.doc.meta.url,
                 "self_check": report.self_check,
                 "capture": report.reads,
+                "unresolved_refs": report.unresolved.len(),
                 "violations": violations,
             }))
             .unwrap()

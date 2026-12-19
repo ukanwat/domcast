@@ -6,14 +6,12 @@ use crate::chrome::{
 };
 use crate::client::{CdpClient, CdpError, CdpEvent};
 use crate::engine::{
-    CdpTransport, PendingArchive, RecordOpts, RecordingSession, SessionError, TransportError,
+    CdpTransport, RecordOpts, RecordingSession, SessionError, TransportError,
     TransportEvent,
 };
-use crate::infer_mime;
 use chrono::Utc;
 use domcast_format::DcastArchive;
 use serde_json::{Value, json};
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -30,6 +28,8 @@ pub enum RecorderError {
     Session(#[from] SessionError),
     #[error(transparent)]
     Format(#[from] domcast_format::DcastError),
+    #[error("no page state was ever captured (the page never rendered a document, or every read failed)")]
+    NoKeyframe,
     #[error("recorder error: {0}")]
     Other(String),
 }
@@ -61,9 +61,9 @@ impl WsTransport {
 }
 
 impl CdpTransport for WsTransport {
-    async fn send(&self, method: &str, params: Value) -> Result<Value, TransportError> {
+    async fn send(&self, session: Option<&str>, method: &str, params: Value) -> Result<Value, TransportError> {
         self.client
-            .call_with_timeout(self.session_id.as_deref(), method, params, self.timeout)
+            .call_with_timeout(session.or(self.session_id.as_deref()), method, params, self.timeout)
             .await
             .map_err(|e| match e {
                 CdpError::Disconnected => TransportError::Disconnected,
@@ -81,6 +81,10 @@ impl CdpTransport for WsTransport {
                     if ev.session_id.as_deref() == self.session_id.as_deref() {
                         return Some(TransportEvent::new(ev.method, ev.params));
                     }
+                    // Flattened child sessions the engine auto-attached (OOPIFs, workers).
+                    if let Some(child) = ev.session_id {
+                        return Some(TransportEvent::child(ev.method, ev.params, child));
+                    }
                 }
                 // Dropped events would desync the DOM mirror: ask the engine to re-snapshot.
                 Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -97,6 +101,11 @@ impl CdpTransport for WsTransport {
 pub struct RecordReport {
     pub self_check: Option<crate::engine::SelfCheck>,
     pub reads: crate::engine::ReadStats,
+    /// References in the document the browser never loaded (stripped, not fetched).
+    pub unresolved: Vec<String>,
+    /// The final engine state read (the instant the recording ends).
+    #[serde(skip)]
+    pub final_frame: Option<domcast_format::FrameSnapshot>,
 }
 
 /// Active recording of one page.
@@ -238,10 +247,19 @@ impl CdpRecorder {
         for t in self.tasks.drain(..) {
             t.abort();
         }
-        let mut pending = self.session.finish().await;
+        let pending = self.session.finish().await;
+        if !pending.document().events.iter().any(|e| matches!(e.payload, domcast_format::EventPayload::Kf(_))) {
+            self.session.transport().client().close();
+            if let Some(chrome) = self.chrome.take() {
+                chrome.shutdown().await;
+            }
+            return Err(RecorderError::NoKeyframe);
+        }
         let report = RecordReport {
             self_check: pending.self_check.clone(),
             reads: self.session.read_stats().await,
+            final_frame: pending.final_frame.clone(),
+            unresolved: Vec::new(),
         };
         if let Some(check) = &report.self_check
             && !check.ok
@@ -251,8 +269,9 @@ impl CdpRecorder {
                 check.replayed_nodes, check.expected_nodes, check.text_match
             );
         }
-        fetch_missing(&mut pending).await;
+        let unresolved = pending.missing_urls();
         let archive = pending.finalize()?;
+        let report = RecordReport { unresolved, ..report };
 
         self.session.transport().client().close();
         if let Some(chrome) = self.chrome.take() {
@@ -307,44 +326,4 @@ async fn attach_page(c: &CdpClient, want: Option<&str>) -> Result<(String, Strin
         .ok_or_else(|| RecorderError::Other("Target.attachToTarget returned no sessionId".into()))?
         .to_string();
     Ok((sid, target_id))
-}
-
-/// HTTP fallback for subresources Chrome never reported through CDP (e.g. served from cache
-/// before attach), with the page's cookies and user agent.
-async fn fetch_missing(pending: &mut PendingArchive) {
-    let urls = pending.missing_urls();
-    if urls.is_empty() {
-        return;
-    }
-    let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(6)).build() else {
-        return;
-    };
-    let cookies = pending.cookies.clone();
-    let ua = pending.user_agent.clone();
-    let mut seen = HashSet::new();
-    for url in urls {
-        if !seen.insert(url.clone()) {
-            continue;
-        }
-        let mut req = client.get(&url);
-        if let Some(c) = &cookies {
-            req = req.header("Cookie", c);
-        }
-        if let Some(ua) = &ua {
-            req = req.header("User-Agent", ua);
-        }
-        let Ok(resp) = req.send().await else { continue };
-        if !resp.status().is_success() {
-            continue;
-        }
-        let mime = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-        if let Ok(bytes) = resp.bytes().await {
-            let mime = infer_mime(&url, mime.as_deref(), &bytes);
-            pending.add_asset(url, Some(&mime), bytes.to_vec());
-        }
-    }
 }

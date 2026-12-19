@@ -22,7 +22,7 @@ where
     S: EventSink + 'static,
 {
     fn cdp(&self, method: &'static str, params: Value) -> BoxFuture<'_, Result<Value, String>> {
-        Box::pin(async move { self.transport().send(method, params).await.map_err(|e| e.to_string()) })
+        Box::pin(async move { self.transport().send(None, method, params).await.map_err(|e| e.to_string()) })
     }
 
     fn set_viewport(&self, w: u32, h: u32) -> BoxFuture<'_, ()> {

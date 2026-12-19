@@ -309,7 +309,7 @@ async fn eval(c: &CdpClient, expr: &str) -> Value {
 
 async fn eval_page<T: CdpTransport>(t: &T, expr: &str) -> Value {
     let r = t
-        .send("Runtime.evaluate", json!({ "expression": expr, "returnByValue": true, "awaitPromise": true }))
+        .send(None, "Runtime.evaluate", json!({ "expression": expr, "returnByValue": true, "awaitPromise": true }))
         .await
         .unwrap();
     r.pointer("/result/value").cloned().unwrap_or(Value::Null)
@@ -532,7 +532,7 @@ async fn live_stream_end_to_end() {
     }
 
     // Side by side: the live page and the viewer.
-    let page_png = screenshot(async { t.send("Page.captureScreenshot", json!({ "format": "png" })).await.unwrap() }).await;
+    let page_png = screenshot(async { t.send(None, "Page.captureScreenshot", json!({ "format": "png" })).await.unwrap() }).await;
     let viewer_png = screenshot(async {
         direct
             .call("Page.captureScreenshot", json!({ "format": "png", "clip": { "x": 0, "y": 0, "width": 800, "height": 500, "scale": 1 } }))

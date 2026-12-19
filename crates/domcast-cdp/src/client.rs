@@ -26,6 +26,22 @@ pub enum CdpError {
     Json(#[from] serde_json::Error),
 }
 
+/// Parses a CDP frame without serde_json's recursion limit (deep DOMs nest two JSON levels
+/// per DOM level), growing the stack on demand instead of overflowing it.
+fn parse_deep(text: &str) -> Result<Value, serde_json::Error> {
+    use serde::Deserialize;
+    let mut de = serde_json::Deserializer::from_str(text);
+    de.disable_recursion_limit();
+    Value::deserialize(serde_stacker::Deserializer::new(&mut de))
+}
+
+/// The top-level `"id"` of a CDP response frame, found without parsing the whole frame.
+fn frame_id(text: &str) -> Option<u64> {
+    let head = &text[..text.len().min(64)];
+    let rest = head.split("\"id\":").nth(1)?;
+    rest.trim_start().split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
 #[derive(Debug, Clone)]
 pub struct CdpEvent {
     pub method: String,
@@ -105,8 +121,24 @@ impl CdpClient {
                     }
                 };
 
-                let Ok(val) = serde_json::from_str::<Value>(&text) else {
-                    continue;
+                let val = match parse_deep(&text) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        // Never drop a response silently: fail its waiter with the parse error.
+                        if let Some(id) = frame_id(&text) {
+                            let entry = pending_reader.lock().await.remove(&id);
+                            if let Some((method, responder)) = entry {
+                                let _ = responder.send(Err(CdpError::Protocol {
+                                    method,
+                                    code: -32700,
+                                    message: format!("unparseable CDP response: {e}"),
+                                }));
+                            }
+                        } else if debug {
+                            eprintln!("[domcast-cdp] dropped unparseable CDP event: {e}");
+                        }
+                        continue;
+                    }
                 };
 
                 if let Some(id) = val.get("id").and_then(|v| v.as_u64()) {
@@ -286,7 +318,23 @@ impl CdpClient {
             .unwrap_or(Value::Null))
     }
 
+    /// Fails every in-flight command (used when the connection is known to be gone).
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_frames_deeper_than_serde_default_limit() {
+        let depth = 5_000;
+        let text = format!("{{\"id\":7,\"result\":{}0{}}}", "[".repeat(depth), "]".repeat(depth));
+        assert!(serde_json::from_str::<Value>(&text).is_err(), "default limit rejects it");
+        let v = parse_deep(&text).expect("deep frame parses");
+        assert_eq!(v["id"], 7);
+        assert_eq!(frame_id(&text), Some(7));
     }
 }

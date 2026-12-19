@@ -16,7 +16,8 @@
 use domcast_cdp::{
     CdpClient, CdpRecorder, ChromeLaunchOpts, EphemeralServer, RecordOpts, fetch_json_list, launch_chrome,
 };
-use domcast_format::ColorScheme;
+use domcast_format::{ColorScheme, DomNode};
+use std::collections::BTreeMap;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -25,7 +26,6 @@ use std::time::Duration;
 const PLAYER_MIN_JS: &str = include_str!("../../domcast-cli/assets/player.min.js");
 const W: u32 = 1280;
 const H: u32 = 800;
-const MIN_RATIO: f64 = 0.98;
 const MIN_T0_RATIO: f64 = 0.90;
 const SANITIZED: &[&str] = &["script", "noscript", "object", "embed", "applet", "base", "frame", "frameset"];
 
@@ -45,6 +45,7 @@ fn sites() -> Vec<Site> {
             "tailwind=https://tailwindcss.com/docs/installation/using-vite",
             "shoelace=https://shoelace.style/components/button",
             "react-dark=https://react.dev/:dark",
+            "mdn-iframe=https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/iframe",
         ]
         .join(",")
     });
@@ -60,63 +61,150 @@ fn sites() -> Vec<Site> {
         .collect()
 }
 
-#[derive(Debug, Default)]
+/// Elements per tag and DOM text words, counted identically for the recorder's final state
+/// (a `.dcast` tree) and for the replay iframe (CDP `DOM.getDocument`).
+#[derive(Debug, Default, Clone, PartialEq)]
 struct Metrics {
-    elements: usize,
-    words: HashMap<String, usize>,
+    tags: BTreeMap<String, usize>,
+    words: BTreeMap<String, usize>,
 }
 
 impl Metrics {
+    fn elements(&self) -> usize {
+        self.tags.values().sum()
+    }
     fn word_count(&self) -> usize {
         self.words.values().sum()
     }
-    /// Share of `reference` words (multiset) also present here.
-    fn word_overlap(&self, reference: &Metrics) -> f64 {
-        let total = reference.word_count();
-        if total == 0 {
-            return 1.0;
+    fn element_ratio(&self, reference: &Metrics) -> f64 {
+        ratio(&self.tags, &reference.tags)
+    }
+    fn word_ratio(&self, reference: &Metrics) -> f64 {
+        ratio(&self.words, &reference.words)
+    }
+    fn add_text(&mut self, text: &str) {
+        for w in text.split_whitespace() {
+            *self.words.entry(w.to_string()).or_insert(0) += 1;
         }
-        let common: usize = reference.words.iter().map(|(w, n)| (*n).min(*self.words.get(w).unwrap_or(&0))).sum();
-        common as f64 / total as f64
     }
 }
 
-fn count_elements(n: &Value) -> usize {
-    let mut c = 0;
-    if n["nodeType"].as_u64() == Some(1) {
-        let tag = n["localName"].as_str().unwrap_or("").to_ascii_lowercase();
-        if SANITIZED.contains(&tag.as_str()) {
-            return 0;
-        }
-        let attrs: Vec<&str> = n["attributes"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect()).unwrap_or_default();
-        // Player-owned elements in the replay document are not page content.
-        if attrs.iter().step_by(2).any(|k| k.starts_with("data-dc-")) {
-            return 0;
-        }
-        let is_policy_meta = tag == "meta"
-            && attrs.chunks(2).any(|kv| {
-                kv[0].eq_ignore_ascii_case("http-equiv")
-                    && kv.get(1).is_some_and(|v| {
-                        let v = v.to_ascii_lowercase();
-                        v == "refresh" || v == "content-security-policy"
-                    })
-            });
-        if !is_policy_meta {
-            c += 1;
+/// Multiset agreement: common / max(total, other total); 1.0 only when identical.
+fn ratio(a: &BTreeMap<String, usize>, b: &BTreeMap<String, usize>) -> f64 {
+    let (ta, tb): (usize, usize) = (a.values().sum(), b.values().sum());
+    if ta == 0 && tb == 0 {
+        return 1.0;
+    }
+    let common: usize = b.iter().map(|(k, n)| (*n).min(*a.get(k).unwrap_or(&0))).sum();
+    common as f64 / ta.max(tb) as f64
+}
+
+/// `(missing, extra)` of `got` relative to `want`.
+fn multiset_diff(got: &BTreeMap<String, usize>, want: &BTreeMap<String, usize>) -> (Vec<String>, Vec<String>) {
+    let mut missing = Vec::new();
+    let mut extra = Vec::new();
+    for (k, n) in want {
+        let g = *got.get(k).unwrap_or(&0);
+        if g < *n {
+            missing.push(format!("{k} x{}", n - g));
         }
     }
-    for c2 in n["children"].as_array().into_iter().flatten() {
-        c += count_elements(c2);
-    }
-    for s in n["shadowRoots"].as_array().into_iter().flatten() {
-        if s["shadowRootType"].as_str() != Some("user-agent") {
-            c += count_elements(s);
+    for (k, n) in got {
+        let w = *want.get(k).unwrap_or(&0);
+        if *n > w {
+            extra.push(format!("{k} x{}", n - w));
         }
     }
-    if let Some(d) = n.get("contentDocument") {
-        c += count_elements(d);
+    (missing, extra)
+}
+
+/// Text inside these is not page text (CSS, scripts) or is inert.
+const NON_TEXT: &[&str] = &["style", "script", "noscript", "template"];
+
+fn is_policy_meta(tag: &str, attrs: &[(String, String)]) -> bool {
+    tag == "meta"
+        && attrs.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("http-equiv") && matches!(v.to_ascii_lowercase().as_str(), "refresh" | "content-security-policy")
+        })
+}
+
+/// Recorder side: the final engine state read.
+fn metrics_from_tree(n: &DomNode, m: &mut Metrics, text_ok: bool) {
+    match n {
+        DomNode::Element { tag, attrs, children, .. } => {
+            let tag = tag.to_ascii_lowercase();
+            if SANITIZED.contains(&tag.as_str()) || tag == "#doc" && children.is_empty() {
+                return;
+            }
+            let pairs: Vec<(String, String)> = attrs.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            if tag != "#doc" && !is_policy_meta(&tag, &pairs) {
+                *m.tags.entry(tag.clone()).or_insert(0) += 1;
+            }
+            for c in children {
+                metrics_from_tree(c, m, text_ok && !NON_TEXT.contains(&tag.as_str()));
+            }
+        }
+        DomNode::Text { text, .. } if text_ok => m.add_text(text),
+        DomNode::ShadowRoot { children, .. } => {
+            for c in children {
+                metrics_from_tree(c, m, text_ok);
+            }
+        }
+        DomNode::Frame { frame, .. } => metrics_from_tree(&frame.tree, m, true),
+        _ => {}
     }
-    c
+}
+
+/// Replay side: a CDP `DOM.Node` tree of the replay iframe document.
+fn metrics_from_cdp(n: &Value, m: &mut Metrics, text_ok: bool) {
+    match n["nodeType"].as_u64() {
+        Some(1) => {
+            let tag = n["localName"].as_str().unwrap_or("").to_ascii_lowercase();
+            let raw: Vec<String> = n["attributes"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+            let attrs: Vec<(String, String)> = raw.chunks(2).map(|kv| (kv[0].clone(), kv.get(1).cloned().unwrap_or_default())).collect();
+            // Player-owned nodes (base style, scheme meta, sheet holders) are not page content.
+            if SANITIZED.contains(&tag.as_str()) || attrs.iter().any(|(k, _)| k.starts_with("data-dc-") && k != "data-dc-undefined") {
+                return;
+            }
+            if !is_policy_meta(&tag, &attrs) {
+                *m.tags.entry(tag.clone()).or_insert(0) += 1;
+            }
+            let text_ok = text_ok && !NON_TEXT.contains(&tag.as_str());
+            for s in n["shadowRoots"].as_array().into_iter().flatten() {
+                if s["shadowRootType"].as_str() != Some("user-agent") {
+                    metrics_from_cdp(s, m, text_ok);
+                }
+            }
+            for c in n["children"].as_array().into_iter().flatten() {
+                metrics_from_cdp(c, m, text_ok);
+            }
+            if let Some(d) = n.get("contentDocument") {
+                metrics_from_cdp(d, m, true);
+            }
+        }
+        Some(3) | Some(4) if text_ok => m.add_text(n["nodeValue"].as_str().unwrap_or("")),
+        Some(9) | Some(11) => {
+            for c in n["children"].as_array().into_iter().flatten() {
+                metrics_from_cdp(c, m, text_ok);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Metrics of the player's replay frame (the first iframe document in the replay page).
+async fn measure_replay(c: &CdpClient) -> Metrics {
+    let gd = c
+        .call_with_timeout(None, "DOM.getDocument", json!({ "depth": -1, "pierce": true }), Duration::from_secs(30))
+        .await
+        .unwrap();
+    let mut docs = Vec::new();
+    iframe_documents(&gd["root"], &mut docs);
+    let mut m = Metrics::default();
+    if let Some(d) = docs.first() {
+        metrics_from_cdp(d, &mut m, true);
+    }
+    m
 }
 
 /// Content documents of the first-level iframes (the player's replay frame).
@@ -130,38 +218,49 @@ fn iframe_documents(n: &Value, out: &mut Vec<Value>) {
     }
 }
 
-/// Engine-level measures. `replay`: only the player's iframe document(s) count.
-async fn measure(c: &CdpClient, replay: bool) -> Metrics {
-    let gd = c
-        .call_with_timeout(None, "DOM.getDocument", json!({ "depth": -1, "pierce": true }), Duration::from_secs(30))
-        .await
-        .unwrap();
-    let elements = if replay {
-        let mut docs = Vec::new();
-        iframe_documents(&gd["root"], &mut docs);
-        docs.iter().map(count_elements).sum()
-    } else {
-        count_elements(&gd["root"])
-    };
-    let snap = c
-        .call_with_timeout(None, "DOMSnapshot.captureSnapshot", json!({ "computedStyles": [] }), Duration::from_secs(30))
-        .await
-        .unwrap();
-    let strings: Vec<&str> = snap["strings"].as_array().unwrap().iter().map(|s| s.as_str().unwrap_or("")).collect();
-    let mut words = HashMap::new();
-    for (i, doc) in snap["documents"].as_array().unwrap().iter().enumerate() {
-        if replay && i == 0 {
-            continue;
-        }
-        for t in doc["layout"]["text"].as_array().into_iter().flatten() {
-            if let Some(s) = t.as_i64().filter(|s| *s >= 0).and_then(|s| strings.get(s as usize)) {
-                for w in s.split_whitespace() {
-                    *words.entry(w.to_lowercase()).or_insert(0) += 1;
-                }
-            }
+/// |live - replay| per pixel (max over RGB), amplified x8, on black.
+fn heatmap(a: &Path, b: &Path, out: &Path) {
+    let (a, b) = (image::open(a).unwrap().to_rgba8(), image::open(b).unwrap().to_rgba8());
+    let (w, h) = (a.width().min(b.width()), a.height().min(b.height()));
+    let mut img = image::RgbaImage::new(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            let (pa, pb) = (a.get_pixel(x, y), b.get_pixel(x, y));
+            let d = (0..3).map(|i| (pa[i] as i32 - pb[i] as i32).unsigned_abs()).max().unwrap_or(0);
+            let v = (d * 8).min(255) as u8;
+            img.put_pixel(x, y, image::Rgba([v, v / 2, 0, 255]));
         }
     }
-    Metrics { elements, words }
+    img.save(out).unwrap();
+}
+
+/// Mean SSIM over 8x8 windows of the luma channel (1.0 = identical).
+fn ssim(a: &Path, b: &Path) -> f64 {
+    let (a, b) = (image::open(a).unwrap().to_luma8(), image::open(b).unwrap().to_luma8());
+    let (w, h) = (a.width().min(b.width()), a.height().min(b.height()));
+    let (c1, c2) = ((0.01f64 * 255.0).powi(2), (0.03f64 * 255.0).powi(2));
+    let (mut total, mut n) = (0.0, 0.0);
+    for by in (0..h.saturating_sub(7)).step_by(8) {
+        for bx in (0..w.saturating_sub(7)).step_by(8) {
+            let (mut sa, mut sb, mut saa, mut sbb, mut sab) = (0.0, 0.0, 0.0, 0.0, 0.0);
+            for y in by..by + 8 {
+                for x in bx..bx + 8 {
+                    let (pa, pb) = (a.get_pixel(x, y)[0] as f64, b.get_pixel(x, y)[0] as f64);
+                    sa += pa;
+                    sb += pb;
+                    saa += pa * pa;
+                    sbb += pb * pb;
+                    sab += pa * pb;
+                }
+            }
+            let k = 64.0;
+            let (ma, mb) = (sa / k, sb / k);
+            let (va, vb, cov) = (saa / k - ma * ma, sbb / k - mb * mb, sab / k - ma * mb);
+            total += ((2.0 * ma * mb + c1) * (2.0 * cov + c2)) / ((ma * ma + mb * mb + c1) * (va + vb + c2));
+            n += 1.0;
+        }
+    }
+    if n == 0.0 { 1.0 } else { total / n }
 }
 
 async fn screenshot(c: &CdpClient, path: &Path) {
@@ -195,6 +294,7 @@ struct SiteResult {
     element_ratio: f64,
     word_ratio: f64,
     t0_word_ratio: f64,
+    ssim: f64,
     self_check: String,
     reads: String,
     side_png: PathBuf,
@@ -231,7 +331,12 @@ async fn run_site(site: &Site, out: &Path) -> SiteResult {
     .unwrap();
     tokio::time::sleep(Duration::from_millis(3000)).await;
 
-    let live = measure(&user, false).await;
+    // Freeze the page (no script, no animation progress), so the live screenshot and the
+    // recorder's final state read show the identical instant.
+    user.call("Emulation.setScriptExecutionDisabled", json!({ "value": true })).await.unwrap();
+    user.call("Animation.enable", json!({})).await.unwrap();
+    user.call("Animation.setPlaybackRate", json!({ "playbackRate": 0 })).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
     let live_png = out.join(format!("{}.live.png", site.name));
     screenshot(&user, &live_png).await;
     let (archive, report) = recorder.stop_with_report().await.expect("stop");
@@ -274,27 +379,45 @@ html, body {{ margin: 0; padding: 0; width: {W}px; height: {H}px; overflow: hidd
         )
     };
     rc.eval_json(None, &seek(0), true, Duration::from_secs(30)).await.unwrap();
-    let t0 = measure(&rc, true).await;
+    let t0 = measure_replay(&rc).await;
     let t0_png = out.join(format!("{}.t0.png", site.name));
     screenshot(&rc, &t0_png).await;
     rc.eval_json(None, &seek(end_ms), true, Duration::from_secs(30)).await.unwrap();
-    let end = measure(&rc, true).await;
+    let end = measure_replay(&rc).await;
     let end_png = out.join(format!("{}.end.png", site.name));
     screenshot(&rc, &end_png).await;
     chrome.shutdown().await;
     server.shutdown();
 
     let side_png = out.join(format!("{}.side.png", site.name));
-    side_by_side(&[live_png, t0_png, end_png], &side_png);
+    side_by_side(&[live_png.clone(), t0_png, end_png.clone()], &side_png);
+    heatmap(&live_png, &end_png, &out.join(format!("{}.heat.png", site.name)));
+
+    // Reference = the recorder's final engine state read (the instant the recording ends).
+    let mut truth = Metrics::default();
+    metrics_from_tree(&report.final_frame.as_ref().expect("final state").tree, &mut truth, true);
+    let (tags_missing, tags_extra) = multiset_diff(&end.tags, &truth.tags);
+    let (words_missing, words_extra) = multiset_diff(&end.words, &truth.words);
+    std::fs::write(
+        out.join(format!("{}.diff.txt", site.name)),
+        format!(
+            "elements: truth {} replay {}\nmissing tags: {:?}\nextra tags: {:?}\nwords: truth {} replay {}\nmissing words: {:?}\nextra words: {:?}\n",
+            truth.elements(), end.elements(), tags_missing, tags_extra,
+            truth.word_count(), end.word_count(),
+            words_missing.iter().take(80).collect::<Vec<_>>(), words_extra.iter().take(80).collect::<Vec<_>>()
+        ),
+    )
+    .unwrap();
     let check = report.self_check.as_ref();
     let r = &report.reads;
     SiteResult {
         name: site.name.clone(),
-        live_elements: live.elements,
-        replay_elements: end.elements,
-        element_ratio: end.elements.min(live.elements) as f64 / end.elements.max(live.elements).max(1) as f64,
-        word_ratio: end.word_overlap(&live),
-        t0_word_ratio: t0.word_overlap(&live),
+        live_elements: truth.elements(),
+        replay_elements: end.elements(),
+        element_ratio: end.element_ratio(&truth),
+        word_ratio: end.word_ratio(&truth),
+        t0_word_ratio: t0.word_ratio(&truth),
+        ssim: ssim(&live_png, &end_png),
         self_check: check
             .map(|c| format!("{} ({}/{})", if c.ok { "ok" } else { "DRIFT" }, c.replayed_nodes, c.expected_nodes))
             .unwrap_or_else(|| "-".into()),
@@ -318,27 +441,28 @@ async fn live_site_fidelity() {
     let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fidelity");
     std::fs::create_dir_all(&out).unwrap();
     let mut rows = vec![
-        "| site | live elements | replay elements | element ratio | word ratio (end) | word ratio (t=0) | self-check | state reads | side-by-side |".to_string(),
-        "|---|---|---|---|---|---|---|---|---|".to_string(),
+        "| site | final-state elements | replay elements | element ratio | word ratio (end) | word ratio (t=0) | SSIM live/end | self-check | state reads | side-by-side |".to_string(),
+        "|---|---|---|---|---|---|---|---|---|---|".to_string(),
     ];
     let mut failures = Vec::new();
     for site in sites() {
         let r = run_site(&site, &out).await;
         let row = format!(
-            "| {} | {} | {} | {:.3} | {:.3} | {:.3} | {} | {} | {} |",
+            "| {} | {} | {} | {:.4} | {:.4} | {:.3} | {:.3} | {} | {} | {} |",
             r.name,
             r.live_elements,
             r.replay_elements,
             r.element_ratio,
             r.word_ratio,
             r.t0_word_ratio,
+            r.ssim,
             r.self_check,
             r.reads,
             r.side_png.display()
         );
         eprintln!("{row}");
         rows.push(row);
-        if r.element_ratio < MIN_RATIO || r.word_ratio < MIN_RATIO || r.t0_word_ratio < MIN_T0_RATIO || !r.self_check.starts_with("ok") {
+        if r.element_ratio < 1.0 || r.word_ratio < 1.0 || r.t0_word_ratio < MIN_T0_RATIO || !r.self_check.starts_with("ok") {
             failures.push(r.name.clone());
         }
     }

@@ -97,6 +97,8 @@ export interface FrameSnapshot {
   tree: DomNode;
   inputs?: InputState[];
   topLayer?: TopLayerState[];
+  /** Vertical scrollbar width (CSS px) in the recorded layout; 0 = overlay or hidden. */
+  scrollbar?: number;
 }
 
 export interface KfPayload {
