@@ -28,7 +28,7 @@ import type {
   TopLayerState,
 } from "./types";
 import type { MediaExt } from "./media";
-import { applyTopLayer } from "./top-layer";
+import { applySizes, applyTopLayer } from "./rare-state";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const MATH_NS = "http://www.w3.org/1998/Math/MathML";
@@ -1277,7 +1277,7 @@ export class DcastRenderer {
   }
 
   #applyTopLayer(next: TopLayerState[]): void {
-    // The file player's is in media.min.js, which a file with a top layer loads.
+    // The file player's is in media.min.js (see rare-state.ts).
     const top = __LIVE__ ? applyTopLayer : this.media?.top;
     if (top) this.#topLayerIds = top(this.#topLayerIds, next, (id) => this.#nodeMap.get(id));
   }
@@ -1289,21 +1289,8 @@ export class DcastRenderer {
    * recording). Playback and seek reach the same offsets at the same t.
    */
   #applyState(): void {
-    // A `content-visibility: auto` element has its recorded box (border box, from the engine).
-    // Live, its size depends on whether it was rendered, and on what it last rendered at: state
-    // the replay neither shares (a seek never rendered it) nor should depend on (whether the
-    // replay is on screen decides what renders). So the box is set, not left to rendering.
-    for (const [id, wh] of this.#sizeState) {
-      const el = this.#nodeMap.get(id) as HTMLElement | undefined;
-      const cs = el?.style && el.ownerDocument.defaultView?.getComputedStyle(el);
-      if (!cs) continue;
-      for (const [i, d, a, b] of [[0, "width", "left", "right"], [1, "height", "top", "bottom"]] as const) {
-        const edge = cs.boxSizing[0] === "b" ? [] : [`padding-${a}`, `padding-${b}`, `border-${a}-width`, `border-${b}-width`];
-        const v = wh ? `${Math.max(0, edge.reduce((n, p) => n - parseFloat(cs.getPropertyValue(p)), wh[i]))}px` : "";
-        // Setting "" removes it (the element is no longer recorded as content-visibility: auto).
-        if (el.style.getPropertyValue(d) !== v) el.style.setProperty(d, v, "important");
-      }
-    }
+    // Recorded boxes first (see applySizes; the file player's is in media.min.js).
+    (__LIVE__ ? applySizes : this.media?.boxes)?.(this.#sizeState, (id) => this.#nodeMap.get(id));
     for (const [id, [x, y]] of this.#scrollState) {
       const n = id === 0 ? this.getDoc() : this.#nodeMap.get(id);
       const el = (n?.nodeType === 9 ? (n as Document).scrollingElement : n) as Element | null | undefined;

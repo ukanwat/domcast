@@ -1,6 +1,7 @@
 /**
  * Pixels and synced real media for the replay, loaded lazily (`media.min.js`) only for
- * recordings that contain `can`, `tile` or `media` events.
+ * recordings that need it (`needsMedia`: pixels, media, audio tracks, recorded animations and
+ * transitions; for the file player also the state in rare-state.ts).
  *
  * - Pixels in a replay are shown as images: every pixel-only element (canvas, MSE/blob video)
  *   gets its frame as its own background (content box, `!important`), so CSS (size, transforms,
@@ -21,7 +22,7 @@
  *   as a Web Animation on its element, at `t - start` for every t in it: playback and seek alike.
  */
 import { createLiveMedia, type LiveMediaStats } from "./live-media";
-import { applyTopLayer } from "./top-layer";
+import { applySizes, applyTopLayer } from "./rare-state";
 import type { AudioTrack, DcastDocument, DcastEvent, MediaPayload, Transition } from "./types";
 
 export interface MediaHost {
@@ -45,8 +46,9 @@ export interface MediaExt {
   pump?(): void;
   /** Live: tile and sound playback counters. */
   stats?(): LiveMediaStats;
-  /** The recorded top layer, for the file player (see top-layer.ts). */
+  /** Recorded state most files don't have, for the file player (see rare-state.ts). */
   top: typeof applyTopLayer;
+  boxes: typeof applySizes;
 }
 
 /** One frame of an element's pixels: a PNG asset (`can`) or a coded VP9 frame (`tile`). */
@@ -579,6 +581,7 @@ export function create(host: MediaHost): MediaExt {
 
   return {
     top: applyTopLayer,
+    boxes: applySizes,
     pump: live ? () => live.pump(muted) : undefined,
     stats: live ? () => live.stats() : undefined,
     sync(ms, playing, rate, m) {
