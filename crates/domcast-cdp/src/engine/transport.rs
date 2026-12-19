@@ -113,6 +113,14 @@ pub trait CdpTransport: MaybeSend + MaybeSync {
     /// transports may instead call [`RecordingSession::handle_event`](super::RecordingSession::handle_event)
     /// directly and return `None` here.
     fn next_event(&self) -> impl Future<Output = Option<TransportEvent>> + MaybeSend;
+
+    /// The JS dialog the page shows (`Page.javascriptDialogOpening` params), and the
+    /// `Page.javascriptDialogClosed` params of the last one closed. Seen as the events arrive,
+    /// ahead of the event loop: while a dialog is open the page answers no Runtime/DOM command,
+    /// so a loop waiting on one would never get to the event. Default: not known.
+    fn dialog(&self) -> (Option<Value>, Option<Value>) {
+        (None, None)
+    }
 }
 
 /// Monotonic millisecond clock injected by the host (`Instant` natively, `performance.now()` in JS).

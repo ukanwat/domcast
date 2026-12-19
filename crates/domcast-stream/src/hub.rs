@@ -409,6 +409,7 @@ pub struct Hub {
     t0: Option<f64>,
     ended: bool,
     controller: Option<u64>,
+    dialog: Option<serde_json::Value>,
     stats: HubStats,
     /// `<style>` text nodes of the published stream, to find their text updates.
     sheet_texts: SheetTexts,
@@ -490,6 +491,7 @@ impl Hub {
             t0: None,
             ended: false,
             controller: None,
+            dialog: None,
             stats: HubStats::default(),
             sheet_texts: SheetTexts::default(),
         }
@@ -940,7 +942,26 @@ impl Hub {
         if self.ended {
             self.queue_end(c, self.last_t);
         }
+        if self.dialog.is_some() {
+            c.push_urgent(self.dialog_frame());
+        }
         c.notify.notify_one();
+    }
+
+    /// The page's JS dialog opened, changed or closed (`None`): every viewer is told.
+    pub fn set_dialog(&mut self, dialog: Option<serde_json::Value>) {
+        if self.dialog == dialog {
+            return;
+        }
+        self.dialog = dialog;
+        let f = self.dialog_frame();
+        for c in self.clients.values().filter(|c| c.is_joined()) {
+            c.push_urgent(f.clone());
+        }
+    }
+
+    fn dialog_frame(&self) -> Vec<u8> {
+        frame::encode_json(frame::DIALOG, self.seq, &json!({ "dialog": self.dialog }))
     }
 
     /// Removes a viewer; returns true if it held control (now released).
@@ -1075,7 +1096,9 @@ fn kf_as_diff(vd: &VirtualDom, t: u64, kf: &KfEvent) -> Option<Vec<DcastEvent>> 
     let old = vd.to_frame_snapshot();
     // Both sides in the state's normal form (defaults filled in the same way).
     let new = VirtualDom::from_frame(epoch, &kf.frame).to_frame_snapshot();
-    if old.url != new.url
+    // Another document root is another document, whatever the epoch says: never a diff.
+    if old.tree.id() != new.tree.id()
+        || old.url != new.url
         || old.title != new.title
         || old.vp != new.vp
         || old.color_scheme != new.color_scheme
@@ -1243,6 +1266,37 @@ mod tests {
         f.title = "other".into();
         hub.publish(&[kf(5000, f)]);
         assert_eq!(types(&drain(&c)), vec![frame::KF]);
+    }
+
+    #[test]
+    fn a_js_dialog_reaches_every_viewer_on_change_and_on_join() {
+        let (mut hub, a) = joined_hub();
+        drain(&a);
+        let d = json!({ "type": "confirm", "message": "Delete?", "default": "", "url": "https://x.test/" });
+        hub.set_dialog(Some(d.clone()));
+        hub.set_dialog(Some(d.clone())); // unchanged: not sent again
+        let got = drain(&a);
+        assert_eq!(types(&got), vec![frame::DIALOG]);
+        assert_eq!(decode_json::<serde_json::Value>(&got[0].2).unwrap()["dialog"], d);
+        let b = hub.connect(false);
+        hub.join(&b, Resume::default());
+        assert!(types(&drain(&b)).contains(&frame::DIALOG), "a viewer that joins sees the open dialog");
+        hub.set_dialog(None);
+        let got = drain(&a);
+        assert_eq!(decode_json::<serde_json::Value>(&got[0].2).unwrap()["dialog"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn a_keyframe_with_another_document_root_is_never_a_diff() {
+        // A keyframe of the same epoch whose tree is another document (another root id): sent
+        // as a keyframe, never as adds under the old document (which no replica can apply).
+        let (mut hub, c) = joined_hub();
+        hub.publish(&[kf(0, mk_frame(page(""), vec![], vec![]))]);
+        drain(&c);
+        let other = el(20, "html", &[], vec![el(21, "body", &[], vec![])]);
+        hub.publish(&[kf(100, mk_frame(other, vec![], vec![]))]);
+        assert_eq!(types(&drain(&c)), vec![frame::KF]);
+        assert_eq!(hub.stats().kf_as_diff, 0);
     }
 
     #[test]

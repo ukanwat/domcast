@@ -26,6 +26,10 @@ pub trait PageControl: Send + Sync + 'static {
     fn reads_started(&self) -> BoxFuture<'_, u64>;
     /// The engine's read state, for the trace log.
     fn engine_state(&self) -> BoxFuture<'_, Value>;
+    /// The JS dialog the page shows (`{type, message, default, url}`), if any.
+    fn dialog(&self) -> BoxFuture<'_, Option<Value>> {
+        Box::pin(async { None })
+    }
 }
 
 /// Longest an input waits for the read in flight before it is dispatched anyway.
@@ -91,6 +95,10 @@ where
     fn engine_state(&self) -> BoxFuture<'_, Value> {
         Box::pin(self.read_debug())
     }
+
+    fn dialog(&self) -> BoxFuture<'_, Option<Value>> {
+        Box::pin(RecordingSession::dialog(self))
+    }
 }
 
 /// One viewer input, in the recorded page's CSS pixels.
@@ -151,6 +159,23 @@ pub enum Input {
     },
     /// Committed text (IME/paste): `Input.insertText`.
     Text { text: String },
+    /// The viewer chose option `i` (value `v`, label `label`) of `<select>` `id` in its own
+    /// native picker: the browser draws the picker, so it is never in the page's DOM (see
+    /// [`choose`]).
+    Choice {
+        id: u32,
+        i: u32,
+        #[serde(default)]
+        v: String,
+        #[serde(default)]
+        label: String,
+    },
+    /// The viewer answered the page's JS dialog (alert/confirm/prompt/beforeunload).
+    Dialog {
+        accept: bool,
+        #[serde(default)]
+        text: Option<String>,
+    },
 }
 
 impl Input {
@@ -213,8 +238,60 @@ impl Input {
                 ("Input.dispatchKeyEvent", p)
             }
             Input::Text { text } => ("Input.insertText", json!({ "text": text })),
+            Input::Dialog { accept, text } => {
+                let mut p = json!({ "accept": accept });
+                if let Some(t) = text {
+                    p["promptText"] = json!(t);
+                }
+                ("Page.handleJavaScriptDialog", p)
+            }
+            Input::Choice { .. } => return Err("a choice is a key sequence (see choose)".into()),
         })
     }
+}
+
+/// Enabled options between the selected one and option `i` of a single-choice `<select>`
+/// (negative: above it), or null when the page's option `i` is not the one the viewer chose
+/// (the lists differ) or cannot be chosen. Disabled options and options of disabled groups
+/// are skipped, as the picker's keys skip them.
+const CHOICE_STEPS: &str = "function(i,v,l){if(this.localName!=='select'||this.multiple||this.size>1||this.disabled)return null;\
+const on=(o)=>!o.disabled&&!(o.parentElement&&o.parentElement.localName==='optgroup'&&o.parentElement.disabled);\
+const o=this.options[i];if(!o||o.value!==v||o.text!==l||!on(o))return null;\
+let n=0,c=this.selectedIndex;if(i>c){for(let k=c+1;k<=i;k++)n+=on(this.options[k]);}else{for(let k=i;k<c;k++)n-=on(this.options[k]);}return n;}";
+
+/// Chooses option `i` of `<select>` `id` as a user does in the browser's own picker: focus,
+/// open the picker (Alt+Down), move to the option (arrows skip what cannot be chosen), Enter.
+/// The page gets one trusted `input` and `change`, as from a click in the picker. Nothing is
+/// sent when the page's list no longer has the chosen option at `i` (the viewer's prediction
+/// then rolls back at the ack).
+pub async fn choose(ctl: &dyn PageControl, id: u32, i: u32, v: &str, label: &str) -> bool {
+    let Some(obj) = ctl.cdp("DOM.resolveNode", json!({ "backendNodeId": id, "objectGroup": "domcast" })).await.ok().and_then(|r| r.pointer("/object/objectId").and_then(|o| o.as_str()).map(String::from)) else {
+        return false;
+    };
+    let steps = ctl
+        .cdp("Runtime.callFunctionOn", json!({ "objectId": obj, "functionDeclaration": CHOICE_STEPS, "arguments": [{ "value": i }, { "value": v }, { "value": label }], "returnByValue": true }))
+        .await
+        .ok()
+        .and_then(|r| r.pointer("/result/value").and_then(|n| n.as_i64()));
+    let Some(steps) = steps else { return false };
+    if steps == 0 {
+        return true;
+    }
+    let _ = ctl.cdp("DOM.focus", json!({ "backendNodeId": id })).await;
+    let key = |k: &'static str, vk: u32, mods: u32| {
+        [("rawKeyDown", json!({ "type": "rawKeyDown", "key": k, "code": k, "windowsVirtualKeyCode": vk, "modifiers": mods })), ("keyUp", json!({ "type": "keyUp", "key": k, "code": k, "windowsVirtualKeyCode": vk, "modifiers": mods }))]
+    };
+    let (arrow, vk) = if steps > 0 { ("ArrowDown", 40) } else { ("ArrowUp", 38) };
+    let mut seq: Vec<Value> = key("ArrowDown", 40, 1).into_iter().map(|(_, p)| p).collect();
+    for _ in 0..steps.unsigned_abs() {
+        seq.extend(key(arrow, vk, 0).into_iter().map(|(_, p)| p));
+    }
+    seq.push(json!({ "type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "text": "\r" }));
+    seq.push(json!({ "type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13 }));
+    for p in seq {
+        let _ = ctl.cdp("Input.dispatchKeyEvent", p).await;
+    }
+    true
 }
 
 /// Navigation by the controller: `{op, url?, s?}` (`s`: the viewer's seq for it).
@@ -351,9 +428,13 @@ pub async fn aim(ctl: &dyn PageControl, input: &Input) -> Option<((f64, f64), (f
     if t == "mouseMoved" {
         return None;
     }
+    // Input and box models are in viewport coordinates; the hit test takes document ones.
+    let page = ctl.cdp("Page.getLayoutMetrics", json!({})).await.ok();
+    let at = |k: &str| page.as_ref().and_then(|m| m.pointer(&format!("/cssLayoutViewport/{k}"))).and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let (sx, sy) = (at("pageX"), at("pageY"));
     let lands_on = |px: f64, py: f64| async move {
         let hit = ctl
-            .cdp("DOM.getNodeForLocation", json!({ "x": px.round() as i64, "y": py.round() as i64, "includeUserAgentShadowDOM": false, "ignorePointerEventsNone": true }))
+            .cdp("DOM.getNodeForLocation", json!({ "x": (px + sx).round() as i64, "y": (py + sy).round() as i64, "includeUserAgentShadowDOM": false, "ignorePointerEventsNone": true }))
             .await
             .ok()?
             .get("backendNodeId")?
@@ -405,6 +486,8 @@ mod aim_tests {
     struct Page {
         button: (f64, f64, f64, f64),
         cover: Option<(f64, f64, f64, f64)>,
+        /// How far the page is scrolled: the hit test takes document coordinates.
+        scroll_y: f64,
     }
 
     fn inside(b: (f64, f64, f64, f64), x: f64, y: f64) -> bool {
@@ -415,8 +498,9 @@ mod aim_tests {
         fn cdp(&self, method: &'static str, p: Value) -> BoxFuture<'_, Result<Value, String>> {
             Box::pin(async move {
                 Ok(match method {
+                    "Page.getLayoutMetrics" => json!({ "cssLayoutViewport": { "pageX": 0, "pageY": self.scroll_y } }),
                     "DOM.getNodeForLocation" => {
-                        let (x, y) = (p["x"].as_f64().unwrap(), p["y"].as_f64().unwrap());
+                        let (x, y) = (p["x"].as_f64().unwrap(), p["y"].as_f64().unwrap() - self.scroll_y);
                         let hit = if self.cover.is_some_and(|c| inside(c, x, y)) {
                             9
                         } else if inside(self.button, x, y) {
@@ -471,19 +555,110 @@ mod aim_tests {
     async fn a_press_aimed_at_what_the_viewer_saw() {
         // The replica showed the button at (100, 100); the page's layout put it 40 px lower
         // (a font or image landed there first): the press goes to the button.
-        let page = Page { button: (100.0, 140.0, 80.0, 20.0), cover: None };
+        let page = Page { button: (100.0, 140.0, 80.0, 20.0), cover: None, scroll_y: 0.0 };
         let ((x, y), (dx, dy)) = aim(&page, &press(120.0, 110.0)).await.expect("aimed");
         assert_eq!((x, y), (120.0, 150.0));
         assert_eq!((dx, dy), (0.0, 40.0));
         // The raw point is on the button (its label): raw.
-        let same = Page { button: (100.0, 100.0, 80.0, 20.0), cover: None };
+        let same = Page { button: (100.0, 100.0, 80.0, 20.0), cover: None, scroll_y: 0.0 };
         assert!(aim(&same, &press(120.0, 110.0)).await.is_none());
         // Inside the button's box but covered (a sticky header moved in), and the button's
         // other spots covered too: no point hits it, so the raw point stays.
-        let covered = Page { button: (100.0, 100.0, 80.0, 20.0), cover: Some((0.0, 0.0, 1000.0, 130.0)) };
+        let covered = Page { button: (100.0, 100.0, 80.0, 20.0), cover: Some((0.0, 0.0, 1000.0, 130.0)), scroll_y: 0.0 };
         assert!(aim(&covered, &press(120.0, 110.0)).await.is_none());
+        // On a page scrolled by 2,000 px the raw point on the button is still on it (the hit
+        // test is asked at the document point), and the displaced one is still aimed.
+        let scrolled = Page { button: (100.0, 100.0, 80.0, 20.0), cover: None, scroll_y: 2000.0 };
+        assert!(aim(&scrolled, &press(120.0, 110.0)).await.is_none(), "on the button: raw");
+        let scrolled = Page { button: (100.0, 140.0, 80.0, 20.0), cover: None, scroll_y: 2000.0 };
+        assert_eq!(aim(&scrolled, &press(120.0, 110.0)).await.expect("aimed").0, (120.0, 150.0));
         // Moves stay raw.
         let mv = Input::Mouse { t: "mouseMoved".into(), x: 120.0, y: 110.0, button: None, buttons: None, clicks: None, mods: None, id: Some(7), fx: Some(0.5), fy: Some(0.5) };
         assert!(aim(&page, &mv).await.is_none());
+    }
+}
+
+#[cfg(test)]
+mod choice_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// A page whose select answers `steps` (null: the chosen option is not the page's) and
+    /// that records what it is sent.
+    struct Page {
+        steps: Value,
+        sent: Mutex<Vec<(String, Value)>>,
+    }
+
+    impl PageControl for Page {
+        fn cdp(&self, method: &'static str, p: Value) -> BoxFuture<'_, Result<Value, String>> {
+            self.sent.lock().unwrap().push((method.to_string(), p.clone()));
+            Box::pin(async move {
+                Ok(match method {
+                    "DOM.resolveNode" => json!({ "object": { "objectId": "sel" } }),
+                    "Runtime.callFunctionOn" => json!({ "result": { "value": self.steps } }),
+                    _ => json!({}),
+                })
+            })
+        }
+        fn set_viewport(&self, _: u32, _: u32) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+        fn mark(&self, _: String, _: Option<String>, _: Option<Value>) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+        fn pause_reads(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+        fn resume_reads(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+        fn settle(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+        fn reads_started(&self) -> BoxFuture<'_, u64> {
+            Box::pin(async { 0 })
+        }
+        fn engine_state(&self) -> BoxFuture<'_, Value> {
+            Box::pin(async { Value::Null })
+        }
+    }
+
+    async fn keys(steps: Value) -> (bool, Vec<String>) {
+        let page = Page { steps, sent: Mutex::new(Vec::new()) };
+        let ok = choose(&page, 7, 3, "c", "C").await;
+        let sent = page.sent.into_inner().unwrap();
+        let check = sent.iter().find(|(m, _)| m == "Runtime.callFunctionOn").expect("asks the page");
+        assert_eq!(check.1["arguments"], json!([{ "value": 3 }, { "value": "c" }, { "value": "C" }]), "the option is checked by index, value and label");
+        let keys = sent
+            .iter()
+            .filter(|(m, _)| m == "Input.dispatchKeyEvent")
+            .map(|(_, p)| format!("{}{}{}", p["type"].as_str().unwrap(), if p["modifiers"] == json!(1) { "+Alt " } else { " " }, p["key"].as_str().unwrap()))
+            .collect();
+        (ok, keys)
+    }
+
+    #[tokio::test]
+    async fn a_choice_is_the_pickers_keys_and_one_enter() {
+        // Two choosable options below the selected one: open the picker, two downs, Enter.
+        let (ok, k) = keys(json!(2)).await;
+        assert!(ok);
+        assert_eq!(k, ["rawKeyDown+Alt ArrowDown", "keyUp+Alt ArrowDown", "rawKeyDown ArrowDown", "keyUp ArrowDown", "rawKeyDown ArrowDown", "keyUp ArrowDown", "keyDown Enter", "keyUp Enter"]);
+        // Above it: ups.
+        let (_, k) = keys(json!(-1)).await;
+        assert_eq!(&k[2..4], ["rawKeyDown ArrowUp", "keyUp ArrowUp"]);
+        // Already chosen: nothing to send.
+        assert_eq!(keys(json!(0)).await, (true, vec![]));
+        // The page's option at that index is another one (its list changed): nothing is sent,
+        // and the viewer's prediction rolls back at the ack.
+        assert_eq!(keys(Value::Null).await, (false, vec![]));
+    }
+
+    #[test]
+    fn a_dialog_answer_is_handle_javascript_dialog() {
+        let i: Input = serde_json::from_str(r#"{"k":"dialog","accept":true,"text":"hi"}"#).unwrap();
+        assert_eq!(i.to_cdp().unwrap(), ("Page.handleJavaScriptDialog", json!({ "accept": true, "promptText": "hi" })));
+        let i: Input = serde_json::from_str(r#"{"k":"dialog","accept":false}"#).unwrap();
+        assert_eq!(i.to_cdp().unwrap(), ("Page.handleJavaScriptDialog", json!({ "accept": false })));
     }
 }

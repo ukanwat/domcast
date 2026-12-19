@@ -52,12 +52,35 @@ pub struct WsTransport {
     processed_changed: tokio::sync::Notify,
     /// `seq` of the last event handed to the event loop.
     returned: std::sync::atomic::AtomicU64,
+    /// The page's open JS dialog and the last close (see [`CdpTransport::dialog`]).
+    dialog: Arc<std::sync::Mutex<(Option<Value>, Option<Value>)>>,
 }
 
 impl WsTransport {
     /// Subscribes to events immediately, so nothing between attach and setup is lost.
     pub fn new(client: CdpClient, session_id: Option<String>) -> Self {
         let events = Mutex::new(client.subscribe());
+        // Dialog events on their own receiver: never behind the event loop.
+        let dialog: Arc<std::sync::Mutex<(Option<Value>, Option<Value>)>> = Arc::default();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let (mut rx, d, me) = (client.subscribe(), dialog.clone(), session_id.clone());
+            rt.spawn(async move {
+                loop {
+                    match rx.recv().await {
+                        Ok(ev) if ev.session_id == me => {
+                            let mut d = d.lock().unwrap_or_else(|e| e.into_inner());
+                            match ev.method.as_str() {
+                                "Page.javascriptDialogOpening" => d.0 = Some(ev.params),
+                                "Page.javascriptDialogClosed" => *d = (None, Some(ev.params)),
+                                _ => {}
+                            }
+                        }
+                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+        }
         Self {
             client,
             session_id,
@@ -66,6 +89,7 @@ impl WsTransport {
             processed: std::sync::atomic::AtomicU64::new(0),
             processed_changed: tokio::sync::Notify::new(),
             returned: std::sync::atomic::AtomicU64::new(0),
+            dialog,
         }
     }
 
@@ -91,6 +115,10 @@ impl WsTransport {
 }
 
 impl CdpTransport for WsTransport {
+    fn dialog(&self) -> (Option<Value>, Option<Value>) {
+        self.dialog.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     async fn send(&self, session: Option<&str>, method: &str, params: Value) -> Result<Value, TransportError> {
         self.client
             .call_with_timeout(session.or(self.session_id.as_deref()), method, params, self.timeout)

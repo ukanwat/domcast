@@ -22,6 +22,7 @@ const VIEWPORT = 0x25;
 const INPUT_TIMING = 0x26;
 const ACK = 0x27;
 const NAV_RESULT = 0x28;
+const DIALOG = 0x29;
 const WANT = 0x12;
 const GOT = 0x13;
 const MISSING = 0x14;
@@ -37,7 +38,9 @@ export type LiveInput =
   | { k: "mouse"; t: "mousePressed" | "mouseReleased" | "mouseMoved"; x: number; y: number; button?: string; buttons?: number; clicks?: number; mods?: number; id?: number; fx?: number; fy?: number }
   | { k: "wheel"; x: number; y: number; dx: number; dy: number; mods?: number }
   | { k: "key"; t: "keyDown" | "keyUp" | "rawKeyDown" | "char"; key?: string; code?: string; text?: string; vk?: number; mods?: number; location?: number; commands?: string[] }
-  | { k: "text"; text: string };
+  | { k: "text"; text: string }
+  | { k: "choice"; id: number; i: number; v: string; label: string }
+  | { k: "dialog"; accept: boolean; text?: string };
 
 export interface LiveOptions extends Omit<PlayerOptions, "src"> {
   /** `ws://host:port/?t=TOKEN` */
@@ -369,12 +372,15 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
    *  the end whatever the page's value is when it is re-applied. */
   type EditOp = { k: "edit"; s: number; id: number; tail: number; del: number; ins: string; base: string; pv: string };
   type ScrollOp = { k: "scroll"; s: number; id: number; dx: number; dy: number; base: [number, number] };
-  type Op = EditOp | ScrollOp;
+  /** An option chosen in the viewer's own picker of a `<select>` (the browser draws pickers). */
+  type ChoiceOp = { k: "choice"; s: number; id: number; i: number };
+  type Op = EditOp | ScrollOp | ChoiceOp;
   const UNSENT = Number.POSITIVE_INFINITY;
   let ops: Op[] = [];
   let epoch = -1;
   const remoteVal = new Map<number, string>();
   const remoteScroll = new Map<number, [number, number]>();
+  const remoteSel = new Map<number, number>();
   const predicted = new Map<string, string>();
   let remoteFocus: number | null = null;
   let composingId: number | null = null;
@@ -395,9 +401,15 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       }
       remoteVal.clear();
       remoteScroll.clear();
-      for (const i of f.inputs || []) if (i.val != null) remoteVal.set(i.id, i.val);
+      for (const i of f.inputs || []) {
+        if (i.val != null) remoteVal.set(i.id, i.val);
+        if (i.sel != null) remoteSel.set(i.id, i.sel);
+      }
       remoteScroll.set(0, [f.scroll[0], f.scroll[1]]);
-    } else if (e[1] === "inp" && e[2].val != null) remoteVal.set(e[2].id, e[2].val);
+    } else if (e[1] === "inp" && (e[2].val != null || e[2].sel != null)) {
+      if (e[2].val != null) remoteVal.set(e[2].id, e[2].val);
+      if (e[2].sel != null) remoteSel.set(e[2].id, e[2].sel);
+    }
     else if (e[1] === "scr") remoteScroll.set(e[2].id, [e[2].x, e[2].y]);
     else if (e[1] === "ptr" && e[2].focus !== undefined) remoteFocus = e[2].focus ?? null;
   };
@@ -486,6 +498,10 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
           }
         }
         if (mine.length) predicted.set(key, v);
+      } else if (k === "choice") {
+        const el = rnode(id) as HTMLSelectElement | null;
+        const want = mine.length ? (mine[mine.length - 1] as ChoiceOp).i : remoteSel.get(id);
+        if (el && want !== undefined && el.selectedIndex !== want) el.selectedIndex = want;
       } else {
         const el = scrollerOf(id);
         if (!el) continue;
@@ -705,12 +721,64 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
           }
         }
         break;
+      case DIALOG:
+        showDialog(v.dialog ?? null);
+        break;
       case CONTROL_GRANT:
         hasControl = !!v.you;
         if (!v.you && v.holder != null) wantControl = false;
         for (const fn of controlFns) fn({ holder: v.holder ?? null, you: hasControl });
         break;
     }
+  };
+
+  // The page's JS dialog (alert/confirm/prompt/beforeunload) is browser UI: drawn here, the
+  // controller's answer goes to the page (Page.handleJavaScriptDialog).
+  let dialogEl: HTMLElement | null = null;
+  const showDialog = (d: { type: string; message: string; default?: string } | null): void => {
+    dialogEl?.remove();
+    dialogEl = null;
+    if (!d) return;
+    const doc = mountEl.ownerDocument;
+    const el = (tag: string, css: Partial<CSSStyleDeclaration>, text?: string): HTMLElement => {
+      const x = doc.createElement(tag);
+      Object.assign(x.style, css);
+      if (text !== undefined) x.textContent = text;
+      return x;
+    };
+    const veil = el("div", { position: "absolute", inset: "0", zIndex: "2147483646", background: "rgba(0,0,0,.3)", display: "flex", alignItems: "flex-start", justifyContent: "center", font: "14px system-ui,sans-serif" });
+    veil.setAttribute("data-dc-dialog", d.type);
+    const box = el("div", { marginTop: "60px", minWidth: "320px", maxWidth: "480px", padding: "16px", background: "#fff", color: "#111", borderRadius: "8px", boxShadow: "0 8px 30px rgba(0,0,0,.35)", whiteSpace: "pre-wrap" });
+    box.setAttribute("role", "dialog");
+    box.append(el("div", { marginBottom: "12px" }, d.message || (d.type === "beforeunload" ? "Leave this page? Changes may not be saved." : "")));
+    const input = d.type === "prompt" ? (el("input", { width: "100%", boxSizing: "border-box", marginBottom: "12px" }) as HTMLInputElement) : null;
+    if (input) {
+      input.value = d.default ?? "";
+      box.append(input);
+    }
+    const answer = (accept: boolean): void => {
+      if (sendInput({ k: "dialog", accept, text: input && accept ? input.value : undefined })) showDialog(null);
+    };
+    const row = el("div", { display: "flex", gap: "8px", justifyContent: "flex-end" });
+    const button = (label: string, accept: boolean): HTMLButtonElement => {
+      const b = el("button", { padding: "4px 14px" }, label) as HTMLButtonElement;
+      b.disabled = !hasControl;
+      b.onclick = () => answer(accept);
+      row.append(b);
+      return b;
+    };
+    if (d.type !== "alert") button(d.type === "beforeunload" ? "Stay" : "Cancel", false);
+    const ok = button(d.type === "beforeunload" ? "Leave" : "OK", true);
+    box.append(row);
+    veil.append(box);
+    veil.addEventListener("keydown", (e) => {
+      e.stopPropagation();
+      if (e.key === "Enter") answer(true);
+      else if (e.key === "Escape") answer(d.type === "alert");
+    });
+    mountEl.append(veil);
+    dialogEl = veil;
+    (input ?? ok).focus({ preventScroll: true });
   };
 
   let pinger = 0;
@@ -880,6 +948,10 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       flush();
       sendInput(input);
     };
+    const picker = (t: EventTarget | null): t is HTMLSelectElement => {
+      const el = t as HTMLSelectElement | null;
+      return !!el && el.nodeType === 1 && el.tagName === "SELECT" && !el.multiple && el.size <= 1 && !el.disabled;
+    };
     const editable = (t: EventTarget | null): boolean => {
       const el = t as HTMLElement | null;
       if (!el || el.nodeType !== 1) return false;
@@ -892,7 +964,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     const hoverAt = (): void => {
       const rd = mountEl.querySelector("iframe")?.contentDocument;
       if (!pt || !rd) return;
-      let el = rd.elementFromPoint(pt.x, pt.y);
+      let el = rd.elementFromPoint?.(pt.x, pt.y) ?? null;
       for (let inner; el?.shadowRoot && (inner = el.shadowRoot.elementFromPoint(pt.x, pt.y)) && inner !== el; ) el = inner;
       player?.renderer.pointer(el, pt.down);
     };
@@ -976,7 +1048,9 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         (e: MouseEvent) => {
           pt = { x: e.clientX, y: e.clientY, down: true };
           player?.renderer.pointer(origin(e), true);
-          if (!hasControl) return;
+          // A <select>'s picker is browser UI, never in the page's DOM: the replica's own
+          // select opens the viewer's native picker, and the choice goes to the page.
+          if (!hasControl || picker(origin(e))) return;
           down = true;
           // Native selection and :active stay local. Editing focus only where typing is
           // predicted (text inputs, textareas); other widgets are the page's alone.
@@ -997,6 +1071,19 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         },
         false,
       );
+      r("change", (e: Event) => {
+        const el = origin(e);
+        if (!hasControl || !picker(el)) return;
+        const id = rid(el);
+        const o = el.options[el.selectedIndex];
+        if (id === null || !o) return;
+        flush();
+        const op: ChoiceOp = { k: "choice", s: UNSENT, id, i: el.selectedIndex };
+        ops.push(op);
+        if (sendInput({ k: "choice", id, i: op.i, v: o.value, label: o.text })) op.s = inputSeq;
+        else ops.splice(ops.indexOf(op), 1);
+        reconcile();
+      });
       r("mouseout", (e: MouseEvent) => {
         if (e.relatedTarget) return;
         pt = null;

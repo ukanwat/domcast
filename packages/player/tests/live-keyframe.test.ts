@@ -128,6 +128,88 @@ describe("live: a keyframe of the same document", () => {
     expect(rd().querySelector("p")!.textContent).toBe("two");
   });
 
+  it("a <style> whose text becomes an asset still on the way keeps its text until it lands", async () => {
+    ws.push(frame(0x02, 2, page(0, 100, [[20, "style", {}, [[21, "#t", "p { color: red; }"]]], field])));
+    await tick();
+    const style = rd().querySelector("body style")!;
+    expect(style.textContent).toContain("red");
+    ws.push(frame(0x03, 3, [[200, "mut", { epoch: 0, txt: [[21, "dcast://a/00000000000000ab"]] }]]));
+    await tick();
+    expect(style.textContent).toContain("red");
+    const css = new TextEncoder().encode("p { color: green; }");
+    const head = new TextEncoder().encode(JSON.stringify({ hash: "00000000000000ab", mime: "text/css", off: 0, total: css.length }));
+    const a = new Uint8Array(5 + 4 + head.length + css.length);
+    a[0] = 0x04;
+    new DataView(a.buffer).setUint32(5, head.length, true);
+    a.set(head, 9);
+    a.set(css, 9 + head.length);
+    ws.push(a);
+    await tick(50);
+    expect(style.textContent).toContain("green");
+  });
+
+  /** The inputs the viewer sent (INPUT frames), flattened. */
+  const sentInputs = (): Array<Record<string, unknown>> =>
+    ws.sent.filter((b) => b[0] === 0x20).flatMap((b) => JSON.parse(new TextDecoder().decode(b.subarray(5))).in);
+  const opt = (id: number, v: string, label: string, attrs: Record<string, string> = {}): N => [id, "option", { value: v, ...attrs }, [[id + 1, "#t", label]]];
+
+  it("a <select> opens the viewer's own picker; the choice goes to the page and rolls back if the page refuses it", async () => {
+    ws.push(frame(0x02, 2, page(0, 100, [[30, "select", { name: "s" }, [opt(31, "a", "A"), opt(33, "b", "B")]], [40, "select", { multiple: "" }, [opt(41, "x", "X")]]], { inputs: [{ id: 30, sel: 0 }] })));
+    await tick();
+    const [sel, multi] = [...rd().querySelectorAll("select")];
+    const before = sentInputs().length;
+    const down = new MouseEvent("mousedown", { bubbles: true, cancelable: true, composed: true, buttons: 1 });
+    sel.dispatchEvent(down);
+    expect(down.defaultPrevented).toBe(false); // the native picker opens
+    expect(sentInputs().slice(before).filter((i) => i.k === "mouse" && i.t === "mousePressed")).toEqual([]); // the page's (invisible) picker does not
+    sel.selectedIndex = 1;
+    sel.dispatchEvent(new Event("change", { bubbles: true }));
+    const choice = sentInputs().find((i) => i.k === "choice")!;
+    expect(choice).toMatchObject({ k: "choice", id: 30, i: 1, v: "b", label: "B" });
+    // A frame from before the page applied it does not undo the prediction.
+    ws.push(frame(0x03, 3, [[200, "inp", { epoch: 0, id: 30, sel: 0 }]]));
+    await tick();
+    expect(sel.selectedIndex).toBe(1);
+    // Acked while the page still shows option 0 (it refused: its list changed): rolled back.
+    const s = JSON.parse(new TextDecoder().decode(ws.sent.filter((b) => b[0] === 0x20).at(-1)!.subarray(5))).s;
+    ws.push(frame(0x27, 3, { s, seq: null }));
+    await tick();
+    expect(sel.selectedIndex).toBe(0);
+    // A list box (multiple / size > 1) is part of the page: a plain press, no picker path.
+    const press = new MouseEvent("mousedown", { bubbles: true, cancelable: true, composed: true, buttons: 1 });
+    multi.dispatchEvent(press);
+    expect(press.defaultPrevented).toBe(true);
+    expect(sentInputs().some((i) => i.k === "mouse" && i.t === "mousePressed")).toBe(true);
+  });
+
+  it("the page's JS dialog is drawn by the viewer; the answer goes to the page", async () => {
+    ws.push(frame(0x29, 2, { dialog: { type: "prompt", message: "Name?", default: "x", url: "https://a.test/" } }));
+    await tick();
+    const veil = mount.querySelector("[data-dc-dialog]") as HTMLElement;
+    expect(veil?.textContent).toContain("Name?");
+    const input = veil.querySelector("input")!;
+    expect(input.value).toBe("x");
+    input.value = "bob";
+    [...veil.querySelectorAll("button")].find((b) => b.textContent === "OK")!.click();
+    expect(sentInputs().at(-1)).toEqual({ k: "dialog", accept: true, text: "bob" });
+    expect(mount.querySelector("[data-dc-dialog]")).toBeNull();
+    // A confirm, closed by the page (answered elsewhere): the viewer's copy goes too.
+    ws.push(frame(0x29, 3, { dialog: { type: "confirm", message: "Sure?" } }));
+    await tick();
+    expect([...mount.querySelectorAll("[data-dc-dialog] button")].map((b) => b.textContent)).toEqual(["Cancel", "OK"]);
+    ws.push(frame(0x29, 4, { dialog: null }));
+    await tick();
+    expect(mount.querySelector("[data-dc-dialog]")).toBeNull();
+  });
+
+  it("an add under the document itself (another document's content in this epoch) is not applied", async () => {
+    const html = rd().documentElement;
+    ws.push(frame(0x03, 2, [[100, "mut", { epoch: 0, add: [{ p: 0, n: [50, "head", {}, []] }, { p: 0, prev: 50, n: [51, "#t", "\n"] }] }]]));
+    await tick();
+    expect(rd().documentElement).toBe(html);
+    expect(rd().querySelector("input")).not.toBeNull();
+  });
+
   it("a new document is rebuilt", async () => {
     const input = rd().querySelector("input")!;
     ws.push(frame(0x02, 2, page(1, 5000, [field])));

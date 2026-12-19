@@ -49,7 +49,7 @@ export async function decodeAssetBytes(bytes: Uint8Array, enc: string | undefine
  */
 async function gunzip(gzBytes: Uint8Array, maxBytes: number, what: string): Promise<Uint8Array> {
   if (typeof DecompressionStream === "undefined") {
-    throw new Error("DecompressionStream('gzip') is required to decode .dcast files");
+    throw new Error("DecompressionStream is required for .dcast");
   }
   const n = gzBytes.byteLength;
   const declared = n < 18 ? -1 : new DataView(gzBytes.buffer, gzBytes.byteOffset + n - 4, 4).getUint32(0, true);
@@ -70,9 +70,11 @@ async function gunzip(gzBytes: Uint8Array, maxBytes: number, what: string): Prom
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
+    // More than declared: stop at once (the check below rejects it).
     if (len + value.byteLength > declared) {
       reader.cancel().catch(() => {});
-      throw new Error(`INVALID_DCAST: ${what} size != declared ${declared} B`);
+      len = -1;
+      break;
     }
     out.set(value, len);
     len += value.byteLength;
@@ -101,7 +103,7 @@ export async function decodeDcastBuffer(
 
   for (let i = 0; i < 8; i++) {
     if (bytes[i] !== DCAST_MAGIC[i]) {
-      throw new Error("Invalid .dcast magic/version header: expected DCAST\\x01\\x00\\x00");
+      throw new Error("Invalid .dcast magic: expected DCAST\\x01\\x00\\x00");
     }
   }
 

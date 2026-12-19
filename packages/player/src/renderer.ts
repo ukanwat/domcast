@@ -1137,7 +1137,8 @@ export class DcastRenderer {
       const emptyAdopted = new Map<number, StyleSheetRecord>();
       for (const entry of m.add) {
         const parent = this.#nodeMap.get(entry.p);
-        if (!parent) continue;
+        // A document holds its doctype and one root element, which only keyframes set.
+        if (!parent || parent.nodeType === 9) continue;
         const n = entry.n;
 
         if (n[1] === "#s" && parent.nodeType === 1) {
@@ -1698,21 +1699,23 @@ export class DcastRenderer {
     return out;
   }
 
-  /** The text of a recorded stylesheet value, sanitized: inline text, or a `text/css` asset's. */
-  #cssOf(v: string): string {
+  /** The text of a recorded stylesheet value, sanitized: inline text, or a `text/css` asset's
+   *  (undefined until it lands: the text shown stays, a style never goes blank in between). */
+  #cssOf(v: string): string | undefined {
     const h = sheetTextRef(v);
     if (h === null) return sanitizeCss(v, this.#resolveUrl);
     const text = this.#cssTexts.get(h);
     if (text !== undefined) return sanitizeCss(text, this.#resolveUrl);
     this.#tracker?.miss(h, true);
-    return "";
   }
 
   /** Sets a stylesheet's text from its recorded value; returns the CSS applied. */
   #setSheetText(target: HTMLStyleElement | CSSStyleSheet, v: string): string {
     let out = "";
     this.#track(target, () => {
-      out = this.#cssOf(v);
+      const c = this.#cssOf(v);
+      if (c === undefined && (isConstructedSheet(target) ? target.cssRules.length : target.textContent)) return;
+      out = c ?? "";
       if (isConstructedSheet(target)) target.replaceSync(out);
       else target.textContent = out;
     }, () => this.#setSheetText(target, v), target);
@@ -1723,7 +1726,8 @@ export class DcastRenderer {
   #setStyleText(el: Element, texts: Array<[number, string]>): void {
     const vals = texts.map((t) => t[1]);
     this.#track(el, () => {
-      el.textContent = vals.map((v) => this.#cssOf(v)).join("");
+      const css = vals.map((v) => this.#cssOf(v));
+      if (!css.includes(undefined) || !el.textContent) el.textContent = css.join("");
     });
   }
 

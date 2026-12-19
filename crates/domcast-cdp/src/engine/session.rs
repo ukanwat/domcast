@@ -145,6 +145,15 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
 
     pub async fn tick(&self) {
         let now = self.now_ms();
+        let (open, closed) = self.transport.dialog();
+        let answer = {
+            let mut e = self.engine();
+            e.set_dialog(open.as_ref(), closed.as_ref(), now);
+            open.as_ref().filter(|_| e.answers_dialogs()).map(|d| matches!(d.get("type").and_then(|t| t.as_str()), Some("alert" | "beforeunload")))
+        };
+        if let Some(accept) = answer {
+            let _ = self.transport.send(None, "Page.handleJavaScriptDialog", serde_json::json!({ "accept": accept })).await;
+        }
         let cmds = self.engine().tick(now);
         let _ = self.run_cmds(cmds, true, true).await;
     }
@@ -165,6 +174,11 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
     }
 
     /// Where the reads stand, for diagnostics.
+    /// The JS dialog the page shows, if any, as the transport saw it (see `CdpTransport::dialog`).
+    pub async fn dialog(&self) -> Option<Value> {
+        self.transport.dialog().0.map(|p| serde_json::json!({ "type": p.get("type"), "message": p.get("message"), "default": p.get("defaultPrompt"), "url": p.get("url") }))
+    }
+
     pub async fn read_debug(&self) -> Value {
         let now = self.now_ms();
         self.engine().read_debug(now)

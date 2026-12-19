@@ -667,6 +667,37 @@ fn a_document_restored_from_the_back_forward_cache_shows_at_once() {
     assert_eq!(engine.read_stats().keyframes, 2, "the restored document shows within 200 ms, with no load event");
 }
 
+/// A JS dialog is browser UI, not DOM, and blocks the page: while it is open no state read
+/// starts (state, not a timer), and it is recorded as `dialog` marks (open, then closed with the
+/// answer), so replays and agents see it.
+#[test]
+fn a_js_dialog_holds_reads_and_is_recorded() {
+    let mut page = Page { body: vec![(10, "p", "a".into())], input_value: String::new() };
+    let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    let setup = engine.setup_commands();
+    answer(&mut engine, &mut page, setup, 0);
+    tick(&mut engine, &mut page, 10);
+    tick(&mut engine, &mut page, 60);
+    assert!(engine.has_keyframe());
+    let open = json!({ "url": "https://a.test/", "message": "Sure?", "type": "confirm", "hasBrowserHandler": false, "defaultPrompt": "" });
+    engine.set_dialog(Some(&open), None, 100);
+    assert_eq!(engine.dialog().unwrap()["message"], "Sure?");
+    page.body[0].2 = "b".into();
+    engine.handle_event("DOM.characterDataModified", &json!({ "nodeId": 1010 }), 110);
+    let before = engine.read_stats().started;
+    for t in [120u64, 400, 2000, 20_000] {
+        assert!(engine.tick(t).iter().all(|c| !c.method.starts_with("DOM.") && !c.method.starts_with("Runtime.")), "no page read while the dialog is open");
+    }
+    assert_eq!(engine.read_stats().started, before);
+    engine.set_dialog(None, Some(&json!({ "result": false, "userInput": "" })), 20_100);
+    assert!(engine.dialog().is_none());
+    tick(&mut engine, &mut page, 20_200);
+    assert!(engine.read_stats().started > before, "reads resume when it closes");
+    let marks: Vec<_> = engine.sink().events.iter().filter_map(|e| match &e.payload { EventPayload::Mark(m) if m.name == "dialog" => m.data.clone(), _ => None }).collect();
+    assert_eq!(marks, [json!({ "type": "confirm", "message": "Sure?", "default": "" }), json!({ "closed": true, "accept": false, "text": "" })]);
+}
+
 /// A readiness signal (load, fonts, the first sheets read) only asks for the read that shows
 /// the document. One that arrives while that read is in flight is moot once it shows the
 /// first keyframe: the changes that follow are read as subtrees, never behind a second full
