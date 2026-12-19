@@ -157,6 +157,8 @@ export interface PtrPayload {
   label?: string;
   hover?: number[];
   focus?: number;
+  /** The focused element matches `:focus-visible`. */
+  fv?: boolean;
 }
 
 export interface SelPayload {

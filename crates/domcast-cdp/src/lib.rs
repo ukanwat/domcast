@@ -49,4 +49,4 @@ pub use render::{RenderError, RenderOpts, RenderReport, VideoFormat, render_vide
 #[cfg(feature = "native")]
 pub use server::{EphemeralServer, RequestLog};
 #[cfg(feature = "native")]
-pub use verify::{BrowserVerifyReport, VerifyBrowserError, verify_in_browser};
+pub use verify::{BrowserVerifyReport, NodeLayout, VerifyBrowserError, layout_at, verify_in_browser};

@@ -246,12 +246,23 @@ pub fn recorder_start_error(e: domcast_cdp::RecorderError) -> CliError {
             e.to_string(),
             "Pass a target id or a URL/title substring of an open tab (see http://127.0.0.1:<port>/json/list).",
         ),
+        domcast_cdp::RecorderError::NavigationFailed(_) => navigation_error(e),
         e => CliError::browser(
             "CDP_START_FAILED",
             e.to_string(),
             "Verify Chrome/Chromium is installed (or set CHROME_PATH) or check your --cdp port/URL.",
         ),
     }
+}
+
+/// The page did not load (DNS, connection, TLS, HTTP-level failure shown as Chrome's error
+/// page): exit 5, nothing is written.
+pub fn navigation_error(e: domcast_cdp::RecorderError) -> CliError {
+    CliError::browser(
+        "NAVIGATION_FAILED",
+        e.to_string(),
+        "Check the URL (DNS, network, TLS) and retry; pass --allow-error-pages to record the browser's error page on purpose.",
+    )
 }
 
 /// Entrypoint for the hidden `domcast __daemon` subprocess.

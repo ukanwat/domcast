@@ -200,6 +200,7 @@ fn make_sample_archive(with_pii: bool) -> DcastArchive {
                     tx: None,
                     ty: None,
                     loc: None,
+                    fv: None,
                 }),
             ),
             DcastEvent::new(
@@ -459,6 +460,16 @@ fn opt_patch_pii_gate_edit_concat_inspect_export_verify_skill() {
     bad_arch.write_file(&bad).unwrap();
     let out = run(&["verify", bad.to_str().unwrap(), "--json"]);
     assert_eq!(out.status.code(), Some(6));
+    // Exactly one JSON document: the result and the error together.
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let docs: Vec<serde_json::Value> = serde_json::Deserializer::from_str(&stdout)
+        .into_iter::<serde_json::Value>()
+        .collect::<Result<_, _>>()
+        .expect("stdout is JSON");
+    assert_eq!(docs.len(), 1, "{stdout}");
+    assert_eq!(docs[0]["ok"], false);
+    assert_eq!(docs[0]["error"]["code"], "VERIFY_FAILED");
+    assert_eq!(docs[0]["sanitized"], false, "the verify result is in the same document");
 
     // 10. skill show & skill install --dir
     let out = run(&["skill", "show"]);
@@ -791,6 +802,7 @@ fn mcp_stdio_initialize_list_and_call_match_cli_json() {
 
     let mut child = domcast_bin()
         .arg("mcp")
+        .env("DOMCAST_MCP_ROOT", tmp.path())
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
@@ -837,6 +849,18 @@ fn mcp_stdio_initialize_list_and_call_match_cli_json() {
     assert_eq!(missing["result"]["isError"], true);
     assert_eq!(missing["result"]["structuredContent"]["ok"], false);
     assert!(missing["result"]["structuredContent"]["error"]["hint"].is_string());
+
+    // Arguments are data and paths stay in the workspace (M16).
+    for args in [
+        serde_json::json!({ "file": "--help" }),
+        serde_json::json!({ "file": "/etc/hosts" }),
+        serde_json::json!({ "file": "../outside.dcast" }),
+    ] {
+        let r = rpc(serde_json::json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": { "name": "inspect", "arguments": args } }))
+            .unwrap();
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        assert_eq!(r["result"]["structuredContent"]["error"]["code"], "BAD_TOOL_ARGUMENTS", "{r}");
+    }
 
     let unknown = rpc(serde_json::json!({ "jsonrpc": "2.0", "id": 6, "method": "nope" })).unwrap();
     assert_eq!(unknown["error"]["code"], -32601);
@@ -957,4 +981,54 @@ async fn live_rec_coexists_with_playwright_on_the_same_tab() {
     let verify = run(&["verify", out_path.to_str().unwrap(), "--json"]);
     assert_eq!(verify.status.code(), Some(0), "verify: {}", String::from_utf8_lossy(&verify.stdout));
     server.shutdown();
+}
+
+/// A page that fails to load is a failure, not a recording of Chrome's error page: `rec`
+/// exits 5 with one JSON error and writes nothing; with `--allow-error-pages` it records the
+/// error page on purpose, and `verify` flags it.
+#[test]
+fn rec_of_an_unreachable_url_fails_unless_error_pages_are_allowed() {
+    if domcast_cdp::find_chrome_binary().is_err() {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let out_path = tmp.path().join("unreachable.dcast");
+    let out = run(&["rec", "http://127.0.0.1:1/", "--duration", "2s", "-o", out_path.to_str().unwrap(), "--json"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(5), "{stdout}");
+    let docs: Vec<Value> = serde_json::Deserializer::from_str(&stdout).into_iter::<Value>().collect::<Result<_, _>>().unwrap();
+    assert_eq!(docs.len(), 1, "{stdout}");
+    assert_eq!(docs[0]["error"]["code"], "NAVIGATION_FAILED", "{stdout}");
+    assert!(docs[0]["error"]["message"].as_str().unwrap().contains("127.0.0.1:1"));
+    assert!(!out_path.exists(), "no file for a failed navigation");
+
+    let out = run(&[
+        "rec", "http://127.0.0.1:1/", "--duration", "2s", "-o", out_path.to_str().unwrap(), "--json", "--allow-error-pages",
+    ]);
+    assert!(out_path.exists(), "recorded on purpose: {}", String::from_utf8_lossy(&out.stdout));
+    let out = run(&["verify", out_path.to_str().unwrap(), "--json"]);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(6));
+    assert!(v["violations"].as_array().unwrap().iter().any(|x| x["code"] == "ERROR_PAGE"), "{v}");
+}
+
+/// `inspect --at --boxes` shows boxes in text and JSON: geometry comes from laying the replay
+/// out at that time in Chrome (a recording stores none).
+#[test]
+fn inspect_at_boxes_shows_boxes_in_text_and_json() {
+    if domcast_cdp::find_chrome_binary().is_err() {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("sample.dcast");
+    write_sample(&path, false);
+    let out = run(&["inspect", path.to_str().unwrap(), "--at", "0s", "--boxes"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(text.contains(" box="), "{text}");
+    let out = run(&["inspect", path.to_str().unwrap(), "--at", "0s", "--boxes", "--styles", "--json"]);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let layout = v["layout"].as_object().expect("layout");
+    assert!(!layout.is_empty());
+    assert!(layout.values().any(|l| l["w"].as_f64().unwrap_or(0.0) > 0.0 && l["s"]["display"].is_string()), "{v}");
 }

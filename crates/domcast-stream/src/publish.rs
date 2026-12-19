@@ -9,13 +9,12 @@
 //! both end up pointing at the packed asset.
 
 use domcast_cdp::assets::{
-    collect_style_text_ids, is_subresource_attr, rewrite_css, rewrite_frame, rewrite_node, rewrite_single_url,
-    rewrite_srcset,
+    collect_style_text_ids, rewrite_css, rewrite_frame, rewrite_node, rewrite_url_attr,
 };
 use domcast_cdp::{infer_mime, resolve_url};
 use domcast_format::{
     ColorScheme, CssEvent, CssOp, DcastArchive, DcastDocument, DcastEvent, DcastMeta, DomNode, EventPayload,
-    FrameSnapshot, MutEvent, Viewport, VirtualDom, sanitize_document,
+    FrameSnapshot, MutEvent, UrlAttr, Viewport, VirtualDom, sanitize_document, subresource_attr,
 };
 use domcast_opt::{LivePatch, PatchSpec};
 use regex::Regex;
@@ -334,9 +333,9 @@ impl Publisher {
                     let lk = k.to_ascii_lowercase();
                     let kind = if lk == "style" {
                         Some(Kind::Css)
-                    } else if is_subresource_attr(&lower_tag, &lk, attrs, *ns) {
-                        Some(match (lk.as_str(), lower_tag.as_str()) {
-                            ("srcset", _) => Kind::Srcset,
+                    } else if subresource_attr(&lower_tag, &lk, *ns) != UrlAttr::None {
+                        Some(match (subresource_attr(&lower_tag, &lk, *ns), lower_tag.as_str()) {
+                            (UrlAttr::Srcset, _) => Kind::Srcset,
                             (_, "link") => Kind::LinkHref,
                             _ => Kind::Url,
                         })
@@ -413,8 +412,9 @@ impl Publisher {
         let map = &self.url_to_hash;
         match kind {
             Kind::Css => rewrite_css(raw, base, map, &self.css_by_url, &mut HashSet::new()),
-            Kind::Srcset => rewrite_srcset(raw, base, map),
-            Kind::Url => rewrite_single_url(raw, base, map),
+            // A URL whose bytes have not arrived stays as it is (pending; fixed up later).
+            Kind::Srcset => rewrite_url_attr(UrlAttr::Srcset, raw, base, map).unwrap_or_else(|| raw.to_string()),
+            Kind::Url => rewrite_url_attr(UrlAttr::Single, raw, base, map).unwrap_or_else(|| raw.to_string()),
             Kind::LinkHref => {
                 let mut attrs = BTreeMap::new();
                 attrs.insert("rel".to_string(), "stylesheet".to_string());
@@ -777,8 +777,8 @@ pub(crate) mod tests {
         let sheet = StyleSheetRecord { id: 50, css: "body{background:url(/bg.png)}".into(), media: None, disabled: None, adopted: None };
         let out = p.event(kf(0, frame(page(), vec![sheet], vec![])));
         let f = kf_of(&out);
-        // Unknown bytes: left as the file packer leaves them (relative) until they arrive.
-        assert_eq!(attr(&f.tree, 6, "src").as_deref(), Some("/a.png"));
+        // Unknown bytes: no URL, as the file packer's one URL rule has it, until they arrive.
+        assert_eq!(attr(&f.tree, 6, "src"), None);
         assert!(!f.sheets[0].css.contains("bg.png"));
 
         let (asset, fix) = p.asset("http://site.test/a.png", "image/png", b"\x89PNG-a");

@@ -77,7 +77,7 @@ These need no reconciliation, because the remote page never has to agree with th
 
 **Never queue stale work.**
 - *Client.* Pointer moves and wheel deltas are coalesced to one input per animation frame: the latest position, and the summed delta (scroll distance is never lost). Presses, keys and text are never dropped or reordered, and pending moves and wheel are flushed before them.
-- *Engine (general option `RecordOpts.read_pacing`).* With `ReadPacing::INTERACTIVE`, which `domcast live` and `rec --stream --control-token` use, a DOM change is read as soon as the previous read allows. An input that arrives during a read is read again right after it, and intermediate states are skipped, which state capture makes exact. Reads are capped at half the page's time (gap ≥ the last read's cost). Files keep `ReadPacing::RELAXED`, today's values.
+- *Engine (general option `RecordOpts.read_pacing`).* Since the dirty-subtree reads from feat/rust-cdp-cli, a read starts at the host's tick whenever something is dirty. Reads are cheap subtree reads; full reads are spaced to 20× their cost. `ReadPacing::INTERACTIVE` (used by `domcast live` and by `rec --stream --control-token`) ticks every 4 ms; files keep `RELAXED` (50 ms). An input that arrives during a read is read right after it, and intermediate states are skipped, which state capture makes exact.
 - *Stream.* A slow viewer gets one fresh keyframe instead of its backlog. That's unchanged.
 
 **Pages appear at once.**
@@ -164,7 +164,7 @@ Hover, menu, typing, backspace and scroll use 15 reps; navigation uses 8, with 1
 - *JS menu:* input up 77, CDP dispatch 2.3, read 7.6, frame down 80, apply 0.1, paint 8.
 - *Typing:* the remote confirmation arrives in about 2×one-way + 36 ms (read stage 36 ms, including the 33 ms reaction wait). The echo itself is local.
 
-**How Tier A got to "RTT + read":**
+**How Tier A got to "RTT + read"** (measured before the engine got dirty-subtree reads):
 - *Engine read cadence.* The read stage was 55–240 ms on a debug build and about 80 ms on a release build with `RELAXED` pacing (30 ms coalesce, 50 ms minimum gap, 50 ms host tick). It's 7–10 ms with `INTERACTIVE`. A state read of the test page costs 5–15 ms, so a gap of 1× the last read's cost keeps reads under half the page's time.
 
 **Prediction corrections** (an ack whose page value differs from what the viewer showed; every final value equals the page's):

@@ -26,7 +26,6 @@ use std::time::Duration;
 const PLAYER_MIN_JS: &str = include_str!("../../domcast-cli/assets/player.min.js");
 const W: u32 = 1280;
 const H: u32 = 800;
-const MIN_T0_RATIO: f64 = 0.90;
 const SANITIZED: &[&str] = &["script", "noscript", "object", "embed", "applet", "base", "frame", "frameset"];
 
 struct Site {
@@ -293,6 +292,10 @@ struct SiteResult {
     replay_elements: usize,
     element_ratio: f64,
     word_ratio: f64,
+    /// Replay at t=0 against the recorded first keyframe (must be exact).
+    t0_kf_ratio: f64,
+    /// Replay at t=0 against the final state (information: pages keep loading after their
+    /// first keyframe, e.g. lazy sections).
     t0_word_ratio: f64,
     ssim: f64,
     self_check: String,
@@ -416,17 +419,30 @@ html, body {{ margin: 0; padding: 0; width: {W}px; height: {H}px; overflow: hidd
         replay_elements: end.elements(),
         element_ratio: end.element_ratio(&truth),
         word_ratio: end.word_ratio(&truth),
+        t0_kf_ratio: {
+            let first = archive.doc.events.iter().find_map(|e| match &e.payload {
+                domcast_format::EventPayload::Kf(k) => Some(&k.frame.tree),
+                _ => None,
+            });
+            let mut kf = Metrics::default();
+            metrics_from_tree(first.expect("first keyframe"), &mut kf, true);
+            t0.word_ratio(&kf).min(t0.element_ratio(&kf))
+        },
         t0_word_ratio: t0.word_ratio(&truth),
         ssim: ssim(&live_png, &end_png),
         self_check: check
             .map(|c| format!("{} ({}/{})", if c.ok { "ok" } else { "DRIFT" }, c.replayed_nodes, c.expected_nodes))
             .unwrap_or_else(|| "-".into()),
         reads: format!(
-            "{} reads, avg {:.0} ms, max {} ms, {} retried",
+            "{} reads ({} subtree, {} full), avg {:.0} ms, max {} ms, max lag {} ms, late {}, drift {}",
             r.reads,
+            r.subtree_reads,
+            r.full_reads,
             r.total_ms as f64 / r.reads.max(1) as f64,
             r.max_ms,
-            r.retries
+            r.max_lag_ms,
+            r.late_reads,
+            r.drift
         ),
         side_png,
     }
@@ -441,19 +457,20 @@ async fn live_site_fidelity() {
     let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fidelity");
     std::fs::create_dir_all(&out).unwrap();
     let mut rows = vec![
-        "| site | final-state elements | replay elements | element ratio | word ratio (end) | word ratio (t=0) | SSIM live/end | self-check | state reads | side-by-side |".to_string(),
-        "|---|---|---|---|---|---|---|---|---|---|".to_string(),
+        "| site | final-state elements | replay elements | element ratio | word ratio (end) | t=0 vs first kf | t=0 vs final (info) | SSIM live/end | self-check | state reads | side-by-side |".to_string(),
+        "|---|---|---|---|---|---|---|---|---|---|---|".to_string(),
     ];
     let mut failures = Vec::new();
     for site in sites() {
         let r = run_site(&site, &out).await;
         let row = format!(
-            "| {} | {} | {} | {:.4} | {:.4} | {:.3} | {:.3} | {} | {} | {} |",
+            "| {} | {} | {} | {:.4} | {:.4} | {:.4} | {:.3} | {:.3} | {} | {} | {} |",
             r.name,
             r.live_elements,
             r.replay_elements,
             r.element_ratio,
             r.word_ratio,
+            r.t0_kf_ratio,
             r.t0_word_ratio,
             r.ssim,
             r.self_check,
@@ -462,7 +479,7 @@ async fn live_site_fidelity() {
         );
         eprintln!("{row}");
         rows.push(row);
-        if r.element_ratio < 1.0 || r.word_ratio < 1.0 || r.t0_word_ratio < MIN_T0_RATIO || !r.self_check.starts_with("ok") {
+        if r.element_ratio < 1.0 || r.word_ratio < 1.0 || r.t0_kf_ratio < 1.0 || !r.self_check.starts_with("ok") {
             failures.push(r.name.clone());
         }
     }

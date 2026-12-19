@@ -563,6 +563,7 @@ impl Hub {
                     label: None,
                     hover: Some(cur.hover.clone()),
                     focus: cur.focus,
+                    fv: None,
                     tx: None,
                     ty: None,
                     loc: None,

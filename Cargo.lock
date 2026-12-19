@@ -520,6 +520,7 @@ dependencies = [
  "domcast-opt",
  "domcast-stream",
  "futures-util",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",

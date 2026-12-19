@@ -159,3 +159,77 @@ async fn b5_checkbox_state_survives_iframes() {
         .collect();
     assert!(kf_inputs.iter().all(|n| *n >= 3), "{kf_inputs:?}");
 }
+
+/// B2: on a large page, a small change costs a small read: every state of a 100 ms counter is
+/// recorded (not one per O(page) read), each stamped when it was read, and nothing waits past
+/// the lag bound.
+#[test]
+fn b2_changes_on_large_pages_are_read_where_they_happen() {
+    const STACK: usize = 512 * 1024 * 1024;
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(STACK)
+                .build()
+                .unwrap()
+                .block_on(b2_large_page())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn b2_large_page() {
+    if find_chrome_binary().is_err() {
+        return;
+    }
+    // DOMCAST_B2_ROWS: page size (each row is 9 nodes; the review measured up to 51k nodes).
+    let n: usize = std::env::var("DOMCAST_B2_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(2500);
+    let rows: String = (0..n).map(|i| format!("<tr><td>{i}</td><td>a{i}</td><td>b{i}</td><td>c{i}</td></tr>")).collect();
+    let page = format!(
+        "<!doctype html><title>big</title><div id=t>0</div><table>{rows}</table>\
+         <script>let i=0;setInterval(()=>{{t.textContent=++i}},100)</script>"
+    );
+    let server = EphemeralServer::start(routes(&[("/", "text/html; charset=utf-8", &page)])).await.unwrap();
+    let (archive, report) = record(&format!("{}/", server.base_url), 5000).await;
+    let reads = &report.reads;
+    assert!(report.reads.last_nodes > n * 8, "large page: {} nodes", reads.last_nodes);
+    // Distinct counter values the timeline shows.
+    let mut seen = std::collections::BTreeSet::new();
+    for e in &archive.doc.events {
+        if let EventPayload::Mut(m) = &e.payload {
+            for (_, text) in &m.txt {
+                if let Ok(n) = text.parse::<u32>() {
+                    seen.insert(n);
+                }
+            }
+            for a in &m.add {
+                if let domcast_format::DomNode::Text { text, .. } = &a.n
+                    && let Ok(n) = text.parse::<u32>()
+                {
+                    seen.insert(n);
+                }
+            }
+        }
+    }
+    let span = seen.iter().next_back().copied().unwrap_or(0) - seen.iter().next().copied().unwrap_or(0) + 1;
+    eprintln!("B2: {} of {span} counter states, reads {reads:?}", seen.len());
+    // Between the first and the last diff (the first keyframe's read is excluded).
+    assert!(span >= 25, "the counter ran: {span}");
+    // Changes are read where they happen: one subtree read per change, each a small fraction
+    // of a whole-page read (a ratio, so it holds however loaded the machine is).
+    assert!(reads.subtree_reads + reads.full_reads >= seen.len() as u64, "{reads:?}");
+    assert!(reads.subtree_reads > 4 * reads.full_reads, "{reads:?}");
+    let per_subtree = reads.subtree_ms as f64 / reads.subtree_reads.max(1) as f64;
+    let per_full = reads.full_ms as f64 / reads.full_reads.max(1) as f64;
+    assert!(per_subtree * 10.0 < per_full, "subtree read {per_subtree:.1} ms vs full read {per_full:.1} ms");
+    // Capture rate and lag bound: properties of the shipped (optimized) engine.
+    if !cfg!(debug_assertions) {
+        assert!(seen.len() * 10 >= span as usize * 9, "{} of {span} states recorded", seen.len());
+        assert_eq!(reads.late_reads, 0, "{reads:?}");
+    }
+    assert_eq!(reads.drift, 0, "{reads:?}");
+    assert!(report.self_check.unwrap().ok);
+}

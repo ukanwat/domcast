@@ -3,8 +3,6 @@ use regex::Regex;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;
 
-static CSS_URL_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?i)url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"']*))\s*\)"#).unwrap());
 
 static FONT_FAMILY_DECL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)font-family\s*:\s*([^;}]+)").unwrap());
@@ -36,26 +34,12 @@ const GENERIC_FAMILIES: &[&str] = &[
     "revert-layer",
 ];
 
-/// Rewrites CSS `url(...)` references using a lookup map of `old_url -> new_url`.
+/// Rewrites CSS URLs (every URL token) using a lookup map of `old_url -> new_url`.
 pub fn rewrite_css_asset_urls(css: &str, url_map: &HashMap<String, String>) -> String {
     if url_map.is_empty() {
         return css.to_string();
     }
-    CSS_URL_RE
-        .replace_all(css, |cap: &regex::Captures<'_>| {
-            let inner = cap
-                .get(1)
-                .or_else(|| cap.get(2))
-                .or_else(|| cap.get(3))
-                .map(|m| m.as_str().trim())
-                .unwrap_or("");
-            if let Some(new_url) = url_map.get(inner) {
-                format!("url(\"{new_url}\")")
-            } else {
-                cap[0].to_string()
-            }
-        })
-        .into_owned()
+    domcast_format::map_css_urls(css, |u| Some(url_map.get(u.trim()).cloned().unwrap_or_else(|| u.to_string())))
 }
 
 /// Augments `:hover`, `:focus`, `:focus-visible`, and `:active` selectors so virtual
@@ -171,6 +155,8 @@ fn augment_selector_list(header: &str) -> String {
     };
     let core = header.trim();
 
+    // Idempotent: a mapped selector already in the list (a previous pass) is not added again.
+    let existing: std::collections::HashSet<&str> = split_selectors(core).into_iter().map(|s| s.trim()).collect();
     let mut result = Vec::new();
     for sel in split_selectors(core) {
         let s = sel.trim();
@@ -187,12 +173,12 @@ fn augment_selector_list(header: &str) -> String {
                 _ => cap[0].to_string(),
             });
             let mapped_s = mapped.into_owned();
-            if mapped_s != s {
+            if mapped_s != s && !existing.contains(mapped_s.as_str()) && !result.contains(&mapped_s) {
                 result.push(mapped_s);
             }
             if s.contains(":focus-visible") {
                 let focus_fallback = s.replace(":focus-visible", ".dc-focus");
-                if focus_fallback != s && !result.contains(&focus_fallback) {
+                if focus_fallback != s && !existing.contains(focus_fallback.as_str()) && !result.contains(&focus_fallback) {
                     result.push(focus_fallback);
                 }
             }

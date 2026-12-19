@@ -30,8 +30,6 @@ impl EventSink for Collect {
 struct Page {
     body: Vec<(u64, &'static str, String)>,
     input_value: String,
-    /// Applied right after the next `StructureA` answer (a DOM change racing the read).
-    race: Option<Vec<(u64, &'static str, String)>>,
 }
 
 impl Page {
@@ -65,6 +63,14 @@ impl Page {
     }
 }
 
+/// The node with `backendNodeId == id` in a CDP node tree.
+fn find_node(v: &Value, id: u64) -> Option<Value> {
+    if v.get("backendNodeId").and_then(|b| b.as_u64()) == Some(id) {
+        return Some(v.clone());
+    }
+    v.get("children")?.as_array()?.iter().find_map(|c| find_node(c, id))
+}
+
 /// Answers the engine's commands like a tiny browser; returns how many state reads ran.
 fn answer(engine: &mut RecorderEngine<Collect>, page: &mut Page, cmds: Vec<CdpCommand>, now: u64) -> usize {
     let mut queue = cmds;
@@ -73,18 +79,24 @@ fn answer(engine: &mut RecorderEngine<Collect>, page: &mut Page, cmds: Vec<CdpCo
         let cmd = queue.remove(0);
         let result: Option<Value> = match cmd.followup {
             Followup::StructureA => {
-                let d = page.document();
-                if let Some(body) = page.race.take() {
-                    page.body = body;
-                }
-                Some(d)
-            }
-            Followup::StructureB => {
                 reads += 1;
                 Some(page.document())
             }
             Followup::Values => Some(page.snapshot()),
-            Followup::Metrics => Some(json!({ "cssVisualViewport": { "pageX": 0, "pageY": 120 } })),
+            Followup::Metrics | Followup::SubtreeStructureDone => Some(json!({ "cssVisualViewport": { "pageX": 0, "pageY": 120 } })),
+            Followup::Subtree { root } => {
+                reads += 1;
+                find_node(&page.document()["root"], u64::from(root)).map(|n| json!({ "node": n }))
+            }
+            Followup::NodeContent { id } => find_node(&page.document()["root"], u64::from(id)).map(|mut n| {
+                n.as_object_mut().unwrap().remove("children");
+                json!({ "node": n })
+            }),
+            Followup::Take { .. } => Some(json!({ "result": { "objectId": "handle-20" } })),
+            Followup::Node { .. } => Some(json!({ "node": { "backendNodeId": 20 } })),
+            Followup::ValueObject { id } => Some(json!({ "object": { "objectId": format!("node-{id}") } })),
+            Followup::ValueRead { .. } => Some(json!({ "result": { "value": { "v": page.input_value, "x": 0, "y": 0 } } })),
+            Followup::SubtreeDone | Followup::Scrollbar => Some(json!({ "result": { "value": 0 } })),
             Followup::ReadyState => Some(json!({ "result": { "value": "complete" } })),
             Followup::Fonts => Some(json!({ "result": { "value": "loaded" } })),
             Followup::ResponseBody { .. } => Some(json!({ "body": "iVBORw0KGgo=", "base64Encoded": true })),
@@ -111,32 +123,48 @@ fn state_reads_stream_kf_diffs_and_self_check() {
     let mut page = Page {
         body: vec![(10, "p", "hello".into()), (20, "input", String::new())],
         input_value: String::new(),
-        race: None,
     };
     let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
     let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
     let setup = engine.setup_commands();
     answer(&mut engine, &mut page, setup, 0);
+    // The interaction reporter's isolated world (value reads run there).
+    engine.handle_event(
+        "Runtime.executionContextCreated",
+        &json!({ "context": { "id": 7, "name": "domcast", "auxData": { "frameId": "" } } }),
+        5,
+    );
     tick(&mut engine, &mut page, 10); // fonts become ready
     assert_eq!(tick(&mut engine, &mut page, 100), 1, "first state read");
     assert!(engine.has_keyframe(), "ready page: first state read is the keyframe");
 
-    // App changes: text edit, a new subtree, a typed value. Only a trigger reaches the engine.
+    // App changes: text edit, a new subtree, a typed value. Events say where; the engine
+    // re-reads just there.
+    let full_before = engine.read_stats().full_reads;
     page.body[0].2 = "hello world".into();
     page.body.push((30, "section", "new".into()));
     page.input_value = "typed".into();
     engine.handle_event("DOM.characterDataModified", &json!({ "nodeId": 1010 }), 150);
-    assert_eq!(tick(&mut engine, &mut page, 200), 1);
+    let inserted = json!({ "parentNodeId": 6, "previousNodeId": 20, "node": { "nodeId": 30, "backendNodeId": 30, "nodeType": 1, "localName": "section", "childNodeCount": 1 } });
+    let pushes = engine.handle_event("DOM.childNodeInserted", &inserted, 150);
+    assert!(pushes.iter().any(|c| c.method == "DOM.requestChildNodes"), "new node's children get pushed");
+    let typed = engine.handle_event("Runtime.bindingCalled", &json!({ "name": "__dcIx", "payload": "{\"k\":\"i\",\"s\":1}" }), 160);
+    answer(&mut engine, &mut page, typed, 160);
+    assert_eq!(tick(&mut engine, &mut page, 200), 1, "one subtree read (body), not a full read");
+    assert_eq!(engine.read_stats().subtree_reads, 1);
+    assert_eq!(engine.read_stats().full_reads, full_before);
 
-    // A change lands *between* the two structure reads: the read is retried, not accepted.
-    page.race = Some(vec![(10, "p", "raced".into()), (20, "input", String::new())]);
-    engine.handle_event("DOM.childNodeRemoved", &json!({}), 300);
-    assert_eq!(tick(&mut engine, &mut page, 400), 2, "inconsistent read retried once");
-    assert_eq!(engine.read_stats().retries, 1);
+    // A change racing a read is reported by its DOM event and read as a subtree right after.
+    page.body[0].2 = "raced".into();
+    engine.handle_event("DOM.characterDataModified", &json!({ "nodeId": 1010 }), 300);
+    tick(&mut engine, &mut page, 400);
+    assert_eq!(engine.read_stats().subtree_reads, 2, "a text change reads just that node");
 
-    // A change with no CDP event at all is still caught by the heartbeat read.
+    // A change with no CDP event at all is still caught by the heartbeat read, and reported
+    // as drift (the event-driven path missed it).
     page.body[0].2 = "silent".into();
     assert_eq!(tick(&mut engine, &mut page, 1500), 1, "heartbeat read");
+    assert_eq!(engine.read_stats().drift, 1);
 
     let fin = engine.finalize_commands();
     answer(&mut engine, &mut page, fin, 1600);
@@ -149,6 +177,9 @@ fn state_reads_stream_kf_diffs_and_self_check() {
     let muts: Vec<_> = sink.events.iter().filter_map(|e| match &e.payload { EventPayload::Mut(m) => Some(m.clone()), _ => None }).collect();
     assert!(muts[0].txt.contains(&(1010, "hello world".to_string())), "{muts:?}");
     assert!(muts[0].add.iter().any(|a| a.n.id() == 30));
+    assert!(muts.iter().any(|m| m.txt.contains(&(1010, "raced".to_string()))));
+    let first_mut_t = sink.events.iter().find(|e| matches!(e.payload, EventPayload::Mut(_))).unwrap().t;
+    assert_eq!(first_mut_t, engine.timeline_ms(200), "stamped at the read's start");
     assert!(muts.iter().any(|m| m.txt.contains(&(1010, "silent".to_string()))));
     assert!(sink.events.iter().any(|e| matches!(&e.payload, EventPayload::Inp(i) if i.id == 20 && i.val.as_deref() == Some("typed"))));
     assert!(sink.events.iter().any(|e| matches!(&e.payload, EventPayload::Scr(s) if s.id == 0 && s.y == 120.0)) || {
@@ -163,7 +194,7 @@ fn state_reads_stream_kf_diffs_and_self_check() {
 
 #[test]
 fn archive_sink_self_check_replays_to_final_state() {
-    let mut page = Page { body: vec![(10, "p", "a".into())], input_value: String::new(), race: None };
+    let mut page = Page { body: vec![(10, "p", "a".into())], input_value: String::new() };
     let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
     let mut engine = RecorderEngine::new(opts, "2026-12-21T00:00:00Z");
     let run = |engine: &mut RecorderEngine, cmds: Vec<CdpCommand>, page: &mut Page, now: u64| {
@@ -172,7 +203,7 @@ fn archive_sink_self_check_replays_to_final_state() {
         while !q.is_empty() {
             let cmd = q.remove(0);
             let r = match cmd.followup {
-                Followup::StructureA | Followup::StructureB => Some(page.document()),
+                Followup::StructureA => Some(page.document()),
                 Followup::Values => Some(page.snapshot()),
                 Followup::ReadyState => Some(json!({ "result": { "value": "complete" } })),
                 Followup::Fonts => Some(json!({ "result": { "value": "loaded" } })),
@@ -204,4 +235,86 @@ fn archive_sink_self_check_replays_to_final_state() {
     let check = pending.self_check.clone().expect("self-check ran");
     assert!(check.ok && !check.corrected, "{check:?}");
     assert_eq!(check.expected_nodes, check.replayed_nodes);
+}
+
+/// A child session whose reads fail (gone or unreachable) never makes the engine spin: the
+/// frame is marked unavailable until it attaches again, and the failure is counted.
+#[test]
+fn failing_child_session_reads_do_not_spin() {
+    let mut page = Page { body: vec![(10, "p", "a".into())], input_value: String::new() };
+    let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    let setup = engine.setup_commands();
+    answer(&mut engine, &mut page, setup, 0);
+    tick(&mut engine, &mut page, 10);
+    tick(&mut engine, &mut page, 60);
+    assert!(engine.has_keyframe());
+
+    let attached = json!({ "sessionId": "S1", "targetInfo": { "type": "iframe", "targetId": "F1" }, "waitingForDebugger": true });
+    let cmds = engine.handle_event("Target.attachedToTarget", &attached, 100);
+    let mut child_sends = 0;
+    // Every command on the child session fails.
+    let mut run = |engine: &mut RecorderEngine<Collect>, cmds: Vec<CdpCommand>, now: u64, sends: &mut usize| {
+        let mut q = cmds;
+        while !q.is_empty() {
+            let cmd = q.remove(0);
+            let more = if cmd.session.is_some() {
+                *sends += 1;
+                engine.handle_response(cmd.followup, Err(()), now)
+            } else {
+                let mut sub = vec![cmd];
+                answer(engine, &mut page, std::mem::take(&mut sub), now);
+                Vec::new()
+            };
+            for (i, c) in more.into_iter().enumerate() {
+                q.insert(i, c);
+            }
+        }
+    };
+    run(&mut engine, cmds, 100, &mut child_sends);
+    // Child DOM events keep arriving (e.g. queued before it went away).
+    for now in (150..1650).step_by(50) {
+        engine.handle_event_from(Some("S1"), "DOM.childNodeInserted", &json!({}), now);
+        let cmds = engine.tick(now);
+        run(&mut engine, cmds, now, &mut child_sends);
+    }
+    eprintln!("child sends in 1.5 s: {child_sends}, stats {:?}", engine.read_stats());
+    assert!(child_sends <= 12, "{child_sends} child sends in 1.5 s");
+    assert_eq!(engine.read_stats().unreadable_frames, 1);
+}
+
+/// M13: a heartbeat re-reads every state class (sheets and top layer too), so a missed event
+/// cannot leave them stale.
+#[test]
+fn heartbeat_rereads_sheets_and_top_layer() {
+    let mut page = Page { body: vec![(10, "p", "a".into())], input_value: String::new() };
+    let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    let setup = engine.setup_commands();
+    answer(&mut engine, &mut page, setup, 0);
+    tick(&mut engine, &mut page, 10);
+    tick(&mut engine, &mut page, 60);
+    assert!(engine.has_keyframe());
+    let added = json!({ "header": { "styleSheetId": "S1", "origin": "regular", "ownerNode": 4, "sourceURL": "", "isConstructed": false, "disabled": false } });
+    let cmds = engine.handle_event("CSS.styleSheetAdded", &added, 100);
+    answer(&mut engine, &mut page, cmds, 100);
+
+    // Only commands, no events: what does the next heartbeat read?
+    let mut methods = Vec::new();
+    let mut q = engine.tick(2000);
+    while !q.is_empty() {
+        let cmd = q.remove(0);
+        methods.push(cmd.method.clone());
+        let more = match cmd.followup {
+            Followup::StructureA => engine.handle_response(cmd.followup, Ok(&page.document()), 2000),
+            Followup::Values => engine.handle_response(cmd.followup, Ok(&page.snapshot()), 2000),
+            f => engine.handle_response(f, Err(()), 2000),
+        };
+        for (i, c) in more.into_iter().enumerate() {
+            q.insert(i, c);
+        }
+    }
+    assert!(methods.iter().any(|m| m == "DOM.getDocument"), "{methods:?}");
+    assert!(methods.iter().any(|m| m == "CSS.getStyleSheetText"), "sheets re-read: {methods:?}");
+    assert!(methods.iter().any(|m| m == "DOM.getTopLayerElements"), "top layer re-read: {methods:?}");
 }

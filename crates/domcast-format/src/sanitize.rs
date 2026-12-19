@@ -2,9 +2,7 @@ use crate::codec::DcastArchive;
 use crate::schema::{
     DcastDocument, DomNode, EventPayload, FLAG_SANITIZED, FrameSnapshot, StyleSheetRecord,
 };
-use regex::Regex;
 use std::collections::BTreeMap;
-use std::sync::LazyLock;
 
 /// Element tags unconditionally dropped (including subtrees) per `SCHEMA.md` §5.
 pub const FORBIDDEN_TAGS: &[&str] = &[
@@ -22,8 +20,6 @@ pub const URI_ATTRS: &[&str] = &[
     "data",
 ];
 
-static CSS_URL_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?i)url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"']*))\s*\)"#).unwrap());
 
 /// Statistics describing what the sanitizer removed or neutralized.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -99,42 +95,25 @@ pub fn is_external_http_url(raw: &str) -> bool {
     norm.starts_with("http://") || norm.starts_with("https://")
 }
 
-/// Extracts all raw URL values found inside CSS `url(...)` functions.
+/// Every URL in CSS text (`url(...)`, `image-set()`/`src()` strings, `@import` strings).
 pub fn extract_css_urls(css: &str) -> Vec<String> {
-    CSS_URL_RE
-        .captures_iter(css)
-        .map(|cap| {
-            cap.get(1)
-                .or_else(|| cap.get(2))
-                .or_else(|| cap.get(3))
-                .map(|m| m.as_str().trim().to_string())
-                .unwrap_or_default()
-        })
-        .collect()
+    crate::urls::css_urls(css).into_iter().map(|u| u.url.trim().to_string()).collect()
 }
 
 pub fn css_has_forbidden_uri(css: &str) -> bool {
     extract_css_urls(css).iter().any(|u| has_forbidden_uri(u))
 }
 
-/// Neutralizes forbidden schemes inside CSS `url(...)` declarations.
+/// Neutralizes forbidden schemes in every CSS URL token.
 pub fn sanitize_css(css: &str, stats: &mut SanitizeStats) -> String {
-    CSS_URL_RE
-        .replace_all(css, |cap: &regex::Captures<'_>| {
-            let inner = cap
-                .get(1)
-                .or_else(|| cap.get(2))
-                .or_else(|| cap.get(3))
-                .map(|m| m.as_str())
-                .unwrap_or("");
-            if has_forbidden_uri(inner) {
-                stats.neutralized_css_urls += 1;
-                r#"url("")"#.to_string()
-            } else {
-                cap[0].to_string()
-            }
-        })
-        .into_owned()
+    crate::urls::map_css_urls(css, |u| {
+        if has_forbidden_uri(u) {
+            stats.neutralized_css_urls += 1;
+            None
+        } else {
+            Some(u.to_string())
+        }
+    })
 }
 
 fn sanitize_srcset(value: &str, stats: &mut SanitizeStats) -> Option<String> {

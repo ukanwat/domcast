@@ -14,6 +14,7 @@ default = ["stream"]
 stream = ["dep:domcast-stream"]
 
 [dependencies]
+regex.workspace = true
 domcast-format = { path = "../domcast-format" }
 domcast-opt = { path = "../domcast-opt" }
 domcast-cdp = { path = "../domcast-cdp" }

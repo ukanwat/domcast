@@ -109,15 +109,17 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
         self.engine.lock().await.read_in_flight()
     }
 
-    /// Asks for a state read soon (see [`RecorderEngine::request_read`]).
+    /// Asks for a state read at the next tick (see [`RecorderEngine::request_read`]).
     pub async fn request_read(&self) {
-        let now = self.now_ms();
-        let cmds = self.engine.lock().await.request_read(now);
-        let _ = self.execute(cmds).await;
+        self.engine.lock().await.request_read();
     }
 
     pub async fn read_stats(&self) -> super::core::ReadStats {
         self.engine.lock().await.read_stats().clone()
+    }
+
+    pub async fn navigation_error(&self) -> Option<String> {
+        self.engine.lock().await.navigation_error().map(|s| s.to_string())
     }
 
     pub async fn has_keyframe(&self) -> bool {

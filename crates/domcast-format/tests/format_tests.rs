@@ -285,6 +285,7 @@ fn binary_roundtrip_and_asset_offsets() {
                 tx: None,
                 ty: None,
                 loc: None,
+                fv: None,
             }),
         ),
         DcastEvent::new(
@@ -596,6 +597,7 @@ fn virtual_dom_reconstruct_diff_search_playwright() {
             tx: None,
             ty: None,
             loc: None,
+            fv: None,
         }),
     ));
     doc.events.push(DcastEvent::new(
@@ -795,4 +797,78 @@ fn ptr_element_offsets_are_optional_and_round_trip() {
     assert_eq!((p.tx, p.ty), (Some(0.25), Some(1.0)));
     let again: DcastEvent = serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
     assert_eq!(again, new);
+}
+
+/// `inspect --diff` text is for people and agents: input changes read as values, never as
+/// Rust debug output.
+#[test]
+fn diff_text_formats_input_changes_without_debug_output() {
+    let d = TimelineDiff {
+        t1_ms: 0,
+        t2_ms: 1500,
+        url_before: "https://a.test/".into(),
+        url_after: "https://a.test/".into(),
+        title_before: "A".into(),
+        title_after: "A".into(),
+        dom_removed: Vec::new(),
+        dom_added: Vec::new(),
+        input_changes: vec![
+            InputDiff {
+                node_id: 7,
+                before: None,
+                after: Some(InputState { id: 7, val: Some("say \"hi\"".into()), chk: None, sel: None }),
+            },
+            InputDiff {
+                node_id: 8,
+                before: Some(InputState { id: 8, val: None, chk: Some(false), sel: None }),
+                after: Some(InputState { id: 8, val: None, chk: Some(true), sel: None }),
+            },
+            InputDiff {
+                node_id: 9,
+                before: Some(InputState { id: 9, val: None, chk: None, sel: Some(0) }),
+                after: Some(InputState { id: 9, val: None, chk: None, sel: Some(2) }),
+            },
+        ],
+        network_calls: Vec::new(),
+    };
+    let text = format_diff(&d);
+    for debug in ["Some(", "None", "InputState", "{ id"] {
+        assert!(!text.contains(debug), "{debug} in:\n{text}");
+    }
+    assert!(text.contains("input [n7]: (none) -> \"say \\\"hi\\\"\""), "{text}");
+    assert!(text.contains("input [n8]: unchecked -> checked"), "{text}");
+    assert!(text.contains("input [n9]: option #0 -> option #2"), "{text}");
+}
+
+/// One `mark` is one marker: the summary takes markers from `mark` events (the record), not
+/// from both the events and the `meta.markers` index of them.
+#[test]
+fn one_mark_is_one_marker() {
+    let mut doc = make_base_doc(simple_tree(), vec![]);
+    doc.meta.markers = vec![MarkerEntry { t: 100, name: "step".into(), label: Some("Step 1".into()), target_id: None, data: None }];
+    doc.events.push(DcastEvent::new(
+        100,
+        EventPayload::Mark(MarkEvent { name: "step".into(), label: Some("Step 1".into()), id: None, sel: None, data: None }),
+    ));
+    let s = inspect_summary(&doc);
+    assert_eq!(s.markers.len(), 1, "{:?}", s.markers);
+    // Index-only files (no mark events) still list their markers.
+    doc.events.pop();
+    assert_eq!(inspect_summary(&doc).markers.len(), 1);
+}
+
+/// M17: the verifier sees every CSS URL token, not only `url(...)`.
+#[test]
+fn verifier_flags_unpacked_urls_in_image_set_import_and_src() {
+    for css in [
+        r#".a { background-image: image-set("http://localhost:8002/imageset.png" 1x) }"#,
+        r#"@import "https://cdn.example.com/x.css";"#,
+        r#"@font-face { font-family: F; src: src("/fonts/f.woff2") }"#,
+        r#".b { background: -webkit-image-set('/rel.png' 1x) }"#,
+    ] {
+        let doc = make_base_doc(simple_tree(), vec![StyleSheetRecord { id: 1, css: css.into(), media: None, disabled: None, adopted: None }]);
+        let archive = DcastArchive { flags: FLAG_SANITIZED, doc, assets: Default::default() };
+        let v = verify_invariants(&archive);
+        assert!(v.iter().any(|v| v.code == "EXTERNAL_CSS_URL"), "{css}: {v:?}");
+    }
 }
