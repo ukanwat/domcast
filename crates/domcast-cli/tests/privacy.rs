@@ -142,7 +142,8 @@ fn start_rec(args: &[&str], log: &Path, env: &[(&str, &str)]) -> (Child, Option<
     let deadline = Instant::now() + Duration::from_secs(45);
     loop {
         let text = std::fs::read_to_string(log).unwrap_or_default();
-        let url = text.lines().find_map(|l| l.strip_prefix("domcast streaming at ").map(str::to_string));
+        // Whole lines only: the log may be read while rec is writing one.
+        let url = text.split_inclusive('\n').filter_map(|l| l.strip_suffix('\n')).find_map(|l| l.strip_prefix("domcast streaming at ").map(str::to_string));
         if text.contains("domcast: recording") && (!streaming || url.is_some()) {
             return (child, url);
         }
