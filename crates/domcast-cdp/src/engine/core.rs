@@ -26,9 +26,6 @@ pub const RESYNC_EVENT: &str = "Domcast.resync";
 /// script, media sources) and checks the event-driven path (drift).
 const HEARTBEAT_MS: u64 = 1000;
 const FULL_READ_SPACING: u64 = 20;
-/// How long events emitted before a read may still arrive after it (they travel separately from
-/// responses) before unexplained structure counts as drift.
-const DRIFT_EXPLAIN_MS: u64 = 1000;
 /// A change that waited longer than this for its read is reported (`ReadStats::late_reads`):
 /// states in between were coalesced away and the recording fails its self-check.
 pub const LAG_BOUND_MS: u64 = 500;
@@ -508,9 +505,6 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     last_release_t: u64,
 
     captured: HashSet<String>,
-    /// A heartbeat found unreported structure: (decision time, nodes whose events would
-    /// explain it).
-    pending_drift: Option<(u64, HashSet<u32>)>,
     /// The next full read must use `DOM.getDocument` (first read, new document, resync).
     need_get_document: bool,
     /// The structure read being received came from `getDocument` (its node ids are current).
@@ -652,7 +646,6 @@ impl<S: EventSink> RecorderEngine<S> {
             nav_error: None,
             loading_frames: HashSet::new(),
             need_get_document: true,
-            pending_drift: None,
             ids_from_read: false,
             pending_requests: HashMap::new(),
             net: HashMap::new(),
@@ -756,11 +749,6 @@ impl<S: EventSink> RecorderEngine<S> {
             .collect()
     }
 
-    /// A drift suspicion is waiting for events that would explain it.
-    pub fn drift_pending(&self) -> bool {
-        self.pending_drift.is_some()
-    }
-
     /// Frames still loading (a document mid-navigation is not a consistent state to end on).
     pub fn loading_frames(&self) -> usize {
         self.loading_frames.len()
@@ -851,28 +839,6 @@ impl<S: EventSink> RecorderEngine<S> {
         self.dirty.since.get_or_insert(now_ms);
     }
 
-    /// An event about `id` arrived: it explains a pending drift suspicion at `id` or at any of
-    /// its ancestors (a change deep inside a re-added subtree, e.g. a frame document, is reported
-    /// at the node that changed).
-    fn explained(&mut self, id: u32) {
-        if let Some((_, ids)) = self.pending_drift.as_mut() {
-            let mirror = &self.mirror;
-            ids.retain(|s| !mirror.is_within(id, *s));
-        }
-    }
-
-    /// A drift suspicion whose window passed with nodes still unexplained is drift.
-    fn settle_drift(&mut self, now_ms: u64, force: bool) {
-        if let Some((due, ids)) = &self.pending_drift
-            && (force || now_ms >= *due)
-        {
-            if !ids.is_empty() {
-                self.stats.drift += 1;
-            }
-            self.pending_drift = None;
-        }
-    }
-
     fn backend_of(&self, node_id: Option<u64>) -> Option<u32> {
         let n = node_id?;
         self.node_ids.get(&n).or_else(|| self.prev_node_ids.get(&n)).copied()
@@ -882,7 +848,6 @@ impl<S: EventSink> RecorderEngine<S> {
     fn mark_tree(&mut self, node_id: Option<u64>, now_ms: u64) {
         match self.backend_of(node_id) {
             Some(id) => {
-                self.explained(id);
                 self.dirty.trees.insert(id);
                 self.dirty.since.get_or_insert(now_ms);
             }
@@ -895,7 +860,6 @@ impl<S: EventSink> RecorderEngine<S> {
     fn mark_node(&mut self, node_id: Option<u64>, now_ms: u64) {
         match self.backend_of(node_id) {
             Some(id) => {
-                self.explained(id);
                 self.dirty.nodes.insert(id);
                 self.dirty.since.get_or_insert(now_ms);
             }
@@ -2220,11 +2184,7 @@ impl<S: EventSink> RecorderEngine<S> {
         {
             self.emit_kf(KfReason::Refresh, now_ms);
         } else {
-            let check_drift = self.drift_check
-                && self.dirty.trees.is_empty()
-                && self.dirty.nodes.is_empty()
-                && self.dirty.children.is_empty()
-                && !self.dirty.full;
+            let check_drift = self.drift_check && !self.dirty.full;
             self.emit_diff(now_ms, check_drift);
         }
         self.drift_check = false;
@@ -2310,20 +2270,32 @@ impl<S: EventSink> RecorderEngine<S> {
         let Some(next) = self.serialize_root() else {
             return;
         };
+        // Changes the events handled before this read reported (they explain what it finds).
+        let marks: Vec<u32> = self
+            .dirty
+            .trees
+            .iter()
+            .chain(self.dirty.nodes.iter())
+            .copied()
+            .chain(self.dirty.children.iter().filter_map(|s| self.child_sessions.get(s)).filter_map(|f| self.frame_owner(f)))
+            .collect();
         let Some(shown) = self.shown.as_mut() else {
             return;
         };
         let m: MutEvent = diff_trees(&shown.tree, &next, self.epoch);
         if check_drift && !(m.add.is_empty() && m.rem.is_empty() && m.txt.is_empty()) {
-            // No DOM event said anything changed, yet the structure did. Events emitted before
-            // this read may still be on their way (they travel separately from responses): the
-            // nodes whose events would explain the change get a moment to report; whatever stays
-            // unexplained is drift (the event-driven reads missed it; this diff corrects it).
-            let mut explain: HashSet<u32> = m.add.iter().map(|a| a.p).collect();
-            explain.extend(m.txt.iter().map(|(id, _)| *id));
+            // The read's result is handled only after every event that preceded it on the wire
+            // (ordered sends): each change it found must be explained by a change those events
+            // marked (at the node or below it). Whatever is unexplained, the event-driven reads
+            // missed: drift (this diff corrects it). No clock involved, only the wire order.
+            let mut changed: HashSet<u32> = m.add.iter().map(|a| a.p).collect();
+            changed.extend(m.txt.iter().map(|(id, _)| *id));
             let removed: HashSet<u32> = m.rem.iter().copied().collect();
-            explain.extend(parents_of(&shown.tree, &removed));
-            self.pending_drift = Some((t + DRIFT_EXPLAIN_MS, explain));
+            changed.extend(parents_of(&shown.tree, &removed));
+            let mirror = &self.mirror;
+            if changed.iter().any(|c| !marks.iter().any(|m| mirror.is_within(*m, *c))) {
+                self.stats.drift += 1;
+            }
         }
         shown.tree = next;
         self.emit_changes(m, t);
@@ -2492,7 +2464,6 @@ impl<S: EventSink> RecorderEngine<S> {
             }
             cmds.push(CdpCommand::new("Runtime.evaluate", p, Followup::Fonts));
         }
-        self.settle_drift(now_ms, false);
         if self.read.is_none() && self.subtree.is_none() {
             self.flush_held();
             let heartbeat = now_ms >= self.last_full_end + HEARTBEAT_MS.max(self.last_full_ms * FULL_READ_SPACING);
@@ -3342,13 +3313,6 @@ impl<S: EventSink> RecorderEngine<S> {
             "Target.detachedFromTarget" => self.on_detached(p, now_ms),
             // The frame is re-read as a whole (it has its own document and node ids).
             m if m.starts_with("DOM.") && m != "DOM.setChildNodes" && !self.unreadable.contains(session) => {
-                // The frame's own events explain a change of its `#f` (owner and owner's parent).
-                if let Some(owner) = self.frame_owner(&frame) {
-                    self.explained(owner);
-                    if let Some(p) = self.mirror.nodes.get(&owner).and_then(|n| n.parent) {
-                        self.explained(p);
-                    }
-                }
                 self.dirty.children.insert(session.to_string());
                 self.dirty.since.get_or_insert(now_ms);
                 Vec::new()
@@ -3735,7 +3699,6 @@ impl<S: EventSink> RecorderEngine<S> {
     /// anything still pending, then `on_end` with the metadata and the final state, which
     /// sinks use to self-check the stream.
     pub fn end(&mut self, now_ms: u64) {
-        self.settle_drift(now_ms, true);
         let now = self.stamp(now_ms);
         // A document never shown (e.g. stopped during load) is shown as it is now.
         if self.mirror.root.is_some() && self.shown.as_ref().map(|s| s.root) != self.mirror.root {
