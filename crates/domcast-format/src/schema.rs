@@ -1289,6 +1289,10 @@ pub struct TileEvent {
     /// Protected (EME) media: pixels cannot be captured; players show a placeholder.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub drm: bool,
+    /// The element is a video playing its own sound: players show its frames on the sound's
+    /// clock (`aud`). Other tiles (canvas, WebGL, silent video) show as soon as decoded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub snd: bool,
     /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
     #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
     pub extra: Extra,

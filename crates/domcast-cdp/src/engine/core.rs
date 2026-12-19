@@ -523,6 +523,11 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     last_t: u64,
     pre_kf: Vec<DcastEvent>,
     last_emit_t: u64,
+    /// The media track's latest time (tile frames, sound): see [`Self::emit_media`].
+    last_media_t: u64,
+    /// Videos playing their own sound (playing, not muted, volume above 0): their tile frames
+    /// say so (`snd`), and only those wait for the sound's clock in a player.
+    sounding: HashSet<u32>,
     origin_t: Option<u64>,
     /// Clips what the file and the stream hold to the format's DOM depth (SCHEMA.md §1).
     depth: domcast_format::DepthClamp,
@@ -744,6 +749,8 @@ impl<S: EventSink> RecorderEngine<S> {
             last_t: 0,
             pre_kf: Vec::new(),
             last_emit_t: 0,
+            last_media_t: 0,
+            sounding: HashSet::new(),
             origin_t: None,
             depth: Default::default(),
             pages: Vec::new(),
@@ -1297,10 +1304,10 @@ impl<S: EventSink> RecorderEngine<S> {
                 self.emit_asset(key.clone(), TILE_MIME, f.bytes);
                 key
             });
-            let t = self.stamp(f.now_ms);
             let epoch = self.epoch;
-            self.push(
-                t,
+            let snd = self.sounding.contains(&f.id);
+            self.emit_media(
+                f.now_ms,
                 EventPayload::Tile(TileEvent {
                     epoch,
                     id: f.id,
@@ -1311,10 +1318,23 @@ impl<S: EventSink> RecorderEngine<S> {
                     key: f.key,
                     codec: f.codec,
                     drm: f.drm,
+                    snd,
                     extra: Default::default(),
                 }),
             );
         }
+    }
+
+    /// Media events (tile frames, sound) are their own track, ordered by capture time: they go
+    /// to the sink at once, stamped with when their pixels or sound were captured, never held
+    /// behind a state read (and never pushed later by one). The two tracks are each in time
+    /// order; a file merges them (`domcast_format::sort_events`), a stream sends each as it
+    /// comes. Before the first keyframe there is no timeline yet: nothing is emitted.
+    fn emit_media(&mut self, capture_ms: u64, payload: EventPayload) {
+        let Some(origin) = self.origin_t else { return };
+        let t = capture_ms.saturating_sub(origin).max(self.last_media_t);
+        self.last_media_t = t;
+        self.sink.on_event(DcastEvent::new(t, payload));
     }
 
     /// The browser's sound output from `start_ms` (host clock), `d_ms` long, as Opus packets of
@@ -1326,8 +1346,7 @@ impl<S: EventSink> RecorderEngine<S> {
         }
         let key = format!("aud:{}", hex::encode(&Sha256::digest(&packets)[..8]));
         self.emit_asset(key.clone(), AUD_MIME, packets);
-        let t = self.stamp(start_ms);
-        self.push(t, EventPayload::Aud(AudEvent { a: key, codec: "opus".into(), sr, ch, d: d_ms, f: f_ms, extra: Default::default() }));
+        self.emit_media(start_ms, EventPayload::Aud(AudEvent { a: key, codec: "opus".into(), sr, ch, d: d_ms, f: f_ms, extra: Default::default() }));
     }
 
     /// Host CPU time spent on tiles (decode, crop, encode), in microseconds.
@@ -2631,10 +2650,19 @@ impl<S: EventSink> RecorderEngine<S> {
                 self.media_src_read.remove(&id);
             }
         }
+        let num = |key: &str| v.get(key).and_then(|x| x.as_f64());
+        // Whether it plays its own sound, from the same read (every media element's events are
+        // read, packed or not).
+        let playing = v.get("p").and_then(|x| x.as_bool()) == Some(false);
+        let muted = v.get("muted").and_then(|x| x.as_bool()) == Some(true);
+        if playing && !muted && num("vol").is_none_or(|x| x > 0.0) {
+            self.sounding.insert(id);
+        } else {
+            self.sounding.remove(&id);
+        }
         if !self.is_synced_media(id) {
             return;
         }
-        let num = |key: &str| v.get(key).and_then(|x| x.as_f64());
         let ev = MediaEvent {
             epoch: self.epoch,
             id,
@@ -4932,7 +4960,7 @@ impl<S: EventSink> RecorderEngine<S> {
             url,
             viewport,
             color_scheme: self.opts.color_scheme,
-            duration_ms: now.saturating_sub(origin).max(self.last_emit_t),
+            duration_ms: now.saturating_sub(origin).max(self.last_emit_t).max(self.last_media_t),
             pages,
             markers,
             extra: Default::default(),

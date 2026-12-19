@@ -6,10 +6,12 @@
  * and shown in its element's box as an image (no `<video>`: the same image path as files).
  * `aud` runs are decoded (WebCodecs `AudioDecoder`) and played back to back through Web Audio.
  *
- * One clock: the audio. A run of engine time `t` plays at `anchor + t`; a tile frame of time `t`
- * shows when its sound is heard, so picture and sound stay together however each was delayed on
- * the way (a frame that lands after its time shows at once: late, never reordered, and the
- * sound never waits for pictures). A run that lands after its time moves the anchor later by
+ * A picture shares the sound's clock only if it has sound: a video playing its own sound (`snd`
+ * on its frames). A run of engine time `t` plays at `anchor + t`; such a video's frame of time
+ * `t` shows when its sound is heard, so picture and sound stay together however each was
+ * delayed on the way (a frame that lands after its time shows at once: late, never reordered,
+ * and the sound never waits for pictures). Every other picture (canvas, WebGL, a muted video)
+ * shows as soon as it is decoded, in capture order. A run that lands after its time moves the anchor later by
  * that much: the playout delay is the largest lateness seen, and it shrinks again when every
  * run of a while arrived with room to spare. A late run of silence is skipped instead: it has
  * nothing to hear, so it never adds delay (a page without sound keeps the least delay). Without
@@ -19,10 +21,12 @@
  * stream's `Lanes::queue_media`); bytes arrive in order, so a missing asset with a later one
  * present was dropped: a track skips to its next key frame.
  */
-import type { AudPayload, DcastDocument, TilePayload } from "./types";
+import type { AudPayload, DcastDocument, DcastEvent, TilePayload } from "./types";
 
 export interface LiveMediaHost {
   doc: DcastDocument;
+  /** The media track: tile frames and sound, in capture order (appended as they arrive). */
+  track: DcastEvent[];
   assetUrls: Map<string, string>;
   byId(id: number): Node | null;
   /** Shows `url` as `el`'s pixels (media.ts `paint`). */
@@ -108,6 +112,8 @@ class Track {
   feeding = false;
   /** Decoded frames waiting for their time, oldest first. */
   ready: Array<{ t: number; vf: VideoFrame }> = [];
+  /** The element plays its own sound (`snd`): its frames wait for the sound's clock. */
+  snd = false;
   painting = false;
   url = "";
   constructor(readonly epoch: number, readonly id: number) {}
@@ -127,6 +133,7 @@ export function createLiveMedia(host: LiveMediaHost) {
   const stats: LiveMediaStats = { decoded: 0, shown: 0, skipped: 0, runs: 0, underruns: 0, delayMs: 0, outputMs: 0 };
   let epoch = -1;
   let indexed = 0;
+  let indexedMedia = 0;
   let ctx: AudioContext | null = null;
   let gain: GainNode | null = null;
   let adec: AudioDecoder | null = null;
@@ -139,8 +146,9 @@ export function createLiveMedia(host: LiveMediaHost) {
   let room = Infinity;
   let roomSince = 0;
   let timer = 0;
-  /** When a frame of time `t` shows (wall ms): when its time is heard, or at once without sound. */
-  const dueAt = (t: number, now: number): number => (ctx && anchor !== null && ctx.state === "running" ? heardAt(t) : now);
+  /** When a frame of time `t` of track `tr` shows (wall ms): a video playing its own sound
+   *  when that time is heard; every other picture (canvas, WebGL, a silent video) at once. */
+  const dueAt = (tr: Track, t: number, now: number): number => (tr.snd && ctx && anchor !== null && ctx.state === "running" ? heardAt(t) : now);
 
   // Autoplay: an AudioContext starts suspended until the page gets a user gesture.
   const resume = (): void => void ctx?.resume().catch(() => {});
@@ -165,9 +173,13 @@ export function createLiveMedia(host: LiveMediaHost) {
   const index = (): void => {
     const evs = host.doc.events;
     for (; indexed < evs.length; indexed++) {
-      const [t, code, p] = evs[indexed];
+      const [, code, p] = evs[indexed];
       if (code === "kf") epoch = p.epoch;
-      else if (code === "tile" && !p.drm) {
+    }
+    const media = host.track;
+    for (; indexedMedia < media.length; indexedMedia++) {
+      const [t, code, p] = media[indexedMedia];
+      if (code === "tile" && !p.drm) {
         const key = `${p.epoch}:${p.id}`;
         let tr = tracks.get(key);
         if (!tr) tracks.set(key, (tr = new Track(p.epoch, p.id)));
@@ -212,6 +224,7 @@ export function createLiveMedia(host: LiveMediaHost) {
         }
         if (!tr.dec) continue;
         tr.needKey = false;
+        tr.snd = !!f.snd;
         try {
           tr.dec.decode(new EncodedVideoChunk({ type: f.key ? "key" : "delta", timestamp: f.t * 1000, data: b }));
         } catch (e) {
@@ -326,7 +339,7 @@ export function createLiveMedia(host: LiveMediaHost) {
     for (const tr of tracks.values()) {
       let due = -1;
       for (let i = 0; i < tr.ready.length; i++) {
-        const at = dueAt(tr.ready[i].t, now);
+        const at = dueAt(tr, tr.ready[i].t, now);
         if (at <= now + 2) due = i;
         else {
           next = Math.min(next, at);

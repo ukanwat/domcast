@@ -21,14 +21,15 @@
  *   as a Web Animation on its element, at `t - start` for every t in it: playback and seek alike.
  */
 import { createLiveMedia, type LiveMediaStats } from "./live-media";
-import type { DcastDocument, MediaPayload, Transition } from "./types";
+import type { DcastDocument, DcastEvent, MediaPayload, Transition } from "./types";
 
 export interface MediaHost {
   doc: DcastDocument;
   assetUrls: Map<string, string>;
   byId(id: number): Node | null;
-  /** A live stream: tiles and sound are real-time tracks (`live-media.ts`). */
-  live?: boolean;
+  /** A live stream: its media track (tile frames, sound, in capture order), played as
+   *  real-time tracks (`live-media.ts`). */
+  live?: DcastEvent[];
 }
 
 export interface MediaExt {
@@ -396,7 +397,7 @@ export function create(host: MediaHost): MediaExt {
   };
   let indexed = 0;
   let muted = false;
-  const live = host.live ? createLiveMedia({ ...host, paint }) : null;
+  const live = host.live ? createLiveMedia({ ...host, track: host.live, paint }) : null;
 
   const index = (): void => {
     const events = host.doc.events;

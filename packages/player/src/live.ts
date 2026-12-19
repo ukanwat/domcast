@@ -262,6 +262,8 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     if (ws && ws.readyState === 1) ws.send(b);
   };
   let mediaLoad: Promise<void> | null = null;
+  /** The media track (tile frames, sound) as it arrives; the media module consumes it. */
+  const mediaTrack: DcastEvent[] = [];
   // Events the media module plays (see player.ts, which decides the same for a file at mount).
   const needsMedia = ([, c, p]: DcastEvent): boolean => {
     const q = (c === "kf" ? (p as { frame: object }).frame : p) as { trans?: unknown; tr?: unknown; vstyle?: unknown; anims?: unknown; anim?: unknown };
@@ -273,7 +275,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     const r = player?.renderer;
     if (mediaLoad || !r) return;
     mediaLoad = loadMedia(opts.mediaModule).then((m) => {
-      if (m && !destroyed) r.media = m.create({ doc, assetUrls, byId: (id) => r.byId(id), live: true });
+      if (m && !destroyed) r.media = m.create({ doc, assetUrls, byId: (id) => r.byId(id), live: mediaTrack });
       else if (!m) console.error("domcast: media.min.js not loaded: no video, canvas or sound");
       if (live && player) void player.seek(head());
     });
@@ -574,6 +576,13 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       return d;
     });
     for (const e of evs) {
+      // Media (tile frames, sound) is its own track, in capture order: it goes to the media
+      // module, never into the state timeline (whose times never go back).
+      if (e[1] === "tile" || e[1] === "aud") {
+        mediaTrack.push(e);
+        if (measure && t0 !== null) latencies.push(now + offset - (t0 + e[0]));
+        continue;
+      }
       if (!patched.has(e)) state.apply(e);
       // A new document commits when its keyframe is applied (with its render-blocking closure):
       // the `nav` that heralds it comes first, in its own frame, and the bar and the page change

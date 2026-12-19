@@ -1396,7 +1396,7 @@ mod tests {
     }
 
     fn tile(t: u64, id: u32, a: &str, key: bool) -> DcastEvent {
-        let tile = domcast_format::TileEvent { epoch: 1, id, w: 2, h: 2, css_box: key.then_some([1.0, 1.0]), a: Some(a.into()), key, codec: key.then(|| "vp09.00.10.08.01.06.06.06.00".into()), drm: false, extra: Default::default() };
+        let tile = domcast_format::TileEvent { epoch: 1, id, w: 2, h: 2, css_box: key.then_some([1.0, 1.0]), a: Some(a.into()), key, codec: key.then(|| "vp09.00.10.08.01.06.06.06.00".into()), drm: false, snd: false, extra: Default::default() };
         DcastEvent::new(t, EventPayload::Tile(tile))
     }
 

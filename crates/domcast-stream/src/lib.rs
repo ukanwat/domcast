@@ -87,16 +87,19 @@ pub struct StreamTap {
 
 impl Tap for StreamTap {
     fn on_event(&mut self, event: &DcastEvent) {
+        // Media (tile frames, sound) is its own track: sent as captured, never batched with the
+        // state read in progress.
+        let media = matches!(event.payload, domcast_format::EventPayload::Tile(_) | domcast_format::EventPayload::Aud(_));
         let out = self.publisher.event(event.clone());
         match &mut self.read {
-            Some(batch) => batch.extend(out),
-            None if !out.is_empty() => {
+            Some(batch) if !media => batch.extend(out),
+            _ if !out.is_empty() => {
                 let (wire, ready) = self.prep.events(&out);
                 let mut hub = self.hub.lock().unwrap();
                 hub.insert(ready);
                 hub.publish(&wire);
             }
-            None => {}
+            _ => {}
         }
     }
 

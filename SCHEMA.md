@@ -55,7 +55,10 @@ export interface DcastDocument {
   assets: Record<string, AssetEntry>;
   /** Optional audio tracks referencing keys in `assets`. Empty/omitted when silent. */
   audio?: AudioTrack[];
-  /** Monotonically non-decreasing events sorted by timestamp `t` (ms from 0). */
+  /** Monotonically non-decreasing events sorted by timestamp `t` (ms from 0). Media events
+   *  (`tile`, `aud`) carry their capture time; at equal `t` they follow state events. A live
+   *  stream sends media as its own track, in capture order, interleaved with state frames as
+   *  each is ready (its `t` may be below a state event sent before it). */
   events: DcastEvent[];
   /** Optional data-only annotations sorted by `t`. Omitted when empty (older files have none). */
   annotations?: Annotation[];
@@ -256,7 +259,7 @@ Every event is `[t_ms: number, code: string, payload: object]`:
 | `"sel"` | `{ epoch: number, aId: number, aOff: number, fId: number, fOff: number }` | Text selection range |
 | `"vp"` | `{ w: number, h: number, dpr: number }` | Viewport resize |
 | `"can"` | `{ epoch: number, id: number, asset: string, w: number, h: number }` | Canvas bitmap snapshot (WebP). The recorder emits it only when tile capture is off (a build without the `tiles` feature, or the WASM engine without an injected encoder); with tiles, a canvas is a `tile` track (§4.1). Keyframes re-state whichever is in use |
-| `"tile"` | `{ epoch: number, id: number, w: number, h: number, box?: [number, number], a?: string, key?: true, codec?: string, drm?: true }` | One frame of an element's pixel tile (see §4.1) |
+| `"tile"` | `{ epoch: number, id: number, w: number, h: number, box?: [number, number], a?: string, key?: true, codec?: string, drm?: true, snd?: true }` | One frame of an element's pixel tile (see §4.1) |
 | `"media"` | `{ epoch: number, id: number, k: "play" \| "pause" \| "seeked" \| "rate" \| "vol" \| "ended" \| "time", ct: number, p: boolean, r?: number, vol?: number, muted?: boolean }` | Playback state of a `<video>`/`<audio>` whose bytes are packed (see §4.2) |
 | `"aud"` | `{ a: string, codec: string, sr: number, ch: number, d: number, f: number }` | A run of the page's sound as the browser played it (see §4.2.1) |
 | `"nav"` | `{ epoch: number, url: string, title: string, kind: "load" \| "spa" }` | Navigation event (`load` is followed immediately by a `"kf"` in the new `epoch`) |
@@ -272,6 +275,7 @@ Pixels are used only where pixels are the only truth: the elements in `FrameSnap
 - The codec is whatever the `codec` string names; players configure WebCodecs `VideoDecoder` with it. The recorder writes **VP9** (royalty-free): profile 0, 8-bit 4:2:0, BT.601 limited range, signalled in the full string `vp09.00.<level>.08.01.06.06.06.00` (Chrome takes the colour space from the string, not the bitstream). The `<level>` is the smallest VP9 level that fits the tile.
 - A frame is emitted only when the element's pixels changed. There is a key frame at least every 2 s and at every engine `kf` (same `t`). So decoding at time `t` needs only the frames from the last key frame `<= t`, and a stream joiner never needs data from before the `kf` it starts at.
 - Parts of the box outside the viewport keep their last captured pixels.
+- `t` is when the pixels were captured. `snd: true`: the element is a video playing its own sound (playing, not muted, volume above 0); players show its frames on the sound's clock (§4.2.1). Other tiles (canvas, WebGL, silent video) show as soon as decoded.
 - Live (`domcast live`), tiles are real-time tracks: every frame the compositor makes (a playing video's own rate, up to 60/s), at a constant bit rate the stream sets from its viewers' links. When that rate is too low for the box at device pixels (under ~0.1 bit per pixel per frame), the coded size `w`/`h` is a fraction of it (3/4, 1/2, 3/8 or 1/4) and players stretch it over `box`. Live, every `<video>` is a tile track (none is packed: the viewer sees the picture now, not after its file has crossed the link) and its sound is the page's (`aud`).
 - `drm: true` (no `a`): the element plays protected (EME) media, whose pixels the compositor cannot expose. Players show a labelled placeholder in its box.
 - Files and live streams carry the same events. In a stream each access unit is an `ASSET` frame sent before its `tile` event.
@@ -291,7 +295,7 @@ A `<video>`/`<audio>` with a fetchable source keeps its `src` (packed as `dcast:
 
 The page's sound as the browser played it (every element and Web Audio, mixed), captured by the host (headless Chrome has no speakers: `domcast live` gives it a PulseAudio sink of its own). Each `aud` event is `d` ms of sound starting at its `t`, coded as `codec` (`"opus"`) packets of `f` ms at `sr` Hz with `ch` channels. Asset `a` (mime `audio/x-dcast-opus`) holds the packets back to back, each prefixed with its length (u16 little-endian). Runs follow each other without gaps or overlap while the capture runs.
 
-Players decode with WebCodecs `AudioDecoder` and play the runs back to back on one clock with the tiles: a tile frame of time `t` shows when the sound of time `t` is heard. A live player buffers by the largest lateness it sees (and gives the delay back when runs arrive with room to spare); a late run of silence is skipped, not waited for.
+Players decode with WebCodecs `AudioDecoder` and play the runs back to back; a `snd` tile frame of time `t` shows when the sound of time `t` is heard (only an element's own sound gates its frames). A live player buffers by the largest lateness it sees (and gives the delay back when runs arrive with room to spare); a late run of silence is skipped, not waited for.
 
 ### 4.3 Forward compatibility
 

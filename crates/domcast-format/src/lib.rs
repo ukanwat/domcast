@@ -51,3 +51,29 @@ pub use state::{
     generate_playwright_test, inspect_at, inspect_diff, inspect_summary, reconstruct_at,
     search_timeline, verify_archive, verify_invariants, verify_mutation_consistency, verify_warnings,
 };
+
+/// Puts events in timeline order (SCHEMA.md §2: `t` non-decreasing): by `t`, and at equal `t`
+/// state events before media events (`tile`, `aud`), otherwise as given. A recorder emits two
+/// tracks, each in time order: state (keyframes, diffs, input) as reads finish, and media as it
+/// is captured; a file holds them merged.
+pub fn sort_events(events: &mut [DcastEvent]) {
+    events.sort_by_key(|e| (e.t, matches!(e.payload, EventPayload::Tile(_) | EventPayload::Aud(_))));
+}
+
+#[cfg(test)]
+mod sort_tests {
+    use super::*;
+
+    /// State and media are two tracks, each in time order; merged, `t` never goes back and a
+    /// tile frame at a keyframe's `t` follows it.
+    #[test]
+    fn merges_state_and_media_tracks_by_time_state_first() {
+        let tile = |t: u64| DcastEvent::new(t, EventPayload::Tile(TileEvent { epoch: 1, id: 2, w: 2, h: 2, css_box: None, a: Some("aa".into()), key: false, codec: None, drm: false, snd: false, extra: Default::default() }));
+        let mark = |t: u64| DcastEvent::new(t, EventPayload::Mark(MarkEvent { name: "m".into(), label: None, id: None, sel: None, data: None, extra: Default::default() }));
+        // As emitted: media at capture time, a state read later stamped at its start.
+        let mut evs = vec![mark(0), tile(50), tile(80), mark(60), mark(80), tile(90)];
+        sort_events(&mut evs);
+        let order: Vec<(u64, &str)> = evs.iter().map(|e| (e.t, e.payload.code())).collect();
+        assert_eq!(order, vec![(0, "mark"), (50, "tile"), (60, "mark"), (80, "mark"), (80, "tile"), (90, "tile")]);
+    }
+}

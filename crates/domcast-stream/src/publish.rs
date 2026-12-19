@@ -583,7 +583,7 @@ pub(crate) mod tests {
         p.event(kf(0, frame(page(), vec![], vec![])));
         let (asset, _) = p.asset("tile:0011223344556677", "video/x-dcast-tile", b"frame bytes");
         let hash = asset.unwrap().hash;
-        let tile = domcast_format::TileEvent { epoch: 1, id: 6, w: 2, h: 2, css_box: Some([1.0, 1.0]), a: Some("tile:0011223344556677".into()), key: true, codec: Some("vp09.00.10.08.01.06.06.06.00".into()), drm: false, extra: Default::default() };
+        let tile = domcast_format::TileEvent { epoch: 1, id: 6, w: 2, h: 2, css_box: Some([1.0, 1.0]), a: Some("tile:0011223344556677".into()), key: true, codec: Some("vp09.00.10.08.01.06.06.06.00".into()), drm: false, snd: false, extra: Default::default() };
         let out = p.event(DcastEvent::new(10, EventPayload::Tile(tile)));
         let EventPayload::Tile(t) = &out[0].payload else { panic!("{out:?}") };
         assert_eq!(t.a.as_deref(), Some(hash.as_str()));

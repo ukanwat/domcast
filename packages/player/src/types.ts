@@ -212,6 +212,8 @@ export interface TilePayload {
   key?: boolean;
   codec?: string;
   drm?: boolean;
+  /** A video playing its own sound: its frames show on the sound's clock (`aud`). */
+  snd?: boolean;
 }
 
 /** A run of the page's sound (`d` ms from `t`): asset `a` holds `f`-ms packets, each prefixed with its u16 LE length. */
