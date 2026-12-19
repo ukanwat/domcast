@@ -342,15 +342,20 @@ describe("DcastRenderer & deterministic seek()", () => {
 
     (idoc as Document & { getAnimations: () => Animation[] }).getAnimations = () => [mockAnim];
 
+    // Not recorded, on nothing built after the keyframe: it runs from the keyframe (t=0) on every
+    // path, never from when the player first saw it.
     await player.seek(1000);
-    expect(mockAnim.pause).toHaveBeenCalled();
-    expect(mockAnim.currentTime).toBe(0);
+    expect(mockAnim.pause).toHaveBeenCalled(); // paused player: frozen at t
+    expect(mockAnim.currentTime).toBe(1000);
 
     await player.seek(1450);
-    expect(mockAnim.currentTime).toBe(450);
+    expect(mockAnim.currentTime).toBe(1450);
 
     await player.seek(2000);
-    expect(mockAnim.currentTime).toBe(1000);
+    expect(mockAnim.currentTime).toBe(2000);
+
+    await player.seek(1450);
+    expect(mockAnim.currentTime).toBe(1450);
 
     player.destroy();
   });

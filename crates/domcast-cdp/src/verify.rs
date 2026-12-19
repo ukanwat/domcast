@@ -84,7 +84,9 @@ const STATE_JS: &str = r#"async (samples, dur) => {
     const out = [];
     const walk = (n) => {
       if (n.nodeType === 1) {
-        out.push('<' + n.localName + [...n.attributes].map((a) => ' ' + a.name + '=' + a.value).sort().join(''));
+        out.push('<' + n.localName + [...n.attributes].map((a) => ' ' + a.name + '=' + a.value).sort().join('')
+          // Its animations at t, timed from the recording (playback and seek alike).
+          + n.getAnimations().map((a) => ' @' + (a.animationName || a.transitionProperty || '') + Math.round(a.currentTime)).join(''));
         if (n.shadowRoot) walk(n.shadowRoot);
         if (n.localName === 'iframe' && n.contentDocument) walk(n.contentDocument);
       } else if (n.nodeType === 3) out.push(n.nodeValue);

@@ -347,6 +347,14 @@ export function create(host: MediaHost): MediaExt {
   const codec = () => (port ??= codecPort((m) => byId.get(m.id)?.result(m)));
   const media = new Map<string, State[]>();
   const kfs: Array<{ t: number; epoch: number }> = [];
+  /** Recorded CSS animation timing by "element name": [time recorded, start, rate]. An animation
+   *  the engine stopped stands at its start, paused, as the new, unstarted one the page made of it
+   *  would (rate 0, time 0). */
+  const anims = new Map<string, number[][]>();
+  const addAnim = (t: number, id: number, n: string, v: number[] | null): void => {
+    const k = id + " " + n;
+    (anims.get(k) || anims.set(k, []).get(k)!).push([t, ...(v || [0, 0])]);
+  };
   /** Recorded transitions by epoch, and the Web Animations running them (by element/property/start). */
   const trans = new Map<number, Map<string, Transition>>();
   /** Each video's recorded box styles over time, by epoch:id. */
@@ -377,9 +385,11 @@ export function create(host: MediaHost): MediaExt {
         kfs.push({ t, epoch: p.epoch });
         addTrans(p.epoch, p.frame.trans);
         addVstyle(p.epoch, t, p.frame.vstyle);
+        for (const [id, n, s, r] of p.frame.anims || []) addAnim(t, id, n, [s, r]);
       } else if (code === "mut") {
         addTrans(p.epoch, p.tr);
         addVstyle(p.epoch, t, p.vstyle);
+        for (const [id, n, v] of p.anim || []) addAnim(t, id, n, v);
       }
       else if (code === "tile" || code === "can") {
         const key = `${p.epoch}:${p.id}`;
@@ -485,6 +495,23 @@ export function create(host: MediaHost): MediaExt {
         // target; until then it is the best (and only) knowledge of its pixels.
         const idx = lastAt(tr.frames, ms);
         if (el && el.nodeType === 1 && (idx >= 0 || tr.frames[0].tile)) tr.show(el as Element, Math.max(0, idx), playing);
+      }
+      // CSS animations: timed from their record at t (the player timed every animation from the
+      // timeline before this; a recorded one runs from its engine start and rate).
+      for (const [key, list] of anims) {
+        let rec: number[] | undefined;
+        for (const x of list) if (x[0] <= ms) rec = x;
+        const i = key.indexOf(" ");
+        const el = rec && (host.byId(+key.slice(0, i)) as Element | null);
+        if (!rec || !el?.getAnimations) continue;
+        for (const a of el.getAnimations()) {
+          if ((a as CSSAnimation).animationName !== key.slice(i + 1)) continue;
+          if (playing && rec[2]) {
+            a.playbackRate = rate * rec[2];
+            if (a.playState === "paused") a.play();
+          } else a.pause();
+          a.currentTime = rec[2] ? Math.max(0, (ms - rec[1]) * rec[2]) : rec[1];
+        }
       }
       for (const [key, tr] of trans.get(epoch) || []) {
         const el = host.byId(tr.id) as Element | null;

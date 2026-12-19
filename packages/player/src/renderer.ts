@@ -156,16 +156,6 @@ function setElementAttr(
   // A replay holds its images in memory: load them eagerly so seek() can wait for them.
   if (lowerName === "loading") return;
 
-  // A <video> is presented as an <img> (see buildNode): its media attributes don't apply; its
-  // file is played host-side (media.min.js, `data-dc-src`) and its poster is the image until then.
-  if (el.hasAttribute("data-dc-video") && /^(src|poster|controls|autoplay|loop|muted|playsinline|preload)$/.test(lowerName)) {
-    if (lowerName === "src" || lowerName === "poster") {
-      const v = sanitizeAttrValue("img", "src", rawValue, resolveUrl);
-      if (v !== null) el.setAttribute(lowerName === "src" ? "data-dc-src" : "src", v);
-    }
-    return;
-  }
-
   const val = sanitizeAttrValue(tag, name, rawValue, resolveUrl);
   if (val === null) return;
 
@@ -173,7 +163,10 @@ function setElementAttr(
     if (lowerName === "xlink:href") {
       el.setAttributeNS(XLINK_NS, name, val);
     } else {
-      el.setAttribute(name, val);
+      // A <video> is an <img> (see buildNode): its file plays host-side (`data-dc-src`,
+      // media.min.js) and its poster is the image until then. Its other media attributes do
+      // nothing on an image.
+      el.setAttribute((el.hasAttribute("data-dc-video") && { src: "data-dc-src", poster: "src" }[lowerName]) || name, val);
     }
   } catch {
     // Ignore rare invalid XML attribute names in recorded markup
@@ -209,8 +202,6 @@ export class DcastRenderer {
   private scrollState = new Map<number, [number, number]>();
   /** Recorded box size of each `content-visibility: auto` element (its skipped size is engine state). */
   private sizeState = new Map<number, number[] | null>();
-  /** Recorded timing (start, rate) of each CSS animation/transition, by "element-id name". */
-  private animState = new Map<string, number[] | null>();
   private docUrl = new WeakMap<Document, string>();
   private readonly linkClicked?: RendererOptions["onLink"];
 
@@ -218,9 +209,11 @@ export class DcastRenderer {
   private injectedCss = new Map<number, string>();
   private injectedStyleEls = new Map<number, HTMLStyleElement>();
 
-  private animStartMs = new WeakMap<Animation, number>();
+  /** When each node last changed on the timeline (built, or its attributes), and the time of what is being applied. */
+  private touched = new WeakMap<Node, number>();
+  private nowMs = 0;
   /** Animations the player paused (not the page). */
-  private animPaused = new WeakSet<Animation>();
+  private frozen = new WeakSet<Animation>();
   private audioEntries: AudioEntry[] = [];
   /** Pixel tiles + synced media (`media.min.js`), set once loaded. */
   media: MediaExt | null = null;
@@ -257,7 +250,6 @@ export class DcastRenderer {
     for (let i = 0; i < opts.doc.events.length; i++) {
       if (opts.doc.events[i][1] === "kf") this.kfIndices.push(i);
     }
-
     // Hard sandbox: NEVER allow-scripts, allow-forms, allow-popups, allow-top-navigation
     const iframe = document.createElement("iframe");
     iframe.setAttribute("sandbox", SANDBOX_ATTR);
@@ -394,6 +386,7 @@ export class DcastRenderer {
     if (mustRebuild) {
       const kfEvent = events[kfIdx];
       if (kfEvent[1] === "kf") {
+        this.nowMs = kfEvent[0];
         this.applyKeyframe(kfEvent[2].frame);
       }
       this.currentKfIdx = kfIdx;
@@ -520,7 +513,6 @@ export class DcastRenderer {
     this.stateEls.clear();
     this.scrollState.clear();
     this.sizeState.clear();
-    this.animState.clear();
     this.injectedStyleEls.clear();
   }
 
@@ -706,7 +698,6 @@ export class DcastRenderer {
     // Scroll position: state, applied once the whole frame (and every event up to t) is in place
     if (frame.scroll && tree) this.scrollState.set(isRoot ? 0 : tree[0], frame.scroll);
     for (const [id, w, h] of frame.sizes || []) this.sizeState.set(id, [w, h]);
-    for (const [id, n, t, r] of frame.anims || []) this.animState.set(id + " " + n, [t, r]);
 
     // Re-attach user injected CSS at end of <head> so it always wins cascade
     if (isRoot) {
@@ -1020,6 +1011,7 @@ export class DcastRenderer {
     const [ms, code, payload] = ev;
     switch (code) {
       case "mut":
+        this.nowMs = ms;
         this.applyMut(payload as MutPayload);
         break;
       case "css":
@@ -1176,6 +1168,7 @@ export class DcastRenderer {
       for (const [id, name, val] of m.attr) {
         const node = this.nodeMap.get(id);
         if (!node || node.nodeType !== 1) continue;
+        this.touched.set(node, this.nowMs);
         const el = node as Element;
         const tag = el.tagName.toLowerCase();
         const lowerName = name.toLowerCase();
@@ -1201,9 +1194,6 @@ export class DcastRenderer {
     }
 
     for (const [id, wh] of m.size || []) this.sizeState.set(id, wh);
-    // An animation the engine stopped: whatever the page made of it next was not started (else
-    // it would be recorded), so it stands at its start, paused, as a new one would.
-    for (const [id, n, tr] of m.anim || []) this.animState.set(id + " " + n, tr || [0, 0]);
   }
 
   private applyCss(c: CssPayload): void {
@@ -1483,29 +1473,22 @@ export class DcastRenderer {
       return;
     }
     for (const anim of anims) {
-      // Timing from the recording (the engine's start time and rate, `anims`), so every path
-      // (playback, a seek, a rebuild) shows the same frame of it as live. An animation the page
-      // paused itself (`animation-play-state`) and the recording doesn't time stays as it is.
-      // Others (older recordings, injected CSS) run from when the replay first saw them.
-      const el = (anim.effect as KeyframeEffect | null)?.target;
-      const rec = el && this.animState.get(this.nodeToId.get(el) + " " + (anim as CSSAnimation).animationName);
-      if (!rec && anim.playState === "paused" && !this.animPaused.has(anim)) continue;
-      let start = rec ? rec[0] : this.animStartMs.get(anim);
-      const rate = rec ? rec[1] : 1;
-      if (start === undefined) {
-        start = ms;
-        this.animStartMs.set(anim, start);
-      }
+      // From when its element last changed on the timeline (added, or its or an ancestor's
+      // attributes), or the keyframe that built it: the same on every path, never when this replay
+      // saw it first. One the page paused itself (`animation-play-state`) stays as it is. Recorded
+      // animations are then timed from their engine record (`anims`, media.min.js).
+      // The player freezes with pause(), not a zero rate: one in its delay (before phase) at a
+      // zero rate is not current, so getAnimations() would drop it and no later seek could time it.
+      if (anim.playState === "paused" && !this.frozen.has(anim)) continue;
+      let start = 0;
+      for (let n: Node | null = (anim.effect as KeyframeEffect | null)?.target || null; n; n = n.parentNode || (n as ShadowRoot).host) start = Math.max(start, this.touched.get(n) ?? 0);
       try {
-        if (this.playing && rate) {
-          anim.playbackRate = this.rate * rate;
-          if (anim.playState === "paused") anim.play();
-          this.animPaused.delete(anim);
-        } else {
-          anim.pause();
-          this.animPaused.add(anim);
-        }
-        anim.currentTime = rate ? Math.max(0, (ms - start) * rate) : start;
+        this.frozen.add(anim);
+        if (this.playing) {
+          anim.playbackRate = this.rate;
+          anim.play();
+        } else anim.pause();
+        anim.currentTime = Math.max(0, ms - start);
       } catch {
         // Ignore non-scrubbable animations
       }
@@ -1564,6 +1547,7 @@ export class DcastRenderer {
   }
 
   private registerNode(id: number, node: Node): void {
+    this.touched.set(node, this.nowMs);
     this.nodeMap.set(id, node);
     this.nodeToId.set(node, id);
   }
