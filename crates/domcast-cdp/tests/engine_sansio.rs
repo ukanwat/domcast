@@ -164,6 +164,9 @@ fn state_reads_stream_kf_diffs_and_self_check() {
     // as drift (the event-driven path missed it).
     page.body[0].2 = "silent".into();
     assert_eq!(tick(&mut engine, &mut page, 1500), 1, "heartbeat read");
+    // Drift only once no event explained it within the window.
+    assert_eq!(engine.read_stats().drift, 0, "still explainable");
+    tick(&mut engine, &mut page, 2600);
     assert_eq!(engine.read_stats().drift, 1);
 
     let fin = engine.finalize_commands();
@@ -314,7 +317,10 @@ fn heartbeat_rereads_sheets_and_top_layer() {
             q.insert(i, c);
         }
     }
-    assert!(methods.iter().any(|m| m == "DOM.getDocument"), "{methods:?}");
+    // A full read after the first describes the document root: `getDocument` would re-number
+    // every node id and orphan events in flight.
+    assert!(methods.iter().any(|m| m == "DOM.describeNode"), "{methods:?}");
+    assert!(!methods.iter().any(|m| m == "DOM.getDocument"), "{methods:?}");
     assert!(methods.iter().any(|m| m == "CSS.getStyleSheetText"), "sheets re-read: {methods:?}");
     assert!(methods.iter().any(|m| m == "DOM.getTopLayerElements"), "top layer re-read: {methods:?}");
 }

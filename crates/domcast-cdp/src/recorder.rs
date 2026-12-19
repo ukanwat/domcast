@@ -265,7 +265,8 @@ impl CdpRecorder {
         // End on a consistent state: frames mid-navigation get (bounded) time to settle; any
         // still loading are reported, never silently counted.
         let settle = Instant::now() + Duration::from_secs(3);
-        while self.session.loading_frames().await > 0 && Instant::now() < settle {
+        // ...and a drift suspicion gets its events (still processed here) before it is judged.
+        while (self.session.loading_frames().await > 0 || self.session.drift_pending().await) && Instant::now() < settle {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let frames_loading_at_stop = self.session.loading_frames().await;

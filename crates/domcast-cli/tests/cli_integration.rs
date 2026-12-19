@@ -1139,3 +1139,41 @@ async fn sigkill_of_rec_does_not_orphan_chrome() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 }
+
+/// Ranges are intersected with the recording [0, duration]: a trim past the end ends at the
+/// end (never a duration invented from the request), and an empty intersection is exit 2.
+/// Same rule for --cut, patch --range / --from/--to, inspect --diff and inspect --at.
+#[test]
+fn ranges_are_clamped_to_the_recording() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("r.dcast");
+    write_sample(&src, false);
+    let duration = DcastArchive::read_file(&src).unwrap().doc.computed_duration_ms();
+    assert!(duration > 2078, "sample duration {duration}");
+    let p = |n: &str| tmp.path().join(n).to_str().unwrap().to_string();
+    let code = |args: &[&str]| run(args).status.code();
+
+    // Trim past the end: the output ends where the recording ends.
+    let trimmed = p("t.dcast");
+    assert_eq!(code(&["edit", src.to_str().unwrap(), "-o", &trimmed, "--trim", "2.078s..999s", "--json"]), Some(0));
+    let out = DcastArchive::read_file(Path::new(&trimmed)).unwrap();
+    assert_eq!(out.doc.meta.duration_ms, duration - 2078, "trim is the intersection");
+    // Entirely outside: exit 2, nothing written.
+    let none = p("none.dcast");
+    let o = run(&["edit", src.to_str().unwrap(), "-o", &none, "--trim", "999s..1000s", "--json"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("RANGE_OUTSIDE_RECORDING"));
+    assert!(!Path::new(&none).exists());
+    assert_eq!(code(&["edit", src.to_str().unwrap(), "-o", &p("c.dcast"), "--cut", "999s..1000s", "--json"]), Some(2));
+    assert_eq!(code(&["edit", src.to_str().unwrap(), "-o", &p("c2.dcast"), "--cut", "1s..999s", "--json"]), Some(0));
+
+    // patch --range / --from --to
+    assert_eq!(code(&["patch", src.to_str().unwrap(), "-o", &p("p.dcast"), "--range", "999s..1000s", "--redact", "h1", "--json"]), Some(2));
+    assert_eq!(code(&["patch", src.to_str().unwrap(), "-o", &p("p2.dcast"), "--range", "0s..999s", "--redact", "h1", "--json"]), Some(0));
+    assert_eq!(code(&["patch", src.to_str().unwrap(), "-o", &p("p3.dcast"), "--from", "999s", "--redact", "h1", "--json"]), Some(2));
+
+    // inspect --diff / --at
+    assert_eq!(code(&["inspect", src.to_str().unwrap(), "--diff", "0s..999s", "--json"]), Some(0));
+    assert_eq!(code(&["inspect", src.to_str().unwrap(), "--diff", "999s..1000s", "--json"]), Some(2));
+    assert_eq!(code(&["inspect", src.to_str().unwrap(), "--at", "999s", "--json"]), Some(2));
+}

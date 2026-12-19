@@ -69,7 +69,8 @@ export function isForbiddenMeta(attrs?: Record<string, string>): boolean {
 
 export function isForbiddenAttr(name: string): boolean {
   const lower = name.toLowerCase();
-  return lower.startsWith("on") || lower === "srcdoc";
+  // `autofocus` is page behaviour, not state (focus is recorded as ptr focus/fv).
+  return lower.startsWith("on") || lower === "srcdoc" || lower === "autofocus";
 }
 
 export function isForbiddenUri(value: string): boolean {

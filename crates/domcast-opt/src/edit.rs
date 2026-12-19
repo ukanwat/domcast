@@ -41,9 +41,14 @@ pub fn edit(archive: &DcastArchive, opts: &EditOpts) -> Result<DcastArchive> {
 
     // 1. Trim to [start, end].
     if let Some((start, end)) = opts.trim {
-        if start > end {
+        // The part of the request inside the recording; never extended past its end.
+        let duration = out.doc.computed_duration_ms();
+        let (start, end) = (start.min(duration), end.min(duration));
+        if start >= end {
             return Err(DcastError::InvalidSelector(format!(
-                "invalid trim range {start}..{end}"
+                "trim range {}..{} does not overlap the recording (0..{duration})",
+                opts.trim.unwrap().0,
+                opts.trim.unwrap().1
             )));
         }
         apply_trim(&mut out, start, end)?;

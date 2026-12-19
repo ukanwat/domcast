@@ -785,3 +785,15 @@ fn trim_and_cut_carry_tile_chains_and_media_state() {
     }).collect();
     assert_eq!(at150, vec![format!("{:016x}", 2), format!("{:016x}", 3)]);
 }
+
+/// The library's trim is the intersection with the recording too.
+#[test]
+fn trim_past_the_end_ends_at_the_end() {
+    let tree = DomNode::Element { id: 1, tag: "#doc".into(), attrs: BTreeMap::new(), children: vec![], ns: None };
+    let a = base_archive(tree, vec![]);
+    let d = a.doc.computed_duration_ms();
+    assert!(d > 10);
+    let out = edit(&a, &EditOpts { trim: Some((d / 2, 999_000)), ..Default::default() }).unwrap();
+    assert_eq!(out.doc.meta.duration_ms, d - d / 2);
+    assert!(edit(&a, &EditOpts { trim: Some((d + 1, d + 5)), ..Default::default() }).is_err());
+}

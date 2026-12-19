@@ -33,6 +33,7 @@ describe("Zero-trust sanitizer & XSS torture suite", () => {
 
     expect(isForbiddenAttr("onclick")).toBe(true);
     expect(isForbiddenAttr("ONERROR")).toBe(true);
+    expect(isForbiddenAttr("autofocus")).toBe(true);
     expect(isForbiddenAttr("srcdoc")).toBe(true);
     expect(isForbiddenAttr("class")).toBe(false);
 

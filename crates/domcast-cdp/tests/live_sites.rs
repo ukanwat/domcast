@@ -32,6 +32,8 @@ struct Site {
     name: String,
     url: String,
     scheme: ColorScheme,
+    /// What the "user" does: scroll (default), or `cmdk` (open the cmd-K search and type).
+    action: String,
 }
 
 fn sites() -> Vec<Site> {
@@ -45,17 +47,30 @@ fn sites() -> Vec<Site> {
             "shoelace=https://shoelace.style/components/button",
             "react-dark=https://react.dev/:dark",
             "mdn-iframe=https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/iframe",
+            // Modern sites from the designer's sweep (next/font, Tailwind, CSS-in-JS, preloads).
+            "vercel-pricing=https://vercel.com/pricing",
+            "resend-pricing=https://resend.com/pricing",
+            "nextjs-docs=https://nextjs.org/docs",
+            "shadcn=https://ui.shadcn.com/",
+            "posthog=https://posthog.com/",
+            "tailwind-docs=https://tailwindcss.com/docs",
+            "linear-changelog=https://linear.app/changelog",
+            "stripe-modal=https://docs.stripe.com/payments:cmdk",
         ]
         .join(",")
     });
     spec.split(',')
         .filter_map(|s| {
             let (name, rest) = s.split_once('=')?;
+            let (rest, action) = match rest.strip_suffix(":cmdk") {
+                Some(u) => (u, "cmdk"),
+                None => (rest, "scroll"),
+            };
             let (url, scheme) = match rest.strip_suffix(":dark") {
                 Some(u) => (u, ColorScheme::Dark),
                 None => (rest, ColorScheme::Light),
             };
-            Some(Site { name: name.into(), url: url.into(), scheme })
+            Some(Site { name: name.into(), url: url.into(), scheme, action: action.into() })
         })
         .collect()
 }
@@ -155,6 +170,17 @@ fn metrics_from_tree(n: &DomNode, m: &mut Metrics, text_ok: bool) {
 }
 
 /// Replay side: a CDP `DOM.Node` tree of the replay iframe document.
+fn is_empty_blank_document(d: &Value) -> bool {
+    fn has_content(n: &Value) -> bool {
+        match n["nodeType"].as_u64() {
+            Some(3) => !n["nodeValue"].as_str().unwrap_or("").trim().is_empty(),
+            Some(1) if !matches!(n["localName"].as_str(), Some("html" | "head" | "body")) => true,
+            _ => n["children"].as_array().into_iter().flatten().any(has_content),
+        }
+    }
+    d["documentURL"].as_str().is_some_and(|u| u == "about:blank" || u.is_empty()) && !has_content(d)
+}
+
 fn metrics_from_cdp(n: &Value, m: &mut Metrics, text_ok: bool) {
     match n["nodeType"].as_u64() {
         Some(1) => {
@@ -177,7 +203,9 @@ fn metrics_from_cdp(n: &Value, m: &mut Metrics, text_ok: bool) {
             for c in n["children"].as_array().into_iter().flatten() {
                 metrics_from_cdp(c, m, text_ok);
             }
-            if let Some(d) = n.get("contentDocument") {
+            // An iframe with no recorded document shows an empty about:blank one in a replay:
+            // nothing recorded, not page content.
+            if let Some(d) = n.get("contentDocument").filter(|d| !is_empty_blank_document(d)) {
                 metrics_from_cdp(d, m, true);
             }
         }
@@ -192,6 +220,21 @@ fn metrics_from_cdp(n: &Value, m: &mut Metrics, text_ok: bool) {
 }
 
 /// Metrics of the player's replay frame (the first iframe document in the replay page).
+/// The replay's metrics once its nested frame documents are built: two identical measurements
+/// in a row (bounded), not a fixed wait.
+async fn measure_stable(c: &CdpClient) -> Metrics {
+    let mut last = measure_replay(c).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let now = measure_replay(c).await;
+        if now == last || std::time::Instant::now() >= deadline {
+            return now;
+        }
+        last = now;
+    }
+}
+
 async fn measure_replay(c: &CdpClient) -> Metrics {
     let gd = c
         .call_with_timeout(None, "DOM.getDocument", json!({ "depth": -1, "pierce": true }), Duration::from_secs(30))
@@ -300,6 +343,8 @@ struct SiteResult {
     ssim: f64,
     /// No drift, no late reads, no unreadable frame (what `rec` requires to exit 0).
     faithful: bool,
+    /// `verify --browser`: no failed fonts, broken images, console or page errors.
+    browser: String,
     self_check: String,
     reads: String,
     side_png: PathBuf,
@@ -328,13 +373,44 @@ async fn run_site(site: &Site, out: &Path) -> SiteResult {
     let user = CdpClient::connect(&ws).await.unwrap();
 
     tokio::time::sleep(Duration::from_millis(2000)).await;
-    user.call(
-        "Input.dispatchMouseEvent",
-        json!({ "type": "mouseWheel", "x": W / 2, "y": H / 2, "deltaX": 0, "deltaY": 500 }),
-    )
-    .await
-    .unwrap();
-    tokio::time::sleep(Duration::from_millis(3000)).await;
+    if site.action == "cmdk" {
+        // Open the site's search (cmd-K / ctrl-K) and ask something, as the designer's scene did.
+        let open = || async {
+            user.call("Runtime.evaluate", json!({ "expression": "!!document.querySelector('[role=dialog],dialog[open],[aria-modal=true]') && document.activeElement?.tagName === 'INPUT'", "returnByValue": true }))
+                .await
+                .ok()
+                .and_then(|v| v["result"]["value"].as_bool())
+                .unwrap_or(false)
+        };
+        for modifiers in [4, 2] {
+            if open().await {
+                break;
+            }
+            for ty in ["keyDown", "keyUp"] {
+                let _ = user
+                    .call("Input.dispatchKeyEvent", json!({ "type": ty, "key": "k", "code": "KeyK", "windowsVirtualKeyCode": 75, "modifiers": modifiers }))
+                    .await;
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !open().await && std::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        assert!(open().await, "{}: the search dialog did not open", site.name);
+        for ch in "refund a payment".chars() {
+            user.call("Input.insertText", json!({ "text": ch.to_string() })).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+    } else {
+        user.call(
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mouseWheel", "x": W / 2, "y": H / 2, "deltaX": 0, "deltaY": 500 }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(3000)).await;
+    }
 
     // Freeze the page (no script, no animation progress), so the live screenshot and the
     // recorder's final state read show the identical instant.
@@ -348,6 +424,18 @@ async fn run_site(site: &Site, out: &Path) -> SiteResult {
     let bytes = archive.encode().unwrap();
     std::fs::write(out.join(format!("{}.dcast", site.name)), &bytes).unwrap();
     let end_ms = archive.doc.meta.duration_ms;
+    // `verify --browser`: what a viewer would see fails nothing.
+    let browser_check = match domcast_cdp::verify_in_browser(&archive, &bytes, PLAYER_MIN_JS).await {
+        Ok(b) if b.passed => "ok".to_string(),
+        Ok(b) => format!(
+            "FAIL fonts={:?} broken={:?} console={:?} page={:?}",
+            b.failed_fonts,
+            b.broken_images.iter().take(3).collect::<Vec<_>>(),
+            b.console_errors.iter().take(3).map(|c| c.chars().take(160).collect::<String>()).collect::<Vec<_>>(),
+            b.page_errors.iter().take(2).collect::<Vec<_>>()
+        ),
+        Err(e) => format!("FAIL {e}"),
+    };
 
     // Replay at the recorded viewport, 1:1, in a separate browser.
     let html = format!(
@@ -384,11 +472,11 @@ html, body {{ margin: 0; padding: 0; width: {W}px; height: {H}px; overflow: hidd
         )
     };
     rc.eval_json(None, &seek(0), true, Duration::from_secs(30)).await.unwrap();
-    let t0 = measure_replay(&rc).await;
+    let t0 = measure_stable(&rc).await;
     let t0_png = out.join(format!("{}.t0.png", site.name));
     screenshot(&rc, &t0_png).await;
     rc.eval_json(None, &seek(end_ms), true, Duration::from_secs(30)).await.unwrap();
-    let end = measure_replay(&rc).await;
+    let end = measure_stable(&rc).await;
     let end_png = out.join(format!("{}.end.png", site.name));
     screenshot(&rc, &end_png).await;
     chrome.shutdown().await;
@@ -428,11 +516,19 @@ html, body {{ margin: 0; padding: 0; width: {W}px; height: {H}px; overflow: hidd
             });
             let mut kf = Metrics::default();
             metrics_from_tree(first.expect("first keyframe"), &mut kf, true);
+            let (tm, te) = multiset_diff(&t0.tags, &kf.tags);
+            let (wm, we) = multiset_diff(&t0.words, &kf.words);
+            std::fs::write(
+                out.join(format!("{}.t0diff.txt", site.name)),
+                format!("missing tags {tm:?}\nextra tags {te:?}\nmissing words {:?}\nextra words {:?}\n", wm.iter().take(60).collect::<Vec<_>>(), we.iter().take(60).collect::<Vec<_>>()),
+            )
+            .unwrap();
             t0.word_ratio(&kf).min(t0.element_ratio(&kf))
         },
         t0_word_ratio: t0.word_ratio(&truth),
         ssim: ssim(&live_png, &end_png),
         faithful: r.drift == 0 && r.late_reads == 0 && r.unreadable_frames == 0,
+        browser: browser_check,
         self_check: check
             .map(|c| format!("{} ({}/{})", if c.ok { "ok" } else { "DRIFT" }, c.replayed_nodes, c.expected_nodes))
             .unwrap_or_else(|| "-".into()),
@@ -460,14 +556,14 @@ async fn live_site_fidelity() {
     let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fidelity");
     std::fs::create_dir_all(&out).unwrap();
     let mut rows = vec![
-        "| site | final-state elements | replay elements | element ratio | word ratio (end) | t=0 vs first kf | t=0 vs final (info) | SSIM live/end | self-check | state reads | side-by-side |".to_string(),
-        "|---|---|---|---|---|---|---|---|---|---|---|".to_string(),
+        "| site | final-state elements | replay elements | element ratio | word ratio (end) | t=0 vs first kf | t=0 vs final (info) | SSIM live/end | self-check | state reads | verify --browser | side-by-side |".to_string(),
+        "|---|---|---|---|---|---|---|---|---|---|---|---|".to_string(),
     ];
     let mut failures = Vec::new();
     for site in sites() {
         let r = run_site(&site, &out).await;
         let row = format!(
-            "| {} | {} | {} | {:.4} | {:.4} | {:.4} | {:.3} | {:.3} | {} | {} | {} |",
+            "| {} | {} | {} | {:.4} | {:.4} | {:.4} | {:.3} | {:.3} | {} | {} | {} | {} |",
             r.name,
             r.live_elements,
             r.replay_elements,
@@ -478,11 +574,12 @@ async fn live_site_fidelity() {
             r.ssim,
             r.self_check,
             r.reads,
+            r.browser,
             r.side_png.display()
         );
         eprintln!("{row}");
         rows.push(row);
-        if r.element_ratio < 1.0 || r.word_ratio < 1.0 || r.t0_kf_ratio < 1.0 || !r.self_check.starts_with("ok") || !r.faithful {
+        if r.element_ratio < 1.0 || r.word_ratio < 1.0 || r.t0_kf_ratio < 1.0 || !r.self_check.starts_with("ok") || !r.faithful || r.browser != "ok" {
             failures.push(r.name.clone());
         }
     }

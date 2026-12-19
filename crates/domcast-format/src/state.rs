@@ -1561,6 +1561,18 @@ pub struct SearchHit {
 }
 
 /// Searches across all keyframes, text/node/attr mutations, and input updates in the timeline.
+static BASE64_DATA_RE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r#"(?i)(data:[^,\s"')]*;base64,)[A-Za-z0-9+/=]+"#).unwrap());
+
+/// `text` with the base64 payload of every `data:` URL removed (binary bytes are never search
+/// content; the `data:<mime>;base64,` prefix stays).
+fn without_base64_payloads(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(";base64,") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    BASE64_DATA_RE.replace_all(text, "$1")
+}
+
 pub fn search_timeline(doc: &DcastDocument, query: &str) -> Vec<SearchHit> {
     let q = query.to_lowercase();
     if q.is_empty() {
@@ -1570,6 +1582,8 @@ pub fn search_timeline(doc: &DcastDocument, query: &str) -> Vec<SearchHit> {
     let mut seen: BTreeSet<(u32, String)> = BTreeSet::new();
 
     let mut push_hit = |t_ms: u64, node_id: u32, text: &str| {
+        // Text only: base64 payloads of `data:` URLs (inline fonts, images) are bytes.
+        let text = &*without_base64_payloads(text);
         if text.to_lowercase().contains(&q) {
             let snippet = make_snippet(text, &q, 100);
             if seen.insert((node_id, snippet.clone())) {

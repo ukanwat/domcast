@@ -101,6 +101,10 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
         self.engine.lock().await.read_stats().clone()
     }
 
+    pub async fn drift_pending(&self) -> bool {
+        self.engine.lock().await.drift_pending()
+    }
+
     pub async fn loading_frames(&self) -> usize {
         self.engine.lock().await.loading_frames()
     }
