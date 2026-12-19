@@ -21,6 +21,7 @@
  *   as a Web Animation on its element, at `t - start` for every t in it: playback and seek alike.
  */
 import { createLiveMedia, type LiveMediaStats } from "./live-media";
+import { applyTopLayer } from "./top-layer";
 import type { AudioTrack, DcastDocument, DcastEvent, MediaPayload, Transition } from "./types";
 
 export interface MediaHost {
@@ -44,6 +45,8 @@ export interface MediaExt {
   pump?(): void;
   /** Live: tile and sound playback counters. */
   stats?(): LiveMediaStats;
+  /** The recorded top layer, for the file player (see top-layer.ts). */
+  top: typeof applyTopLayer;
 }
 
 /** One frame of an element's pixels: a PNG asset (`can`) or a coded VP9 frame (`tile`). */
@@ -575,6 +578,7 @@ export function create(host: MediaHost): MediaExt {
     });
 
   return {
+    top: applyTopLayer,
     pump: live ? () => live.pump(muted) : undefined,
     stats: live ? () => live.stats() : undefined,
     sync(ms, playing, rate, m) {

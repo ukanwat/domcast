@@ -28,6 +28,7 @@ import type {
   TopLayerState,
 } from "./types";
 import type { MediaExt } from "./media";
+import { applyTopLayer } from "./top-layer";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const MATH_NS = "http://www.w3.org/1998/Math/MathML";
@@ -1276,55 +1277,9 @@ export class DcastRenderer {
   }
 
   #applyTopLayer(next: TopLayerState[]): void {
-    const nextIds = new Set(next.map((t) => t.id));
-    for (const oldId of this.#topLayerIds) {
-      if (!nextIds.has(oldId)) {
-        const el = this.#nodeMap.get(oldId) as (HTMLDialogElement & { hidePopover?: () => void }) | undefined;
-        if (!el) continue;
-        // Leave the top layer, then keep the recorded `open` attribute (a non-modal show()).
-        // close() needs `open`, and removing the attribute alone leaves a modal in the top layer.
-        const wasOpen = el.hasAttribute("open");
-        try {
-          if (el.matches(":modal")) {
-            el.setAttribute("open", "");
-            el.close();
-          }
-        } catch {
-          // No dialog/:modal support
-        }
-        if (wasOpen) el.setAttribute("open", "");
-        else el.removeAttribute("open");
-        try {
-          el.hidePopover?.();
-        } catch {
-          // Not a showing popover
-        }
-      }
-    }
-    for (const item of next) {
-      const el = this.#nodeMap.get(item.id) as (HTMLDialogElement & { showPopover?: () => void }) | undefined;
-      if (!el) continue;
-      if (item.kind === "dialog-modal") {
-        try {
-          if (typeof el.showModal === "function") {
-            // Captured DOM carries open="" (set by showModal), which would leave it non-modal.
-            if (el.open && !el.matches(":modal")) el.removeAttribute("open");
-            if (!el.open) el.showModal();
-          } else {
-            el.setAttribute("open", "");
-          }
-        } catch {
-          el.setAttribute("open", "");
-        }
-      } else {
-        try {
-          el.showPopover?.();
-        } catch {
-          // Already showing
-        }
-      }
-    }
-    this.#topLayerIds = nextIds;
+    // The file player's is in media.min.js, which a file with a top layer loads.
+    const top = __LIVE__ ? applyTopLayer : this.media?.top;
+    if (top) this.#topLayerIds = top(this.#topLayerIds, next, (id) => this.#nodeMap.get(id));
   }
 
   /**
