@@ -79,9 +79,6 @@ domcast opt raw.dcast -o demo.dcast [--webp-quality 82] [--keyframe-every 5s] [-
 # when the file is smaller with it; if nothing helps, the input is written byte for byte ("kept_input").
 # Fonts are subset only when no table that affects rendering (GSUB/GPOS/kern, variations) would be lost.
 # PNGs become lossless WebP only when opaque and plain sRGB (identical pixels in Chrome); JPEGs stay.
-# --prune-css (opt-in): drop style rules that match no element at any recorded time. Replay is
-# unchanged, but it freezes the file to its recorded states: a later edit (patch, a new class)
-# may need the dropped rules. Skipped for files with CSSOM index edits (css insert/delete).
 
 # One general, non-opinionated DOM rewrite primitive (permanently modifies every keyframe, mutation, input, & trace)
 domcast patch raw.dcast -o clean.dcast \

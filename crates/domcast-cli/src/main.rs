@@ -246,10 +246,6 @@ struct OptArgs {
     /// Skip PNG/JPEG to WebP transcoding
     #[arg(long)]
     no_webp: bool,
-    /// Drop style rules that match no element at any recorded time. Freezes the file to its
-    /// recorded states: a later edit (patch, a new class) may need the dropped rules.
-    #[arg(long)]
-    prune_css: bool,
     /// WebP quality hint (0..=100)
     #[arg(long)]
     webp_quality: Option<u8>,
@@ -1201,7 +1197,6 @@ fn cmd_opt(
         keyframe_every_ms: kf_ms,
         subset_fonts: !args.no_fonts,
         transcode_webp: !args.no_webp,
-        prune_unmatched_css: args.prune_css,
         ..Default::default()
     };
 

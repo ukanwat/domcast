@@ -26,9 +26,6 @@ pub struct OptimizeOpts {
     pub transcode_webp: bool,
     /// Pack `data:` URLs as assets (files written before the recorder did).
     pub migrate_data_urls: bool,
-    /// Drop style rules that match no element at any recorded time (`opt --prune-css`). Not
-    /// lossless for editing: it freezes the file to its recorded states.
-    pub prune_unmatched_css: bool,
 }
 
 impl Default for OptimizeOpts {
@@ -41,7 +38,6 @@ impl Default for OptimizeOpts {
             rewrite_pseudo_states: true,
             transcode_webp: true,
             migrate_data_urls: true,
-            prune_unmatched_css: false,
         }
     }
 }
@@ -61,7 +57,6 @@ pub struct OptimizeStats {
     pub font_faces_pruned: usize,
     pub keyframes_inserted: usize,
     pub data_urls_migrated: usize,
-    pub css_rules_pruned: usize,
 }
 
 /// Optimizes a `.dcast` archive:
@@ -93,11 +88,6 @@ pub fn optimize(archive: &DcastArchive, opts: &OptimizeOpts) -> Result<(DcastArc
             (rewritten, count)
         });
         stats.font_faces_pruned = pruned;
-    }
-
-    // 1b. Rules that match nothing at any recorded time (opt-in: freezes the file).
-    if opts.prune_unmatched_css {
-        stats.css_rules_pruned = crate::unused_css::prune_unmatched_rules_in_doc(&mut out.doc);
     }
 
     // 2. Augment :hover / :focus / :active selectors for virtual cursor replay.

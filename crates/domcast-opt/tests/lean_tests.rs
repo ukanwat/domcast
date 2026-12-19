@@ -173,23 +173,3 @@ fn webp_only_where_the_browser_draws_the_same_pixels() {
         assert_eq!(stats.webp_converted == 1, converted, "alpha {alpha}: {stats:?}");
     }
 }
-
-#[test]
-fn prune_css_is_opt_in_and_drops_only_rules_nothing_matches() {
-    let mut a = archive(vec![kf(0, page("", "x")), txt(100, 5, "y")]);
-    if let EventPayload::Kf(k) = &mut a.doc.events[0].payload {
-        k.frame.tree = el(0, "#doc", &[], vec![el(1, "html", &[], vec![
-            el(2, "head", &[], vec![el(6, "style", &[], vec![DomNode::Text { id: 7, text: "p{x:1}.on{x:2}.off{x:3}#off{x:4}".into() }])]),
-            el(3, "body", &[], vec![el(4, "p", &[("class", "on")], vec![DomNode::Text { id: 5, text: "x".into() }])]),
-        ])]);
-    }
-    let (default, s0) = optimize(&a, &OptimizeOpts::default()).unwrap();
-    assert_eq!(s0.css_rules_pruned, 0, "not part of the default (lossless for editing) path");
-    let opts = OptimizeOpts { prune_unmatched_css: true, ..Default::default() };
-    let (pruned, s1) = optimize(&a, &opts).unwrap();
-    assert_eq!(s1.css_rules_pruned, 2);
-    let css = |a: &DcastArchive| reconstruct_at(&a.doc, 100).unwrap().to_html(0, 64);
-    assert!(css(&default).contains(".off{x:3}"));
-    let html = css(&pruned);
-    assert!(html.contains("p{x:1}.on{x:2}") && !html.contains(".off") && !html.contains("#off"), "{html}");
-}
