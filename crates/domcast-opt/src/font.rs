@@ -144,7 +144,10 @@ pub fn subset_font_for(bytes: &[u8], mime: &str, chars: &BTreeSet<char>, feature
         _ => return None,
     };
 
-    let result = std::panic::catch_unwind(|| subset_sfnt(&sfnt, chars, features)).ok()??;
+    // (A live subset is drawn only until the whole font is there.)
+    let hinted = features == Features::All && !sfnt.starts_with(b"OTTO");
+    let kept = if hinted { with_hinting_letters(chars) } else { chars.clone() };
+    let result = std::panic::catch_unwind(|| subset_sfnt(&sfnt, &kept, features)).ok()??;
 
     // Only keep subset if strictly smaller than the original asset.
     if result.0.len() >= bytes.len() {
@@ -161,6 +164,24 @@ pub fn subset_font_for(bytes: &[u8], mime: &str, chars: &BTreeSet<char>, feature
     }
 
     Some(result)
+}
+
+/// `chars` and, for each script they use, the letters FreeType's auto-hinter measures a TrueType
+/// font by (its `afblue.dat`: the tops and bottoms of capitals, small letters and descenders).
+/// Browsers on Linux hint text with it, and a subset without them draws the others differently.
+fn with_hinting_letters(chars: &BTreeSet<char>) -> BTreeSet<char> {
+    const SCRIPTS: [(std::ops::RangeInclusive<char>, &str); 3] = [
+        ('A'..='\u{24f}', "THEZOCQSLUfijkdbhuvxzoescnrpqgy"),
+        ('\u{370}'..='\u{3ff}', "ΓΒΕΖΘΟΩΔΞβθδζλξαειοπστωγημρφχψ"),
+        ('\u{400}'..='\u{52f}', "БВЕПЗОСЭШхпншезосруф"),
+    ];
+    let mut out = chars.clone();
+    for (script, letters) in SCRIPTS {
+        if chars.range(script).any(|c| c.is_alphabetic()) {
+            out.extend(letters.chars());
+        }
+    }
+    out
 }
 
 /// A font with layout, variation or other tables: HarfBuzz's subsetter (the `harfbuzz`
@@ -227,7 +248,7 @@ fn subset_sfnt(sfnt: &[u8], chars: &BTreeSet<char>, features: Features) -> Optio
         return None;
     }
 
-    // Parse tables emitted by subsetter, inject rebuilt `cmap`, and preserve `OS/2`.
+    // Parse tables emitted by subsetter, inject rebuilt `cmap`, and preserve `OS/2` and `gasp`.
     // Its `hhea` stays: it counts the entries of the `hmtx` it wrote (fewer than the glyphs when
     // the last ones have one advance, as in a monospace font).
     let orig_tables = read_sfnt_tables(sfnt)?;
@@ -236,8 +257,10 @@ fn subset_sfnt(sfnt: &[u8], chars: &BTreeSet<char>, features: Features) -> Optio
     let cmap_data = build_cmap_table(&cp_to_new);
     tables.insert(*b"cmap", cmap_data);
 
-    if let Some(os2_orig) = orig_tables.get(b"OS/2") {
-        tables.insert(*b"OS/2", os2_orig.clone());
+    for tag in [b"OS/2", b"gasp"] {
+        if let Some(t) = orig_tables.get(tag) {
+            tables.insert(*tag, t.clone());
+        }
     }
 
     let sfnt_version = u32::from_be_bytes([sub_bytes[0], sub_bytes[1], sub_bytes[2], sub_bytes[3]]);
@@ -493,6 +516,14 @@ fn build_cmap_format12(sorted_pairs: &[(u32, u16)]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hinting_letters_come_with_their_script_only() {
+        let of = |s: &str| with_hinting_letters(&s.chars().collect());
+        assert_eq!(of("12 \u{a0}\u{2022}"), "12 \u{a0}\u{2022}".chars().collect());
+        assert!("aHOxp".chars().all(|c| of("a").contains(&c)) && !of("a").contains(&'\u{43e}'));
+        assert!(of("\u{436}").contains(&'\u{43e}') && !of("\u{436}").contains(&'o'));
+    }
 
     /// A monospace font without layout tables: its subset's `hmtx` has as many entries as `hhea`
     /// says (browsers reject the font otherwise, and the text falls back to another face), and

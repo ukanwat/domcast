@@ -16,7 +16,8 @@ fs.mkdirSync(OUT, { recursive: true });
 const W = 800, H = 600, MAX_DIFF = 0; // px
 const mac = process.platform === "darwin";
 const F = mac ? ["Avenir Next", "Menlo", "Futura", "Verdana"] : ["Inter", "Noto Mono", "Liberation Mono", "Liberation Sans"];
-const T = "Office affix AVATAR Quick wiz 0123 (a-b)";
+// Few letters of each script: a subset must not be drawn differently for lacking the others.
+const T = "Office affix AVATAR Quick wiz 0123 (a-b) Жук ψάξε";
 const lines = (fam) => ["", "font-weight:700", "font-style:italic", "font-size:26px"].map((s) => `<p style='font-family:${fam};${s}'>${T}</p>`).join("");
 const doc = (body) => `<!doctype html><meta charset=utf-8><style>body{margin:8px;background:#fff}p{margin:2px 0;font-size:17px;white-space:nowrap}iframe{border:0;display:block}</style>${body}`;
 const pages = {
