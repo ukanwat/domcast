@@ -61,9 +61,9 @@ impl WsTransport {
 }
 
 impl CdpTransport for WsTransport {
-    async fn send(&self, method: &str, params: Value) -> Result<Value, TransportError> {
+    async fn send(&self, session: Option<&str>, method: &str, params: Value) -> Result<Value, TransportError> {
         self.client
-            .call_with_timeout(self.session_id.as_deref(), method, params, self.timeout)
+            .call_with_timeout(session.or(self.session_id.as_deref()), method, params, self.timeout)
             .await
             .map_err(|e| match e {
                 CdpError::Disconnected => TransportError::Disconnected,
@@ -80,6 +80,10 @@ impl CdpTransport for WsTransport {
                 Ok(ev) => {
                     if ev.session_id.as_deref() == self.session_id.as_deref() {
                         return Some(TransportEvent::new(ev.method, ev.params));
+                    }
+                    // Flattened child sessions the engine auto-attached (OOPIFs, workers).
+                    if let Some(child) = ev.session_id {
+                        return Some(TransportEvent::child(ev.method, ev.params, child));
                     }
                 }
                 // Dropped events would desync the DOM mirror: ask the engine to re-snapshot.

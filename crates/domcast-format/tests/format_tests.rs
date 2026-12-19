@@ -46,6 +46,7 @@ fn make_base_doc(tree: DomNode, sheets: Vec<StyleSheetRecord>) -> DcastDocument 
                     inputs: vec![],
                     top_layer: vec![],
                     scrollbar: None,
+                    opaque: Vec::new(),
                 },
             }),
         )],

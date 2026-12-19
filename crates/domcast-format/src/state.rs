@@ -468,6 +468,7 @@ impl VirtualDom {
             inputs,
             top_layer: self.top_layer.clone(),
             scrollbar: None,
+            opaque: Vec::new(),
         }
     }
 

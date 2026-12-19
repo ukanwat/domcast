@@ -148,6 +148,7 @@ fn make_sample_archive(with_pii: bool) -> DcastArchive {
         }],
         top_layer: vec![],
         scrollbar: None,
+        opaque: Vec::new(),
     };
 
     let mut archive = DcastArchive::new(DcastDocument {
@@ -946,7 +947,11 @@ async fn live_rec_coexists_with_playwright_on_the_same_tab() {
     );
     let first_page_end = archive.doc.meta.pages.iter().find(|p| p.url.ends_with("/done")).unwrap().t.saturating_sub(1);
     let before_nav = domcast_format::reconstruct_at(&archive.doc, first_page_end).unwrap();
-    assert!(before_nav.to_html(before_nav.root_id, 16).contains("Clicked!"));
+    assert!(
+        before_nav.to_html(before_nav.root_id, 16).contains("Clicked!"),
+        "timeline: {:?} report: {report}",
+        archive.doc.events.iter().map(|e| (e.t, e.payload.code())).collect::<Vec<_>>()
+    );
     let end = domcast_format::reconstruct_at(&archive.doc, archive.doc.meta.duration_ms).unwrap();
     assert!(end.to_html(end.root_id, 16).contains("Order placed"));
     let verify = run(&["verify", out_path.to_str().unwrap(), "--json"]);

@@ -24,6 +24,8 @@ pub(crate) enum Kind {
         shadow: Vec<u32>,
         /// Same-process iframe document.
         content_doc: Option<u32>,
+        /// Frame id of a frame owner (`<iframe>`): links an out-of-process child document.
+        frame_id: Option<String>,
     },
     Shadow { mode: ShadowMode, adopted: Vec<String> },
 }
@@ -44,6 +46,10 @@ pub(crate) trait SerializeCtx {
     /// `currentSrc` of an `<img>` from `DOMSnapshot`.
     fn current_src(&self, id: u32) -> Option<String>;
     fn frame_vp(&self) -> domcast_format::Viewport;
+    /// State of an out-of-process iframe document, by frame id.
+    fn child_document(&self, _frame_id: &str) -> Option<&Mirror> {
+        None
+    }
     /// The custom element tag was not defined in the page when recorded.
     fn undefined_element(&self, _tag: &str) -> bool {
         false
@@ -87,17 +93,23 @@ pub(crate) struct Mirror {
 }
 
 impl Mirror {
-    /// Builds a state from a `DOM.getDocument` root.
+    /// Builds a state from a `DOM.getDocument` root (ids = `backendNodeId`).
     pub fn from_document(root: &Value) -> Self {
+        Self::from_document_mapped(root, &mut |b| b)
+    }
+
+    /// Builds a state with ids mapped from `backendNodeId` (child processes have their own id
+    /// space, so their ids are remapped to stay unique in the combined tree).
+    pub fn from_document_mapped(root: &Value, map: &mut dyn FnMut(u32) -> u32) -> Self {
         let mut m = Mirror::default();
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        m.root = m.ingest(root, None, &mut h);
+        m.root = m.ingest(root, None, &mut h, map);
         m.hash = h.finish();
         m
     }
 
-    fn ingest(&mut self, v: &Value, parent: Option<u32>, h: &mut impl Hasher) -> Option<u32> {
-        let id = v.get("backendNodeId")?.as_u64()? as u32;
+    fn ingest(&mut self, v: &Value, parent: Option<u32>, h: &mut impl Hasher, map: &mut dyn FnMut(u32) -> u32) -> Option<u32> {
+        let id = map(v.get("backendNodeId")?.as_u64()? as u32);
         let node_type = v.get("nodeType").and_then(|t| t.as_u64()).unwrap_or(0);
         let kind = match node_type {
             1 => Kind::Element {
@@ -111,6 +123,7 @@ impl Mirror {
                 svg: v.get("isSVG").and_then(|b| b.as_bool()).unwrap_or(false),
                 shadow: Vec::new(),
                 content_doc: None,
+                frame_id: v.get("frameId").and_then(|f| f.as_str()).map(|f| f.to_string()),
             },
             3 | 4 => Kind::Text(str_field(v, "nodeValue")),
             8 => Kind::Comment(str_field(v, "nodeValue")),
@@ -159,17 +172,17 @@ impl Mirror {
         );
         let mut kids = Vec::new();
         for c in v.get("children").and_then(|c| c.as_array()).into_iter().flatten() {
-            if let Some(cid) = self.ingest(c, Some(id), h) {
+            if let Some(cid) = self.ingest(c, Some(id), h, map) {
                 kids.push(cid);
             }
         }
         let mut shadows = Vec::new();
         for s in v.get("shadowRoots").and_then(|s| s.as_array()).into_iter().flatten() {
-            if let Some(sid) = self.ingest(s, Some(id), h) {
+            if let Some(sid) = self.ingest(s, Some(id), h, map) {
                 shadows.push(sid);
             }
         }
-        let content_doc = v.get("contentDocument").and_then(|d| self.ingest(d, Some(id), h));
+        let content_doc = v.get("contentDocument").and_then(|d| self.ingest(d, Some(id), h, map));
         if let Some(n) = self.nodes.get_mut(&id) {
             n.children = kids;
             if let Kind::Element {
@@ -183,6 +196,17 @@ impl Mirror {
             }
         }
         Some(id)
+    }
+
+    /// Drops links to `frame_id` (a frame's own document must not nest itself).
+    pub fn unlink_frame(&mut self, frame_id: &str) {
+        for n in self.nodes.values_mut() {
+            if let Kind::Element { frame_id: f @ Some(_), .. } = &mut n.kind
+                && f.as_deref() == Some(frame_id)
+            {
+                *f = None;
+            }
+        }
     }
 
     pub fn tag(&self, id: u32) -> Option<&str> {
@@ -325,6 +349,7 @@ impl Mirror {
                 svg,
                 shadow,
                 content_doc,
+                frame_id,
             } => {
                 let lower = tag.to_ascii_lowercase();
                 let ns = if *svg {
@@ -396,9 +421,32 @@ impl Mirror {
                                 inputs: Vec::new(),
                                 top_layer: Vec::new(),
                                 scrollbar: None,
+                                opaque: Vec::new(),
                             }),
                         });
                     }
+                } else if let Some(child) = frame_id.as_deref().and_then(|f| ctx.child_document(f))
+                    && let Some(child_root) = child.root
+                    && let Some(tree) = child.serialize(child_root, ctx, synth, None)
+                {
+                    // Out-of-process iframe: its own target's state, nested like a same-process one.
+                    children.push(DomNode::Frame {
+                        id: synth.get(id, SYNTH_FRAME),
+                        frame: Box::new(FrameSnapshot {
+                            url: child.document_url(),
+                            title: String::new(),
+                            vp: ctx.frame_vp(),
+                            color_scheme: None,
+                            scroll: [0.0, 0.0],
+                            sheets: Vec::new(),
+                            adopted_sheets: Vec::new(),
+                            tree,
+                            inputs: Vec::new(),
+                            top_layer: Vec::new(),
+                            scrollbar: None,
+                            opaque: Vec::new(),
+                        }),
+                    });
                 } else {
                     children.extend(self.serialize_children(&node.children, ctx, synth, ns));
                 }

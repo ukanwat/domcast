@@ -45,6 +45,7 @@ fn sites() -> Vec<Site> {
             "tailwind=https://tailwindcss.com/docs/installation/using-vite",
             "shoelace=https://shoelace.style/components/button",
             "react-dark=https://react.dev/:dark",
+            "mdn-iframe=https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/iframe",
         ]
         .join(",")
     });

@@ -140,6 +140,7 @@ export interface FrameSnapshot {
   inputs?: InputState[];
   topLayer?: TopLayerState[];
   scrollbar?: number;          // vertical scrollbar gutter (CSS px) the recorded layout reserved; 0 = none (overlay/hidden)
+  opaque?: number[];           // node ids whose content is pixels, not DOM (canvas, video without a fetchable src)
 }
 ```
 
