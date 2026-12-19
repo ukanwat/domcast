@@ -2,7 +2,7 @@
 //! Host and Origin are not checked (preview proxies rewrite Host); the token is the access
 //! control, and without one the server only binds to loopback.
 
-use crate::control::{Input, PageControl};
+use crate::control::{Input, Nav, PageControl, viewport_size};
 use crate::frame::{self, Have, Resume};
 use crate::hub::{ControlChange, Hub, wall_ms};
 use futures_util::{SinkExt, StreamExt};
@@ -244,6 +244,25 @@ async fn handle(tcp: TcpStream, opts: Arc<ServerOpts>, hub: Arc<Mutex<Hub>>, con
                 if hub.lock().unwrap().release_control(client.id) {
                     eprintln!("domcast: viewer {} released control", client.id);
                     mark(&control, "control", format!("viewer {} released control", client.id), None).await;
+                }
+            }
+            frame::NAV | frame::VIEWPORT => {
+                if hub.lock().unwrap().controller() != Some(client.id) {
+                    continue;
+                }
+                let Some(ctl) = control.get() else { continue };
+                if ty == frame::VIEWPORT {
+                    let v: Value = frame::decode_json(p).unwrap_or(json!({}));
+                    let (w, h) = viewport_size(v["w"].as_f64().unwrap_or(0.0), v["h"].as_f64().unwrap_or(0.0));
+                    ctl.set_viewport(w, h).await;
+                    continue;
+                }
+                let Ok(nav) = frame::decode_json::<Nav>(p) else { continue };
+                match nav.run(ctl.as_ref()).await {
+                    Ok(label) => {
+                        ctl.mark("control".into(), Some(format!("viewer {}: {label}", client.id)), Some(json!({ "holder": client.id, "nav": nav.op }))).await;
+                    }
+                    Err(e) => eprintln!("domcast: viewer {} {}: {e}", client.id, nav.op),
                 }
             }
             frame::INPUT => {

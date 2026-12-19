@@ -14,12 +14,14 @@ const INPUT = 0x20;
 const CONTROL_REQUEST = 0x21;
 const CONTROL_GRANT = 0x22;
 const CONTROL_RELEASE = 0x23;
+const NAV = 0x24;
+const VIEWPORT = 0x25;
 
 /** One input for the recorded page, in its CSS pixels (see `domcast_stream::Input`). */
 export type LiveInput =
   | { k: "mouse"; t: "mousePressed" | "mouseReleased" | "mouseMoved"; x: number; y: number; button?: string; buttons?: number; clicks?: number; mods?: number }
   | { k: "wheel"; x: number; y: number; dx: number; dy: number; mods?: number }
-  | { k: "key"; t: "keyDown" | "keyUp" | "rawKeyDown" | "char"; key?: string; code?: string; text?: string; vk?: number; mods?: number }
+  | { k: "key"; t: "keyDown" | "keyUp" | "rawKeyDown" | "char"; key?: string; code?: string; text?: string; vk?: number; mods?: number; location?: number; commands?: string[] }
   | { k: "text"; text: string };
 
 export interface LiveOptions extends Omit<PlayerOptions, "src"> {
@@ -62,6 +64,15 @@ export interface LivePlayer extends DomcastPlayer {
   /** Sends input to the page; false unless this viewer holds control. */
   sendInput(input: LiveInput | LiveInput[]): boolean;
   onControl(fn: (s: { holder: number | null; you: boolean }) => void): () => void;
+  /** Controller only: open a URL (`example.com` means https), or go back/forward/reload. */
+  navigate(url: string): boolean;
+  back(): boolean;
+  forward(): boolean;
+  reload(): boolean;
+  /** Controller only: set the page's viewport (CSS px). Done automatically to fit this viewer. */
+  setViewport(w: number, h: number): boolean;
+  /** URL of the page shown at the head. */
+  url(): string;
 }
 
 const wallNow = (): number => performance.timeOrigin + performance.now();
@@ -144,6 +155,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   let bestRtt = Infinity;
   let rtt = 0;
   let canControl = false;
+  let pageUrl = "";
   let hasControl = false;
   let retry = 0;
   const latencies: number[] = [];
@@ -183,7 +195,11 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   const append = (evs: DcastEvent[], seq: number, bytes: number, measure: boolean): void => {
     const now = wallNow();
     for (const e of evs) {
-      if (e[1] === "kf") doc.meta.viewport = { ...e[2].frame.vp };
+      if (e[1] === "kf") {
+        doc.meta.viewport = { ...e[2].frame.vp };
+        pageUrl = e[2].frame.url;
+      } else if (e[1] === "nav") pageUrl = e[2].url;
+      else if (e[1] === "vp") doc.meta.viewport = { w: e[2].w, h: e[2].h, dpr: e[2].dpr };
       doc.events.push(e);
       if (measure && t0 !== null) latencies.push(now + offset - (t0 + e[0]));
     }
@@ -310,7 +326,9 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   player = base;
   if (doc.events.length) await base.seek(head());
 
-  // Takeover: forward input from the stage while this viewer holds control.
+  // Takeover: forward input from the stage while this viewer holds control. Pointer positions
+  // are scaled from the displayed iframe to the page's viewport. Keys go through an offscreen
+  // textarea so IME composition and paste work like in a real page.
   const toPage = (e: MouseEvent): { x: number; y: number } => {
     const r = mountEl.querySelector("iframe")!.getBoundingClientRect();
     const vp = doc.meta.viewport;
@@ -323,36 +341,120 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     send(enc(INPUT, Array.isArray(input) ? input : [input]));
     return true;
   };
+  // Keys whose keyDown carries text (Enter submits forms only with "\r").
+  const KEY_TEXT: Record<string, string> = { Enter: "\r", Tab: "" };
+  const SHORTCUTS: Record<string, string> = { a: "selectAll", c: "copy", x: "cut", z: "undo", y: "redo" };
   const listeners: Array<[EventTarget, string, EventListener]> = [];
+  const on = <E extends Event>(t: EventTarget, type: string, fn: (e: E) => void, opt?: AddEventListenerOptions): void => {
+    listeners.push([t, type, fn as EventListener]);
+    t.addEventListener(type, fn as EventListener, opt);
+  };
+  const sizeToViewer = (): void => {
+    if (!hasControl) return;
+    const r = mountEl.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) send(enc(VIEWPORT, { w: r.width, h: r.height }));
+  };
+  let resizeTimer = 0;
+  let resizeObs: ResizeObserver | null = null;
   if (opts.captureInput !== false) {
-    const on = <E extends Event>(t: EventTarget, type: string, fn: (e: E) => void): void => {
-      listeners.push([t, type, fn as EventListener]);
-      t.addEventListener(type, fn as EventListener);
-    };
-    if (!mountEl.hasAttribute("tabindex")) mountEl.tabIndex = 0;
-    const mouse = (t: "mousePressed" | "mouseReleased" | "mouseMoved") => (e: MouseEvent) => {
+    const kb = document.createElement("textarea");
+    kb.setAttribute("aria-label", "Keyboard input for the remote page");
+    kb.setAttribute("autocapitalize", "off");
+    kb.setAttribute("autocomplete", "off");
+    kb.spellcheck = false;
+    Object.assign(kb.style, { position: "absolute", left: "0", top: "0", width: "1px", height: "1px", opacity: "0", border: "0", padding: "0", resize: "none", pointerEvents: "none" });
+    mountEl.appendChild(kb);
+    let pendingMove: MouseEvent | null = null;
+    const move = (e: MouseEvent): void => {
       if (!hasControl) return;
-      e.preventDefault();
-      if (t === "mousePressed") mountEl.focus();
-      sendInput({ k: "mouse", t, ...toPage(e), button: t === "mouseMoved" ? "none" : buttons[e.button] || "left", buttons: e.buttons, clicks: t === "mouseMoved" ? 0 : e.detail || 1, mods: mods(e) });
+      if (!pendingMove) {
+        requestAnimationFrame(() => {
+          const m = pendingMove;
+          pendingMove = null;
+          if (m) sendInput({ k: "mouse", t: "mouseMoved", ...toPage(m), button: m.buttons & 1 ? "left" : "none", buttons: m.buttons, mods: mods(m) });
+        });
+      }
+      pendingMove = e;
     };
-    on(mountEl, "mousedown", mouse("mousePressed"));
-    on(mountEl, "mouseup", mouse("mouseReleased"));
-    on(mountEl, "mousemove", mouse("mouseMoved"));
-    on(mountEl, "wheel", (e: WheelEvent) => {
-      if (!hasControl) return;
+    let down = false;
+    const press = (t: "mousePressed" | "mouseReleased", e: MouseEvent): void => {
       e.preventDefault();
-      sendInput({ k: "wheel", ...toPage(e), dx: e.deltaX, dy: e.deltaY, mods: mods(e) });
+      sendInput({ k: "mouse", t, ...toPage(e), button: buttons[e.button] || "left", buttons: e.buttons, clicks: e.detail || 1, mods: mods(e) });
+    };
+    on(mountEl, "mousedown", (e: MouseEvent) => {
+      if (!hasControl) return;
+      down = true;
+      kb.focus({ preventScroll: true });
+      press("mousePressed", e);
     });
+    // Releases outside the stage still end a drag-select.
+    on(window, "mouseup", (e: MouseEvent) => {
+      if (!down) return;
+      down = false;
+      if (hasControl) press("mouseReleased", e);
+    });
+    on(mountEl, "mousemove", move);
+    on(mountEl, "contextmenu", (e: Event) => hasControl && e.preventDefault());
+    on(
+      mountEl,
+      "wheel",
+      (e: WheelEvent) => {
+        if (!hasControl) return;
+        e.preventDefault();
+        const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? mountEl.clientHeight : 1;
+        sendInput({ k: "wheel", ...toPage(e), dx: e.deltaX * unit, dy: e.deltaY * unit, mods: mods(e) });
+      },
+      { passive: false },
+    );
     const key = (t: "keyDown" | "keyUp") => (e: KeyboardEvent) => {
-      if (!hasControl) return;
+      if (!hasControl || e.isComposing || e.keyCode === 229) return;
+      const shortcut = (e.metaKey || e.ctrlKey) && !e.altKey ? SHORTCUTS[e.key.toLowerCase()] : undefined;
+      // Paste comes from the viewer's clipboard through the `paste` event.
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "v") return;
       e.preventDefault();
-      const text = t === "keyDown" && e.key.length === 1 && !e.ctrlKey && !e.metaKey ? e.key : undefined;
-      sendInput({ k: "key", t: t === "keyDown" && !text ? "rawKeyDown" : t, key: e.key, code: e.code, text, vk: e.keyCode, mods: mods(e) });
+      const printable = e.key.length === 1 && !e.ctrlKey && !e.metaKey;
+      const text = t === "keyDown" ? (printable ? e.key : KEY_TEXT[e.key]) : undefined;
+      sendInput({
+        k: "key",
+        t: t === "keyUp" ? "keyUp" : text ? "keyDown" : "rawKeyDown",
+        key: e.key,
+        code: e.code,
+        text: text || undefined,
+        vk: e.keyCode,
+        mods: mods(e),
+        location: e.location || undefined,
+        commands: t === "keyDown" && shortcut ? [shortcut] : undefined,
+      });
     };
-    on(mountEl, "keydown", key("keyDown"));
-    on(mountEl, "keyup", key("keyUp"));
+    on(kb, "keydown", key("keyDown"));
+    on(kb, "keyup", key("keyUp"));
+    on(kb, "compositionend", (e: CompositionEvent) => {
+      if (e.data) sendInput({ k: "text", text: e.data });
+      kb.value = "";
+    });
+    on(kb, "paste", (e: ClipboardEvent) => {
+      const text = e.clipboardData?.getData("text/plain");
+      e.preventDefault();
+      if (text) sendInput({ k: "text", text });
+    });
+    // Size the remote viewport to this viewer while it holds control.
+    if (typeof ResizeObserver !== "undefined") {
+      resizeObs = new ResizeObserver(() => {
+        clearTimeout(resizeTimer);
+        resizeTimer = window.setTimeout(sizeToViewer, 200);
+      });
+      resizeObs.observe(mountEl);
+    }
+    controlFns.add(({ you }) => {
+      if (you) sizeToViewer();
+    });
   }
+
+  const nav = (op: string, url?: string): boolean => {
+    if (!hasControl) return false;
+    send(enc(NAV, { op, url }));
+    return true;
+  };
 
   const lp: LivePlayer = {
     ...base,
@@ -398,6 +500,12 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     requestControl: () => send(enc(CONTROL_REQUEST, {})),
     releaseControl: () => send(enc(CONTROL_RELEASE, {})),
     sendInput,
+    navigate: (url: string) => nav("navigate", url),
+    back: () => nav("back"),
+    forward: () => nav("forward"),
+    reload: () => nav("reload"),
+    setViewport: (w: number, h: number) => hasControl && (send(enc(VIEWPORT, { w, h })), true),
+    url: () => pageUrl,
     onControl: (fn) => {
       controlFns.add(fn);
       return () => controlFns.delete(fn);
@@ -406,6 +514,8 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       destroyed = true;
       clearInterval(pinger);
       for (const [t, type, fn] of listeners) t.removeEventListener(type, fn);
+      resizeObs?.disconnect();
+      clearTimeout(resizeTimer);
       ws?.close();
       base.destroy();
     },

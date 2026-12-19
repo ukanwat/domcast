@@ -32,6 +32,10 @@ pub const CONTROL_REQUEST: u8 = 0x21;
 /// Server -> client: who holds control now (`{holder, you}`), sent to every viewer on change.
 pub const CONTROL_GRANT: u8 = 0x22;
 pub const CONTROL_RELEASE: u8 = 0x23;
+/// Controller -> server: `{op: "navigate"|"back"|"forward"|"reload", url?}`.
+pub const NAV: u8 = 0x24;
+/// Controller -> server: `{w, h}`, the viewer's size; the page's viewport follows it.
+pub const VIEWPORT: u8 = 0x25;
 
 /// JSON payloads at least this big are gzipped.
 pub const GZIP_MIN: usize = 512;

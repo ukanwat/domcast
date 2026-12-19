@@ -1075,6 +1075,20 @@ impl<S: EventSink> RecorderEngine<S> {
         t.saturating_sub(self.origin_t.unwrap_or(0))
     }
 
+    /// Resizes the emulated viewport (e.g. a live viewer taking control). Returns the command
+    /// to send; the next state read records the new size as a `vp` event.
+    pub fn set_viewport(&mut self, w: u32, h: u32, now_ms: u64) -> CdpCommand {
+        self.opts.emulate = true;
+        self.opts.viewport_w = w;
+        self.opts.viewport_h = h;
+        self.trigger(now_ms);
+        CdpCommand::new(
+            "Emulation.setDeviceMetricsOverride",
+            json!({ "width": w, "height": h, "deviceScaleFactor": self.opts.dpr, "mobile": false }),
+            Followup::Ignore,
+        )
+    }
+
     /// Records a marker. With a selector, returns a command resolving it to a node id first.
     pub fn mark(
         &mut self,

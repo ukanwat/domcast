@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>domcast live</title>
+<style>
+  html,body{margin:0;height:100%;background:#0d0f14;color:#e5e7eb;font:13px/1.4 ui-sans-serif,system-ui,sans-serif;overflow:hidden}
+  .app{display:flex;flex-direction:column;height:100vh}
+  .bar{display:flex;gap:6px;align-items:center;padding:6px 8px;background:#161922;border-bottom:1px solid #262b38}
+  .bar button{height:30px;min-width:30px;border:0;border-radius:6px;background:#232838;color:#e5e7eb;font:inherit;cursor:pointer}
+  .bar button:hover{background:#2f3648}
+  .bar form{flex:1;display:flex}
+  .bar input{flex:1;height:30px;padding:0 10px;border:1px solid #353c4e;border-radius:6px;background:#0d0f14;color:#f3f4f6;font:inherit}
+  #ctl{padding:0 10px}
+  #ctl[data-on="1"]{background:#14532d;color:#bbf7d0}
+  #stage{flex:1;min-height:0;position:relative;outline:none}
+  .stats{padding:3px 10px;font:11px ui-monospace,monospace;color:#9ca3af;background:#11141b;border-top:1px solid #262b38;white-space:nowrap;overflow:hidden}
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="bar">
+    <button id="back" title="Back">&#8592;</button>
+    <button id="fwd" title="Forward">&#8594;</button>
+    <button id="reload" title="Reload">&#8635;</button>
+    <form id="go"><input id="url" placeholder="Type a URL and press Enter" spellcheck="false" autocomplete="off"></form>
+    <button id="ctl" title="Take or release control">Control</button>
+  </div>
+  <div id="stage" tabindex="0"></div>
+  <div class="stats" id="stats">connecting…</div>
+</div>
+<script src="player-live.min.js"></script>
+<script>
+// #t=TOKEN[&ws=wss://...]: the token never goes to this page's server.
+const q = new URLSearchParams(location.hash.slice(1));
+const token = q.get("t") || "";
+const wsBase = q.get("ws") || `${location.protocol === "https:" ? "wss" : "ws"}://${location.hostname}:__STREAM_PORT__/`;
+const src = wsBase + (wsBase.includes("?") ? "&" : "?") + "t=" + encodeURIComponent(token);
+const $ = (id) => document.getElementById(id);
+let editing = false;
+domcast.createLivePlayer($("stage"), { src, fit: "contain" }).then((p) => {
+  window.p = p;
+  const ctl = $("ctl");
+  p.onControl(({ you }) => { ctl.dataset.on = you ? "1" : "0"; ctl.textContent = you ? "In control" : "Control"; });
+  ctl.onclick = () => (p.hasControl() ? p.releaseControl() : p.requestControl());
+  if (p.canControl()) p.requestControl();
+  $("back").onclick = () => p.back();
+  $("fwd").onclick = () => p.forward();
+  $("reload").onclick = () => p.reload();
+  const url = $("url");
+  url.onfocus = () => { editing = true; url.select(); };
+  url.onblur = () => { editing = false; };
+  $("go").onsubmit = (e) => { e.preventDefault(); if (url.value.trim()) p.navigate(url.value.trim()); url.blur(); $("stage").focus(); };
+  setInterval(() => {
+    if (!editing && p.url() && url.value !== p.url()) url.value = p.url();
+    const s = p.liveStats();
+    $("stats").textContent =
+      `latency p50 ${s.latencyMs.p50.toFixed(0)} ms · p95 ${s.latencyMs.p95.toFixed(0)} ms · rtt ${s.rttMs.toFixed(0)} ms · ` +
+      `${(s.bytesPerSec / 1024).toFixed(1)} KB/s · ${s.eventsPerSec.toFixed(1)} ev/s · seq ${s.lastSeq}` +
+      (s.ended ? " · ended" : s.connected ? "" : " · reconnecting…") + (p.canControl() ? "" : " · view only");
+  }, 500);
+}).catch((e) => { $("stats").textContent = "error: " + e; });
+</script>
+</body>
+</html>

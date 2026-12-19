@@ -108,6 +108,13 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
         self.engine.lock().await.has_keyframe()
     }
 
+    /// Resizes the page's emulated viewport and records it (`vp` event).
+    pub async fn set_viewport(&self, w: u32, h: u32) {
+        let now = self.now_ms();
+        let cmd = self.engine.lock().await.set_viewport(w, h, now);
+        let _ = self.execute(vec![cmd]).await;
+    }
+
     /// Adds a marker; returns its timeline timestamp (ms since the first keyframe).
     pub async fn mark(&self, name: &str, label: Option<&str>, selector: Option<&str>, data: Option<Value>) -> u64 {
         let now = self.now_ms();

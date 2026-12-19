@@ -5,6 +5,7 @@ mod export;
 mod mcp;
 mod play;
 mod stream;
+mod live;
 mod session;
 
 use assets::{PLAYER_MIN_JS, SKILL_MD, SKILL_REFERENCES};
@@ -88,6 +89,8 @@ enum Commands {
     Export(ExportArgs),
     /// Start local preview server with live-reload SSE
     Play(PlayArgs),
+    /// Drive a headless browser from a normal tab: live stream + viewer page with a URL bar
+    Live(LiveCmdArgs),
     /// Verify structural invariants, sanitization, and optional live headless Chrome replay
     Verify(VerifyArgs),
     /// Install or print the embedded domcast agent skill (SKILL.md + references/)
@@ -449,6 +452,27 @@ struct ExportArgs {
 }
 
 #[derive(Args)]
+struct LiveCmdArgs {
+    /// Start URL (default https://example.com)
+    url: Option<String>,
+    /// Stream port; the viewer page is served on the next port
+    #[arg(long, default_value_t = 8787)]
+    port: u16,
+    /// Interface to bind (127.0.0.1; use 0.0.0.0 only behind a proxy such as a sandbox preview)
+    #[arg(long, default_value = "127.0.0.1")]
+    host: String,
+    /// Exit when no viewer has been connected for this long
+    #[arg(long, default_value = "10m")]
+    idle_exit: String,
+    /// Exit after this long regardless
+    #[arg(long, default_value = "120m")]
+    deadline: String,
+    /// Show the browser window
+    #[arg(long)]
+    headed: bool,
+}
+
+#[derive(Args)]
 struct PlayArgs {
     /// Input .dcast archive, or a live stream URL (ws://host:port/?t=TOKEN)
     input: PathBuf,
@@ -572,6 +596,17 @@ async fn run(cli: Cli, cfg: CliConfig, json_mode: bool) -> Result<(), CliError> 
         Commands::Inspect(args) => cmd_inspect(args, json_mode),
         Commands::Export(args) => cmd_export(args, force, quiet, json_mode).await,
         Commands::Play(args) => cmd_play(args).await,
+        Commands::Live(a) => {
+            live::run(live::LiveArgs {
+                url: a.url,
+                host: a.host,
+                port: a.port,
+                idle_exit: Duration::from_millis(parse_duration_ms(&a.idle_exit)?),
+                deadline: Duration::from_millis(parse_duration_ms(&a.deadline)?),
+                headed: a.headed,
+            })
+            .await
+        }
         Commands::Verify(args) => cmd_verify(args, json_mode).await,
         Commands::Skill(args) => cmd_skill(args, json_mode),
         Commands::Mcp => {

@@ -8,8 +8,10 @@ use serde_json::{Value, json};
 
 /// What the stream needs from the recorder for takeover.
 pub trait PageControl: Send + Sync + 'static {
-    /// Sends a CDP command to the recorded page.
-    fn cdp(&self, method: &'static str, params: Value) -> BoxFuture<'_, Result<(), String>>;
+    /// Sends a CDP command to the recorded page; resolves to its result.
+    fn cdp(&self, method: &'static str, params: Value) -> BoxFuture<'_, Result<Value, String>>;
+    /// Resizes the page's viewport; the recording follows (`vp` event).
+    fn set_viewport(&self, w: u32, h: u32) -> BoxFuture<'_, ()>;
     /// Adds a marker to the recording (controller changes are part of the timeline).
     fn mark(&self, name: String, label: Option<String>, data: Option<Value>) -> BoxFuture<'_, ()>;
 }
@@ -19,8 +21,12 @@ where
     T: CdpTransport + 'static,
     S: EventSink + 'static,
 {
-    fn cdp(&self, method: &'static str, params: Value) -> BoxFuture<'_, Result<(), String>> {
-        Box::pin(async move { self.transport().send(method, params).await.map(|_| ()).map_err(|e| e.to_string()) })
+    fn cdp(&self, method: &'static str, params: Value) -> BoxFuture<'_, Result<Value, String>> {
+        Box::pin(async move { self.transport().send(method, params).await.map_err(|e| e.to_string()) })
+    }
+
+    fn set_viewport(&self, w: u32, h: u32) -> BoxFuture<'_, ()> {
+        Box::pin(RecordingSession::set_viewport(self, w, h))
     }
 
     fn mark(&self, name: String, label: Option<String>, data: Option<Value>) -> BoxFuture<'_, ()> {
@@ -69,6 +75,13 @@ pub enum Input {
         vk: Option<u32>,
         #[serde(default)]
         mods: Option<u32>,
+        /// Editing commands for shortcuts (`selectAll`, `copy`, `cut`, `paste`, `undo`, `redo`),
+        /// which headless Chrome does not derive from modifiers.
+        #[serde(default)]
+        commands: Option<Vec<String>>,
+        /// Numpad/side location (`Input.dispatchKeyEvent.location`).
+        #[serde(default)]
+        location: Option<u32>,
     },
     /// Committed text (IME/paste): `Input.insertText`.
     Text { text: String },
@@ -102,7 +115,7 @@ impl Input {
                 json!({ "type": "mouseWheel", "x": finite(*x)?, "y": finite(*y)?, "deltaX": finite(*dx)?,
                     "deltaY": finite(*dy)?, "modifiers": mods.unwrap_or(0) }),
             ),
-            Input::Key { t, key, code, text, vk, mods } => {
+            Input::Key { t, key, code, text, vk, mods, commands, location } => {
                 if !matches!(t.as_str(), "keyDown" | "keyUp" | "rawKeyDown" | "char") {
                     return Err(format!("bad key event type '{t}'"));
                 }
@@ -119,12 +132,86 @@ impl Input {
                 }
                 if let Some(v) = vk {
                     p["windowsVirtualKeyCode"] = json!(v);
+                    p["nativeVirtualKeyCode"] = json!(v);
+                }
+                if let Some(l) = location {
+                    p["location"] = json!(l);
+                }
+                if let Some(cmds) = commands {
+                    const OK: [&str; 6] = ["selectAll", "copy", "cut", "paste", "undo", "redo"];
+                    if let Some(bad) = cmds.iter().find(|c| !OK.contains(&c.as_str())) {
+                        return Err(format!("bad editing command '{bad}'"));
+                    }
+                    p["commands"] = json!(cmds);
                 }
                 ("Input.dispatchKeyEvent", p)
             }
             Input::Text { text } => ("Input.insertText", json!({ "text": text })),
         })
     }
+}
+
+/// Navigation by the controller: `{op, url?}`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Nav {
+    pub op: String,
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+/// `example.com` -> `https://example.com/`; only http(s) and `about:blank` are allowed.
+pub fn normalize_url(raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    if raw == "about:blank" {
+        return Ok(raw.into());
+    }
+    // `name:` not followed by a port number is a scheme (`javascript:`, `file:`, `data:`).
+    let has_scheme = raw.split_once(':').is_some_and(|(s, rest)| {
+        !s.is_empty()
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
+            && !rest.starts_with(|c: char| c.is_ascii_digit())
+    });
+    let with_scheme = if has_scheme { raw.to_string() } else { format!("https://{raw}") };
+    let lower = with_scheme.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) || with_scheme.len() < 10 {
+        return Err(format!("refusing to navigate to '{raw}'"));
+    }
+    Ok(with_scheme)
+}
+
+impl Nav {
+    /// Runs the navigation on the page. Returns a label for the recording's marker.
+    pub async fn run(&self, ctl: &dyn PageControl) -> Result<String, String> {
+        match self.op.as_str() {
+            "navigate" => {
+                let url = normalize_url(self.url.as_deref().unwrap_or(""))?;
+                ctl.cdp("Page.navigate", json!({ "url": url })).await?;
+                Ok(format!("navigate {url}"))
+            }
+            "reload" => {
+                ctl.cdp("Page.reload", json!({})).await?;
+                Ok("reload".into())
+            }
+            "back" | "forward" => {
+                let h = ctl.cdp("Page.getNavigationHistory", json!({})).await?;
+                let cur = h["currentIndex"].as_i64().unwrap_or(0);
+                let to = if self.op == "back" { cur - 1 } else { cur + 1 };
+                let entry = h["entries"]
+                    .as_array()
+                    .and_then(|e| e.get(usize::try_from(to).ok()?))
+                    .ok_or_else(|| format!("no history entry for {}", self.op))?;
+                ctl.cdp("Page.navigateToHistoryEntry", json!({ "entryId": entry["id"] })).await?;
+                Ok(format!("{} {}", self.op, entry["url"].as_str().unwrap_or("")))
+            }
+            other => Err(format!("bad nav op '{other}'")),
+        }
+    }
+}
+
+/// The page's viewport for a viewer of `w` x `h` CSS pixels (clamped to sane sizes).
+pub fn viewport_size(w: f64, h: f64) -> (u32, u32) {
+    let clamp = |v: f64, lo: f64, hi: f64| if v.is_finite() { v.round().clamp(lo, hi) as u32 } else { lo as u32 };
+    (clamp(w, 200.0, 3840.0), clamp(h, 150.0, 2400.0))
 }
 
 #[cfg(test)]
@@ -146,5 +233,20 @@ mod tests {
         let bad: Input = serde_json::from_str(r#"{"k":"mouse","t":"Runtime.evaluate","x":0,"y":0}"#).unwrap();
         assert!(bad.to_cdp().is_err());
         assert!(serde_json::from_str::<Input>(r#"{"k":"eval","expression":"1"}"#).is_err());
+        let i: Input = serde_json::from_str(r#"{"k":"key","t":"rawKeyDown","key":"a","mods":4,"commands":["selectAll"]}"#).unwrap();
+        assert_eq!(i.to_cdp().unwrap().1["commands"], json!(["selectAll"]));
+        let bad: Input = serde_json::from_str(r#"{"k":"key","t":"rawKeyDown","commands":["deleteEverything"]}"#).unwrap();
+        assert!(bad.to_cdp().is_err());
+    }
+
+    #[test]
+    fn nav_urls_and_viewport() {
+        assert_eq!(normalize_url("example.com").unwrap(), "https://example.com");
+        assert_eq!(normalize_url("http://localhost:8000/x").unwrap(), "http://localhost:8000/x");
+        assert!(normalize_url("javascript:alert(1)").is_err());
+        assert!(normalize_url("file:///etc/passwd").is_err());
+        assert_eq!(normalize_url("localhost:8000/a").unwrap(), "https://localhost:8000/a");
+        assert_eq!(viewport_size(10.0, 99999.0), (200, 2400));
+        assert_eq!(viewport_size(f64::NAN, 700.4), (200, 700));
     }
 }
