@@ -261,7 +261,11 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   // A new document is shown once its layout is the page's (stylesheets, fonts in use): the
   // renderer's gate, the same as for files. It is checked again as assets land.
   const gated = (): boolean => !!player?.gated();
-  const styleGate = (): void => player?.gate();
+  const styleGate = (): void => {
+    player?.gate();
+    // Whatever the gate waits on is asked for (the server may not have sent it with the frame).
+    if (gated() && !wantRaf) wantRaf = requestAnimationFrame(askWant);
+  };
 
   // Assets the server skipped because we announced them: load from the cache before applying.
   const ensureAssets = async (text: string, evs: DcastEvent[]): Promise<void> => {

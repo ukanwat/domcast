@@ -206,3 +206,18 @@ fn an_asset_whose_bytes_do_not_match_its_hash_is_reported() {
     let back = DcastArchive::decode(&a.encode().unwrap()).unwrap();
     assert!(verify_invariants(&back).iter().any(|v| v.code == "ASSET_HASH_MISMATCH"));
 }
+
+/// A file's stylesheet text (stored as an asset) may only reference assets the file has:
+/// `verify` checks the refs inside it, as for inline text.
+#[test]
+fn verify_checks_the_refs_inside_stylesheet_text() {
+    let mut a = archive();
+    for_each_sheet_text(&mut a.doc, |v| {
+        if v.contains("color:red") {
+            *v = "@font-face{font-family:X;src:url(dcast://a/00000000000000fe)}".into();
+        }
+    });
+    let back = DcastArchive::decode(&a.encode().unwrap()).unwrap();
+    let v = verify_invariants(&back);
+    assert!(v.iter().any(|v| v.code == "DANGLING_ASSET_URL" && v.message.contains("00000000000000fe")), "{v:?}");
+}

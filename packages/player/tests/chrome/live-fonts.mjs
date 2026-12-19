@@ -23,8 +23,10 @@ const enc = (type, seq, body) => { const out = new Uint8Array(5 + body.length); 
 const json = (v) => new TextEncoder().encode(JSON.stringify(v));
 const fontB64 = "${font.toString("base64")}";
 window.WebSocket = class { constructor() { this.readyState = 0; setTimeout(() => { this.readyState = 1; this.onopen && this.onopen(); this.push(enc(1, 0, json({ v: 1, serverTime: Date.now(), seqHead: 1, t0: Date.now(), clientId: 1, canControl: false, meta: null }))); this.push(enc(2, 1, json(${JSON.stringify(kf)}))); window.__kfAt = performance.now();
-  setTimeout(() => { const bytes = Uint8Array.from(atob(fontB64), (c) => c.charCodeAt(0)); const head = json({ hash: "${hash}", mime: "font/ttf", off: 0, total: bytes.length }); const p = new Uint8Array(4 + head.length + bytes.length); new DataView(p.buffer).setUint32(0, head.length, true); p.set(head, 4); p.set(bytes, 4 + head.length); window.__fontAt = performance.now(); this.push(enc(4, 0, p)); }, 1500); }, 0); }
-  send() {} close() {} push(d) { this.onmessage && this.onmessage({ data: d }); } };
+  this.sendFont = () => { const bytes = Uint8Array.from(atob(fontB64), (c) => c.charCodeAt(0)); const head = json({ hash: "${hash}", mime: "font/ttf", off: 0, total: bytes.length }); const p = new Uint8Array(4 + head.length + bytes.length); new DataView(p.buffer).setUint32(0, head.length, true); p.set(head, 4); p.set(bytes, 4 + head.length); window.__fontAt = performance.now(); this.push(enc(4, 0, p)); };
+  if (!${process.env.MODE === "want" ? "true" : "false"}) setTimeout(this.sendFont, 1500); }, 0); }
+  // A sender that omits the stylesheet's font: it comes only when the viewer asks (WANT).
+  send(b) { const u = new Uint8Array(b); if (u[0] === 0x12 && !this.wanted && JSON.parse(new TextDecoder().decode(u.subarray(5))).want.includes("${hash}")) { this.wanted = true; window.__wantAt = performance.now(); setTimeout(this.sendFont, 300); } } close() {} push(d) { this.onmessage && this.onmessage({ data: d }); } };
 </script>
 <script>${fs.readFileSync(P, "utf8").replace(/<\/script/g, "<\\/script")}</script>
 <script>

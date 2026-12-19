@@ -123,6 +123,7 @@ export class LateAssets implements AssetTracker {
 
   /** An asset landed (the renderer's asset maps hold it). */
   arrived(hash: string): void {
+    this.unasked.delete(hash);
     const m = this.waiting.get(hash);
     if (!m) return;
     this.waiting.delete(hash);
@@ -142,6 +143,7 @@ export class LateAssets implements AssetTracker {
    *  missing leaves its sheet empty, as a sheet that failed to load). */
   unavailable(hash: string): void {
     this.gone.add(hash);
+    this.unasked.delete(hash);
     const m = this.waiting.get(hash);
     this.waiting.delete(hash);
     this.texts.delete(hash);
@@ -155,7 +157,7 @@ export class LateAssets implements AssetTracker {
   /** Assets the shown state uses that are not here: stylesheet texts first, then the rest in
    *  the order the state uses them (document order). */
   missing(): string[] {
-    return [...this.texts, ...[...this.waiting.keys()].filter((h) => !this.texts.has(h))];
+    return [...new Set([...this.texts, ...this.unasked, ...this.waiting.keys()])];
   }
 
   /** The server cannot supply it (`MISSING`). */
@@ -167,6 +169,7 @@ export class LateAssets implements AssetTracker {
    *  @font-face whose source is still a ref, not reported missing). */
   holds(doc: Document): boolean {
     if (this.texts.size) return true;
+    let hold = false;
     for (const sh of doc.styleSheets) {
       let rules: CSSRuleList;
       try {
@@ -176,11 +179,20 @@ export class LateAssets implements AssetTracker {
       }
       for (const r of rules) {
         if (r.constructor.name !== "CSSFontFaceRule") continue;
-        for (const m of (r as CSSFontFaceRule).style.getPropertyValue("src").matchAll(REF)) if (!this.gone.has(m[0].slice(10))) return true;
+        for (const m of (r as CSSFontFaceRule).style.getPropertyValue("src").matchAll(REF)) {
+          const h = m[0].slice(10);
+          if (this.gone.has(h)) continue;
+          hold = true;
+          // Every ref the gate waits on is requested: one nothing is bringing is asked for.
+          if (!this.waiting.has(h)) this.unasked.add(h);
+        }
       }
     }
-    return false;
+    return hold;
   }
+
+  /** Refs the gate waits on that no write is waiting for (asked for with WANT). */
+  private unasked = new Set<string>();
 
   /** Stylesheet texts the shown state uses that are not here. */
   pendingTexts(): number {

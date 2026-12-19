@@ -49,20 +49,34 @@ struct Asset {
     enc: Option<&'static str>,
     /// The bytes as sent.
     bytes: Arc<Vec<u8>>,
+    /// Assets a stylesheet text references (its fonts, images): a frame that uses the
+    /// stylesheet needs them too.
+    refs: Arc<Vec<String>>,
 }
 
 impl Asset {
     fn new(hash: String, mime: String, raw: Vec<u8>) -> Self {
+        let refs = Arc::new(if mime == CSS_MIME {
+            frame::referenced_assets(&String::from_utf8_lossy(&raw), &[]).into_iter().collect()
+        } else {
+            Vec::new()
+        });
+        let mut a = Self::encoded(hash, mime, raw);
+        a.refs = refs;
+        a
+    }
+
+    fn encoded(hash: String, mime: String, raw: Vec<u8>) -> Self {
         if domcast_format::compressible_mime(&mime) {
             use std::io::Write;
             let mut gz = flate2::write::GzEncoder::new(Vec::with_capacity(raw.len() / 4 + 64), flate2::Compression::fast());
             if gz.write_all(&raw).is_ok()
                 && let Ok(bytes) = gz.finish()
             {
-                return Self { hash, mime, enc: Some(domcast_format::ENC_GZIP), bytes: Arc::new(bytes) };
+                return Self { hash, mime, enc: Some(domcast_format::ENC_GZIP), bytes: Arc::new(bytes), refs: Arc::default() };
             }
         }
-        Self { hash, mime, enc: None, bytes: Arc::new(raw) }
+        Self { hash, mime, enc: None, bytes: Arc::new(raw), refs: Arc::default() }
     }
 }
 
@@ -607,7 +621,21 @@ impl Hub {
     /// The assets a frame references: those to queue, and those the hub cannot supply (sent
     /// as `MISSING`, so no viewer waits for them; every ref the hub itself makes is backed).
     fn needs(&self, json: &str, events: &[DcastEvent]) -> (Vec<String>, Vec<String>) {
-        let (have, missing): (Vec<String>, Vec<String>) = frame::referenced_assets(json, events).into_iter().partition(|h| self.assets.contains_key(h));
+        // The frame's refs and, transitively, those of the stylesheet texts it uses.
+        let mut all: Vec<String> = frame::referenced_assets(json, events).into_iter().collect();
+        let mut seen: HashSet<String> = all.iter().cloned().collect();
+        let mut i = 0;
+        while i < all.len() {
+            if let Some(a) = self.assets.get(&all[i]) {
+                for r in a.refs.iter() {
+                    if seen.insert(r.clone()) {
+                        all.push(r.clone());
+                    }
+                }
+            }
+            i += 1;
+        }
+        let (have, missing): (Vec<String>, Vec<String>) = all.into_iter().partition(|h| self.assets.contains_key(h));
         if !missing.is_empty() {
             crate::trace(json!({ "ev": "missing", "t": wall_ms(), "hashes": missing }));
         }
@@ -1330,5 +1358,29 @@ mod tests {
         let hub = Mutex::new(hub);
         c.want(&hub, &["00000000000000ee".into()]);
         assert_eq!(types(&drain(&c)), vec![frame::MISSING]);
+    }
+
+    /// A frame that uses a stylesheet text needs what that text references (its fonts): they
+    /// are queued with the frame, after the stylesheet, before images.
+    #[test]
+    fn a_stylesheets_fonts_come_with_the_frame_that_uses_it() {
+        let (mut hub, c) = joined_hub();
+        drain(&c);
+        let font = "00000000000000f0";
+        hub.add_asset(font.into(), "font/woff2".into(), vec![1; 100]);
+        let img = "00000000000000a0";
+        hub.add_asset(img.into(), "image/png".into(), vec![2; 100]);
+        let css = format!("@font-face{{font-family:X;src:url(dcast://a/{font})}}p{{font-family:X}}");
+        let style = el(20, "style", &[], vec![DomNode::text(21, css.clone())]);
+        let page = el(1, "html", &[], vec![el(2, "head", &[], vec![style]), el(3, "body", &[], vec![el(4, "img", &[("src", &format!("dcast://a/{img}"))], vec![])])]);
+        hub.publish(&[kf(0, mk_frame(page, vec![], vec![]))]);
+        let order: Vec<String> = drain(&c).iter().filter(|f| f.0 == frame::ASSET).map(|f| decode_asset(&f.2).unwrap().0.hash).fold(Vec::new(), |mut v, h| {
+            if v.last() != Some(&h) {
+                v.push(h);
+            }
+            v
+        });
+        let css_hash = DcastArchive::asset_hash(css.as_bytes());
+        assert_eq!(order, vec![css_hash, font.to_string(), img.to_string()], "stylesheet, its font, then the image");
     }
 }
