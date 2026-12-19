@@ -13,7 +13,12 @@ use std::process::Command;
 use std::time::Duration;
 use tempfile::TempDir;
 
-const PLAYER_MIN_JS: &str = include_str!("../../domcast-cli/assets/player.min.js");
+/// The player plus its lazily loaded tiles/media module, inlined as the CLI does.
+const PLAYER_MIN_JS: &str = concat!(
+    include_str!("../../domcast-cli/assets/media.min.js"),
+    "\n",
+    include_str!("../../domcast-cli/assets/player.min.js")
+);
 
 fn has_ffmpeg() -> bool {
     Command::new("ffmpeg")
@@ -200,7 +205,12 @@ async fn live_engine_first_record_verify_render_guide() {
     assert_eq!((btn_click.tx, btn_click.ty), (Some(0.5), Some(0.5)), "{btn_click:?}");
     let loc = btn_click.loc.as_ref().expect("click locator");
     assert_eq!((loc.role.as_str(), loc.name.as_str(), loc.css.as_str()), ("button", "Increment", "#btn"), "{loc:?}");
-    assert!(doc.events.iter().any(|e| matches!(&e.payload, EventPayload::Can(_))), "canvas frame");
+    // Canvas pixels are a video tile from the engine's screencast (not a page-JS snapshot).
+    assert!(
+        doc.events.iter().any(|e| matches!(&e.payload, EventPayload::Tile(t) if t.key && t.codec.as_deref().is_some_and(|c| c.starts_with("avc1.")))),
+        "canvas tile key frame"
+    );
+    assert!(!doc.events.iter().any(|e| matches!(&e.payload, EventPayload::Can(_))), "no `can` snapshots with tiles on");
     let page1_kf = doc
         .events
         .iter()

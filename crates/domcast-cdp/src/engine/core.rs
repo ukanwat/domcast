@@ -11,8 +11,9 @@ use domcast_format::{
     ColorScheme, CssEvent, CssOp, DcastEvent, DcastMeta, DomNode, EventPayload, FrameSnapshot,
     InpEvent, InputState, KfEvent, Locator, LogEvent, LogLevel, MarkEvent, MarkerEntry, MutEvent, NavEvent,
     NavKind, NetEvent, PageEntry, PtrEvent, PtrKind, ScrEvent, SelEvent, StyleSheetRecord,
-    TopLayerKind, TopLayerState, Viewport, VpEvent,
+    TileEvent, TopLayerKind, TopLayerState, Viewport, VpEvent,
 };
+use domcast_tiles::{Target, TileCapture, TileCmd, TileFollowup};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -56,6 +57,10 @@ pub struct RecordOpts {
     pub rolling_ms: Option<u64>,
     pub keyframe_interval_ms: u64,
     pub canvas_fps: u32,
+    /// Capture pixel-only elements (canvas, video without a fetchable source) as video tiles
+    /// from the engine's screencast. Needs an encoder: built in natively, injected with
+    /// [`RecorderEngine::enable_tiles`] elsewhere. Replaces the `can` snapshots.
+    pub tiles: bool,
     pub headless: bool,
 }
 
@@ -74,6 +79,7 @@ impl Default for RecordOpts {
             rolling_ms: None,
             keyframe_interval_ms: 5000,
             canvas_fps: 5,
+            tiles: true,
             headless: true,
         }
     }
@@ -154,6 +160,8 @@ pub enum Followup {
     Node { t: u64, purpose: Purpose },
     CanvasObject { id: u32 },
     CanvasData { id: u32 },
+    /// Pixel tile capture (`domcast-tiles`).
+    Tile(TileFollowup),
 }
 
 /// A CDP command the host must send through its transport, then feed the result back via
@@ -373,6 +381,8 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     canvas_inflight: usize,
     last_canvas_t: u64,
     last_release_t: u64,
+    tiles: Option<TileCapture>,
+    tile_cmds: Vec<CdpCommand>,
 
     captured: HashSet<String>,
     pending_requests: HashMap<String, (String, Option<String>, String)>,
@@ -428,6 +438,7 @@ impl RecorderEngine<ArchiveSink> {
 impl<S: EventSink> RecorderEngine<S> {
     /// `created_at` is the RFC 3339 recording start time (the host owns the wall clock).
     pub fn with_sink(opts: RecordOpts, created_at: impl Into<String>, sink: S) -> Self {
+        let tiles = if opts.tiles { native_tiles() } else { None };
         Self {
             sink,
             nav_url: opts.url.clone().unwrap_or_default(),
@@ -479,6 +490,8 @@ impl<S: EventSink> RecorderEngine<S> {
             canvas_inflight: 0,
             last_canvas_t: 0,
             last_release_t: 0,
+            tiles,
+            tile_cmds: Vec::new(),
             captured: HashSet::new(),
             pending_requests: HashMap::new(),
             net: HashMap::new(),
@@ -653,6 +666,67 @@ impl<S: EventSink> RecorderEngine<S> {
         }
     }
 
+    /// Uses `capture` for pixel tiles (e.g. a WebCodecs encoder in the extension), replacing
+    /// the built-in one.
+    pub fn enable_tiles(&mut self, capture: TileCapture) {
+        self.tiles = Some(capture);
+    }
+
+    /// Tile hook, 1/3: the pixel-only elements of the top document's newest state.
+    fn tiles_retarget(&mut self, now_ms: u64) {
+        let dpr = self.vp().dpr;
+        let Some(tc) = self.tiles.as_mut() else { return };
+        let m = &self.mirror;
+        let mut targets: Vec<Target> = m.elements_by_tag("canvas").into_iter().map(|id| Target { id, video: false }).collect();
+        targets.extend(
+            m.elements_by_tag("video")
+                .into_iter()
+                .filter(|&id| !fetchable_video(m, &self.values.media_src, id))
+                .map(|id| Target { id, video: true }),
+        );
+        let cmds = tc.set_targets(&targets, self.iso_ctx, dpr, f64::from(self.scrollbar_w.unwrap_or(0)), now_ms);
+        let cmds = self.tile_commands(cmds);
+        self.tile_cmds.extend(cmds);
+    }
+
+    /// Tile hook, 2/3: the capture's commands as engine commands.
+    fn tile_commands(&self, cmds: Vec<TileCmd>) -> Vec<CdpCommand> {
+        cmds.into_iter().map(|c| CdpCommand::new(c.method, c.params, Followup::Tile(c.followup))).collect()
+    }
+
+    /// Tile hook, 3/3: finished tile frames become assets + `tile` events.
+    fn drain_tiles(&mut self) {
+        let Some(frames) = self.tiles.as_mut().map(|tc| tc.take_frames()) else { return };
+        for f in frames {
+            let a = (!f.drm).then(|| {
+                let key = format!("tile:{}", hex::encode(&Sha256::digest(&f.bytes)[..8]));
+                self.emit_asset(key.clone(), "video/h264", f.bytes);
+                key
+            });
+            let t = self.stamp(f.now_ms);
+            let epoch = self.epoch;
+            self.push(
+                t,
+                EventPayload::Tile(TileEvent {
+                    epoch,
+                    id: f.id,
+                    w: f.w,
+                    h: f.h,
+                    css_box: f.key.then_some([f.css.0, f.css.1]),
+                    a,
+                    key: f.key,
+                    codec: f.codec,
+                    drm: f.drm,
+                }),
+            );
+        }
+    }
+
+    /// Host CPU time spent on tiles (decode, crop, encode), in microseconds.
+    pub fn tile_cpu_us(&self) -> u64 {
+        self.tiles.as_ref().map(|t| t.cpu_us).unwrap_or(0)
+    }
+
     /// Pixel-only elements of the current state (page and child frames): canvases, and videos
     /// whose source is not a fetchable URL (blob:/MSE or none).
     fn opaque_ids(&self) -> Vec<u32> {
@@ -660,9 +734,7 @@ impl<S: EventSink> RecorderEngine<S> {
             .chain(self.child_frames.values())
             .flat_map(|m| {
                 let mut v = m.elements_by_tag("canvas");
-                v.extend(m.elements_by_tag("video").into_iter().filter(|id| {
-                    !self.values.media_src.get(id).is_some_and(|u| is_http(u))
-                }));
+                v.extend(m.elements_by_tag("video").into_iter().filter(|&id| !fetchable_video(m, &self.values.media_src, id)));
                 v
             })
             .collect();
@@ -741,6 +813,13 @@ impl<S: EventSink> RecorderEngine<S> {
         match method {
             "Target.attachedToTarget" => self.on_attached(p, now_ms),
             "Target.detachedFromTarget" => self.on_detached(p, now_ms),
+            "Page.screencastFrame" => match self.tiles.as_mut() {
+                Some(tc) => {
+                    let cmds = tc.on_frame(p, now_ms);
+                    self.tile_commands(cmds)
+                }
+                None => Vec::new(),
+            },
             m if m.starts_with("DOM.") || m == RESYNC_EVENT => {
                 if m == "DOM.adoptedStyleSheetsModified" {
                     self.kf_due = true;
@@ -1361,8 +1440,10 @@ impl<S: EventSink> RecorderEngine<S> {
         {
             self.emit_kf(KfReason::Refresh, now_ms);
         } else {
+            self.tiles_retarget(now_ms);
             self.emit_diff(now_ms);
         }
+        cmds.append(&mut self.tile_cmds);
         cmds
     }
 
@@ -1370,6 +1451,7 @@ impl<S: EventSink> RecorderEngine<S> {
         let Some(frame) = self.current_frame() else {
             return;
         };
+        self.tiles_retarget(now_ms);
         let Some(root) = self.mirror.root else {
             return;
         };
@@ -1410,6 +1492,10 @@ impl<S: EventSink> RecorderEngine<S> {
         let scrolls: Vec<(u32, (f64, f64))> = self.values.el_scroll.iter().map(|(k, v)| (*k, *v)).collect();
         for (id, (x, y)) in scrolls {
             self.push(t, EventPayload::Scr(ScrEvent { epoch, id, x, y }));
+        }
+        if let Some(tc) = self.tiles.as_mut() {
+            tc.on_keyframe(t);
+            self.drain_tiles();
         }
         self.kf_count += 1;
         self.stats.keyframes += 1;
@@ -1499,7 +1585,12 @@ impl<S: EventSink> RecorderEngine<S> {
                 cmds.extend(self.begin_read(now_ms));
             }
         }
+        if let Some(tc) = self.tiles.as_mut() {
+            let more = tc.tick(now_ms);
+            cmds.extend(self.tile_commands(more));
+        }
         if self.opts.canvas_fps > 0
+            && self.tiles.is_none()
             && self.shown.is_some()
             && self.canvas_inflight == 0
             && now_ms >= self.last_canvas_t + 1000 / u64::from(self.opts.canvas_fps)
@@ -1916,6 +2007,15 @@ impl<S: EventSink> RecorderEngine<S> {
                     }
                 }
             }
+            Followup::Tile(f) => match self.tiles.as_mut() {
+                Some(tc) => {
+                    let more = tc.on_response(f, result.ok(), now_ms);
+                    let cmds = self.tile_commands(more);
+                    self.drain_tiles();
+                    cmds
+                }
+                None => Vec::new(),
+            },
             Followup::CanvasObject { id } => {
                 match result.ok().and_then(|r| r.pointer("/object/objectId")).and_then(|o| o.as_str()) {
                     Some(oid) => vec![Self::call_on(oid, READ_CANVAS_FN, Vec::new(), Followup::CanvasData { id })],
@@ -2566,4 +2666,25 @@ fn collect_frame_resources(frame_tree: &Value, out: &mut Vec<(String, String, St
     for c in frame_tree.get("childFrames").and_then(|v| v.as_array()).into_iter().flatten() {
         collect_frame_resources(c, out);
     }
+}
+
+/// A video whose source is a fetchable URL (its bytes can be packed and played in sync), as
+/// opposed to `blob:`/MediaSource or no source, whose truth is only its pixels.
+fn fetchable_video(m: &Mirror, media_src: &HashMap<u32, String>, id: u32) -> bool {
+    let fetchable = |u: &str| !u.is_empty() && !u.starts_with("blob:");
+    media_src.get(&id).is_some_and(|u| is_http(u))
+        || m.attr(id, "src").is_some_and(fetchable)
+        || m.nodes.get(&id).is_some_and(|n| {
+            n.children.iter().any(|&c| m.tag(c) == Some("source") && m.attr(c, "src").is_some_and(fetchable))
+        })
+}
+
+#[cfg(feature = "native")]
+fn native_tiles() -> Option<TileCapture> {
+    Some(TileCapture::new(Default::default(), Box::new(domcast_tiles::h264::OpenH264)))
+}
+
+#[cfg(not(feature = "native"))]
+fn native_tiles() -> Option<TileCapture> {
+    None
 }

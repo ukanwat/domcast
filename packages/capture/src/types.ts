@@ -175,6 +175,31 @@ export interface CanPayload {
   h: number;
 }
 
+/** One access unit of an element's pixel tile track (H.264 Annex B in asset `a`). */
+export interface TilePayload {
+  epoch: number;
+  id: number;
+  w: number;
+  h: number;
+  box?: [number, number];
+  a?: string;
+  key?: boolean;
+  codec?: string;
+  drm?: boolean;
+}
+
+/** Full playback state of a media element whose bytes are packed; `k` is the reason. */
+export interface MediaPayload {
+  epoch: number;
+  id: number;
+  k: "play" | "pause" | "seeked" | "rate" | "vol" | "ended" | "time";
+  ct: number;
+  p: boolean;
+  r?: number;
+  vol?: number;
+  muted?: boolean;
+}
+
 export interface NavPayload {
   epoch: number;
   url: string;
@@ -216,6 +241,8 @@ export type DcastEvent =
   | [number, "sel", SelPayload]
   | [number, "vp", VpPayload]
   | [number, "can", CanPayload]
+  | [number, "tile", TilePayload]
+  | [number, "media", MediaPayload]
   | [number, "nav", NavPayload]
   | [number, "log", LogPayload]
   | [number, "net", NetPayload]

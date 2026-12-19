@@ -1,0 +1,36 @@
+<!doctype html><html><head><meta charset="utf-8"><title>webgl cube</title>
+<style>body{margin:0;background:#20232a;color:#eee;font:16px system-ui}h1{margin:16px 24px;font-size:20px}
+#g{display:block;margin:0 24px;width:400px;height:400px}</style></head>
+<body><h1>WebGL spinning cube</h1><canvas id="g"></canvas>
+<script>
+const cv = document.getElementById('g'), dpr = devicePixelRatio || 1;
+cv.width = 400 * dpr; cv.height = 400 * dpr;
+const gl = cv.getContext('webgl', { preserveDrawingBuffer: false, antialias: true });
+const vs = `attribute vec3 p; attribute vec3 c; uniform mat4 m; varying vec3 v; void main(){ v=c; gl_Position=m*vec4(p,1.0); }`;
+const fs = `precision mediump float; varying vec3 v; void main(){ gl_FragColor=vec4(v,1.0); }`;
+function sh(t, s) { const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o); return o; }
+const pr = gl.createProgram(); gl.attachShader(pr, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, fs)); gl.linkProgram(pr); gl.useProgram(pr);
+const P = [], C = [];
+const faces = [[[1,0,0],[0,1,0],[0,0,1]],[[-1,0,0],[0,0,1],[0,1,0]],[[0,1,0],[0,0,1],[1,0,0]],[[0,-1,0],[1,0,0],[0,0,1]],[[0,0,1],[1,0,0],[0,1,0]],[[0,0,-1],[0,1,0],[1,0,0]]];
+const cols = [[1,.3,.3],[.3,1,.3],[.3,.3,1],[1,1,.3],[1,.3,1],[.3,1,1]];
+faces.forEach(([n, u, w], i) => {
+  const q = [[-1,-1],[1,-1],[1,1],[-1,-1],[1,1],[-1,1]];
+  for (const [a, b] of q) { for (let k = 0; k < 3; k++) P.push(n[k] + u[k] * a + w[k] * b); C.push(...cols[i].map(x => x * (0.75 + 0.25 * (a + b + 2) / 4))); }
+});
+function buf(d, name) { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(d), gl.STATIC_DRAW); const l = gl.getAttribLocation(pr, name); gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, 3, gl.FLOAT, false, 0, 0); }
+buf(P, 'p'); buf(C, 'c');
+const um = gl.getUniformLocation(pr, 'm'); gl.enable(gl.DEPTH_TEST);
+function mul(a, b) { const r = new Array(16).fill(0); for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) for (let k = 0; k < 4; k++) r[j * 4 + i] += a[k * 4 + i] * b[j * 4 + k]; return r; }
+const t0 = performance.now();
+function frame(now) {
+  if (window.__hold) return requestAnimationFrame(frame);
+  const t = (now - t0) / 1000, a = t * 1.1, b = t * 0.7, s = 0.42;
+  const ry = [Math.cos(a),0,-Math.sin(a),0, 0,1,0,0, Math.sin(a),0,Math.cos(a),0, 0,0,0,1];
+  const rx = [1,0,0,0, 0,Math.cos(b),Math.sin(b),0, 0,-Math.sin(b),Math.cos(b),0, 0,0,0,1];
+  const sc = [s,0,0,0, 0,s,0,0, 0,0,s,0, 0,0,0,1];
+  gl.viewport(0, 0, cv.width, cv.height); gl.clearColor(0.08, 0.09, 0.12, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.uniformMatrix4fv(um, false, new Float32Array(mul(sc, mul(rx, ry)))); gl.drawArrays(gl.TRIANGLES, 0, 36);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script></body></html>

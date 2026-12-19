@@ -48,7 +48,7 @@ impl CliError {
             message: format!("Output file '{path}' already exists"),
             hint: "Pass --force to overwrite, pick a different -o path, or use --in-place.".into(),
             retryable: false,
-            next_commands: vec![format!("--force")],
+            next_commands: vec!["--force".to_string()],
         }
     }
 

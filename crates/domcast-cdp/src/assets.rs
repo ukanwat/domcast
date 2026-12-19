@@ -471,6 +471,11 @@ pub fn rewrite_archive_assets(
                     can.asset = hash.to_string();
                 }
             }
+            EventPayload::Tile(tile) => {
+                if let Some(hash) = tile.a.as_ref().and_then(|a| url_to_hash.get(a)) {
+                    tile.a = Some(hash.clone());
+                }
+            }
             _ => {}
         }
     }

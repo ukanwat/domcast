@@ -596,6 +596,8 @@ impl Serialize for DcastEvent {
             EventPayload::Sel(p) => seq.serialize_element(p)?,
             EventPayload::Vp(p) => seq.serialize_element(p)?,
             EventPayload::Can(p) => seq.serialize_element(p)?,
+            EventPayload::Tile(p) => seq.serialize_element(p)?,
+            EventPayload::Media(p) => seq.serialize_element(p)?,
             EventPayload::Nav(p) => seq.serialize_element(p)?,
             EventPayload::Log(p) => seq.serialize_element(p)?,
             EventPayload::Net(p) => seq.serialize_element(p)?,
@@ -665,6 +667,12 @@ impl<'de> Deserialize<'de> for DcastEvent {
                     "can" => EventPayload::Can(
                         serde_json::from_value(payload_val).map_err(de::Error::custom)?,
                     ),
+                    "tile" => EventPayload::Tile(
+                        serde_json::from_value(payload_val).map_err(de::Error::custom)?,
+                    ),
+                    "media" => EventPayload::Media(
+                        serde_json::from_value(payload_val).map_err(de::Error::custom)?,
+                    ),
                     "nav" => EventPayload::Nav(
                         serde_json::from_value(payload_val).map_err(de::Error::custom)?,
                     ),
@@ -681,8 +689,8 @@ impl<'de> Deserialize<'de> for DcastEvent {
                         return Err(de::Error::unknown_variant(
                             other,
                             &[
-                                "kf", "mut", "css", "inp", "scr", "ptr", "sel", "vp", "can", "nav",
-                                "log", "net", "mark",
+                                "kf", "mut", "css", "inp", "scr", "ptr", "sel", "vp", "can", "tile",
+                                "media", "nav", "log", "net", "mark",
                             ],
                         ));
                     }
@@ -694,7 +702,7 @@ impl<'de> Deserialize<'de> for DcastEvent {
     }
 }
 
-/// All 13 `.dcast` v1 event payload variants.
+/// All 15 `.dcast` v1 event payload variants.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EventPayload {
     Kf(KfEvent),
@@ -706,6 +714,8 @@ pub enum EventPayload {
     Sel(SelEvent),
     Vp(VpEvent),
     Can(CanEvent),
+    Tile(TileEvent),
+    Media(MediaEvent),
     Nav(NavEvent),
     Log(LogEvent),
     Net(NetEvent),
@@ -724,6 +734,8 @@ impl EventPayload {
             EventPayload::Sel(_) => "sel",
             EventPayload::Vp(_) => "vp",
             EventPayload::Can(_) => "can",
+            EventPayload::Tile(_) => "tile",
+            EventPayload::Media(_) => "media",
             EventPayload::Nav(_) => "nav",
             EventPayload::Log(_) => "log",
             EventPayload::Net(_) => "net",
@@ -741,6 +753,8 @@ impl EventPayload {
             EventPayload::Ptr(e) => Some(e.epoch),
             EventPayload::Sel(e) => Some(e.epoch),
             EventPayload::Can(e) => Some(e.epoch),
+            EventPayload::Tile(e) => Some(e.epoch),
+            EventPayload::Media(e) => Some(e.epoch),
             EventPayload::Nav(e) => Some(e.epoch),
             EventPayload::Vp(_)
             | EventPayload::Log(_)
@@ -759,6 +773,8 @@ impl EventPayload {
             EventPayload::Ptr(e) => Some(&mut e.epoch),
             EventPayload::Sel(e) => Some(&mut e.epoch),
             EventPayload::Can(e) => Some(&mut e.epoch),
+            EventPayload::Tile(e) => Some(&mut e.epoch),
+            EventPayload::Media(e) => Some(&mut e.epoch),
             EventPayload::Nav(e) => Some(&mut e.epoch),
             EventPayload::Vp(_)
             | EventPayload::Log(_)
@@ -941,6 +957,72 @@ pub struct CanEvent {
     pub w: u32,
     #[serde(deserialize_with = "de_u32_round")]
     pub h: u32,
+}
+
+/// One frame of an element's pixel tile: the element's content box as rendered by the engine
+/// (device px), encoded as one access unit of a video track per `(epoch, id)`. Only elements
+/// whose truth is pixels get tiles (`FrameSnapshot::opaque`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TileEvent {
+    pub epoch: u32,
+    pub id: u32,
+    /// Coded frame size in device px (constant from one `key` frame to the next).
+    #[serde(deserialize_with = "de_u32_round")]
+    pub w: u32,
+    #[serde(deserialize_with = "de_u32_round")]
+    pub h: u32,
+    /// Content box `[w, h]` in CSS px the frame covers (on `key` frames).
+    #[serde(rename = "box", default, skip_serializing_if = "Option::is_none")]
+    pub css_box: Option<[f64; 2]>,
+    /// Asset holding the encoded access unit (absent for `drm`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a: Option<String>,
+    /// Independently decodable frame (decoding of the track restarts here).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub key: bool,
+    /// WebCodecs codec string, on `key` frames (e.g. `"avc1.42c01f"`, Annex B bitstream).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<String>,
+    /// Protected (EME) media: pixels cannot be captured; players show a placeholder.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub drm: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaKind {
+    Play,
+    Pause,
+    Seeked,
+    Rate,
+    Vol,
+    Ended,
+    Time,
+}
+
+/// Full playback state of a `<video>`/`<audio>` element whose bytes are in the pack; `k` is
+/// only the reason it was sampled. The state at any instant is the latest event's state,
+/// advanced by `(t' - t) * r` while playing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MediaEvent {
+    pub epoch: u32,
+    pub id: u32,
+    pub k: MediaKind,
+    /// `currentTime` in seconds.
+    pub ct: f64,
+    /// `paused`.
+    pub p: bool,
+    /// `playbackRate`.
+    #[serde(default = "one")]
+    pub r: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vol: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub muted: Option<bool>,
+}
+
+fn one() -> f64 {
+    1.0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

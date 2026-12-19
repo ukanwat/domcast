@@ -1,4 +1,4 @@
-use crate::assets::PLAYER_MIN_JS;
+use crate::assets::player_with_media;
 use base64::Engine;
 
 pub struct HtmlBundleOpts {
@@ -16,7 +16,7 @@ pub struct HtmlBundleOpts {
 pub fn build_standalone_html(dcast_bytes: &[u8], opts: &HtmlBundleOpts) -> String {
     let b64 = base64::engine::general_purpose::STANDARD.encode(dcast_bytes);
     // Escape closing </script> inside embedded JS so HTML parsers never prematurely close the tag.
-    let safe_player_js = PLAYER_MIN_JS.replace("</script", "<\\/script");
+    let safe_player_js = player_with_media().replace("</script", "<\\/script");
     let title = html_escape(&opts.title);
 
     if let Some(wrapper) = &opts.wrapper_html {

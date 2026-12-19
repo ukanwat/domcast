@@ -38,6 +38,14 @@ await Promise.all([
     outfile: path.join(distDir, "player.min.js"),
     format: "iife",
     globalName: "__domcast__",
+    define: { "import.meta.url": "document.currentScript.src" },
+  }),
+  // Lazily loaded by the player only for recordings with pixel tiles or packed media.
+  build({
+    ...common,
+    entryPoints: [path.join(root, "src/media.ts")],
+    outfile: path.join(distDir, "media.min.js"),
+    format: "iife",
   }),
 ]);
 
@@ -47,7 +55,7 @@ execFileSync(tscBin, ["-p", path.join(root, "tsconfig.json")], {
   stdio: "inherit",
 });
 
-const targets = ["index.js", "element.js", "player.min.js"];
+const targets = ["index.js", "element.js", "player.min.js", "media.min.js"];
 let failed = false;
 
 console.log("\n@domcast/player bundle sizes (gate: <= 15,360 B gzipped):");

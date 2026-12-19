@@ -19,9 +19,9 @@ pub use schema::{
     ASSET_URL_PREFIX, AssetEntry, AudioKind, AudioTrack, CanEvent, ColorScheme, CssEvent, CssOp,
     DcastDocument, DcastEvent, DcastMeta, DomNode, EventPayload, FLAG_HAS_AUDIO, FLAG_HAS_TRACE,
     FLAG_SANITIZED, FORMAT_VERSION, FrameSnapshot, InpEvent, InputState, KfEvent, Locator, LogEvent,
-    LogLevel, MAGIC, MarkEvent, MarkerEntry, MutAdd, MutEvent, Namespace, NavEvent, NavKind,
+    LogLevel, MAGIC, MarkEvent, MarkerEntry, MediaEvent, MediaKind, MutAdd, MutEvent, Namespace, NavEvent, NavKind,
     NetEvent, PageEntry, PtrEvent, PtrKind, ScrEvent, SelEvent, ShadowMode, StyleSheetRecord,
-    TopLayerKind, TopLayerState, Viewport, VpEvent,
+    TileEvent, TopLayerKind, TopLayerState, Viewport, VpEvent,
 };
 pub use selector::{AttrMatcher, AttrOp, Combinator, ComplexSelector, CompoundSelector, ElementView, SelectorList};
 pub use state::{

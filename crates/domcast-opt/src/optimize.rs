@@ -239,6 +239,9 @@ pub fn collect_referenced_assets(doc: &DcastDocument) -> BTreeSet<String> {
             EventPayload::Can(can) => {
                 refs.insert(can.asset.clone());
             }
+            EventPayload::Tile(tile) => {
+                refs.extend(tile.a.clone());
+            }
             _ => {}
         }
     }
@@ -397,6 +400,11 @@ fn apply_asset_remap(doc: &mut DcastDocument, hash_map: &HashMap<String, String>
             EventPayload::Can(can) => {
                 if let Some(new_h) = hash_map.get(&can.asset) {
                     can.asset = new_h.clone();
+                }
+            }
+            EventPayload::Tile(tile) => {
+                if let Some(new_h) = tile.a.as_ref().and_then(|a| hash_map.get(a)) {
+                    tile.a = Some(new_h.clone());
                 }
             }
             _ => {}

@@ -67,6 +67,8 @@ export type {
   SelPayload,
   VpPayload,
   CanPayload,
+  TilePayload,
+  MediaPayload,
   NavPayload,
   LogPayload,
   NetPayload,

@@ -27,6 +27,7 @@ import type {
   StyleSheetRecord,
   TopLayerState,
 } from "./types";
+import type { MediaExt } from "./media";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const MATH_NS = "http://www.w3.org/1998/Math/MathML";
@@ -78,6 +79,9 @@ function baseCss(scheme: string, select: string, hideScrollbars: boolean): strin
   return (
     `:root{color-scheme:${scheme};scrollbar-gutter:stable;}` +
     `html,body{user-select:${select};-webkit-user-select:${select};}` +
+    // The replay runs no script: a canvas would show its fallback children (live it shows
+    // its bitmap, i.e. a tile), a video without `controls` would get native controls.
+    "canvas>:not([data-dc-tile]){display:none!important}video:not([controls])::-webkit-media-controls{display:none!important}" +
     (hideScrollbars ? `html{scrollbar-width:none;}::-webkit-scrollbar{display:none;}` : "")
   );
 }
@@ -187,6 +191,8 @@ export class DcastRenderer {
 
   private animStartMs = new WeakMap<Animation, number>();
   private audioEntries: AudioEntry[] = [];
+  /** Pixel tiles + synced media (`media.min.js`), set once loaded. */
+  media: MediaExt | null = null;
   private audioInitialized = false;
 
   private currentKfIdx = -1;
@@ -378,6 +384,11 @@ export class DcastRenderer {
     this.syncAudio(ms);
   }
 
+  private syncAudio(ms: number): void {
+    this.syncTracks(ms);
+    this.media?.sync(ms, this.playing, this.rate, this.muted);
+  }
+
   syncPlaybackState(playing: boolean, rate: number, ms: number): void {
     this.playing = playing;
     this.rate = rate;
@@ -396,6 +407,7 @@ export class DcastRenderer {
       }
     }
     this.audioEntries.length = 0;
+    this.media?.destroy();
     this.nodeMap.clear();
     this.frameDocs.clear();
     this.sheetMap.clear();
@@ -1474,7 +1486,7 @@ export class DcastRenderer {
     }
   }
 
-  private syncAudio(ms: number): void {
+  private syncTracks(ms: number): void {
     if (!this.dcast.audio || this.dcast.audio.length === 0) return;
     this.initAudio();
     for (const { el, track } of this.audioEntries) {

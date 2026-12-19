@@ -261,6 +261,23 @@ if (existsSync(playerBuiltBundle)) {
   });
 }
 
+// 6. The player's lazily loaded tiles/media module, next to the player and studio scripts.
+const mediaBuiltBundle = resolve(root, "../player/dist/media.min.js");
+if (existsSync(mediaBuiltBundle)) {
+  copyFileSync(mediaBuiltBundle, join(distDir, "media.min.js"));
+} else {
+  await build({
+    bundle: true,
+    minify: true,
+    target: ["es2022"],
+    platform: "browser",
+    legalComments: "none",
+    entryPoints: [resolve(root, "../player/src/media.ts")],
+    outfile: join(distDir, "media.min.js"),
+    format: "iife",
+  });
+}
+
 console.log("\nBuilt @domcast/extension -> dist/");
 const files = [
   "manifest.json",
@@ -269,6 +286,7 @@ const files = [
   "page-bridge.js",
   "capture-hook.iife.js",
   "player.min.js",
+  "media.min.js",
   "popup.html",
   "popup.css",
   "popup.js",

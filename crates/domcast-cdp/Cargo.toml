@@ -15,10 +15,12 @@ native = [
     "dep:tempfile",
     "dep:chrono",
     "dep:serde_stacker",
+    "domcast-tiles/h264",
 ]
 
 [dependencies]
 domcast-format = { path = "../domcast-format" }
+domcast-tiles = { path = "../domcast-tiles", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
