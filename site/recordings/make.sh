@@ -56,6 +56,19 @@ cut=$("$domcast" inspect "$out/stripe.dcast" --json | node -e '
   process.stdout.write(`${(click + 20) / 1000}s..${(find - 1300) / 1000}s`);')
 "$domcast" edit "$out/stripe.dcast" --in-place --cut "$cut" --force --json >/dev/null
 
+# 1b. The product demo: a guided walkthrough with a mark per step (the marks become the tooltips),
+#     and the same file patched later without re-recording.
+port=9335
+profile="$(mktemp -d)"
+"$chrome" --headless=new ${CHROME_NO_SANDBOX:+--no-sandbox} --remote-debugging-port=$port \
+  --user-data-dir="$profile" --window-size=1280,800 --no-first-run about:blank >/dev/null 2>&1 &
+chrome_pid=$!
+sleep 2
+node "$here/demo.cjs" $port "$out/demo.dcast"
+kill $chrome_pid 2>/dev/null || true
+"$domcast" patch "$out/demo.dcast" -o "$out/demo.patched.dcast" --force --json \
+  --replace "Start for free and scale as you grow.=Patched after recording: this line was never on the page." >/dev/null
+
 # 2. A product walkthrough, then the same file patched for a new release (no re-recording).
 rec bun https://bun.sh bun
 "$domcast" patch "$out/bun.dcast" -o "$out/bun.v16.dcast" --force --json \
@@ -115,6 +128,8 @@ kill $chrome_pid 2>/dev/null || true
 "$domcast" inspect "$out/stripe.dcast" --json >"$out/stripe.inspect.json"
 "$domcast" export "$out/stripe.dcast" --at 7.5s -o "$out/stripe.frozen.html" --force --json >/dev/null
 "$domcast" export "$out/stripe.dcast" -o "$out/stripe.mp4" --fps 30 --force --json >/dev/null
+"$domcast" verify "$out/stripe.dcast" --browser --player "$assets/player.min.js" >"$out/stripe.verify.txt" 2>&1
+for f in demo demo.patched bun.v16 vercel signup.redacted astro-v7; do "$domcast" inspect "$out/$f.dcast" >"$out/$f.inspect.txt"; done  # "view source" links
 
 # 7. The README GIF: a tiny local app, rendered from its recording by domcast itself.
 python3 -m http.server 8731 --bind 127.0.0.1 --directory "$here/todo-app" >/dev/null 2>&1 &

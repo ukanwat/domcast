@@ -6,6 +6,7 @@
 //   under the card follows the tab.
 import { mountShow } from "./show";
 import { rectOf } from "./ops";
+import { mountDemo } from "./demo";
 
 type Player = {
   seek(ms: number): Promise<void>;
@@ -40,6 +41,7 @@ const nav = document.querySelector(".nav")!;
 addEventListener("scroll", () => nav.classList.toggle("scrolled", scrollY > 8), { passive: true });
 
 mountShow(document.getElementById("show")!);
+mountDemo(document.getElementById("demo")!, base);
 
 // ---- section cards ----
 function loaded(el: PlayerEl, src: string): Promise<Player> {

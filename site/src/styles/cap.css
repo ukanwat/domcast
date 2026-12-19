@@ -1,10 +1,9 @@
-/* The landing page, copied from cap.so's design system (site/design/COPY-CAP.md):
+/* The landing page. Layout from cap.so's design system (site/design/COPY-CAP.md); the identity
+   (type, palette, solid backgrounds) is domcast's own and lives in the block at the end. Originally:
    Instrument Sans headings at 400, Source Serif 4 body at 300, #f2f2f2 page, rounded gradient
    cards holding a framed window on a photo wallpaper, pill tab bars, 3-up feature grids.
    Fonts are self-hosted (bundled under /domcast/_astro/). */
-@import "@fontsource-variable/instrument-sans";
-@import "@fontsource-variable/source-serif-4/opsz.css";
-@import "@fontsource-variable/source-serif-4/opsz-italic.css";
+@import "@fontsource-variable/bricolage-grotesque/opsz.css";
 @import "@fontsource-variable/jetbrains-mono";
 
 :root {
@@ -267,3 +266,102 @@ h2 { font-size: 54px; line-height: 1; letter-spacing: -0.03em; max-width: 760px;
   .hero-panel { background: linear-gradient(180deg, rgb(242 246 252 / .95) 0%, rgb(246 245 242 / .85) 40%, rgb(246 245 242 / .35) 62%, rgb(246 245 242 / .6) 84%, rgb(246 245 242 / .95) 100%), var(--wall) center 62% / cover no-repeat, #e7edf6; }
   .avail { color: #444; }
 }
+
+/* ==== domcast identity (overrides the cap-derived defaults above) ====
+   Type: Bricolage Grotesque (headings and text) + JetBrains Mono (labels, code, the open/dev voice).
+   Palette: warm paper, ink, and rec-orange from the dom|cast wordmark, used sparingly.
+   Backgrounds: solid tints only. */
+:root {
+  --bg: #f6f4ef;
+  --paper: #fffdf9;
+  --ink: #17140f;
+  --ink-2: rgb(23 20 15 / 0.72);
+  --mute: #6f6a60;
+  --line: #e4dfd4;
+  --rec: #e0480c;
+  --rec-wash: #fbe6db;
+  --tint-1: #efeadf;   /* hero and the first card */
+  --tint-2: #ece7f0;   /* edit */
+  --tint-3: #e6ede6;   /* freeze, agents */
+  --tint-4: #f1e7dd;   /* inspect */
+  --tint-5: #e5eaf0;   /* format */
+  --blue: var(--rec); --blue-wash: var(--rec-wash);
+  --violet: #6d4bb8; --violet-wash: #ebe4f6;
+  --green: #2f7a4f; --green-wash: #e1efe5;
+  --amber: #b5520f; --amber-wash: #f6e6d8;
+  --sans: "Bricolage Grotesque Variable", ui-sans-serif, system-ui, sans-serif;
+  --serif: var(--sans);
+}
+body { font-family: var(--sans); font-optical-sizing: auto; }
+h1, h2, .try h3, .final h2 { font-family: var(--sans); font-weight: 600; letter-spacing: -0.035em; }
+h1 { font-size: 64px; line-height: 0.98; }
+h2 { font-size: 50px; line-height: 1.02; }
+em { font-family: var(--sans); font-style: normal; font-weight: 600; color: var(--rec); letter-spacing: inherit; }
+.serif-sub { font: 400 19px/1.5 var(--sans); color: var(--ink-2); }
+.serif-sub b { font-weight: 600; color: var(--ink) !important; }
+.faq-l p, .faq details p, .try p { font-family: var(--sans); font-weight: 400; }
+
+/* solid backgrounds, a quiet tone per section */
+.hero-panel { background: var(--tint-1) !important; }
+.card { background: var(--tint-1) !important; box-shadow: none; }
+#edit .card { background: var(--tint-2) !important; }
+#inspect .card { background: var(--tint-4) !important; }
+#format .card { background: var(--tint-5) !important; }
+#agents .card, .split .card { background: var(--tint-3) !important; }
+.try-box, .os, .faq summary::after { background: var(--paper); }
+
+/* marks: mono pills, ink/orange tabs, square-ish buttons */
+.mode-pill { height: 28px; padding: 0 12px; gap: 8px; border-radius: 6px; background: var(--paper); box-shadow: 0 0 0 1px var(--line); font: 500 12px/1 var(--mono); color: var(--ink); letter-spacing: 0; }
+.mode-pill .ic { width: auto; height: auto; background: none !important; color: var(--rec) !important; font-size: 11px; }
+.mode-pill .dot { width: 7px; height: 7px; margin: 0; background: var(--rec); }
+.mode-pill.violet, .mode-pill.green, .mode-pill.amber { color: var(--ink); }
+.tabbar { background: var(--paper); box-shadow: 0 0 0 1px var(--line); border-radius: 10px; }
+.tabbar button { border-radius: 7px; font: 500 14px/1 var(--sans); color: var(--mute); }
+.tabbar button[aria-selected="true"], .violet .tabbar button[aria-selected="true"], .amber .tabbar button[aria-selected="true"] { background: var(--ink); color: #fff; }
+.pill-btn { border-radius: 8px; border-color: var(--line); background: var(--paper); font-family: var(--sans); }
+.pill-btn.dark { background: var(--ink); border-color: var(--ink); }
+.pill-btn.dark:hover { background: var(--rec); border-color: var(--rec); }
+.install { border-radius: 10px; }
+.install .copy { border-radius: 7px; }
+.gi { border-radius: 7px; background: var(--paper) !important; box-shadow: 0 0 0 1px var(--line); color: var(--rec) !important; font-family: var(--mono); font-weight: 600; }
+.nav-l nav { font-family: var(--sans); font-weight: 500; }
+.wordmark { font-size: 20px; }
+.avail { font-family: var(--mono); font-size: 12px; color: var(--mute); }
+.card-cap b, .grid3 b, .grid4 b, .bullets b, .os b { font-weight: 600; }
+.os b { font-size: 21px; letter-spacing: -0.02em; }
+.faq summary { font-family: var(--sans); font-weight: 600; }
+.try h3 { font-size: 32px; }
+.final h2 { font-size: 72px; }
+.file-row { display: flex; justify-content: center; gap: 18px; margin: 10px 0 0; font: 400 12.5px/1 var(--mono); }
+.file-row a { color: var(--mute); text-decoration: underline; text-decoration-color: var(--line); text-underline-offset: 3px; }
+.file-row a:hover { color: var(--rec); }
+.credits a { color: var(--mute); }
+
+/* ---- the guided demo ---- */
+.demo-screen { cursor: default; }
+.demo-shade { position: absolute; inset: 0; z-index: 4; pointer-events: none; opacity: 0; transition: opacity .25s; }
+.demo-screen.waiting .demo-shade { opacity: 1; }
+.demo-hole { position: absolute; z-index: 4; border-radius: 8px; box-shadow: 0 0 0 9999px rgb(23 20 15 / .38), 0 0 0 2px var(--rec); pointer-events: none; transition: all .35s cubic-bezier(.2,.7,.3,1); }
+.demo-spot { position: absolute; z-index: 6; width: 26px; height: 26px; margin: -13px 0 0 -13px; padding: 0; border: 0; border-radius: 50%; background: var(--rec); box-shadow: 0 0 0 3px #fff, 0 2px 8px rgb(0 0 0 / .35); cursor: pointer; opacity: 0; pointer-events: none; transition: opacity .2s, transform .15s; }
+.demo-spot i { position: absolute; inset: -3px; border-radius: 50%; border: 3px solid var(--rec); animation: demo-pulse 1.4s ease-out infinite; }
+@keyframes demo-pulse { from { transform: scale(1); opacity: .9; } to { transform: scale(2.4); opacity: 0; } }
+.demo-spot:hover { transform: scale(1.12); }
+.demo-screen.waiting .demo-spot { opacity: 1; pointer-events: auto; }
+.demo-tip { position: absolute; z-index: 7; width: 270px; padding: 14px 16px 12px; border-radius: 12px; background: var(--ink); color: #fff; box-shadow: 0 16px 34px -14px rgb(0 0 0 / .55); opacity: 0; pointer-events: none; transform: translateY(6px); transition: opacity .2s, transform .2s; text-align: left; }
+.demo-screen.waiting .demo-tip { opacity: 1; pointer-events: auto; transform: none; }
+.demo-count { margin: 0 0 6px; font: 500 11px/1 var(--mono); color: #ffb08c; }
+.demo-text { margin: 0; font: 500 16px/1.35 var(--sans); }
+.demo-nav { display: flex; justify-content: flex-end; gap: 6px; margin-top: 12px; }
+.demo-nav button { height: 30px; padding: 0 12px; border: 0; border-radius: 7px; background: rgb(255 255 255 / .12); color: #fff; font: 500 13px/1 var(--sans); cursor: pointer; }
+.demo-nav button.next { background: var(--rec); }
+.demo-nav button:disabled { opacity: .35; cursor: default; }
+.demo-progress { position: absolute; left: 14px; right: 14px; bottom: 12px; z-index: 7; display: flex; gap: 6px; }
+.demo-progress i { flex: 1; height: 4px; border-radius: 2px; background: rgb(255 255 255 / .55); box-shadow: 0 0 0 1px rgb(23 20 15 / .25); transition: background .25s; }
+.demo-progress i.on { background: var(--rec); }
+.demo-screen [data-pane="agent"] { z-index: 8; }
+@media (max-width: 860px) {
+  h1 { font-size: 40px; } h2 { font-size: 34px; } .final h2 { font-size: 44px; }
+  .demo-tip { width: 210px; padding: 10px 12px; } .demo-text { font-size: 13.5px; }
+  .file-row { flex-wrap: wrap; }
+}
+@media (prefers-reduced-motion: reduce) { .demo-spot i { animation: none; } }
