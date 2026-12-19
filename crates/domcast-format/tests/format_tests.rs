@@ -33,6 +33,9 @@ fn make_base_doc(tree: DomNode, sheets: Vec<StyleSheetRecord>) -> DcastDocument 
                 epoch: 0,
                 frame: FrameSnapshot {
                     sizes: Vec::new(),
+                    anims: Vec::new(),
+                    trans: Vec::new(),
+                    vstyle: Vec::new(),
                     url: "https://app.example.com/login".into(),
                     title: "Demo App".into(),
                     vp: Viewport {
@@ -223,6 +226,9 @@ fn binary_roundtrip_and_asset_offsets() {
             200,
             EventPayload::Mut(MutEvent {
                 size: Vec::new(),
+                anim: Vec::new(),
+                tr: Vec::new(),
+                vstyle: Vec::new(),
                 epoch: 0,
                 add: vec![MutAdd {
                     p: 3,
@@ -627,6 +633,9 @@ fn virtual_dom_reconstruct_diff_search_playwright() {
         1500,
         EventPayload::Mut(MutEvent {
             size: Vec::new(),
+            anim: Vec::new(),
+            tr: Vec::new(),
+            vstyle: Vec::new(),
             epoch: 0,
             add: vec![MutAdd {
                 p: 3,

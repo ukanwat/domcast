@@ -1,6 +1,6 @@
 use super::boot::{
     INTERACTION_BINDING, INTERACTION_JS, ISOLATED_WORLD, OBJECT_GROUP, READ_CANVAS_FN,
-    READ_MEDIA_FN, READ_SHEET_FN, READ_VALUE_FN, VERIFY_SHEET_FN,
+    READ_MEDIA_FN, READ_SHEET_FN, READ_TRANSITION_FN, READ_VALUE_FN, READ_VIDEO_STYLE_FN, VERIFY_SHEET_FN,
 };
 use super::diff::{diff_attrs, diff_subtree_into, diff_trees, find, find_mut};
 use super::mirror::{Kind, Mirror, SerializeCtx, SynthIds, walk_pushed};
@@ -11,7 +11,7 @@ use domcast_format::{
     ColorScheme, CssEvent, CssOp, DcastEvent, DcastMeta, DomNode, EventPayload, FrameSnapshot,
     InpEvent, InputState, KfEvent, Locator, LogEvent, MediaEvent, MediaKind, LogLevel, MarkEvent, MarkerEntry, MutEvent, Namespace, NavEvent,
     NavKind, NetEvent, PageEntry, PtrEvent, PtrKind, ScrEvent, SelEvent, StyleSheetRecord,
-    TileEvent, TopLayerKind, TopLayerState, Viewport, VpEvent,
+    TileEvent, TopLayerKind, TopLayerState, Transition, Viewport, VpEvent,
 };
 use domcast_tiles::{Target, TileCapture, TileCmd, TileFollowup};
 use serde_json::{Value, json};
@@ -197,6 +197,12 @@ pub enum Followup {
     /// Subtree read: the box of a `content-visibility: auto` element (`DOM.getBoxModel`); its
     /// size changes with what renders (a scroll or a change elsewhere), not only with its subtree.
     BoxSize { id: u32 },
+    /// A CSS transition's element in the isolated world, then its values (keyframes) and timing.
+    TransObject { tr: Box<Transition>, name: String },
+    TransRead { tr: Box<Transition> },
+    /// A `<video>` in the isolated world, then its computed box styles.
+    VideoStyleObject { id: u32 },
+    VideoStyleRead { id: u32 },
     /// Subtree read, end of the structure phase (`Page.getLayoutMetrics`).
     SubtreeStructureDone,
     /// Live values of one node (`DOM.resolveNode` in the isolated world, then a property read).
@@ -373,6 +379,9 @@ struct Shown {
     inputs: BTreeMap<u32, InputState>,
     el_scroll: BTreeMap<u32, (f64, f64)>,
     sizes: BTreeMap<u32, (f64, f64)>,
+    anims: BTreeMap<(u32, String), (f64, f64)>,
+    trans: BTreeMap<(u32, String), Transition>,
+    vstyle: BTreeMap<u32, String>,
     win_scroll: (f64, f64),
     top_layer: Vec<TopLayerState>,
     vp: Viewport,
@@ -463,6 +472,18 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     /// Latest accepted state.
     mirror: Mirror,
     values: Values,
+    /// Running CSS animations by (element, name): (start in recording ms, rate), from
+    /// the engine's Animation domain; rate 0 = paused at `start` ms. Keys by animation id.
+    anims: BTreeMap<(u32, String), (f64, f64)>,
+    anim_keys: HashMap<String, (u32, String)>,
+    /// Latest CSS transition per (element, property), values read from the engine.
+    trans: BTreeMap<(u32, String), Transition>,
+    /// When the page last reported a scroll not yet read, and the reported time the read in flight
+    /// covers: scroll offsets are stamped when the scroll happened, not when they were read.
+    scroll_t: Option<u64>,
+    read_scroll_t: Option<u64>,
+    /// Computed box styles of each `<video>` (`FrameSnapshot::vstyle`), read in the isolated world.
+    vstyle: BTreeMap<u32, String>,
     win_scroll: (f64, f64),
     measured_vp: Option<Viewport>,
     /// Vertical scrollbar width in the page layout (0 = overlay/hidden).
@@ -643,6 +664,12 @@ impl<S: EventSink> RecorderEngine<S> {
             markers: Vec::new(),
             mirror: Mirror::default(),
             values: Values::default(),
+            anims: BTreeMap::new(),
+            anim_keys: HashMap::new(),
+            trans: BTreeMap::new(),
+            scroll_t: None,
+            read_scroll_t: None,
+            vstyle: BTreeMap::new(),
             win_scroll: (0.0, 0.0),
             measured_vp: None,
             scrollbar_w: None,
@@ -753,6 +780,8 @@ impl<S: EventSink> RecorderEngine<S> {
             CdpCommand::new("DOM.enable", json!({ "includeWhitespace": "all" }), Followup::Ignore)
                 .required(),
             CdpCommand::new("CSS.enable", json!({}), Followup::Ignore).required(),
+            // Animation timing is engine state the DOM doesn't carry (see `FrameSnapshot::anims`).
+            CdpCommand::new("Animation.enable", json!({}), Followup::Ignore),
         ];
         if o.emulate {
             let scheme = match o.color_scheme {
@@ -848,8 +877,11 @@ impl<S: EventSink> RecorderEngine<S> {
 
     fn push(&mut self, t: u64, payload: EventPayload) {
         let ev = DcastEvent::new(t, payload);
-        if self.read.is_some() || self.subtree.is_some() {
-            // A read in flight is stamped at its start: its events go first.
+        if self.read.is_some() || self.subtree.is_some() || self.scroll_t.is_some() || !self.held.is_empty() {
+            // A read in flight is stamped at its start: its events go first. So is a reported
+            // scroll the next read will stamp at its report time. And while anything is held,
+            // so is what follows: an event never overtakes one pushed before it (a tile key frame
+            // drained at a keyframe must not pass the delta encoded just before it).
             self.held.push(ev);
         } else {
             self.emit(ev);
@@ -870,6 +902,35 @@ impl<S: EventSink> RecorderEngine<S> {
         }
     }
 
+    /// Start times inside a payload (animations, transitions) on the timeline clock too. A paused
+    /// animation's value is its current time, not a time on any clock.
+    fn to_timeline(payload: &mut EventPayload, origin: u64) {
+        let o = origin as f64;
+        match payload {
+            EventPayload::Kf(kf) => {
+                for a in kf.frame.anims.iter_mut().filter(|a| a.3 != 0.0) {
+                    a.2 -= o;
+                }
+                for tr in &mut kf.frame.trans {
+                    tr.t -= o;
+                }
+            }
+            EventPayload::Mut(m) => {
+                for (_, _, a) in &mut m.anim {
+                    if let Some((t, r)) = a.as_mut()
+                        && *r != 0.0
+                    {
+                        *t -= o;
+                    }
+                }
+                for tr in &mut m.tr {
+                    tr.t -= o;
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Hands an event to the sink on the timeline clock (t=0 at the first keyframe,
     /// non-decreasing). Before the first keyframe only marks and traces are kept.
     fn emit(&mut self, mut ev: DcastEvent) {
@@ -877,6 +938,7 @@ impl<S: EventSink> RecorderEngine<S> {
             Some(o) => o,
             None if matches!(ev.payload, EventPayload::Kf(_)) => {
                 self.origin_t = Some(ev.t);
+                Self::to_timeline(&mut ev.payload, ev.t);
                 ev.t = 0;
                 self.sink.on_event(ev);
                 for mut early in std::mem::take(&mut self.pre_kf) {
@@ -894,6 +956,7 @@ impl<S: EventSink> RecorderEngine<S> {
         };
         ev.t = ev.t.saturating_sub(origin).max(self.last_emit_t);
         self.last_emit_t = ev.t;
+        Self::to_timeline(&mut ev.payload, origin);
         self.sink.on_event(ev);
     }
 
@@ -1186,6 +1249,19 @@ impl<S: EventSink> RecorderEngine<S> {
             .collect();
         Some(FrameSnapshot {
             sizes: self.values.sizes.iter().map(|(id, (w, h))| (*id, *w, *h)).collect(),
+            anims: self
+                .anims
+                .iter()
+                .filter(|((id, _), _)| self.mirror.nodes.contains_key(id))
+                .map(|((id, n), (t, r))| (*id, n.clone(), *t, *r))
+                .collect(),
+            trans: self
+                .trans
+                .values()
+                .filter(|tr| self.mirror.nodes.contains_key(&tr.id) && tr.t + tr.delay + tr.d > self.last_t as f64)
+                .cloned()
+                .collect(),
+            vstyle: self.vstyle.iter().filter(|(id, _)| self.mirror.nodes.contains_key(id)).map(|(id, c)| (*id, c.clone())).collect(),
             url: self.mirror.document_url(),
             title: self.mirror.title(),
             vp: self.vp(),
@@ -1232,6 +1308,15 @@ impl<S: EventSink> RecorderEngine<S> {
                 Vec::new()
             }
             m if m.starts_with("DOM.") => self.on_dom_event(m, p, now_ms),
+            "Animation.animationStarted" | "Animation.animationUpdated" => self.on_animation(p.get("animation").unwrap_or(&Value::Null), now_ms),
+            "Animation.animationCanceled" => {
+                if let Some(key) = p.get("id").and_then(|i| i.as_str()).and_then(|i| self.anim_keys.remove(i)) {
+                    self.anims.remove(&key);
+                    self.dirty.other = true;
+                    self.dirty.since.get_or_insert(now_ms);
+                }
+                Vec::new()
+            }
             "CSS.styleSheetAdded" => {
                 let h = p.get("header").cloned().unwrap_or(Value::Null);
                 if h.get("origin").and_then(|o| o.as_str()) != Some("regular") {
@@ -1687,14 +1772,19 @@ impl<S: EventSink> RecorderEngine<S> {
                 )]
             }
             // Values come from the engine: the reported node's live values are read next.
-            "s" | "i" => match handle("s") {
-                0 => {
-                    self.dirty.other = true;
-                    self.dirty.since.get_or_insert(now_ms);
-                    Vec::new()
+            k @ ("s" | "i") => {
+                if k == "s" {
+                    self.scroll_t = Some(self.scroll_t.map_or(t, |s| s.max(t)));
                 }
-                h => self.take(h, t, Purpose::Values),
-            },
+                match handle("s") {
+                    0 => {
+                        self.dirty.other = true;
+                        self.dirty.since.get_or_insert(now_ms);
+                        Vec::new()
+                    }
+                    h => self.take(h, t, Purpose::Values),
+                }
+            }
             "md" => {
                 let k = match v.get("r").and_then(|r| r.as_str()).unwrap_or("") {
                     "play" => MediaKind::Play,
@@ -1883,6 +1973,7 @@ impl<S: EventSink> RecorderEngine<S> {
         let heartbeat = self.dirty.is_empty();
         self.dirty = Dirty::default();
         self.ready_kick = false;
+        self.read_scroll_t = self.scroll_t.take();
         self.building = None;
         self.read = Some(ReadInFlight {
             doc_gen: self.doc_gen,
@@ -1893,7 +1984,25 @@ impl<S: EventSink> RecorderEngine<S> {
             children: HashMap::new(),
             heartbeat,
         });
-        self.state_read_cmds()
+        let mut cmds = self.video_style_cmds();
+        cmds.extend(self.state_read_cmds());
+        cmds
+    }
+
+    /// The computed box styles of every `<video>`, read with each state read: a style rule or a
+    /// layout change elsewhere changes them without touching the element.
+    fn video_style_cmds(&self) -> Vec<CdpCommand> {
+        self.mirror
+            .elements_by_tag("video")
+            .into_iter()
+            .map(|id| {
+                let mut params = json!({ "backendNodeId": id, "objectGroup": OBJECT_GROUP });
+                if let Some(ctx) = self.iso_ctx {
+                    params["executionContextId"] = json!(ctx);
+                }
+                CdpCommand::new("DOM.resolveNode", params, Followup::VideoStyleObject { id })
+            })
+            .collect()
     }
 
     /// A subtree read: only what DOM events and interactions marked dirty.
@@ -1978,6 +2087,9 @@ impl<S: EventSink> RecorderEngine<S> {
     }
 
     fn begin_subtree_with(&mut self, d: Dirty, now_ms: u64, heartbeat: bool) -> Vec<CdpCommand> {
+        // Only a read of scroll state covers a reported scroll (an element's values are marked
+        // once its node resolves, which may be a read later); a heartbeat chunk never does.
+        self.read_scroll_t = if !heartbeat && (d.other || !d.values.is_empty()) { self.scroll_t.take() } else { None };
         self.building = None;
         let mut roots: Vec<u32> = d.trees.iter().filter_map(|id| self.mirror.diff_root(*id)).collect();
         roots.sort_unstable();
@@ -2015,6 +2127,7 @@ impl<S: EventSink> RecorderEngine<S> {
             self.child_values = None;
             cmds.extend(Self::child_read_cmds(first));
         }
+        cmds.extend(self.video_style_cmds());
         let boxes: Vec<u32> = self.values.sizes.keys().copied().filter(|id| self.mirror.nodes.contains_key(id)).collect();
         cmds.extend(boxes.into_iter().map(|id| CdpCommand::new("DOM.getBoxModel", json!({ "backendNodeId": id }), Followup::BoxSize { id })));
         cmds.push(CdpCommand::new("Page.getLayoutMetrics", json!({}), Followup::SubtreeStructureDone));
@@ -2133,7 +2246,9 @@ impl<S: EventSink> RecorderEngine<S> {
         self.stats.max_ms = self.stats.max_ms.max(cost);
         self.stats.last_ms = cost;
         let t = read.started;
-        self.flush_held_until(t);
+        // Held events up to the read's start go first, or up to a reported scroll it reads,
+        // whose offsets are stamped at the report.
+        self.flush_held_until(t.min(self.read_scroll_t.unwrap_or(u64::MAX)));
         self.last_t = self.last_t.max(t);
         // Units serialized and diffed as a whole; other changed nodes are diffed alone.
         let mut units: Vec<u32> = read.roots.clone();
@@ -2329,12 +2444,74 @@ impl<S: EventSink> RecorderEngine<S> {
         }
     }
 
+    /// A CSS animation the engine started or changed (`Animation.Animation`): its timing as state,
+    /// keyed by its element and name. Script-made animations (`WebAnimation`) have no counterpart
+    /// in a replay, which runs no script.
+    fn on_animation(&mut self, a: &Value, now_ms: u64) -> Vec<CdpCommand> {
+        let kind = a.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        let (Some(aid), Some(node)) = (a.get("id").and_then(|i| i.as_str()), a.pointer("/source/backendNodeId").and_then(|n| n.as_u64())) else {
+            return Vec::new();
+        };
+        if kind == "CSSTransition" {
+            return self.on_transition(a, node as u32, now_ms);
+        }
+        if kind != "CSSAnimation" {
+            return Vec::new();
+        }
+        let name = a.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+        let ct = a.get("currentTime").and_then(|c| c.as_f64());
+        let rate = a.get("playbackRate").and_then(|r| r.as_f64()).unwrap_or(1.0);
+        let paused = a.get("pausedState").and_then(|p| p.as_bool()).unwrap_or(false)
+            || a.get("playState").and_then(|p| p.as_str()) == Some("paused");
+        let ms = |v: f64| (v * 10.0).round() / 10.0;
+        let state = if paused || rate == 0.0 {
+            (ms(ct.unwrap_or(0.0)), 0.0)
+        } else {
+            (ms(now_ms as f64 - ct.unwrap_or(0.0) / rate), rate)
+        };
+        let key = (node as u32, name);
+        self.anim_keys.insert(aid.to_string(), key.clone());
+        if self.anims.get(&key) != Some(&state) {
+            self.anims.insert(key, state);
+            self.dirty.other = true;
+            self.dirty.since.get_or_insert(now_ms);
+        }
+        Vec::new()
+    }
+
+    /// A CSS transition started: its timing from the engine's report, its values (the from and to
+    /// keyframes the engine computed) read next in the isolated world, with native getters.
+    fn on_transition(&mut self, a: &Value, node: u32, now_ms: u64) -> Vec<CdpCommand> {
+        let name = a.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+        let rate = a.get("playbackRate").and_then(|r| r.as_f64()).filter(|r| *r > 0.0).unwrap_or(1.0);
+        let ct = a.get("currentTime").and_then(|c| c.as_f64()).unwrap_or(0.0);
+        let num = |k: &str| a.pointer(&format!("/source/{k}")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let tr = Transition {
+            id: node,
+            p: String::new(),
+            t: ((now_ms as f64 - ct / rate) * 10.0).round() / 10.0,
+            d: num("duration"),
+            delay: num("delay"),
+            e: String::new(),
+            from: String::new(),
+            to: String::new(),
+        };
+        let mut params = json!({ "backendNodeId": node, "objectGroup": OBJECT_GROUP });
+        if let Some(ctx) = self.iso_ctx {
+            params["executionContextId"] = json!(ctx);
+        }
+        vec![CdpCommand::new("DOM.resolveNode", params, Followup::TransObject { tr: Box::new(tr), name })]
+    }
+
     fn forget_values(&mut self, id: u32) {
         self.values.inputs.remove(&id);
         self.values.current_src.remove(&id);
         self.values.media_src.remove(&id);
         self.values.el_scroll.remove(&id);
         self.values.sizes.remove(&id);
+        self.anims.retain(|(n, _), _| *n != id);
+        self.trans.retain(|(n, _), _| *n != id);
+        self.vstyle.remove(&id);
         self.canvas_hash.remove(&id);
         self.canvas_latest.remove(&id);
         self.media.remove(&id);
@@ -2510,6 +2687,9 @@ impl<S: EventSink> RecorderEngine<S> {
             inputs: self.values.inputs.clone(),
             el_scroll: self.values.el_scroll.clone(),
             sizes: self.values.sizes.clone(),
+            anims: self.anims.clone(),
+            trans: self.trans.clone(),
+            vstyle: self.vstyle.clone(),
             win_scroll: self.win_scroll,
             top_layer: self.top_layer.clone(),
             vp: frame.vp,
@@ -2716,6 +2896,29 @@ impl<S: EventSink> RecorderEngine<S> {
             }
         }
         shown.sizes = self.values.sizes.clone();
+        for (key, v) in &self.anims {
+            if shown.anims.get(key) != Some(v) && self.mirror.nodes.contains_key(&key.0) {
+                m.anim.push((key.0, key.1.clone(), Some(*v)));
+            }
+        }
+        for key in shown.anims.keys() {
+            if !self.anims.contains_key(key) && self.mirror.nodes.contains_key(&key.0) {
+                m.anim.push((key.0, key.1.clone(), None));
+            }
+        }
+        shown.anims = self.anims.iter().filter(|((id, _), _)| self.mirror.nodes.contains_key(id)).map(|(k, v)| (k.clone(), *v)).collect();
+        for (id, css) in &self.vstyle {
+            if shown.vstyle.get(id) != Some(css) && self.mirror.nodes.contains_key(id) {
+                m.vstyle.push((*id, css.clone()));
+                shown.vstyle.insert(*id, css.clone());
+            }
+        }
+        for (key, tr) in &self.trans {
+            if shown.trans.get(key) != Some(tr) && self.mirror.nodes.contains_key(&tr.id) {
+                m.tr.push(tr.clone());
+                shown.trans.insert(key.clone(), tr.clone());
+            }
+        }
         let mut scrolls: Vec<(u32, f64, f64)> = self
             .values
             .el_scroll
@@ -2751,8 +2954,10 @@ impl<S: EventSink> RecorderEngine<S> {
         for i in inputs {
             self.push(t, EventPayload::Inp(InpEvent { epoch, id: i.id, val: i.val, chk: i.chk, sel: i.sel }));
         }
+        // The offsets read are the state after the last scroll the page reported before this read.
+        let st = self.read_scroll_t.take().filter(|s| *s < t).unwrap_or(t);
         for (id, x, y) in scrolls {
-            self.push(t, EventPayload::Scr(ScrEvent { epoch, id, x, y }));
+            self.push(st, EventPayload::Scr(ScrEvent { epoch, id, x, y }));
         }
     }
 
@@ -2769,9 +2974,14 @@ impl<S: EventSink> RecorderEngine<S> {
             cmds.push(CdpCommand::new("Runtime.evaluate", p, Followup::Fonts));
         }
         if self.read.is_none() && self.subtree.is_none() {
-            self.flush_held();
             if self.awaiting_ready && now_ms >= self.doc_started + READY_TIMEOUT_MS {
                 self.ready_kick = true;
+            }
+            // Held events go out now, unless a reported scroll is about to be read: then they go
+            // out when this tick's read completes (every read emits what it held), after the
+            // scroll offsets stamped at the report. If no read starts, they go out below.
+            if self.scroll_t.is_none() {
+                self.flush_held();
             }
             if self.dirty.full || (!self.shown_current() && (self.ready_kick || now_ms >= self.last_full_end + HEARTBEAT_MS)) {
                 cmds.extend(self.begin_read(now_ms));
@@ -2781,6 +2991,11 @@ impl<S: EventSink> RecorderEngine<S> {
                 // The heartbeat: one bounded chunk per idle tick, never a whole-page read, so a
                 // subtree read waits behind at most one chunk whatever the page size.
                 cmds.extend(self.begin_heartbeat_chunk(now_ms));
+            }
+            // No read in flight: nothing will emit what is held, so it goes out now. Nothing ever
+            // waits longer than the next read.
+            if self.read.is_none() && self.subtree.is_none() {
+                self.flush_held();
             }
         }
         // Sheets that changed while they were read (or that the heartbeat re-reads): once per
@@ -2839,6 +3054,7 @@ impl<S: EventSink> RecorderEngine<S> {
         self.read = None;
         self.subtree = None;
         self.building = None;
+        self.scroll_t = None;
         self.flush_held();
         // The final read starts now (not at the last emitted event: on a quiet page that was the
         // first keyframe, which misdated the final state and its read cost).
@@ -2922,6 +3138,37 @@ impl<S: EventSink> RecorderEngine<S> {
             Followup::NodeContent { id } => {
                 if let (Some(read), Some(node)) = (self.subtree.as_mut(), result.ok().and_then(|r| r.get("node"))) {
                     read.nodes.push((id, node.clone()));
+                }
+                Vec::new()
+            }
+            Followup::TransObject { tr, name } => match result.ok().and_then(|r| r.pointer("/object/objectId")).and_then(|o| o.as_str()) {
+                Some(oid) => vec![Self::call_on(oid, READ_TRANSITION_FN, vec![json!(name)], Followup::TransRead { tr })],
+                None => Vec::new(),
+            },
+            Followup::TransRead { mut tr } => {
+                let v = result.ok().and_then(|r| r.pointer("/result/value"));
+                let s = |k: &str| v.and_then(|v| v.get(k)).and_then(|x| x.as_str()).map(str::to_string);
+                if let (Some(p), Some(from), Some(to)) = (s("p"), s("from"), s("to")) {
+                    tr.p = p;
+                    tr.from = from;
+                    tr.to = to;
+                    tr.e = s("e").filter(|e| e != "linear").unwrap_or_default();
+                    self.trans.insert((tr.id, tr.p.clone()), *tr);
+                    self.dirty.other = true;
+                    self.dirty.since.get_or_insert(now_ms);
+                }
+                Vec::new()
+            }
+            Followup::VideoStyleObject { id } => match result.ok().and_then(|r| r.pointer("/object/objectId")).and_then(|o| o.as_str()) {
+                Some(oid) => vec![Self::call_on(oid, READ_VIDEO_STYLE_FN, Vec::new(), Followup::VideoStyleRead { id })],
+                None => Vec::new(),
+            },
+            Followup::VideoStyleRead { id } => {
+                if let Some(css) = result.ok().and_then(|r| r.pointer("/result/value")).and_then(|v| v.as_str())
+                    && self.vstyle.get(&id).map(String::as_str) != Some(css)
+                {
+                    self.vstyle.insert(id, css.to_string());
+                    self.dirty.other = true;
                 }
                 Vec::new()
             }
@@ -3729,7 +3976,7 @@ impl<S: EventSink> RecorderEngine<S> {
             }
             self.child_frames.insert(frame, m);
         }
-        self.flush_held_until(read.started);
+        self.flush_held_until(read.started.min(self.read_scroll_t.unwrap_or(u64::MAX)));
         self.accepting_gen = read.doc_gen;
         let cmds = self.accept_state(mirror, read.values, child_values, read.started);
         self.flush_held();
@@ -4062,6 +4309,7 @@ impl<S: EventSink> RecorderEngine<S> {
         self.read = None;
         self.subtree = None;
         self.building = None;
+        self.scroll_t = None;
         self.flush_held();
         let now = self.stamp(now_ms);
         // A document never shown (e.g. stopped during load) is shown as it is now.

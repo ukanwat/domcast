@@ -559,7 +559,11 @@ export async function createPlayer(
     return hits;
   };
 
-  if (doc.events.some((e) => e[1] === "tile" || e[1] === "can" || e[1] === "media")) {
+  // media.min.js: pixels, synced media, recorded animations and transitions, videos' boxes.
+  if (doc.events.some(([, c, p]) => {
+    const q = (c === "kf" ? p.frame : p) as { trans?: unknown; tr?: unknown; vstyle?: unknown; anims?: unknown; anim?: unknown };
+    return /^(tile|can|media)$/.test(c) || !!(q.trans || q.tr || q.vstyle || q.anims || q.anim);
+  })) {
     const m = await loadMedia(opts.mediaModule);
     if (m && !destroyed) renderer.media = m.create({ doc, assetUrls, byId: (id) => renderer.byId(id) });
     // Never drop pixels silently: without the module canvases and videos replay empty.

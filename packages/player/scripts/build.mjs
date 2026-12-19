@@ -18,7 +18,7 @@ rmSync(distDir, { recursive: true, force: true });
 // in src/ is `this.<name>` (checked below), so no DOM, public-API or recorded-data property
 // (e.g. `muted`, `load`, `viewport`, `colorScheme`, `copyMode`, `assetUrls`) can be renamed.
 const PRIVATE = (
-  "animStartMs applyAdoptedSheets applyCss applyDoctype applyEvent applyInputState applyKeyframe " +
+  "touched nowMs frozen applyAdoptedSheets applyCss applyDoctype applyEvent applyInputState applyKeyframe " +
   "applyMut applyPtr applyState applySelection applyTopLayer audioEntries audioInitialized " +
   "baseStyleEl buildNode chain createSheetStyleEl " +
   "currentEventIdx currentKfIdx currentMs cursorState dcast docUrl ensureSafeHead frameDocs initAudio " +
@@ -28,6 +28,9 @@ const PRIVATE = (
   "scrollState sizeState sheetMap stateEls syncAttributes syncAudio teardown toggleSearch topLayerIds unregisterSubtree " +
   "updateBaseStyle syncTracks detachExisting vpChanged emitEvent linkClicked"
 ).split(" ");
+// Renderer methods only player.ts calls (DcastRenderer is not exported, and none of these names is
+// part of the public API or the format): `this.` or `renderer.` accesses only.
+const RENDERER = "getDoc getViewport getCursor getCurrentMs syncPlaybackState".split(" ");
 {
   const srcDir = path.join(root, "src");
   const bad = [];
@@ -36,9 +39,9 @@ const PRIVATE = (
     const code = readFileSync(path.join(srcDir, f), "utf8")
       .replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "")
       .replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/g, '""');
-    for (const n of [...PRIVATE, "_\\w+"]) {
+    for (const n of [...PRIVATE, ...RENDERER, "_\\w+"]) {
       for (const m of code.matchAll(new RegExp(`([\\w$\\])?]+)\\s*\\??\\.\\s*(${n})\\b`, "g"))) {
-        if (m[1] !== "this") bad.push(`${f}: ${m[0]}`);
+        if (m[1] !== "this" && !(m[1] === "renderer" && RENDERER.includes(n))) bad.push(`${f}: ${m[0]}`);
       }
     }
   }
@@ -53,7 +56,7 @@ const common = {
   minify: true,
   target: ["es2022"],
   legalComments: "none",
-  mangleProps: new RegExp(`^(?:_[a-zA-Z]+|${PRIVATE.join("|")})$`),
+  mangleProps: new RegExp(`^(?:_[a-zA-Z]+|${[...PRIVATE, ...RENDERER].join("|")})$`),
 };
 
 await Promise.all([

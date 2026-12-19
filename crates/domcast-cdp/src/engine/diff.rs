@@ -279,6 +279,9 @@ mod tests {
     fn frame(tree: DomNode) -> FrameSnapshot {
         FrameSnapshot {
             sizes: Vec::new(),
+            anims: Vec::new(),
+            trans: Vec::new(),
+            vstyle: Vec::new(),
             url: "https://x.test/".into(),
             title: String::new(),
             vp: Viewport { w: 800, h: 600, dpr: 1.0 },

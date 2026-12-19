@@ -135,6 +135,8 @@ $ domcast inspect todo.dcast --at 7.0s
   using it.
 - Anything the page never loaded while recording (an image that was never scrolled into view, say) isn't
   in the file.
+- Native media controls aren't shown. A video replays as its frames, with its sound and its recorded
+  position, but the browser's play bar is browser chrome, not page content, and it isn't recorded.
 
 ## Docs
 

@@ -548,6 +548,9 @@ impl Mirror {
                             id: synth.get(id, SYNTH_FRAME),
                             frame: Box::new(FrameSnapshot {
                                 sizes: Vec::new(),
+                                anims: Vec::new(),
+                                trans: Vec::new(),
+                                vstyle: Vec::new(),
                                 url,
                                 title: String::new(),
                                 vp: ctx.frame_vp(),
@@ -572,6 +575,9 @@ impl Mirror {
                         id: synth.get(id, SYNTH_FRAME),
                         frame: Box::new(FrameSnapshot {
                             sizes: Vec::new(),
+                            anims: Vec::new(),
+                            trans: Vec::new(),
+                            vstyle: Vec::new(),
                             url: child.document_url(),
                             title: String::new(),
                             vp: ctx.frame_vp(),

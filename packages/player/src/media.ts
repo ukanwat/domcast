@@ -12,9 +12,15 @@
  *   once its image is decoded, so there is never a blank frame in between; while playing, the
  *   next frames are decoded ahead.
  * - `media`: a `<video>`/`<audio>` whose bytes are packed plays them; its state at time t is
- *   the latest recorded state, advanced by the elapsed time while playing.
+ *   the latest recorded state, advanced by the elapsed time while playing. A replayed `<video>`
+ *   is an `<img>` (pixels are images): a host-side `<video>` plays the file (and its sound), and
+ *   each frame it shows becomes the image's `src`, so `object-fit` and its recorded box styles
+ *   (`vstyle`) apply as they did to the video.
+ * - CSS transitions: the replay starts none of its own (a transition starts from the style before
+ *   a change, which a seek never had). Each recorded one (values and timing from the engine) runs
+ *   as a Web Animation on its element, at `t - start` for every t in it: playback and seek alike.
  */
-import type { DcastDocument, MediaPayload } from "./types";
+import type { DcastDocument, MediaPayload, Transition } from "./types";
 
 export interface MediaHost {
   doc: DcastDocument;
@@ -64,7 +70,7 @@ const HAS_CODEC = typeof VideoDecoder !== "undefined" && typeof OffscreenCanvas 
 const AHEAD = 3;
 
 type CodecIn = { id: number; frames?: Array<{ key?: boolean; codec?: string; data?: ArrayBuffer }>; idx?: number };
-type CodecOut = { id: number; idx?: number; blob?: Blob; err?: string };
+type CodecOut = { id: number; idx?: number; blob?: Blob; err?: string; retry?: boolean };
 
 /**
  * Decodes tile tracks and encodes the requested frames as PNG. Self-contained (it runs as a
@@ -73,19 +79,22 @@ type CodecOut = { id: number; idx?: number; blob?: Blob; err?: string };
  * decoders reject some streams (e.g. Chrome's macOS VP9 path fails on a 120x40 tile).
  */
 function tileCodec(post: (m: CodecOut) => void): (m: CodecIn) => void {
-  type Track = { frames: NonNullable<CodecIn["frames"]>; dec?: VideoDecoder; codec: string; at: number; out: VideoFrame[]; wake?: () => void; q: number[]; busy?: boolean };
+  type Track = { frames: NonNullable<CodecIn["frames"]>; dec?: VideoDecoder; codec: string; at: number; out: VideoFrame[]; wake?: () => void; q: number[]; busy?: boolean; failed?: string };
   const tracks = new Map<number, Track>();
   const frameOf = async (tr: Track, idx: number): Promise<VideoFrame | undefined> => {
     for (;;) {
+      if (tr.failed) return;
       const vf = tr.out.shift();
       if (vf) {
         if (vf.timestamp === idx) return vf;
         vf.close();
         continue;
       }
-      // Some decoders hold the last frame until more input: flush (the next chunk must then be a key frame).
-      if (!(await new Promise<boolean>((r) => { tr.wake = () => r(true); setTimeout(() => r(false), 300); }))) {
-        await tr.dec!.flush();
+      // A decode can take a while (a large tile, software decoding). Some decoders hold the last
+      // frame until more input: if nothing comes, flush (the next chunk must then be a key frame).
+      if (!(await new Promise<boolean>((r) => { tr.wake = () => r(true); setTimeout(() => r(false), 2000); }))) {
+        if (tr.failed || tr.dec?.state !== "configured") return;
+        await tr.dec.flush();
         tr.at = -2;
         if (!tr.out.length) return;
       }
@@ -100,7 +109,7 @@ function tileCodec(post: (m: CodecOut) => void): (m: CodecIn) => void {
         while (k > 0 && !tr.frames[k].key) k--;
         if (!tr.dec || tr.dec.state === "closed" || tr.at < k - 1 || tr.at >= idx) {
           tr.dec?.close();
-          tr.dec = new VideoDecoder({ output: (vf) => (tr.out.push(vf), tr.wake?.()), error: () => {} });
+          tr.dec = new VideoDecoder({ output: (vf) => (tr.out.push(vf), tr.wake?.()), error: (e) => ((tr.failed = e.message), tr.wake?.()) });
           tr.codec = "";
           tr.at = k - 1;
         }
@@ -115,7 +124,14 @@ function tileCodec(post: (m: CodecOut) => void): (m: CodecIn) => void {
         }
         tr.at = idx;
         const vf = await frameOf(tr, idx);
-        if (!vf) throw new Error("no frame");
+        if (tr.failed) throw new Error(tr.failed);
+        if (!vf) {
+          // No frame yet and no error: start over from the key frame when it is asked again.
+          tr.dec?.close();
+          tr.dec = undefined;
+          post({ id, idx, retry: true });
+          continue;
+        }
         const c = new OffscreenCanvas(vf.displayWidth, vf.displayHeight);
         c.getContext("2d")!.drawImage(vf, 0, 0);
         vf.close();
@@ -171,8 +187,48 @@ function codecPort(onResult: (m: CodecOut) => void): (m: CodecIn) => void {
 function paint(el: Element, url: string): void {
   const st = (el as HTMLElement).style;
   if (!st) return;
+  // A replayed <video> is an <img>: one without an image draws as a missing image. Its pixels
+  // are its background, so its image is a transparent pixel.
+  if (el.localName === "img" && !el.getAttribute("src")) el.setAttribute("src", "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7");
   const v = `url("${url}") 0 0/100% 100% no-repeat content-box`;
   if (st.getPropertyValue("background-image").indexOf(url) < 0) st.setProperty("background", v, "important");
+}
+
+/** sRGB transfer: value to linear light (table), and back. */
+const LIN = Array.from({ length: 256 }, (_, i) => (i /= 255) <= 0.04045 ? i / 12.92 : ((i + 0.055) / 1.055) ** 2.4);
+const enc = (v: number): number => Math.round(255 * (v <= 0.0031308 ? 12.92 * Math.max(0, v) : 1.055 * Math.min(1, v) ** (1 / 2.4) - 0.055));
+
+/** Red, green, blue chromaticities (CIE xy) of a video colour space's primaries (white D65). */
+const PRIMARIES: Record<string, number[]> = {
+  smpte170m: [0.63, 0.34, 0.31, 0.595, 0.155, 0.07],
+  smpte240m: [0.63, 0.34, 0.31, 0.595, 0.155, 0.07],
+  bt470bg: [0.64, 0.33, 0.29, 0.6, 0.15, 0.06],
+  bt2020: [0.708, 0.292, 0.17, 0.797, 0.131, 0.046],
+};
+
+/** Linear RGB-to-RGB matrix (row-major) from `primaries` to sRGB, or null when they are sRGB's. */
+function gamut(primaries: string): number[] | null {
+  const p = PRIMARIES[primaries];
+  if (!p) return null;
+  // RGB -> XYZ for chromaticities `c` and white D65: columns xyz/y scaled so white maps to white.
+  const toXYZ = (c: number[]): number[] => {
+    const cols = [0, 2, 4].map((i) => [c[i] / c[i + 1], 1, (1 - c[i] - c[i + 1]) / c[i + 1]]);
+    const w = [0.3127 / 0.329, 1, (1 - 0.3127 - 0.329) / 0.329];
+    const s = solve3(cols, w);
+    return [0, 1, 2].flatMap((r) => [0, 1, 2].map((k) => cols[k][r] * s[k]));
+  };
+  const a = toXYZ(p), b = inv3(toXYZ([0.64, 0.33, 0.3, 0.6, 0.15, 0.06]));
+  return [0, 1, 2].flatMap((r) => [0, 1, 2].map((k) => b[r * 3] * a[k] + b[r * 3 + 1] * a[3 + k] + b[r * 3 + 2] * a[6 + k]));
+}
+function inv3(m: number[]): number[] {
+  const [a, b, c, d, e, f, g, h, i] = m;
+  const A = e * i - f * h, B = f * g - d * i, C = d * h - e * g, det = a * A + b * B + c * C;
+  return [A, c * h - b * i, b * f - c * e, B, a * i - c * g, c * d - a * f, C, b * g - a * h, a * e - b * d].map((v) => v / det);
+}
+/** Solves cols · s = w (3 column vectors). */
+function solve3(cols: number[][], w: number[]): number[] {
+  const m = inv3([0, 1, 2].flatMap((r) => cols.map((c) => c[r])));
+  return [0, 1, 2].map((r) => m[r * 3] * w[0] + m[r * 3 + 1] * w[1] + m[r * 3 + 2] * w[2]);
 }
 
 class PixelTrack {
@@ -228,6 +284,7 @@ class PixelTrack {
   /** A codec result for this track. */
   result(m: CodecOut): void {
     if (m.idx === undefined) return;
+    if (m.retry) return void this.asked.delete(m.idx);
     if (m.blob) return void this.decoded(m.idx, URL.createObjectURL(m.blob));
     // Never a silently empty element: say so, and show it in the element's box.
     this.broken = "Video tile could not be decoded";
@@ -281,6 +338,8 @@ class PixelTrack {
   }
 }
 
+type Host = { v: HTMLVideoElement; el: HTMLElement; at: number; busy: boolean; url?: string };
+
 export function create(host: MediaHost): MediaExt {
   const tiles = new Map<string, PixelTrack>();
   const byId = new Map<number, PixelTrack>();
@@ -288,13 +347,50 @@ export function create(host: MediaHost): MediaExt {
   const codec = () => (port ??= codecPort((m) => byId.get(m.id)?.result(m)));
   const media = new Map<string, State[]>();
   const kfs: Array<{ t: number; epoch: number }> = [];
+  /** Recorded CSS animation timing by "element name": [time recorded, start, rate]. An animation
+   *  the engine stopped stands at its start, paused, as the new, unstarted one the page made of it
+   *  would (rate 0, time 0). */
+  const anims = new Map<string, number[][]>();
+  const addAnim = (t: number, id: number, n: string, v: number[] | null): void => {
+    const k = id + " " + n;
+    (anims.get(k) || anims.set(k, []).get(k)!).push([t, ...(v || [0, 0])]);
+  };
+  /** Recorded transitions by epoch, and the Web Animations running them (by element/property/start). */
+  const trans = new Map<number, Map<string, Transition>>();
+  /** Each video's recorded box styles over time, by epoch:id. */
+  const vstyles = new Map<string, Array<{ t: number; css: string }>>();
+  const addVstyle = (epoch: number, t: number, list: [number, string][] | undefined): void => {
+    for (const [id, css] of list || []) {
+      const k = `${epoch}:${id}`;
+      let l = vstyles.get(k);
+      if (!l) vstyles.set(k, (l = []));
+      l.push({ t, css });
+    }
+  };
+  /** Host-side players of replayed videos, their image, and the frame it shows. */
+  const hosts = new Map<string, Host>();
+  const running = new Map<string, Animation>();
+  const addTrans = (epoch: number, list: Transition[] | undefined): void => {
+    let m = trans.get(epoch);
+    if (!m) trans.set(epoch, (m = new Map()));
+    for (const tr of list || []) m.set(`${tr.id} ${tr.p} ${tr.t}`, tr);
+  };
   let indexed = 0;
 
   const index = (): void => {
     const events = host.doc.events;
     for (; indexed < events.length; indexed++) {
       const [t, code, p] = events[indexed];
-      if (code === "kf") kfs.push({ t, epoch: p.epoch });
+      if (code === "kf") {
+        kfs.push({ t, epoch: p.epoch });
+        addTrans(p.epoch, p.frame.trans);
+        addVstyle(p.epoch, t, p.frame.vstyle);
+        for (const [id, n, s, r] of p.frame.anims || []) addAnim(t, id, n, [s, r]);
+      } else if (code === "mut") {
+        addTrans(p.epoch, p.tr);
+        addVstyle(p.epoch, t, p.vstyle);
+        for (const [id, n, v] of p.anim || []) addAnim(t, id, n, v);
+      }
       else if (code === "tile" || code === "can") {
         const key = `${p.epoch}:${p.id}`;
         let tr = tiles.get(key);
@@ -337,6 +433,52 @@ export function create(host: MediaHost): MediaExt {
     else if (!run && !el.paused) el.pause();
   };
 
+  /** Shows the host video's current frame on its image, once decoded (the old one stays until then).
+   *  Colour-managed as the engine shows a video: from the frame's primaries to sRGB (a canvas
+   *  draws a frame's values as sRGB, so e.g. a BT.601/SMPTE-C video would look too saturated). */
+  const frame = async (h: Host): Promise<void> => {
+    const { v, el } = h;
+    if (h.busy || v.seeking || v.readyState < 2 || (v.currentTime === h.at && el.getAttribute("src") === h.url)) return;
+    h.busy = true;
+    try {
+      const at = v.currentTime;
+      const c = new OffscreenCanvas(v.videoWidth, v.videoHeight);
+      const x = c.getContext("2d", { willReadFrequently: true })!;
+      x.drawImage(v, 0, 0);
+      let prim = "bt709";
+      try {
+        const f = new VideoFrame(v);
+        prim = f.colorSpace.primaries || prim;
+        f.close();
+      } catch {
+        // no WebCodecs: drawn as is
+      }
+      const m = gamut(prim);
+      if (m) {
+        const img = x.getImageData(0, 0, c.width, c.height), d = img.data;
+        for (let i = 0; i < d.length; i += 4) {
+          const r = LIN[d[i]], g = LIN[d[i + 1]], b = LIN[d[i + 2]];
+          d[i] = enc(m[0] * r + m[1] * g + m[2] * b);
+          d[i + 1] = enc(m[3] * r + m[4] * g + m[5] * b);
+          d[i + 2] = enc(m[6] * r + m[7] * g + m[8] * b);
+        }
+        x.putImageData(img, 0, 0);
+      }
+      // Lossless: the frame exactly as the browser decoded it (a lossy encoding shifts colours).
+      const url = URL.createObjectURL(await c.convertToBlob({ type: "image/png" }));
+      const im = new Image();
+      im.src = url;
+      await im.decode?.().catch(() => {});
+      el.setAttribute("src", url);
+      await (el as HTMLImageElement).decode?.().catch(() => {});
+      if (h.url) URL.revokeObjectURL(h.url);
+      h.url = url;
+      h.at = at;
+    } finally {
+      h.busy = false;
+    }
+  };
+
   return {
     sync(ms, playing, rate, muted) {
       index();
@@ -347,15 +489,82 @@ export function create(host: MediaHost): MediaExt {
         const [e, id] = key.split(":").map(Number);
         if (e !== epoch) continue;
         const el = host.byId(id);
+        // An element whose media bytes are packed shows them: the file is truer than pixels.
+        if (media.has(key)) continue;
         // The first capture lands a few frames after the keyframe that made the element a
         // target; until then it is the best (and only) knowledge of its pixels.
         const idx = lastAt(tr.frames, ms);
         if (el && el.nodeType === 1 && (idx >= 0 || tr.frames[0].tile)) tr.show(el as Element, Math.max(0, idx), playing);
       }
+      // CSS animations: timed from their record at t (the player timed every animation from the
+      // timeline before this; a recorded one runs from its engine start and rate).
+      for (const [key, list] of anims) {
+        let rec: number[] | undefined;
+        for (const x of list) if (x[0] <= ms) rec = x;
+        const i = key.indexOf(" ");
+        const el = rec && (host.byId(+key.slice(0, i)) as Element | null);
+        if (!rec || !el?.getAnimations) continue;
+        for (const a of el.getAnimations()) {
+          if ((a as CSSAnimation).animationName !== key.slice(i + 1)) continue;
+          if (playing && rec[2]) {
+            a.playbackRate = rate * rec[2];
+            if (a.playState === "paused") a.play();
+          } else a.pause();
+          a.currentTime = rec[2] ? Math.max(0, (ms - rec[1]) * rec[2]) : rec[1];
+        }
+      }
+      for (const [key, tr] of trans.get(epoch) || []) {
+        const el = host.byId(tr.id) as Element | null;
+        let a = running.get(key);
+        if (!el || ms < tr.t || ms > tr.t + (tr.delay || 0) + tr.d) {
+          a?.cancel();
+          running.delete(key);
+          continue;
+        }
+        if (!a || (a.effect as KeyframeEffect).target !== el) {
+          a?.cancel();
+          a = el.animate([{ [tr.p]: tr.from, easing: tr.e || "linear" }, { [tr.p]: tr.to }], { duration: tr.d, delay: tr.delay, fill: "backwards" });
+          running.set(key, a);
+        }
+        if (playing) {
+          a.playbackRate = rate;
+          if (a.playState !== "running") a.play();
+        } else a.pause();
+        a.currentTime = ms - tr.t;
+      }
+      for (const [key, list] of vstyles) {
+        const [e, id] = key.split(":").map(Number);
+        const el = e === epoch ? (host.byId(id) as HTMLElement | null) : null;
+        const s = list[lastAt(list, ms)];
+        if (el?.style && s) for (const d of s.css.split(";")) {
+          const i = d.indexOf(":");
+          const [p, v] = [d.slice(0, i), d.slice(i + 1)];
+          if (el.style.getPropertyValue(p) !== v) el.style.setProperty(p, v, "important");
+        }
+      }
       for (const [key, list] of media) {
         const [e, id] = key.split(":").map(Number);
-        const el = e === epoch ? (host.byId(id) as HTMLMediaElement | null) : null;
-        if (el && typeof el.play === "function") syncMedia(el, list[lastAt(list, ms)], ms, playing, rate, muted);
+        const el = e === epoch ? (host.byId(id) as HTMLElement | null) : null;
+        if (!el) continue;
+        const s = list[lastAt(list, ms)];
+        if (typeof (el as HTMLMediaElement).play === "function") {
+          syncMedia(el as HTMLMediaElement, s, ms, playing, rate, muted);
+          continue;
+        }
+        // A replayed <video> (an <img>): its file plays host-side; its current frame is the image.
+        const src = el.getAttribute("data-dc-src") || el.querySelector("source[src]")?.getAttribute("src");
+        if (!src) continue;
+        let h = hosts.get(key);
+        if (!h) {
+          const v = document.createElement("video");
+          v.preload = "auto";
+          v.playsInline = true;
+          v.src = src;
+          hosts.set(key, (h = { v, el, at: -1, busy: false }));
+        }
+        h.el = el;
+        syncMedia(h.v, s, ms, playing, rate, muted);
+        void frame(h);
       }
     },
     settled() {
@@ -364,6 +573,10 @@ export function create(host: MediaHost): MediaExt {
         const poll = (): void => {
           let done = true;
           for (const tr of tiles.values()) if (!tr.settled()) done = false;
+          for (const h of hosts.values()) {
+            void frame(h);
+            if (h.v.seeking || (h.v.readyState >= 2 && h.v.currentTime !== h.at)) done = false;
+          }
           if (done || performance.now() - start > 5000) resolve();
           else setTimeout(poll, 10);
         };
@@ -371,6 +584,12 @@ export function create(host: MediaHost): MediaExt {
       });
     },
     destroy() {
+      for (const h of hosts.values()) {
+        h.v.pause();
+        h.v.removeAttribute("src");
+        if (h.url) URL.revokeObjectURL(h.url);
+      }
+      for (const a of running.values()) a.cancel();
       for (const tr of tiles.values()) tr.destroy();
       tiles.clear();
     },

@@ -79,13 +79,15 @@ function baseCss(select: string, gutter: number | undefined): string {
   return (
     // Scroll offsets are recorded state (`scroll`, `scr`): the replay never moves them by itself,
     // so no scroll anchoring (the live page's anchoring is already in the recorded offsets).
-    `*{overflow-anchor:none!important}html,body{user-select:${select};-webkit-user-select:${select};}` +
+    // CSS transitions are history (they start from the style before a change, which a seek never
+    // had): a replay starts none, so every path shows a change's end state.
+    `*{overflow-anchor:none!important}*,::before,::after{transition:none!important}html,body{user-select:${select};-webkit-user-select:${select};}` +
     // Without scripts a <canvas> renders as its fallback content (an empty inline box). Lay it out
     // like the live replaced canvas: natural size and ratio from its width/height attributes
     // (author CSS still wins), baseline at its bottom, fallback content invisible, and no new
     // stacking context (so no paint/content-visibility containment). Its pixels are its background
-    // (media.min.js). A replayed video without `controls` gets no native controls.
-    "canvas{display:inline-block;contain:size;contain-intrinsic-size:attr(width px,300px) attr(height px,150px);aspect-ratio:attr(width type(<number>),300)/attr(height type(<number>),150);width:fit-content;min-width:0;min-height:0;overflow:hidden;white-space:nowrap;text-indent:-99in}canvas>*{display:none!important}video:not([controls])::-webkit-media-controls{display:none!important}" +
+    // (media.min.js). (A replay has no <video>: see buildNode.)
+    "canvas{display:inline-block;contain:size;contain-intrinsic-size:attr(width px,300px) attr(height px,150px);aspect-ratio:attr(width type(<number>),300)/attr(height type(<number>),150);width:fit-content;min-width:0;min-height:0;overflow:hidden;white-space:nowrap;text-indent:-99in}canvas>*{display:none!important}" +
     // The recorded gutter is the document scroller's only: inner scrollers keep their own (a
     // global ::-webkit-scrollbar rule also removed theirs, e.g. a `scrollbar-gutter: stable` box).
     (gutter === undefined ? "" : gutter ? ":root{scrollbar-gutter:stable}" : "html{scrollbar-width:none}")
@@ -161,7 +163,10 @@ function setElementAttr(
     if (lowerName === "xlink:href") {
       el.setAttributeNS(XLINK_NS, name, val);
     } else {
-      el.setAttribute(name, val);
+      // A <video> is an <img> (see buildNode): its file plays host-side (`data-dc-src`,
+      // media.min.js) and its poster is the image until then. Its other media attributes do
+      // nothing on an image.
+      el.setAttribute((el.hasAttribute("data-dc-video") && { src: "data-dc-src", poster: "src" }[lowerName]) || name, val);
     }
   } catch {
     // Ignore rare invalid XML attribute names in recorded markup
@@ -204,7 +209,11 @@ export class DcastRenderer {
   private injectedCss = new Map<number, string>();
   private injectedStyleEls = new Map<number, HTMLStyleElement>();
 
-  private animStartMs = new WeakMap<Animation, number>();
+  /** When each node last changed on the timeline (built, or its attributes), and the time of what is being applied. */
+  private touched = new WeakMap<Node, number>();
+  private nowMs = 0;
+  /** Animations the player paused (not the page). */
+  private frozen = new WeakSet<Animation>();
   private audioEntries: AudioEntry[] = [];
   /** Pixel tiles + synced media (`media.min.js`), set once loaded. */
   media: MediaExt | null = null;
@@ -241,7 +250,6 @@ export class DcastRenderer {
     for (let i = 0; i < opts.doc.events.length; i++) {
       if (opts.doc.events[i][1] === "kf") this.kfIndices.push(i);
     }
-
     // Hard sandbox: NEVER allow-scripts, allow-forms, allow-popups, allow-top-navigation
     const iframe = document.createElement("iframe");
     iframe.setAttribute("sandbox", SANDBOX_ATTR);
@@ -378,6 +386,7 @@ export class DcastRenderer {
     if (mustRebuild) {
       const kfEvent = events[kfIdx];
       if (kfEvent[1] === "kf") {
+        this.nowMs = kfEvent[0];
         this.applyKeyframe(kfEvent[2].frame);
       }
       this.currentKfIdx = kfIdx;
@@ -841,6 +850,10 @@ export class DcastRenderer {
     try {
       if (ns === "svg") el = doc.createElementNS(SVG_NS, tag);
       else if (ns === "math") el = doc.createElementNS(MATH_NS, tag);
+      // A <video> is an <img> in a replay: pixels are images, and a <video> in a document that
+      // runs no script shows the engine's media controls (WebKit), which aren't page content.
+      // Its recorded box styles come with it (`vstyle`, media.min.js); its id is the video's.
+      else if (lowerTag === "video") (el = doc.createElement("img")).setAttribute("data-dc-video", "");
       else el = doc.createElement(tag);
     } catch {
       return null;
@@ -998,6 +1011,7 @@ export class DcastRenderer {
     const [ms, code, payload] = ev;
     switch (code) {
       case "mut":
+        this.nowMs = ms;
         this.applyMut(payload as MutPayload);
         break;
       case "css":
@@ -1154,6 +1168,7 @@ export class DcastRenderer {
       for (const [id, name, val] of m.attr) {
         const node = this.nodeMap.get(id);
         if (!node || node.nodeType !== 1) continue;
+        this.touched.set(node, this.nowMs);
         const el = node as Element;
         const tag = el.tagName.toLowerCase();
         const lowerName = name.toLowerCase();
@@ -1458,18 +1473,21 @@ export class DcastRenderer {
       return;
     }
     for (const anim of anims) {
-      let start = this.animStartMs.get(anim);
-      if (start === undefined) {
-        start = ms;
-        this.animStartMs.set(anim, start);
-      }
+      // From when its element last changed on the timeline (added, or its or an ancestor's
+      // attributes), or the keyframe that built it: the same on every path, never when this replay
+      // saw it first. One the page paused itself (`animation-play-state`) stays as it is. Recorded
+      // animations are then timed from their engine record (`anims`, media.min.js).
+      // The player freezes with pause(), not a zero rate: one in its delay (before phase) at a
+      // zero rate is not current, so getAnimations() would drop it and no later seek could time it.
+      if (anim.playState === "paused" && !this.frozen.has(anim)) continue;
+      let start = 0;
+      for (let n: Node | null = (anim.effect as KeyframeEffect | null)?.target || null; n; n = n.parentNode || (n as ShadowRoot).host) start = Math.max(start, this.touched.get(n) ?? 0);
       try {
+        this.frozen.add(anim);
         if (this.playing) {
           anim.playbackRate = this.rate;
-          if (anim.playState === "paused") anim.play();
-        } else {
-          anim.pause();
-        }
+          anim.play();
+        } else anim.pause();
         anim.currentTime = Math.max(0, ms - start);
       } catch {
         // Ignore non-scrubbable animations
@@ -1529,6 +1547,7 @@ export class DcastRenderer {
   }
 
   private registerNode(id: number, node: Node): void {
+    this.touched.set(node, this.nowMs);
     this.nodeMap.set(id, node);
     this.nodeToId.set(node, id);
   }

@@ -31,6 +31,9 @@ const snap = (d) => {
       if (/^(INPUT|TEXTAREA|SELECT)$/.test(n.tagName)) s += " .value=" + JSON.stringify(n.value) + " .checked=" + n.checked;
       if (n.scrollTop || n.scrollLeft) s += " .scroll=" + n.scrollLeft + "," + n.scrollTop;
       if ("offsetTop" in n) s += " .box=" + [n.offsetLeft, n.offsetTop, n.offsetWidth, n.offsetHeight];
+      // Its animations at t, from the recording timeline (not from when this player saw them).
+      const an = n.getAnimations ? n.getAnimations().map((a) => (a.animationName || a.transitionProperty || "") + "@" + Math.round(a.currentTime)) : [];
+      if (an.length) s += " .anims=" + an.join(",");
       out.push(s);
       if (n.shadowRoot) for (const c of n.shadowRoot.childNodes) walk(c, dep + 2);
       if (n.localName === "iframe" && n.contentDocument) walk(n.contentDocument, dep + 2);
