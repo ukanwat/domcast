@@ -138,6 +138,9 @@ struct RecArgs {
     /// Show visible browser window instead of headless
     #[arg(long)]
     headed: bool,
+    /// Record Chrome's error page when the page fails to load (default: fail with exit 5)
+    #[arg(long)]
+    allow_error_pages: bool,
     /// Optional command to run while recording (stops automatically when command exits)
     #[arg(last = true, allow_hyphen_values = true)]
     cmd: Vec<String>,
@@ -768,6 +771,7 @@ async fn cmd_rec(
         trace,
         rolling_ms,
         headless: !args.headed,
+        allow_error_pages: args.allow_error_pages,
         ..Default::default()
     })
     .await
@@ -1968,6 +1972,7 @@ fn capture_faithful(reads: &domcast_cdp::engine::ReadStats) -> bool {
 /// Stop failures: no captured state is its own error (exit 5) rather than an empty file.
 fn recorder_stop_error(e: domcast_cdp::RecorderError) -> CliError {
     match e {
+        domcast_cdp::RecorderError::NavigationFailed(_) => session::navigation_error(e),
         domcast_cdp::RecorderError::NoKeyframe => CliError::browser(
             "NO_KEYFRAME",
             e.to_string(),

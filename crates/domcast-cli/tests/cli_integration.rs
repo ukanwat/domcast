@@ -968,3 +968,32 @@ async fn live_rec_coexists_with_playwright_on_the_same_tab() {
     assert_eq!(verify.status.code(), Some(0), "verify: {}", String::from_utf8_lossy(&verify.stdout));
     server.shutdown();
 }
+
+/// A page that fails to load is a failure, not a recording of Chrome's error page: `rec`
+/// exits 5 with one JSON error and writes nothing; with `--allow-error-pages` it records the
+/// error page on purpose, and `verify` flags it.
+#[test]
+fn rec_of_an_unreachable_url_fails_unless_error_pages_are_allowed() {
+    if domcast_cdp::find_chrome_binary().is_err() {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let out_path = tmp.path().join("unreachable.dcast");
+    let out = run(&["rec", "http://127.0.0.1:1/", "--duration", "2s", "-o", out_path.to_str().unwrap(), "--json"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(5), "{stdout}");
+    let docs: Vec<Value> = serde_json::Deserializer::from_str(&stdout).into_iter::<Value>().collect::<Result<_, _>>().unwrap();
+    assert_eq!(docs.len(), 1, "{stdout}");
+    assert_eq!(docs[0]["error"]["code"], "NAVIGATION_FAILED", "{stdout}");
+    assert!(docs[0]["error"]["message"].as_str().unwrap().contains("127.0.0.1:1"));
+    assert!(!out_path.exists(), "no file for a failed navigation");
+
+    let out = run(&[
+        "rec", "http://127.0.0.1:1/", "--duration", "2s", "-o", out_path.to_str().unwrap(), "--json", "--allow-error-pages",
+    ]);
+    assert!(out_path.exists(), "recorded on purpose: {}", String::from_utf8_lossy(&out.stdout));
+    let out = run(&["verify", out_path.to_str().unwrap(), "--json"]);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(6));
+    assert!(v["violations"].as_array().unwrap().iter().any(|x| x["code"] == "ERROR_PAGE"), "{v}");
+}

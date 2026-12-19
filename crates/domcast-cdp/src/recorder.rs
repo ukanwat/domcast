@@ -30,6 +30,8 @@ pub enum RecorderError {
     Format(#[from] domcast_format::DcastError),
     #[error("no page state was ever captured (the page never rendered a document, or every read failed)")]
     NoKeyframe,
+    #[error("navigation failed: {0}")]
+    NavigationFailed(String),
     #[error("recorder error: {0}")]
     Other(String),
 }
@@ -115,9 +117,22 @@ pub struct CdpRecorder {
     tasks: Vec<JoinHandle<()>>,
     cdp_ws_url: String,
     target_id: Option<String>,
+    allow_error_pages: bool,
 }
 
 impl CdpRecorder {
+    /// Ends without a recording: stops the loops, closes our CDP session and shuts a launched
+    /// Chrome down (an attached browser is left as it was).
+    async fn abandon(&mut self) {
+        for t in self.tasks.drain(..) {
+            t.abort();
+        }
+        self.session.transport().client().close();
+        if let Some(chrome) = self.chrome.take() {
+            chrome.shutdown().await;
+        }
+    }
+
     /// Launches Chrome (or attaches to `opts.cdp_endpoint` / `opts.target` without opening a
     /// tab) and starts recording.
     pub async fn start(opts: RecordOpts) -> Result<Self, RecorderError> {
@@ -185,9 +200,15 @@ impl CdpRecorder {
             tasks: vec![tick_task, run_task],
             cdp_ws_url,
             target_id,
+            allow_error_pages: opts.allow_error_pages,
         };
 
+        let mut recorder = recorder;
         recorder.session.begin().await?;
+        if !opts.allow_error_pages && let Some(err) = recorder.session.navigation_error().await {
+            recorder.abandon().await;
+            return Err(RecorderError::NavigationFailed(err));
+        }
         let wait = if opts.url.is_some() { 15 } else { 5 };
         let deadline = Instant::now() + Duration::from_secs(wait);
         while Instant::now() < deadline && !recorder.session.has_keyframe().await {
@@ -233,6 +254,11 @@ impl CdpRecorder {
         tokio::time::sleep(Duration::from_millis(100)).await;
         for t in self.tasks.drain(..) {
             t.abort();
+        }
+        let nav_error = self.session.navigation_error().await;
+        if let Some(err) = nav_error.filter(|_| !self.allow_error_pages) {
+            self.abandon().await;
+            return Err(RecorderError::NavigationFailed(err));
         }
         let pending = self.session.finish().await;
         if !pending.document().events.iter().any(|e| matches!(e.payload, domcast_format::EventPayload::Kf(_))) {

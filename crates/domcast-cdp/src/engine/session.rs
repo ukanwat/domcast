@@ -101,6 +101,10 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
         self.engine.lock().await.read_stats().clone()
     }
 
+    pub async fn navigation_error(&self) -> Option<String> {
+        self.engine.lock().await.navigation_error().map(|s| s.to_string())
+    }
+
     pub async fn has_keyframe(&self) -> bool {
         self.engine.lock().await.has_keyframe()
     }

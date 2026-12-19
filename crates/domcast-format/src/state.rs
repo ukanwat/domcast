@@ -1932,6 +1932,12 @@ fn verify_frame_invariants(
     t_ms: u64,
     violations: &mut Vec<InvariantViolation>,
 ) {
+    if frame.url.starts_with("chrome-error://") {
+        violations.push(InvariantViolation::new(
+            "ERROR_PAGE",
+            format!("@{:.2}s the document is the browser's error page (the page failed to load)", t_ms as f64 / 1000.0),
+        ));
+    }
     for sheet in &frame.sheets {
         verify_css_invariants(doc, &sheet.css, t_ms, violations);
     }

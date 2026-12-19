@@ -60,6 +60,9 @@ pub struct RecordOpts {
     pub keyframe_interval_ms: u64,
     pub canvas_fps: u32,
     pub headless: bool,
+    /// Record the browser's error page when the main-frame navigation fails (otherwise the
+    /// failure ends the recording; see [`RecorderEngine::navigation_error`]).
+    pub allow_error_pages: bool,
 }
 
 impl Default for RecordOpts {
@@ -78,6 +81,7 @@ impl Default for RecordOpts {
             keyframe_interval_ms: 5000,
             canvas_fps: 5,
             headless: true,
+            allow_error_pages: false,
         }
     }
 }
@@ -121,6 +125,8 @@ pub enum Followup {
     /// Result is not needed.
     Ignore,
     FrameTree,
+    /// `Page.navigate` result: `errorText` = the navigation failed.
+    Navigate,
     ReadyState,
     Fonts,
     /// Full read, last step: structure (`DOM.getDocument`). Values are read just before it;
@@ -473,6 +479,8 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     last_release_t: u64,
 
     captured: HashSet<String>,
+    /// The main-frame navigation failed (URL and reason).
+    nav_error: Option<String>,
     /// Child sessions given up as unreadable (until they attach again).
     unreadable: HashSet<String>,
     /// URLs whose latest response was an error (the resource tree still lists their bodies).
@@ -596,6 +604,7 @@ impl<S: EventSink> RecorderEngine<S> {
             captured: HashSet::new(),
             unsuccessful: HashSet::new(),
             unreadable: HashSet::new(),
+            nav_error: None,
             pending_requests: HashMap::new(),
             net: HashMap::new(),
         }
@@ -693,9 +702,15 @@ impl<S: EventSink> RecorderEngine<S> {
             .url
             .iter()
             .map(|url| {
-                CdpCommand::new("Page.navigate", json!({ "url": url }), Followup::Ignore).required()
+                CdpCommand::new("Page.navigate", json!({ "url": url }), Followup::Navigate).required()
             })
             .collect()
+    }
+
+    /// A main-frame navigation failed (DNS, connection, TLS, ...): the page shown is the
+    /// browser's error page, not the requested document.
+    pub fn navigation_error(&self) -> Option<&str> {
+        self.nav_error.as_deref()
     }
 
     /// True once the first keyframe was emitted (the recording is replayable).
@@ -1165,6 +1180,12 @@ impl<S: EventSink> RecorderEngine<S> {
                 if p.pointer("/frame/parentId").is_none() {
                     self.top_frame_id = Some(str_at(p, "/frame/id"));
                     self.nav_url = str_at(p, "/frame/url");
+                    // The browser's own error page stands in for a document that failed to load.
+                    let unreachable = str_at(p, "/frame/unreachableUrl");
+                    if !unreachable.is_empty() || self.nav_url.starts_with("chrome-error://") {
+                        let what = if unreachable.is_empty() { self.nav_url.clone() } else { unreachable };
+                        self.nav_error.get_or_insert(format!("{what} (the browser shows its error page)"));
+                    }
                     self.loaded = false;
                     self.fonts_ok = false;
                     self.doc_started = now_ms;
@@ -2239,6 +2260,12 @@ impl<S: EventSink> RecorderEngine<S> {
                     && let Some(id) = r.pointer("/frameTree/frame/id").and_then(|v| v.as_str())
                 {
                     self.top_frame_id = Some(id.to_string());
+                }
+                Vec::new()
+            }
+            Followup::Navigate => {
+                if let Some(err) = result.ok().and_then(|r| r.get("errorText")).and_then(|e| e.as_str()).filter(|e| !e.is_empty()) {
+                    self.nav_error = Some(format!("{} ({err})", self.nav_url));
                 }
                 Vec::new()
             }
