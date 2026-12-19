@@ -8,6 +8,7 @@ Real recordings made with the `domcast` CLI (`domcast rec <url> -o <name>.dcast`
 | `dashboard.dcast` | `pages/dashboard.html`, served locally | `--duration 3s --viewport 1024x700` |
 | `nav.dcast` | `pages/nav.html` → `dashboard.html` (navigation, console, network) | `--duration 4s --trace` |
 | `article.dcast` | `pages/article.html` + `article.css`, an SVG, two PNGs and a JPEG, all written for this suite | `--duration 3s` |
+| `mirror.dcast` | `pages/mirror.html` (typing copied by the page as it goes) | `--duration 4s --viewport 800x600 --trace --no-platform-fonts` |
 
 The pages contain fake emails, keys, JWTs and card numbers on purpose, so PII redaction has something to find.
 

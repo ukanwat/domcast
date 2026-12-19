@@ -166,13 +166,26 @@ value (the `value` attribute and the typed value are one field). If a rule match
 any moment, that field is rewritten at every moment: where a value contains the match it is
 replaced in place (keeping its context), and every other value of that field is replaced whole,
 so keystroke prefixes ("j", "ja", … "jane.doe@exam"), earlier versions and encoded copies go too.
+A field is a place in the page, not a node: when the page replaces a text node on every key
+(`el.textContent = v`) or renders its markup again (`innerHTML`), what it puts where it took
+something of the same kind away is the same field. (So the text a mirror showed before the typing,
+such as "Your email", goes too.) Copies elsewhere go as well: a field set to what a secret form
+value holds at that moment, or to a start of it (any length), and, anywhere in the file, a start of 4
+characters or more of a secret that was typed, as a word of its own ("No results for jane.do", a
+request URL, the title). A title, click label or log line that repeats what a secret field said
+goes at any length. Other shorter starts are left where nothing ties them to the secret: "j" or
+"Jan" is ordinary text. In stylesheets and SVG only quoted strings and text count, and `class`,
+`id` and other layout attributes are left alone.
 Without a selector, rules also cover console and network traces, markers, page titles and URLs,
 navigation, stylesheets and annotation text. Matching sees one normalised view of every string,
 shared with `--verify-no-pii`: the raw string, HTML character references decoded,
 percent-decoding (repeated, and with `+` as a space), and each path segment, query key/value and
 fragment of URL-shaped values. `--verify-no-pii` fails (exit 6) if any normalised view of any
 string in the file matches an email, JWT, API key or card number, or one of the run's own text
-patterns.
+patterns, or if a field is redacted at one moment and not at another (kind `partial`): it finds
+secret fields with the code `patch` uses. What no text rule can see: pixels (a canvas or video
+that draws the text; use `--redact` with a selector), a value that never became a match (typing
+abandoned half way), and a value spread over several elements (one box per digit).
 
 **`patches.json`** (`patch --spec`, and `rec --redact`):
 ```json

@@ -37,6 +37,7 @@ async fn site() -> domcast_cdp::EphemeralServer {
     for (path, file, mime) in [
         ("/index.html", "index.html", "text/html; charset=utf-8"),
         ("/type.html", "type.html", "text/html; charset=utf-8"),
+        ("/mirror.html", "mirror.html", "text/html; charset=utf-8"),
         ("/ext.css", "ext.css", "text/css"),
         ("/img.svg", "img.svg", "image/svg+xml"),
     ] {
@@ -330,6 +331,75 @@ async fn sigkill_mid_session_leaves_no_secret_on_disk() {
     let o = domcast().args(["repair", journal.to_str().unwrap(), "--json"]).output().unwrap();
     assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
     assert_eq!(hits(&file_text(&out.join("k.dcast"))), Vec::<String>::new(), "the recovered file");
+}
+
+/// Every string value of the recording's JSON.
+fn all_strings(path: &Path) -> Vec<String> {
+    fn walk(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) => out.push(s.clone()),
+            Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            Value::Object(o) => o.values().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(&serde_json::to_value(DcastArchive::decode(&std::fs::read(path).unwrap()).unwrap().doc).unwrap(), &mut out);
+    out
+}
+
+/// A page that copies what is typed into it (a text node replaced on every key, one updated in
+/// place, re-rendered markup, a hint that never shows the whole value, the title, the URL, the
+/// console), recorded in Chrome: no start of the address or the name is left by `patch
+/// --redact-regex` or `rec --redact`, and `--verify-no-pii` passes on that and only that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_keystroke_is_left_in_a_page_that_mirrors_typing() {
+    if !have_chrome() {
+        return;
+    }
+    let site = site().await;
+    let tmp = TempDir::new().unwrap();
+    let page = format!("{}/mirror.html", site.base_url);
+    let p = |n: &str| tmp.path().join(n).to_str().unwrap().to_string();
+    let run = |args: &[&str]| {
+        let o = domcast().args(args).output().unwrap();
+        (o.status.code().unwrap(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+    };
+    const EMAIL: &str = r"[\w.+-]+@[\w-]+\.[\w.]+";
+    std::fs::write(tmp.path().join("rules.json"), json!({ "ops": [{ "op": "redact", "match": format!("re:/{EMAIL}/") }, { "op": "redact", "match": "Jane Doe" }] }).to_string()).unwrap();
+    let (raw, red, rec) = (p("raw.dcast"), p("red.dcast"), p("rec.dcast"));
+    let (a, b) = (["rec", &page, "--trace", "-o", &raw, "--duration", "4s"], ["rec", &page, "--trace", "--redact", &p("rules.json"), "-o", &rec, "--duration", "4s"]);
+    std::thread::scope(|s| {
+        let a = s.spawn(|| run(&a));
+        for (code, out) in [run(&b), a.join().unwrap()] {
+            // (On a busy machine a read may be late: the file is saved, and redacted all the same.)
+            assert!(code == 0 || out.contains("late_reads="), "{out}");
+        }
+    });
+    // The recording has what the rules must reach (which keys share a read varies).
+    let before = all_strings(Path::new(&raw));
+    for (secret, least) in [("jane.doe@example.com", 20), ("mary.major@example.org", 8), ("Jane Doe", 6)] {
+        let starts = before.iter().filter(|s| !s.is_empty() && secret.starts_with(s.as_str())).count();
+        assert!(starts >= least && before.iter().any(|s| s == secret), "{secret}: {starts} starts recorded: {before:?}");
+    }
+    let partly = before.iter().filter(|s| s.contains("is not an address yet") || s.contains("draft") || s.contains(" - Sign up")).count();
+    assert!(partly > 5, "{before:?}");
+
+    let (code, out) = run(&["patch", &raw, "-o", &red, "--redact-regex", EMAIL, "--redact-regex", "Jane Doe", "--verify-no-pii"]);
+    assert_eq!(code, 0, "{out}");
+    for file in [&red, &rec] {
+        let left = all_strings(Path::new(file));
+        for secret in ["jane.doe@example.com", "mary.major@example.org", "Jane Doe"] {
+            let starts: Vec<&String> = left.iter().filter(|s| !s.is_empty() && secret.starts_with(s.as_str()) || s.contains(&secret[..4])).collect();
+            assert!(starts.is_empty(), "{file}: {starts:?}");
+        }
+        for kept in ["Free up to four berths", "Preview", "Mail: "] {
+            assert!(left.iter().any(|s| s == kept), "{file}: {kept:?} is not a secret: {left:?}");
+        }
+        let (code, out) = run(&["patch", file, "-o", &p("again.dcast"), "--redact-regex", EMAIL, "--verify-no-pii", "--force", "--json"]);
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("\"total_matches\": 0"), "a second pass has nothing left to do: {out}");
+    }
 }
 
 /// M1: `patch --redact-regex` reaches every channel of the seeded recording (keyframe URL, asset

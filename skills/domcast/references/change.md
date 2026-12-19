@@ -20,8 +20,8 @@ content is gone from the file (not hidden).
 | `--spec` | `patches.json` | the same ops as JSON |
 
 `--dry-run --json` reports match counts per op. `--verify-no-pii` exits 6 if the output still
-contains anything that looks like an email, JWT, API key or card number, or matches one of the
-run's own text patterns. `--replace 'preset:pii=[REDACTED]'` uses those detectors as the match.
+contains anything that looks like an email, JWT, API key or card number, matches one of the
+run's own text patterns, or has a field that is redacted at only some moments. `--replace 'preset:pii=[REDACTED]'` uses those detectors as the match.
 
 How matching works:
 - **Selector rules follow the page's state.** An element that matches at any moment (in the
@@ -31,7 +31,10 @@ How matching works:
   is exit 2, never a silent zero-match.
 - **Text rules work per field** (a node's text, each attribute, a form value). If a rule matches
   a field at any moment, that field is rewritten at every moment, so keystroke prefixes of a
-  typed secret go too. Matching also sees decoded forms (HTML entities, percent-encoding, URL
+  typed secret go too, also in an element that mirrors the typing by replacing its text or
+  markup. Copies of 4 or more characters of a typed secret go wherever they are ("No results for
+  jane.do"). Not covered: text drawn on a canvas or in a video, and a value that was never
+  finished (it never matched); use `--redact` with a selector for those. Matching also sees decoded forms (HTML entities, percent-encoding, URL
   parts). Without a selector, text rules also cover console/network traces, markers, titles,
   URLs, stylesheets and annotation text.
 - A redacted element keeps only layout attributes (`class`, `style`, `id`, `width`, `height`,

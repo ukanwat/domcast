@@ -264,6 +264,38 @@ describe("patch / PII", () => {
     });
   }
 
+  // `mirror.dcast`: a page that copies what is typed into it, by replacing a text node on every
+  // key and in other ways. No start of the address may be left, and verifyNoPii has to see one
+  // that is (the mirror as builds before 1.0 left it: only the whole value redacted).
+  test("mirror: no keystroke is left, and verifyNoPii sees one that is", async () => {
+    const bytes = readFileSync(join(fixtures, "mirror.dcast"));
+    const mails = ["jane.doe@example.com", "mary.major@example.org"];
+    const starts = (doc) => {
+      const out = [];
+      JSON.stringify(doc.events, (_, v) => {
+        if (typeof v === "string" && v && mails.some((m) => m.startsWith(v) || v.includes(m.slice(0, 4)))) out.push(v);
+        return v;
+      });
+      return out;
+    };
+    assert.ok(starts((await core.decode(bytes)).doc).length > 40, "the fixture has the keystrokes");
+    const w = await core.redactPii(bytes);
+    assert.deepEqual(starts((await core.decode(w.bytes)).doc), []);
+    assert.equal((await core.verifyNoPii(w.bytes)).ok, true);
+
+    const file = tmp("mirror.dcast");
+    writeFileSync(file, bytes);
+    const out = tmp("mirror-red.dcast");
+    ok("patch", file, "--replace", "preset:pii=[REDACTED]", "--verify-no-pii", "-o", out);
+    sameBytes(w.bytes, readFileSync(out), "redactPii");
+
+    const half = await core.decode(bytes);
+    half.doc = JSON.parse(JSON.stringify(half.doc).replace(/[\w.+-]+(@|%40)[\w-]+\.[\w.]+/g, "[REDACTED]"));
+    const v = await core.verifyNoPii(await core.encode(half.doc, half.assets));
+    assert.equal(v.ok, false);
+    assert.deepEqual([...new Set(v.findings.map((f) => f.kind))], ["partial"]);
+  });
+
   test("synthetic fixture really contains PII of every kind", async () => {
     const kinds = new Set((await core.verifyNoPii(bytesOf("synthetic"))).findings.map((x) => x.kind));
     for (const k of ["api_key", "credit_card", "email"]) assert.ok(kinds.has(k), `missing ${k}`);

@@ -1,16 +1,18 @@
+use crate::fields::Ids;
 use crate::optimize::collect_referenced_assets;
 use crate::normalize;
+use crate::secrets::{MIN_CHARS, Said, Secrets, each_text};
 use crate::rewrite::{Eval, Hit, Key, RewriteWalk, Rewriter, Scope, ScopeWalk, in_range, rewrite_timeline};
 use crate::strings::{
-    bytes_to_text, each_archive_string, is_text_mime, rewrite_document_strings, rewrite_event_strings, rewrite_strings,
+    bytes_to_text, each_archive_string, each_pointer_string, each_said, each_said_everywhere, each_said_note, is_text_mime, rewrite_document_strings, rewrite_event_strings, rewrite_strings,
     rewrite_text_assets, text_to_bytes,
 };
 use domcast_format::{
-    DcastArchive, DcastError, DcastEvent, DcastMeta, PtrEvent, Result, SelectorList,
+    DcastArchive, DcastError, DcastEvent, DcastMeta, FrameSnapshot, PtrEvent, Result, SelectorList,
 };
 use regex::{Captures, NoExpand, Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 
 /// Declarative patch specification matching `patches.json` in `CLI-AND-API.md`.
@@ -83,6 +85,9 @@ pub struct PatchReport {
 /// (the patterns `verify_no_pii` reports).
 pub const PII_PRESET: &str = "preset:pii";
 
+/// What a text redaction leaves where a match was, unless the rule says otherwise.
+const PLACEHOLDER: &str = "[REDACTED]";
+
 /// Compiled matcher supporting a literal substring, `re:/pattern/[i]`, or [`PII_PRESET`].
 enum TextMatcher {
     Literal(String),
@@ -138,6 +143,32 @@ impl TextMatcher {
     /// Whether the rule matches any normalised view of `text` (see [`crate::normalize`]).
     fn matches_normalized(&self, text: &str) -> bool {
         normalize::views(text).iter().any(|v| self.is_match(v))
+    }
+
+    /// Every match in any normalised view of `text`.
+    fn matches(&self, text: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for v in normalize::views(text) {
+            out.extend(self.spans(&v).into_iter().map(|r| v[r].to_string()).filter(|m| !m.is_empty()));
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Where the rule matches in `text` as it is.
+    fn spans(&self, text: &str) -> Vec<std::ops::Range<usize>> {
+        match self {
+            TextMatcher::Literal(lit) if lit.is_empty() => Vec::new(),
+            TextMatcher::Literal(lit) => text.match_indices(lit.as_str()).map(|(i, m)| i..i + m.len()).collect(),
+            TextMatcher::Regex(re) => re.find_iter(text).map(|m| m.range()).collect(),
+            TextMatcher::Pii => [&*EMAIL_RE, &*JWT_RE, &*API_KEY_RE]
+                .into_iter()
+                .flat_map(|re| re.find_iter(text))
+                .chain(CARD_CANDIDATE_RE.find_iter(text).filter(|m| is_card_number(m.as_str())))
+                .map(|m| m.range())
+                .collect(),
+        }
     }
 
     fn replace_in(&self, text: &str, replacement: &str) -> (String, usize) {
@@ -348,7 +379,7 @@ fn apply_patch_inner(archive: &mut DcastArchive, spec: &PatchSpec) -> Result<Pat
                 }
                 if let Some(pat) = pattern {
                     let matcher = TextMatcher::compile(pat)?;
-                    let ph = placeholder.as_deref().unwrap_or("[REDACTED]");
+                    let ph = placeholder.as_deref().unwrap_or(PLACEHOLDER);
                     count += replace_text(archive, &matcher, ph, None, *range)?;
                 }
                 count
@@ -398,16 +429,14 @@ fn replace_text(
         Some(s) => Scope::of_selector(doc, SelectorList::parse(s)?, range),
         None => Scope::All,
     };
-    // Pass A finds the matching fields without changing anything; pass B rewrites them.
-    let mut scan = ScanRw {
-        matcher,
-        fields: HashSet::new(),
-    };
-    rewrite_timeline(doc, &scope, &mut scan, range, false);
+    let found = Found::find(&mut doc.events, &scope, matcher, with == PLACEHOLDER, range);
     let mut rw = ReplaceRw {
         matcher,
         with,
-        fields: scan.fields,
+        ids: &found.ids,
+        fields: &found.fields,
+        mirrors: &found.mirrors,
+        secrets: &found.secrets,
         typing: None,
         count: 0,
     };
@@ -420,22 +449,24 @@ fn replace_text(
 
 /// A text rule without a selector, past the DOM fields: every string of the events in its range
 /// and, without a range, every string of the whole document (metadata, asset provenance,
-/// annotations, ...) and the bytes of every text asset (see `strings.rs`).
+/// annotations, ...) and the bytes of every text asset (see `strings.rs`). Copies of the starts
+/// of what it matched go from every one of those strings that is text ([`Said`]).
 fn replace_everywhere(archive: &mut DcastArchive, rw: &mut ReplaceRw, range: Option<[u64; 2]>) -> Result<()> {
-    let mut apply = |s: &mut String| rw.apply(s);
     if range.is_none() {
-        rewrite_document_strings(&mut archive.doc, &mut apply)?;
-        return rewrite_text_assets(archive, &mut apply);
-    }
-    for ev in &mut archive.doc.events {
-        if in_range(ev.t, range) {
-            rewrite_event_strings(ev, &mut apply)?;
+        rewrite_document_strings(&mut archive.doc, &mut |s| rw.apply(s))?;
+        rewrite_text_assets(archive, &mut |s| rw.apply(s))?;
+        if !rw.secrets.is_empty() {
+            each_said_everywhere(archive, &mut |s, said| rw.apply_starts(s, said))?;
         }
+        return Ok(());
     }
-    for a in &mut archive.doc.annotations {
-        if in_range(a.t, range) {
-            rewrite_strings(a, &mut apply)?;
-        }
+    for ev in archive.doc.events.iter_mut().filter(|e| in_range(e.t, range)) {
+        rewrite_event_strings(ev, &mut |s| rw.apply(s))?;
+        each_said(ev, &mut |s, said| rw.apply_starts(s, said));
+    }
+    for a in archive.doc.annotations.iter_mut().filter(|a| in_range(a.t, range)) {
+        rewrite_strings(a, &mut |s| rw.apply(s))?;
+        each_said_note(a, &mut |s, said| rw.apply_starts(s, said));
     }
     Ok(())
 }
@@ -461,19 +492,6 @@ static CSS_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// Inline style of a redacted element: images it paints (`background-image`, masks, …) are blanked.
 fn blank_css_urls(style: &str) -> String {
     CSS_URL_RE.replace_all(style, "none").into_owned()
-}
-
-/// Every string a pointer event says about its target: label, selector and locator (all but the
-/// role, which a redacted element keeps; see [`LAYOUT_ATTRS`]).
-fn each_pointer_string(ptr: &mut PtrEvent, f: &mut dyn FnMut(&mut String)) {
-    for s in [ptr.label.as_mut(), ptr.sel.as_mut()].into_iter().flatten() {
-        f(s);
-    }
-    if let Some(loc) = ptr.loc.as_mut() {
-        let role = std::mem::take(&mut loc.role);
-        let _ = rewrite_strings(loc, f);
-        loc.role = role;
-    }
 }
 
 struct RedactRw<'a> {
@@ -587,7 +605,7 @@ impl Rewriter for RedactRw<'_> {
 
 /// One field of one node: its text, one attribute, or its form value (the `value` attribute
 /// and the typed value are one field).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum Field {
     Text,
     Attr(String),
@@ -602,67 +620,331 @@ fn attr_field(name: &str) -> Field {
     }
 }
 
-/// Pass A of a text rule: every (node, field) whose normalised value matches at any moment.
-struct ScanRw<'a> {
-    matcher: &'a TextMatcher,
+/// What a text rule redacts, found before anything is changed. Verification asks the same
+/// question of the finished file ([`residue`]), so the two can't disagree.
+///
+/// # Principle
+///
+/// **A field that is secret at any moment is secret at every moment.** A field is a place of the
+/// page, not a node: it goes on when the page replaces the node ([`Ids`]). It is secret when
+/// 1. its text matches the rule, alone or with the text nodes next to it ([`Scan`]), or
+/// 2. it is a mirror of a secret: it holds the start of one ([`Secrets`]), or was set to
+///    what a secret form value holds at that moment or a start of it ([`MirrorRw`]; this knows a
+///    copy of any length, `j` included, from other text that says `j`).
+struct Found {
+    ids: Ids,
+    /// Secret by what they say themselves (1).
     fields: HashSet<(Key, Field)>,
+    /// Secret as mirrors (2).
+    mirrors: HashSet<(Key, Field)>,
+    secrets: Secrets,
 }
 
-impl ScanRw<'_> {
-    fn see(&mut self, hit: Hit, field: Field, v: &str) {
-        if hit.inside && self.matcher.matches_normalized(v) {
-            self.fields.insert((hit.key, field));
+impl Found {
+    /// `events` are only read (the walk that visits them takes `&mut`).
+    fn find(events: &mut [DcastEvent], scope: &Scope, matcher: &TextMatcher, redaction: bool, range: Option<[u64; 2]>) -> Self {
+        let mut ids = Ids::default();
+        let mut scan = Scan { matcher, redaction, fields: HashSet::new() };
+        for ev in events.iter_mut() {
+            ids.observe(ev);
+            if in_range(ev.t, range) {
+                scan.event(ev, scope);
+                ids.runs(ev, &mut |run| scan.run(scope, run));
+            }
+        }
+        let fields: HashSet<(Key, Field)> = scan.fields.into_iter().map(|(k, f)| (ids.of(k), f)).collect();
+        let mut secrets = Secrets::default();
+        if !fields.is_empty() {
+            // The values the secret fields held, in order.
+            let mut history: BTreeMap<(Key, Field), Vec<String>> = BTreeMap::new();
+            let mut see = EachValue(|key, field, v: &str| {
+                let f = (ids.of(key), field);
+                if fields.contains(&f) {
+                    let seen = history.entry(f).or_default();
+                    if seen.last().is_none_or(|last| last != v) {
+                        seen.push(v.to_string());
+                    }
+                }
+            });
+            visit(events, scope, range, &mut see);
+            for ((_, field), values) in &history {
+                learn(&mut secrets, matcher, *field == Field::Value, values);
+            }
+        }
+        let mut mirrors = HashSet::new();
+        if !secrets.is_empty() {
+            let mut rw = MirrorRw { matcher, ids: &ids, secrets: Some(&secrets), live: None, now: Moment::default(), found: HashSet::new(), fields: &fields };
+            visit(events, scope, range, &mut rw);
+            mirrors = rw.found;
+        }
+        if !fields.is_empty() {
+            let mut see = EachValue(|key, field, v: &str| {
+                let f = (ids.of(key), field);
+                if f.1 == Field::Text && !v.trim().is_empty() && (fields.contains(&f) || mirrors.contains(&f)) {
+                    secrets.add_said(v);
+                }
+            });
+            visit(events, scope, range, &mut see);
+        }
+        Found { ids, fields, mirrors, secrets }
+    }
+}
+
+/// Hands every value in the range to `rw`, which changes nothing.
+fn visit(events: &mut [DcastEvent], scope: &Scope, range: Option<[u64; 2]>, rw: &mut dyn Rewriter) {
+    let mut walk = RewriteWalk::default();
+    for ev in events.iter_mut().filter(|e| in_range(e.t, range)) {
+        walk.event(ev, scope, rw, None);
+    }
+}
+
+/// Learns the starts of secrets from the values one matching field held, in order. A state counts
+/// towards the matches of the nearest matching values before and after it. A typed value starts
+/// when the field is empty: what the same input held before that is another value.
+fn learn(secrets: &mut Secrets, matcher: &TextMatcher, typed: bool, values: &[String]) {
+    for entry in values.split(|v| typed && v.trim().is_empty()) {
+        let matches: Vec<Vec<String>> = entry.iter().map(|v| matcher.matches(v)).collect();
+        if matches.iter().all(Vec::is_empty) {
+            continue;
+        }
+        let mut before: &[String] = &[];
+        let mut toward: Vec<[&[String]; 2]> = Vec::with_capacity(entry.len());
+        for m in &matches {
+            if !m.is_empty() {
+                before = m;
+            }
+            toward.push([before, &[]]);
+        }
+        let mut after: &[String] = &[];
+        for (i, m) in matches.iter().enumerate().rev() {
+            if !m.is_empty() {
+                after = m;
+            }
+            toward[i][1] = after;
+        }
+        for ((v, m), toward) in entry.iter().zip(&matches).zip(toward) {
+            if !m.is_empty() {
+                if typed {
+                    m.iter().for_each(|m| secrets.add_typed(m));
+                }
+            } else if typed {
+                secrets.add_state(v);
+            } else {
+                toward.into_iter().flatten().for_each(|m| secrets.add_text(v, m));
+            }
         }
     }
 }
 
-impl Rewriter for ScanRw<'_> {
+/// Every (node, field) a rule matches at any moment, by what the field says itself.
+struct Scan<'a> {
+    matcher: &'a TextMatcher,
+    /// The rule leaves [`PLACEHOLDER`]: a text or attribute that shows it matched before the file
+    /// was redacted, so its other values are what that redaction left. (Not form values: a live
+    /// rule masks those only while they may become a match.)
+    redaction: bool,
+    fields: HashSet<(Key, Field)>,
+}
+
+impl Scan<'_> {
+    /// The values of one event.
+    fn event(&mut self, ev: &mut DcastEvent, scope: &Scope) {
+        RewriteWalk::default().event(ev, scope, &mut EachValue(|key, field, v: &str| self.see(key, field, v)), None);
+    }
+
+    fn see(&mut self, key: Key, field: Field, v: &str) {
+        let was_redacted = || match &field {
+            Field::Value => false,
+            Field::Attr(name) if is_layout_attr(name) => false,
+            _ => self.redaction && v.contains(PLACEHOLDER),
+        };
+        if was_redacted() || self.matcher.matches_normalized(v) {
+            self.fields.insert((key, field));
+        }
+    }
+
+    /// Text nodes side by side: a match over several of them is in each one it touches.
+    fn run(&mut self, scope: &Scope, run: &[(Key, &str)]) {
+        let whole: String = run.iter().map(|(_, t)| *t).collect();
+        for m in self.matcher.spans(&whole) {
+            let mut at = 0;
+            let touched: Vec<&(Key, &str)> = run
+                .iter()
+                .filter(|(_, t)| {
+                    let (from, to) = (at, at + t.len());
+                    at = to;
+                    from < m.end && to > m.start
+                })
+                .collect();
+            // One that matches by itself is found by itself.
+            if touched.iter().any(|(_, t)| self.matcher.matches_normalized(t)) {
+                continue;
+            }
+            self.fields.extend(touched.into_iter().filter(|(k, _)| scope.inside(*k)).map(|(k, _)| (*k, Field::Text)));
+        }
+    }
+}
+
+/// Hands every value of every node in scope to `f`, changing nothing.
+struct EachValue<F: FnMut(Key, Field, &str)>(F);
+
+impl<F: FnMut(Key, Field, &str)> Rewriter for EachValue<F> {
     fn element(&mut self, hit: Hit, _tag: &str, attrs: &mut BTreeMap<String, String>) -> bool {
-        for (k, v) in attrs.iter() {
-            self.see(hit, attr_field(k), v);
+        for (k, v) in attrs.iter().filter(|_| hit.inside) {
+            (self.0)(hit.key, attr_field(k), v);
         }
         true
     }
 
     fn text(&mut self, hit: Hit, text: &mut String) {
-        self.see(hit, Field::Text, text);
+        if hit.inside {
+            (self.0)(hit.key, Field::Text, text);
+        }
+    }
+
+    fn attr_change(&mut self, hit: Hit, name: &str, val: &mut Option<String>) -> bool {
+        if let Some(v) = val.as_ref().filter(|_| hit.inside) {
+            (self.0)(hit.key, attr_field(name), v);
+        }
+        true
+    }
+
+    fn input_value(&mut self, hit: Hit, val: &mut Option<String>) {
+        if let Some(v) = val.as_ref().filter(|_| hit.inside) {
+            (self.0)(hit.key, Field::Value, v);
+        }
+    }
+}
+
+/// What form values hold right now, and what the page was last set to.
+#[derive(Default)]
+struct Moment {
+    /// Secret form values, by field.
+    held: HashMap<Key, String>,
+    /// The event is a keyframe: it says again what the page shows, it sets nothing.
+    restated: bool,
+    /// Texts and attributes the last mutation set.
+    set: Vec<((Key, Field), String)>,
+}
+
+/// Fields that mirror a secret: they hold the start of one, or were set to what a secret form
+/// value holds at that moment or a start of it (several keys may share one read; and the page's change and the input's may be recorded in either order).
+struct MirrorRw<'a> {
+    matcher: &'a TextMatcher,
+    ids: &'a Ids,
+    fields: &'a HashSet<(Key, Field)>,
+    /// The starts found in the whole file. `None` live, where a form value is a secret while it
+    /// may still become a match.
+    secrets: Option<&'a Secrets>,
+    live: Option<&'a Typing>,
+    now: Moment,
+    found: HashSet<(Key, Field)>,
+}
+
+impl MirrorRw<'_> {
+    fn see(&mut self, hit: Hit, field: Field, v: &str, set_now: bool) {
+        if !hit.inside || v.trim().is_empty() {
+            return;
+        }
+        let set_now = set_now && !self.now.restated;
+        let f = (self.ids.of(hit.key), field);
+        if matches!(&f.1, Field::Attr(name) if is_layout_attr(name)) || self.fields.contains(&f) {
+            return;
+        }
+        if self.secrets.is_some_and(|s| s.within(v)) || set_now && self.now.held.values().any(|h| h.starts_with(v)) {
+            self.found.insert(f);
+        } else if set_now {
+            self.now.set.push((f, v.to_string()));
+        }
+    }
+
+    fn form_value(&mut self, hit: Hit, v: &str) {
+        let k = self.ids.of(hit.key);
+        let secret = match (self.secrets, self.live) {
+            (Some(s), _) => self.fields.contains(&(k, Field::Value)) && (s.is_state(v) || self.matcher.matches_normalized(v)),
+            (_, Some(typing)) => self.fields.contains(&(k, Field::Value)) || typing.may_hold_match(v),
+            _ => false,
+        };
+        if !hit.inside || !secret || v.trim().is_empty() {
+            self.now.held.remove(&k);
+            return;
+        }
+        self.found.extend(self.now.set.iter().filter(|(_, s)| v.starts_with(s.as_str())).map(|(f, _)| f.clone()));
+        self.now.held.insert(k, v.to_string());
+    }
+}
+
+impl Rewriter for MirrorRw<'_> {
+    fn batch(&mut self, keyframe: bool) {
+        self.now.restated = keyframe;
+        self.now.set.clear();
+        if keyframe {
+            // Its form values follow (or it is another page).
+            self.now.held.clear();
+        }
+    }
+
+    fn element(&mut self, hit: Hit, _tag: &str, attrs: &mut BTreeMap<String, String>) -> bool {
+        for (k, v) in attrs.iter() {
+            if attr_field(k) == Field::Value {
+                self.form_value(hit, v);
+            }
+            self.see(hit, attr_field(k), v, true);
+        }
+        true
+    }
+
+    fn text(&mut self, hit: Hit, text: &mut String) {
+        self.see(hit, Field::Text, text, true);
     }
 
     fn attr_change(&mut self, hit: Hit, name: &str, val: &mut Option<String>) -> bool {
         if let Some(v) = val {
-            self.see(hit, attr_field(name), v);
+            if attr_field(name) == Field::Value {
+                self.form_value(hit, v);
+            }
+            self.see(hit, attr_field(name), v, true);
         }
         true
     }
 
     fn input_value(&mut self, hit: Hit, val: &mut Option<String>) {
         if let Some(v) = val {
-            self.see(hit, Field::Value, v);
+            self.form_value(hit, v);
+            self.see(hit, Field::Value, v, false);
         }
     }
 }
 
-/// Pass B of a text rule. A field that matched at any moment is rewritten at every moment:
-/// where a value contains the match literally, the match is replaced (keeping its context);
-/// any other value of that field (a keystroke prefix, an encoded copy, an earlier version) is
-/// replaced whole. Strings outside the DOM are rewritten the same way when they match.
+/// Rewrites what [`Found`] found. A secret field is rewritten at every moment: where a value
+/// contains the match literally (in a mirror, also the start of a secret), that is replaced,
+/// keeping its context; any other value of the field (a keystroke prefix, an encoded copy, an
+/// earlier version) is replaced whole. Strings outside the DOM are rewritten the same way when they match.
 struct ReplaceRw<'a> {
     matcher: &'a TextMatcher,
     with: &'a str,
-    fields: HashSet<(Key, Field)>,
+    ids: &'a Ids,
+    fields: &'a HashSet<(Key, Field)>,
+    mirrors: &'a HashSet<(Key, Field)>,
+    secrets: &'a Secrets,
     /// Live only: form values that may hold a match are masked whole (see [`Typing`]).
     typing: Option<&'a Typing>,
     count: usize,
 }
 
 impl ReplaceRw<'_> {
-    /// Rewrites a value of a field that matched at some moment.
-    fn rewrite(&mut self, s: &mut String) {
+    fn rewrite(&mut self, s: &mut String, starts: bool) {
         if s.trim().is_empty() || s == self.with {
             return;
         }
-        let (out, n) = self.matcher.replace_in(s, self.with);
-        if n > 0 && !self.matcher.matches_normalized(&out) {
+        let (mut out, mut n) = self.matcher.replace_in(s, self.with);
+        if starts && !self.secrets.is_empty() {
+            let (o, k) = self.secrets.replace_in(&out, self.with);
+            (out, n) = (o, n + k);
+        }
+        // A value that shows the placeholder already was redacted in place before.
+        let in_place = n > 0 || (self.with == PLACEHOLDER && s.contains(PLACEHOLDER));
+        if in_place && !self.matcher.matches_normalized(&out) && !self.secrets.within(&out) {
             *s = out;
             self.count += n;
         } else {
@@ -674,7 +956,24 @@ impl ReplaceRw<'_> {
     /// A string that is not a DOM field: rewritten when it matches itself.
     fn apply(&mut self, s: &mut String) {
         if self.matcher.matches_normalized(s) {
-            self.rewrite(s);
+            self.rewrite(s, false);
+        }
+    }
+
+    /// A string that is not a DOM field and is text: what a secret field said, and the starts of
+    /// secrets in it.
+    fn apply_starts(&mut self, s: &mut String, said: Said) {
+        if said == Said::Text && s != self.with && !s.trim().is_empty() && self.secrets.repeats(s) {
+            *s = self.with.to_string();
+            self.count += 1;
+            return;
+        }
+        if s.chars().count() >= MIN_CHARS && !self.secrets.is_empty() {
+            each_text(s, said, &mut |part| {
+                if self.secrets.within(part) {
+                    self.rewrite(part, true);
+                }
+            });
         }
     }
 
@@ -682,11 +981,18 @@ impl ReplaceRw<'_> {
         if !hit.inside {
             return;
         }
-        if self.fields.contains(&(hit.key, field.clone())) {
-            self.rewrite(s);
-        } else if field == Field::Value && s != self.with && self.typing.is_some_and(|t| t.may_hold_match(s)) {
+        let style = matches!(&field, Field::Attr(n) if n.eq_ignore_ascii_case("style"));
+        let form = field == Field::Value;
+        let f = (self.ids.of(hit.key), field);
+        if self.fields.contains(&f) {
+            self.rewrite(s, false);
+        } else if self.mirrors.contains(&f) {
+            self.rewrite(s, true);
+        } else if form && s != self.with && self.typing.is_some_and(|t| t.may_hold_match(s)) {
             *s = self.with.to_string();
             self.count += 1;
+        } else if style {
+            self.apply_starts(s, Said::Css);
         }
     }
 }
@@ -718,6 +1024,14 @@ impl Rewriter for ReplaceRw<'_> {
 
     fn pointer(&mut self, ptr: &mut PtrEvent) {
         each_pointer_string(ptr, &mut |s| self.apply(s));
+    }
+
+    fn frame(&mut self, hit: Hit, frame: &mut FrameSnapshot) {
+        if hit.inside {
+            self.apply_starts(&mut frame.url, Said::Text);
+            self.apply_starts(&mut frame.title, Said::Text);
+            frame.sheets.iter_mut().for_each(|s| self.apply_starts(&mut s.css, Said::Css));
+        }
     }
 }
 
@@ -764,9 +1078,51 @@ impl Rewriter for SetRw<'_> {
 /// What one op does to nodes in its scope (the file path builds the same rewriters).
 enum LiveKind {
     Redact { placeholder: String, blur_class: Option<String>, blur: bool },
-    Text { matcher: TextMatcher, typing: Typing, with: String, fields: HashSet<(Key, Field)> },
+    Text(Box<LiveText>),
     Remove,
     Set { attr: String, value: Option<String> },
+}
+
+/// A text rule on a stream: [`Found`] as far as it is known.
+struct LiveText {
+    matcher: TextMatcher,
+    typing: Typing,
+    with: String,
+    ids: Ids,
+    fields: HashSet<(Key, Field)>,
+    now: Moment,
+}
+
+impl LiveText {
+    /// Adds the fields `ev` shows to be secret.
+    fn observe(&mut self, ev: &mut DcastEvent, scope: &Scope, in_range: bool) {
+        self.ids.observe(ev);
+        if self.ids.joined() {
+            let ids = &self.ids;
+            self.fields = self.fields.drain().map(|(k, f)| (ids.of(k), f)).collect();
+        }
+        if !in_range {
+            return;
+        }
+        let mut scan = Scan { matcher: &self.matcher, redaction: self.with == PLACEHOLDER, fields: HashSet::new() };
+        scan.event(ev, scope);
+        self.ids.runs(ev, &mut |run| scan.run(scope, run));
+        let ids = &self.ids;
+        self.fields.extend(scan.fields.into_iter().map(|(k, f)| (ids.of(k), f)));
+        let now = std::mem::take(&mut self.now);
+        let mut mirrors = MirrorRw { matcher: &self.matcher, ids, fields: &self.fields, secrets: None, live: Some(&self.typing), now, found: HashSet::new() };
+        RewriteWalk::default().event(ev, scope, &mut mirrors, None);
+        let MirrorRw { now, found, .. } = mirrors;
+        self.now = now;
+        self.fields.extend(found);
+    }
+
+    fn rewriter(&self) -> ReplaceRw<'_> {
+        // (A mirror is in `fields` here; the starts of a secret are only known afterwards.)
+        static NONE: LazyLock<(HashSet<(Key, Field)>, Secrets)> = LazyLock::new(Default::default);
+        let (mirrors, secrets) = &*NONE;
+        ReplaceRw { matcher: &self.matcher, with: &self.with, ids: &self.ids, fields: &self.fields, mirrors, secrets, typing: Some(&self.typing), count: 0 }
+    }
 }
 
 struct LiveOp {
@@ -807,12 +1163,14 @@ impl LivePatch {
             })
         };
         let text_op = |pattern: &str, with: &str, selector: Option<&str>, range| -> Result<LiveOp> {
-            let kind = LiveKind::Text {
+            let kind = LiveKind::Text(Box::new(LiveText {
                 matcher: TextMatcher::compile(pattern)?,
                 typing: Typing::compile(pattern),
                 with: with.to_string(),
+                ids: Ids::default(),
                 fields: HashSet::new(),
-            };
+                now: Moment::default(),
+            }));
             match selector {
                 Some(sel) => selector_op(kind, sel, range, false),
                 None => Ok(LiveOp {
@@ -841,7 +1199,7 @@ impl LivePatch {
                         ops.push(selector_op(kind, sel, *range, true)?);
                     }
                     if let Some(pat) = pattern {
-                        ops.push(text_op(pat, placeholder.as_deref().unwrap_or("[REDACTED]"), None, *range)?);
+                        ops.push(text_op(pat, placeholder.as_deref().unwrap_or(PLACEHOLDER), None, *range)?);
                     }
                 }
                 PatchOp::Remove { selector, range } => ops.push(selector_op(LiveKind::Remove, selector, *range, false)?),
@@ -866,10 +1224,8 @@ impl LivePatch {
     /// URLs and titles, markers), as [`patch`] does.
     pub fn apply_meta(&mut self, meta: &mut DcastMeta) {
         for op in &mut self.ops {
-            if let (LiveKind::Text { matcher, with, fields, .. }, true, None) = (&mut op.kind, op.outside_dom, op.range) {
-                let mut rw = ReplaceRw { matcher, with, fields: std::mem::take(fields), typing: None, count: 0 };
-                let _ = rewrite_strings(meta, &mut |s| rw.apply(s));
-                *fields = rw.fields;
+            if let (LiveKind::Text(text), true, None) = (&op.kind, op.outside_dom, op.range) {
+                let _ = rewrite_strings(meta, &mut |s| text.rewriter().apply(s));
             }
         }
     }
@@ -884,10 +1240,8 @@ impl LivePatch {
         let (mut text, utf8) = bytes_to_text(bytes);
         let before = text.clone();
         for op in &mut self.ops {
-            if let (LiveKind::Text { matcher, with, fields, .. }, true, None) = (&mut op.kind, op.outside_dom, op.range) {
-                let mut rw = ReplaceRw { matcher, with, fields: std::mem::take(fields), typing: None, count: 0 };
-                rw.apply(&mut text);
-                *fields = rw.fields;
+            if let (LiveKind::Text(rule), true, None) = (&op.kind, op.outside_dom, op.range) {
+                rule.rewriter().apply(&mut text);
             }
         }
         if text == before { bytes.to_vec() } else { text_to_bytes(&text, utf8) }
@@ -900,13 +1254,17 @@ impl LiveOp {
         if let Some(w) = self.walk.as_mut() {
             w.observe(ev);
         }
-        if !self.all_time && !in_range(ev.t, self.range) {
-            return true;
-        }
         let (scope, orig) = match &self.walk {
             Some(w) => (&w.scope, w.dom.as_ref()),
             None => (&self.all, None),
         };
+        let now = in_range(ev.t, self.range);
+        if let LiveKind::Text(text) = &mut self.kind {
+            text.observe(ev, scope, now);
+        }
+        if !self.all_time && !now {
+            return true;
+        }
         // Pass 2: the event, rewritten.
         match &mut self.kind {
             LiveKind::Redact { placeholder, blur_class, blur } => {
@@ -918,20 +1276,16 @@ impl LiveOp {
                 let mut rw = SetRw { attr, value: value.as_deref() };
                 self.rewrite.event(ev, scope, &mut rw, orig)
             }
-            LiveKind::Text { matcher, typing, with, fields } => {
-                // Pass A on this event adds the fields it shows matching; pass B rewrites
-                // every field that matched so far, and form values that may be a match being
-                // typed.
-                let mut scan = ScanRw { matcher, fields: std::mem::take(fields) };
-                RewriteWalk::default().event(&mut ev.clone(), scope, &mut scan, orig);
-                let mut rw = ReplaceRw { matcher, with, fields: scan.fields, typing: Some(typing), count: 0 };
+            LiveKind::Text(text) => {
+                // `observe` added the fields this event shows to be secret; every field that was
+                // so far is rewritten, and form values that may be a match being typed.
+                let mut rw = text.rewriter();
                 let mut keep = self.rewrite.event(ev, scope, &mut rw, orig);
                 // Then every other string of the event, as `patch` does for the whole file. An
                 // event the rule can't be applied to does not leave the machine.
                 if self.outside_dom && rewrite_event_strings(ev, &mut |s| rw.apply(s)).is_err() {
                     keep = false;
                 }
-                *fields = rw.fields;
                 keep
             }
         }
@@ -963,6 +1317,9 @@ pub enum PiiKind {
     CreditCard,
     /// A string still matching a text rule's own pattern (`verify_patterns`).
     Pattern,
+    /// A field a text rule covers only in part: some of its values are redacted (or match
+    /// together with the text next to them) and this one is not.
+    Partial,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -977,11 +1334,50 @@ pub struct PiiFinding {
 /// Scans every string a recording carries (every string of its JSON and the text of every
 /// text asset, see `strings.rs`), in every normalised view ([`crate::normalize`]), for residual
 /// emails, JWTs, API keys (`sk-`, `ghp_`, `AKIA`), and Luhn-valid credit cards. Every state of
-/// the recording is made of these strings, so a clean scan means no state shows one.
+/// the recording is made of these strings, so a clean scan means no state shows one. Then it
+/// looks for fields a redaction covered only in part ([`residue`]).
 pub fn verify_no_pii(archive: &DcastArchive) -> Vec<PiiFinding> {
     let mut findings = Vec::new();
     each_archive_string(archive, &mut |t, node, loc, s| scan_str_pii(t, node, loc, s, &mut findings));
+    residue(archive, &[TextMatcher::Pii], &mut findings);
     findings
+}
+
+/// What redaction would still have to rewrite in fields no value of which matches by itself (those
+/// are reported string by string): it asks [`Found`], as `patch` does. In a redacted file that is
+/// a field that shows the placeholder at one moment and something else at another, such as the
+/// keystrokes left in an element that mirrors an input. One finding per field.
+fn residue(archive: &DcastArchive, matchers: &[TextMatcher], out: &mut Vec<PiiFinding>) {
+    let mut events = archive.doc.events.clone();
+    let mut reported = HashSet::new();
+    for matcher in matchers {
+        let found = Found::find(&mut events, &Scope::All, matcher, true, None);
+        let mut direct = HashSet::new();
+        // The first value of each secret field that is not redacted.
+        let mut left: BTreeMap<(Key, Field), PiiFinding> = BTreeMap::new();
+        for (i, ev) in events.iter_mut().enumerate() {
+            let (t_ms, code) = (ev.t, ev.code().to_string());
+            let mut see = EachValue(|key, field, v: &str| {
+                let f = (found.ids.of(key), field);
+                if v.trim().is_empty() || v.contains(PLACEHOLDER) || !(found.fields.contains(&f) || found.mirrors.contains(&f)) {
+                    return;
+                }
+                if matcher.matches_normalized(v) {
+                    direct.insert(f);
+                    return;
+                }
+                let name = match &f.1 {
+                    Field::Text => "text",
+                    Field::Attr(name) => name,
+                    Field::Value => "value",
+                };
+                let location = format!("events[{i}].{code} {name}");
+                left.entry(f).or_insert_with(|| PiiFinding { kind: PiiKind::Partial, location, t_ms, node_id: Some(key.1), preview: mask_preview(v) });
+            });
+            RewriteWalk::default().event(ev, &Scope::All, &mut see, None);
+        }
+        out.extend(left.into_iter().filter(|(f, _)| !direct.contains(f) && reported.insert(f.clone())).map(|(_, finding)| finding));
+    }
 }
 
 /// Whether a text rule's `match` value matches any normalised view of `s`.
@@ -1005,6 +1401,7 @@ pub fn verify_patterns(archive: &DcastArchive, patterns: &[String]) -> Result<Ve
             });
         }
     });
+    residue(archive, &matchers, &mut findings);
     Ok(findings)
 }
 

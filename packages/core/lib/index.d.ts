@@ -149,7 +149,8 @@ export interface PatchSpec { ops: PatchOp[]; }
 export interface PatchReport { op_matches: number[]; total_matches: number; applied: boolean; }
 
 export interface PiiFinding {
-  kind: "email" | "jwt" | "api_key" | "credit_card";
+  /** `partial`: a field a redaction covered at some moments and not at this one. */
+  kind: "email" | "jwt" | "api_key" | "credit_card" | "partial";
   location: string;
   t_ms: number;
   node_id: number | null;
