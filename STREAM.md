@@ -316,6 +316,11 @@ Some of what a user sees is drawn by the browser, not the page: it is never in t
   - *Not covered:* a character outside Latin-1 that the user types, that the page has not shown, before the whole file is here. The local echo of it may use a fallback font until the page's own frame and the larger subset arrive (about a round trip, plus the subset).
 - **Child frames are read side by side.** A read sends every child frame's commands at once (each answers in its own process) and handles the answers in order, so ids and the one atomic frame are as before; it costs its slowest frame, not the sum.
 
+- **Measured** (Mac in India to Frankfurt, main a865505 and this branch alternating every minute or so, the same page compared; median / p90 ms). The link was shared and noisy, so the size of the gain is not settled:
+  - 40 pairs, with other downloads on the link: applied -> shown 875/9015 -> 525/3466, but only 18 pages faster and 16 slower. The part after the last stylesheet, which this work changes: 162/6228 -> 78/1043, 20 faster and 9 slower. Font bytes waited for: 7.8 -> 2.6 MB.
+  - 4 pairs on a quiet link: applied -> shown 346/938 -> 52/228.
+  - The live lab was not run on this branch.
+
 ## Real-time media lane (live video and sound, 23 Dec)
 - Tile frames and `aud` runs are a continuous track, worthless once late. They have their own lane: after state frames, before every other asset, paced like bulk (the pacer's cap). Sound goes ahead of queued pictures. A track's key frame drops its queued, unstarted frames (they are obsolete); media waiting longer than `max_queue_age` is dropped whole (each track resumes at its next key frame). Media assets live in the hub only as long as the ring.
 - Rate: the tile encoders are constant-rate (VP9 CBR) at a budget the hub sets once a second, as WebRTC's GCC: +8%/s while every viewer's media lane drains and the media used at least half its budget; on a backed-up lane (oldest media older than a round trip, or drops) 85% of what that viewer's link measurably delivers. A track whose share is under ~0.1 bit per pixel per frame codes a smaller picture (SCHEMA.md §4.1).
