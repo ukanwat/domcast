@@ -592,3 +592,187 @@ async fn live_cli_rec_opt_verify_export_and_session_triad() {
 
     server.shutdown();
 }
+
+/// A browser the test owns (like Playwright/BrowserOS would), exposing CDP on a real port.
+struct ExternalChrome {
+    child: std::process::Child,
+    port: u16,
+    _profile: TempDir,
+}
+
+impl ExternalChrome {
+    fn launch(urls: &[String]) -> Self {
+        let profile = TempDir::new().unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut cmd = Command::new(domcast_cdp::find_chrome_binary().unwrap());
+        cmd.arg("--headless=new")
+            .arg(format!("--remote-debugging-port={port}"))
+            .arg(format!("--user-data-dir={}", profile.path().display()))
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .args(urls)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(profile.path().join("chrome.log")).unwrap());
+        if std::env::var("CHROME_NO_SANDBOX").is_ok_and(|v| v == "1") {
+            cmd.arg("--no-sandbox");
+        }
+        let mut child = cmd.spawn().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Chrome did not open its DevTools port (exit: {:?}): {}",
+                child.try_wait(),
+                std::fs::read_to_string(profile.path().join("chrome.log")).unwrap_or_default()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        Self {
+            child,
+            port,
+            _profile: profile,
+        }
+    }
+
+    async fn pages(&self) -> Vec<domcast_cdp::TargetInfo> {
+        domcast_cdp::fetch_json_list(&format!("http://127.0.0.1:{}", self.port))
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|t| t.target_type == "page")
+            .collect()
+    }
+}
+
+impl Drop for ExternalChrome {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[tokio::test]
+async fn live_cli_rec_and_session_attach_to_existing_browser_via_cdp() {
+    if domcast_cdp::find_chrome_binary().is_err() {
+        eprintln!("skipping --cdp attach test: Chrome binary not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let mut routes = std::collections::HashMap::new();
+    routes.insert(
+        "/attach-me".into(),
+        (
+            "text/html; charset=utf-8".into(),
+            br#"<!doctype html><html><head><title>Attach Target</title></head><body><h1 id="h">Attached Page</h1><p id="p">before</p></body></html>"#.to_vec(),
+        ),
+    );
+    routes.insert(
+        "/other".into(),
+        (
+            "text/html; charset=utf-8".into(),
+            br#"<!doctype html><html><head><title>Other</title></head><body><h1>Other tab</h1></body></html>"#.to_vec(),
+        ),
+    );
+    let server = domcast_cdp::EphemeralServer::start(routes).await.unwrap();
+    let mut chrome = ExternalChrome::launch(&[format!("{}/other", server.base_url)]);
+    // Second tab opened the way a user/automation would (headless takes one startup URL).
+    let version = domcast_cdp::fetch_json_version(&format!("http://127.0.0.1:{}", chrome.port))
+        .await
+        .unwrap();
+    let browser = domcast_cdp::CdpClient::connect(&version.web_socket_debugger_url.unwrap())
+        .await
+        .unwrap();
+    browser
+        .call(
+            "Target.createTarget",
+            serde_json::json!({ "url": format!("{}/attach-me", server.base_url) }),
+        )
+        .await
+        .unwrap();
+    // Wait for both tabs to commit.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while chrome.pages().await.iter().filter(|t| t.url.starts_with("http")).count() < 2 {
+        assert!(std::time::Instant::now() < deadline, "tabs never loaded");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let before = chrome.pages().await;
+    let target = before.iter().find(|t| t.url.ends_with("/attach-me")).unwrap().clone();
+
+    // The "user" keeps working in the tab while domcast records it.
+    let user = domcast_cdp::CdpClient::connect(target.web_socket_debugger_url.as_deref().unwrap())
+        .await
+        .unwrap();
+    let bin = env!("CARGO_BIN_EXE_domcast");
+    let out_path = tmp.path().join("attached.dcast");
+    let port = chrome.port.to_string();
+    let rec = tokio::process::Command::new(bin)
+        .args(["rec", "--cdp", &port, "--target", "attach-me", "-o", out_path.to_str().unwrap(), "--duration", "1500ms", "--json"])
+        .output();
+    let edit = async {
+        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+        user.eval_json(None, "document.getElementById('p').textContent = 'changed while attached'", false, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+    };
+    let (out, _) = tokio::join!(rec, edit);
+    let out = out.unwrap();
+    assert_eq!(out.status.code(), Some(0), "rec --cdp stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+    // Same browser, same tabs: nothing opened, nothing closed.
+    assert!(chrome.child.try_wait().unwrap().is_none(), "external browser must stay alive");
+    let after = chrome.pages().await;
+    assert_eq!(after.len(), before.len(), "no tab opened or closed: {after:?}");
+    assert!(after.iter().any(|t| t.id == target.id), "recorded tab still open");
+
+    let archive = DcastArchive::read_file(&out_path).unwrap();
+    assert_eq!(archive.doc.meta.title, "Attach Target");
+    let end = domcast_format::reconstruct_at(&archive.doc, archive.doc.meta.duration_ms).unwrap();
+    let html = end.to_html(end.root_id, 32);
+    assert!(html.contains("changed while attached"), "live edit recorded: {html}");
+    assert!(!html.contains("Other tab"));
+    assert!(domcast_format::verify_invariants(&archive).is_empty());
+
+    // Agent session triad against the same tab (by target id).
+    let sid = format!("attach-{}", std::process::id());
+    let sess_out = tmp.path().join("attached-session.dcast");
+    let out = tokio::process::Command::new(bin)
+        .args(["start", "--cdp", &port, "--target", &target.id, "--session", &sid, "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "start --cdp stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let out = tokio::process::Command::new(bin)
+        .args(["mark", "attached", "--selector", "#h", "--session", &sid, "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let out = tokio::process::Command::new(bin)
+        .args(["stop", "--session", &sid, "-o", sess_out.to_str().unwrap(), "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "stop stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let sess = DcastArchive::read_file(&sess_out).unwrap();
+    assert!(sess.doc.meta.markers.iter().any(|m| m.name == "attached" && m.target_id.is_some()));
+    assert!(chrome.child.try_wait().unwrap().is_none(), "browser alive after stop");
+    assert_eq!(chrome.pages().await.len(), before.len());
+
+    // Unknown target: exit 3 (not found) with the open pages listed.
+    let out = tokio::process::Command::new(bin)
+        .args(["rec", "--cdp", &port, "--target", "no-such-tab", "-o", tmp.path().join("x.dcast").to_str().unwrap(), "--duration", "200ms", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    let err: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(err["error"]["code"], "TARGET_NOT_FOUND");
+    let msg = err["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("no-such-tab") && msg.contains("attach-me"), "{msg}");
+
+    server.shutdown();
+}

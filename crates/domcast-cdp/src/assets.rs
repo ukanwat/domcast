@@ -15,6 +15,32 @@ static CSS_IMPORT_RE: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
+/// Makes every `url(...)` and `@import` in `css` absolute against `base` (the stylesheet's own
+/// URL), so later rewriting does not depend on where the text ends up in the document.
+pub fn absolutize_css_urls(css: &str, base: &str) -> String {
+    if Url::parse(base).is_err() {
+        return css.to_string();
+    }
+    let imports = CSS_IMPORT_RE.replace_all(css, |caps: &regex::Captures<'_>| {
+        let raw = caps.get(1).or_else(|| caps.get(2)).map(|m| m.as_str()).unwrap_or("");
+        let media = caps.get(3).map(|m| m.as_str().trim()).unwrap_or("");
+        match resolve_url(raw, base) {
+            Some(abs) if media.is_empty() => format!("@import url(\"{abs}\");"),
+            Some(abs) => format!("@import url(\"{abs}\") {media};"),
+            None => caps[0].to_string(),
+        }
+    });
+    CSS_URL_RE
+        .replace_all(&imports, |caps: &regex::Captures<'_>| {
+            let raw = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+            match resolve_url(raw, base) {
+                Some(abs) if abs != raw => format!("url(\"{abs}\")"),
+                _ => caps[0].to_string(),
+            }
+        })
+        .into_owned()
+}
+
 /// Resolves a potentially relative URL against a base URL.
 pub fn resolve_url(raw: &str, base: &str) -> Option<String> {
     let trimmed = raw.trim();
@@ -352,6 +378,18 @@ pub fn rewrite_archive_assets(
 ) {
     let default_base = archive.doc.meta.url.clone();
     let mut visited_imports = HashSet::new();
+    let mut style_text_ids = HashSet::new();
+    for ev in &archive.doc.events {
+        match &ev.payload {
+            EventPayload::Kf(kf) => collect_style_text_ids(&kf.frame.tree, false, &mut style_text_ids),
+            EventPayload::Mut(m) => {
+                for add in &m.add {
+                    collect_style_text_ids(&add.n, false, &mut style_text_ids);
+                }
+            }
+            _ => {}
+        }
+    }
 
     for ev in &mut archive.doc.events {
         match &mut ev.payload {
@@ -366,6 +404,18 @@ pub fn rewrite_archive_assets(
                 );
             }
             EventPayload::Mut(m) => {
+                for (id, text) in &mut m.txt {
+                    if style_text_ids.contains(id) {
+                        visited_imports.clear();
+                        *text = rewrite_css(
+                            text,
+                            &default_base,
+                            url_to_hash,
+                            css_texts_by_url,
+                            &mut visited_imports,
+                        );
+                    }
+                }
                 for add in &mut m.add {
                     rewrite_node(
                         &mut add.n,
@@ -423,6 +473,28 @@ pub fn rewrite_archive_assets(
             }
             _ => {}
         }
+    }
+}
+
+/// Ids of text nodes whose parent is a `<style>` element (their text is CSS).
+fn collect_style_text_ids(node: &DomNode, in_style: bool, out: &mut HashSet<u32>) {
+    match node {
+        DomNode::Text { id, .. } if in_style => {
+            out.insert(*id);
+        }
+        DomNode::Element { tag, children, .. } => {
+            let is_style = tag.eq_ignore_ascii_case("style");
+            for c in children {
+                collect_style_text_ids(c, is_style, out);
+            }
+        }
+        DomNode::ShadowRoot { children, .. } => {
+            for c in children {
+                collect_style_text_ids(c, false, out);
+            }
+        }
+        DomNode::Frame { frame, .. } => collect_style_text_ids(&frame.tree, false, out),
+        _ => {}
     }
 }
 
@@ -674,6 +746,17 @@ mod tests {
         assert!(out.contains("dcast://a/0123456789abcdef"));
         assert!(!out.contains("cdn.example.com"));
         assert!(!out.contains("@import"));
+    }
+
+    #[test]
+    fn absolutizes_sheet_relative_urls() {
+        let out = absolutize_css_urls(
+            "@import 'base.css' screen; .a{background:url(img/a.png)} .b{background:url(data:image/png;base64,AA)}",
+            "https://cdn.test/css/site.css",
+        );
+        assert!(out.contains(r#"@import url("https://cdn.test/css/base.css") screen;"#), "{out}");
+        assert!(out.contains(r#"url("https://cdn.test/css/img/a.png")"#), "{out}");
+        assert!(out.contains("url(data:image/png;base64,AA)"), "{out}");
     }
 
     #[test]

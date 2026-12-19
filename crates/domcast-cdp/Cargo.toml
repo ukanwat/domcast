@@ -4,20 +4,36 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["native"]
+# Chrome launcher/attacher, WebSocket CDP transport, renderer, verifier (tokio + networking).
+# Without it only the transport-agnostic recording core (`engine`) is built (wasm32-ready).
+native = [
+    "dep:tokio",
+    "dep:tokio-tungstenite",
+    "dep:reqwest",
+    "dep:tempfile",
+    "dep:chrono",
+]
+
 [dependencies]
 domcast-format = { path = "../domcast-format" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-anyhow.workspace = true
-tokio.workspace = true
-tokio-tungstenite.workspace = true
 futures-util.workspace = true
-reqwest.workspace = true
 url.workspace = true
 base64.workspace = true
 sha2.workspace = true
 hex.workspace = true
 regex.workspace = true
-chrono.workspace = true
+
+tokio = { workspace = true, optional = true }
+tokio-tungstenite = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+chrono = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+
+[dev-dependencies]
 tempfile.workspace = true
+tokio.workspace = true

@@ -105,6 +105,9 @@ struct RecArgs {
     /// Attach to existing Chrome/BrowserOS/Playwright CDP endpoint (port, http://, or ws://)
     #[arg(long)]
     cdp: Option<String>,
+    /// Page to record on --cdp: target id or URL/title substring (default: active/first page)
+    #[arg(long)]
+    target: Option<String>,
     /// Viewport size WxH (default 1280x800)
     #[arg(long, alias = "size")]
     viewport: Option<String>,
@@ -144,6 +147,9 @@ struct StartArgs {
     /// Attach to existing CDP endpoint
     #[arg(long)]
     cdp: Option<String>,
+    /// Page to record on --cdp: target id or URL/title substring (default: active/first page)
+    #[arg(long)]
+    target: Option<String>,
     /// Explicit session ID (auto-assigned if omitted)
     #[arg(long)]
     session: Option<String>,
@@ -480,6 +486,10 @@ struct DaemonArgs {
     url: Option<String>,
     #[arg(long)]
     cdp: Option<String>,
+    #[arg(long)]
+    target: Option<String>,
+    #[arg(long)]
+    no_emulate: bool,
     #[arg(long, default_value = "1280x800")]
     viewport: String,
     #[arg(long, default_value_t = 1.0)]
@@ -540,6 +550,8 @@ async fn run(cli: Cli, cfg: CliConfig, json_mode: bool) -> Result<(), CliError> 
                 RecordOpts {
                     url: args.url,
                     cdp_endpoint: args.cdp,
+                    target: args.target,
+                    emulate: !args.no_emulate,
                     viewport_w: w,
                     viewport_h: h,
                     dpr: args.dpr,
@@ -691,7 +703,18 @@ async fn cmd_rec(
         Some(ref d) => Some(parse_duration_ms(d)?),
         None => None,
     };
+    let emulate = args.cdp.is_none() && cfg.cdp.is_none()
+        || args.viewport.is_some()
+        || args.dpr.is_some()
+        || args.color_scheme.is_some();
     let cdp = args.cdp.or_else(|| cfg.cdp.clone());
+    if args.target.is_some() && cdp.is_none() {
+        return Err(CliError::bad_args(
+            "TARGET_WITHOUT_CDP",
+            "--target selects a tab of an existing browser and needs --cdp",
+            "Pass --cdp <port|ws-url> (or set `cdp` in domcast.toml), or drop --target.",
+        ));
+    }
     let trace = args.trace || cfg.trace.unwrap_or(false);
 
     if !quiet {
@@ -701,6 +724,8 @@ async fn cmd_rec(
     let recorder = CdpRecorder::start(RecordOpts {
         url,
         cdp_endpoint: cdp,
+        target: args.target,
+        emulate,
         viewport_w: vp_w,
         viewport_h: vp_h,
         dpr,
@@ -711,13 +736,7 @@ async fn cmd_rec(
         ..Default::default()
     })
     .await
-    .map_err(|e| {
-        CliError::browser(
-            "CDP_CONNECT_FAILED",
-            e.to_string(),
-            "Verify Chrome/Chromium is installed (or set CHROME_PATH) or check your --cdp port/URL.",
-        )
-    })?;
+    .map_err(session::recorder_start_error)?;
 
     let cdp_url = recorder.cdp_ws_url().to_string();
 
@@ -865,19 +884,36 @@ async fn cmd_start(args: StartArgs, cfg: &CliConfig, json_mode: bool) -> Result<
         Some(ref r) => Some(parse_duration_ms(r)?),
         None => None,
     };
+    // Attaching to a user's tab keeps its real viewport unless one is asked for explicitly.
+    let emulate = args.cdp.is_none() && cfg.cdp.is_none()
+        || args.viewport.is_some()
+        || args.dpr.is_some()
+        || args.color_scheme.is_some();
     let cdp = args.cdp.or_else(|| cfg.cdp.clone());
+    if args.target.is_some() && cdp.is_none() {
+        return Err(CliError::bad_args(
+            "TARGET_WITHOUT_CDP",
+            "--target selects a tab of an existing browser and needs --cdp",
+            "Pass --cdp <port|ws-url> (or set `cdp` in domcast.toml), or drop --target.",
+        ));
+    }
     let trace = args.trace || cfg.trace.unwrap_or(false);
 
     let sf = session::start_detached_session(
         &session_id,
-        url.as_deref(),
-        cdp.as_deref(),
-        vp_w,
-        vp_h,
-        dpr,
-        color_scheme,
-        trace,
-        rolling_ms,
+        &RecordOpts {
+            url,
+            cdp_endpoint: cdp,
+            target: args.target,
+            emulate,
+            viewport_w: vp_w,
+            viewport_h: vp_h,
+            dpr,
+            color_scheme,
+            trace,
+            rolling_ms,
+            ..Default::default()
+        },
     )
     .await?;
 

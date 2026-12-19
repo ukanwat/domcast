@@ -103,17 +103,7 @@ pub fn load_session(id: Option<&str>) -> Result<SessionFile, CliError> {
 
 /// Spawns the detached `domcast __daemon` subprocess and waits until its control port is ready.
 #[allow(clippy::too_many_arguments)]
-pub async fn start_detached_session(
-    session_id: &str,
-    url: Option<&str>,
-    cdp: Option<&str>,
-    viewport_w: u32,
-    viewport_h: u32,
-    dpr: f64,
-    color_scheme: ColorScheme,
-    trace: bool,
-    rolling_ms: Option<u64>,
-) -> Result<SessionFile, CliError> {
+pub async fn start_detached_session(session_id: &str, opts: &RecordOpts) -> Result<SessionFile, CliError> {
     let sf_path = session_file_path(session_id);
     if sf_path.exists() {
         return Err(CliError::exists(&sf_path.display().to_string()));
@@ -133,24 +123,30 @@ pub async fn start_detached_session(
         .arg("--session")
         .arg(session_id)
         .arg("--viewport")
-        .arg(format!("{viewport_w}x{viewport_h}"))
+        .arg(format!("{}x{}", opts.viewport_w, opts.viewport_h))
         .arg("--dpr")
-        .arg(dpr.to_string())
+        .arg(opts.dpr.to_string())
         .arg("--color-scheme")
-        .arg(match color_scheme {
+        .arg(match opts.color_scheme {
             ColorScheme::Light => "light",
             ColorScheme::Dark => "dark",
         });
-    if let Some(u) = url {
+    if let Some(u) = &opts.url {
         cmd.arg("--url").arg(u);
     }
-    if let Some(c) = cdp {
+    if let Some(c) = &opts.cdp_endpoint {
         cmd.arg("--cdp").arg(c);
     }
-    if trace {
+    if let Some(t) = &opts.target {
+        cmd.arg("--target").arg(t);
+    }
+    if !opts.emulate {
+        cmd.arg("--no-emulate");
+    }
+    if opts.trace {
         cmd.arg("--trace");
     }
-    if let Some(r) = rolling_ms {
+    if let Some(r) = opts.rolling_ms {
         cmd.arg("--rolling-ms").arg(r.to_string());
     }
 
@@ -241,15 +237,26 @@ pub async fn send_stop(
     Ok(resp)
 }
 
-/// Entrypoint for the hidden `domcast __daemon` subprocess.
-pub async fn run_daemon(session_id: String, opts: RecordOpts) -> Result<(), CliError> {
-    let recorder = CdpRecorder::start(opts.clone()).await.map_err(|e| {
-        CliError::browser(
+/// Maps a recorder start failure to the CLI contract: an unmatched `--target` is "not found"
+/// (exit 3), everything else is a browser/CDP failure (exit 5).
+pub fn recorder_start_error(e: domcast_cdp::RecorderError) -> CliError {
+    match e {
+        domcast_cdp::RecorderError::Chrome(domcast_cdp::ChromeError::TargetNotFound { .. }) => CliError::not_found(
+            "TARGET_NOT_FOUND",
+            e.to_string(),
+            "Pass a target id or a URL/title substring of an open tab (see http://127.0.0.1:<port>/json/list).",
+        ),
+        e => CliError::browser(
             "CDP_START_FAILED",
             e.to_string(),
-            "Verify Chrome is installed or --cdp endpoint is reachable.",
-        )
-    })?;
+            "Verify Chrome/Chromium is installed (or set CHROME_PATH) or check your --cdp port/URL.",
+        ),
+    }
+}
+
+/// Entrypoint for the hidden `domcast __daemon` subprocess.
+pub async fn run_daemon(session_id: String, opts: RecordOpts) -> Result<(), CliError> {
+    let recorder = CdpRecorder::start(opts.clone()).await.map_err(recorder_start_error)?;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| {
         CliError::browser("CONTROL_BIND_FAILED", format!("Failed to bind control socket: {e}"), "")

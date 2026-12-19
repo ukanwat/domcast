@@ -1,0 +1,94 @@
+use serde_json::Value;
+use std::future::Future;
+use thiserror::Error;
+
+/// `Send` on native targets, no bound on `wasm32` (where JS futures are `!Send`).
+#[cfg(not(target_arch = "wasm32"))]
+pub trait MaybeSend: Send {}
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: Send + ?Sized> MaybeSend for T {}
+#[cfg(target_arch = "wasm32")]
+pub trait MaybeSend {}
+#[cfg(target_arch = "wasm32")]
+impl<T: ?Sized> MaybeSend for T {}
+
+/// `Sync` on native targets, no bound on `wasm32`.
+#[cfg(not(target_arch = "wasm32"))]
+pub trait MaybeSync: Sync {}
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: Sync + ?Sized> MaybeSync for T {}
+#[cfg(target_arch = "wasm32")]
+pub trait MaybeSync {}
+#[cfg(target_arch = "wasm32")]
+impl<T: ?Sized> MaybeSync for T {}
+
+/// One CDP event (`{ method, params }`) already scoped to the recorded page.
+#[derive(Debug, Clone)]
+pub struct TransportEvent {
+    pub method: String,
+    pub params: Value,
+}
+
+impl TransportEvent {
+    pub fn new(method: impl Into<String>, params: Value) -> Self {
+        Self {
+            method: method.into(),
+            params,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Error)]
+pub enum TransportError {
+    /// The page/debugger connection is gone (tab closed, WebSocket dropped, detached).
+    #[error("CDP transport disconnected")]
+    Disconnected,
+    #[error("CDP command '{method}' timed out")]
+    Timeout { method: String },
+    /// The browser answered with a CDP error object.
+    #[error("CDP error on '{method}' (code {code}): {message}")]
+    Protocol {
+        method: String,
+        code: i64,
+        message: String,
+    },
+    #[error("CDP transport error: {0}")]
+    Other(String),
+}
+
+/// The only thing the recording engine needs from a browser: send a CDP command to the
+/// recorded page and receive that page's CDP events.
+///
+/// Implementations:
+/// - native: `WsTransport` (feature `native`) over a `tokio-tungstenite` WebSocket;
+/// - extension: a wasm-bindgen wrapper around `chrome.debugger.sendCommand` /
+///   `chrome.debugger.onEvent` for one attached tab.
+///
+/// The transport owns session/tab scoping (flattened `sessionId`, `tabId`) and timeouts;
+/// the engine only ever sees page-level `method`/`params`.
+pub trait CdpTransport: MaybeSend + MaybeSync {
+    /// Sends `method` with `params`, resolving to the CDP `result` object.
+    fn send(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> impl Future<Output = Result<Value, TransportError>> + MaybeSend;
+
+    /// Next event for the recorded page; `None` once the transport is closed.
+    ///
+    /// Only used by [`RecordingSession::run`](super::RecordingSession::run). Push-style
+    /// transports may instead call [`RecordingSession::handle_event`](super::RecordingSession::handle_event)
+    /// directly and return `None` here.
+    fn next_event(&self) -> impl Future<Output = Option<TransportEvent>> + MaybeSend;
+}
+
+/// Monotonic millisecond clock injected by the host (`Instant` natively, `performance.now()` in JS).
+pub trait Clock: MaybeSend + MaybeSync {
+    fn now_ms(&self) -> u64;
+}
+
+impl<F: Fn() -> u64 + MaybeSend + MaybeSync> Clock for F {
+    fn now_ms(&self) -> u64 {
+        self()
+    }
+}

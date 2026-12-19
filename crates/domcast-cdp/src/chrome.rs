@@ -30,6 +30,8 @@ pub enum ChromeError {
     },
     #[error("no attachable page target found at '{0}'")]
     NoPageTarget(String),
+    #[error("no page target matches '{target}' (open pages: {available})")]
+    TargetNotFound { target: String, available: String },
 }
 
 #[derive(Debug, Clone)]
@@ -324,11 +326,7 @@ async fn wait_for_devtools_ws(
                                 if ws.starts_with("ws://") || ws.starts_with("wss://") {
                                     // Keep draining stderr in the background so Chrome never blocks on pipe fill.
                                     tokio::spawn(async move {
-                                        while let Ok(Some(l)) = lines.next_line().await {
-                                            if std::env::var_os("DOMCAST_CDP_DEBUG").is_some() {
-                                                eprintln!("[chrome] {l}");
-                                            }
-                                        }
+while let Ok(Some(_)) = lines.next_line().await {}
                                     });
                                     return Ok(ws.to_string());
                                 }
@@ -355,11 +353,7 @@ async fn wait_for_devtools_ws(
                 _ = poll.tick() => {
                     if let Some(ws) = read_active_port(&active_port_path) {
                         tokio::spawn(async move {
-                            while let Ok(Some(l)) = lines.next_line().await {
-                                            if std::env::var_os("DOMCAST_CDP_DEBUG").is_some() {
-                                                eprintln!("[chrome] {l}");
-                                            }
-                                        }
+                            while let Ok(Some(_)) = lines.next_line().await {}
                         });
                         return Ok(ws);
                     }
@@ -384,36 +378,31 @@ fn read_active_port(path: &Path) -> Option<String> {
     Some(format!("ws://127.0.0.1:{port}{ws_path}"))
 }
 
-/// Resolves `--cdp <port|http://...|ws://...>` into a concrete page or browser WebSocket URL.
-pub async fn resolve_cdp_endpoint(endpoint: &str) -> Result<ResolvedCdp, ChromeError> {
+/// Resolves `--cdp <port|http://...|ws://...>` into a page or browser WebSocket URL, choosing
+/// the page `target` (exact target id or URL/title substring; default: the first real page,
+/// which `/json/list` reports most-recently-active first).
+pub async fn resolve_cdp_endpoint(endpoint: &str, target: Option<&str>) -> Result<ResolvedCdp, ChromeError> {
     let trimmed = endpoint.trim();
+    let bad = |message: &str| ChromeError::Endpoint {
+        endpoint: endpoint.into(),
+        message: message.into(),
+    };
     if trimmed.is_empty() {
-        return Err(ChromeError::Endpoint {
-            endpoint: endpoint.into(),
-            message: "empty CDP endpoint".into(),
-        });
+        return Err(bad("empty CDP endpoint"));
     }
-
     if trimmed.chars().all(|c| c.is_ascii_digit()) {
-        let port: u16 = trimmed.parse().map_err(|_| ChromeError::Endpoint {
-            endpoint: endpoint.into(),
-            message: "invalid port number".into(),
-        })?;
-        let base = format!("http://127.0.0.1:{port}");
-        return resolve_from_http(&base).await;
+        let port: u16 = trimmed.parse().map_err(|_| bad("invalid port number"))?;
+        return resolve_from_http(&format!("http://127.0.0.1:{port}"), target).await;
     }
-
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        let base = trimmed.trim_end_matches('/');
-        return resolve_from_http(base).await;
+        return resolve_from_http(trimmed.trim_end_matches('/'), target).await;
     }
-
     if trimmed.starts_with("ws://") || trimmed.starts_with("wss://") {
         let http_base = ws_to_http_base(trimmed);
         if trimmed.contains("/devtools/page/") {
             return Ok(ResolvedCdp::PageWs {
                 ws_url: trimmed.to_string(),
-                target_id: None,
+                target_id: trimmed.rsplit('/').next().map(|s| s.to_string()),
                 url: None,
                 http_base,
             });
@@ -423,32 +412,30 @@ pub async fn resolve_cdp_endpoint(endpoint: &str) -> Result<ResolvedCdp, ChromeE
             http_base,
         });
     }
-
-    // Try treating host:port as HTTP base URL.
     if trimmed.contains(':') && !trimmed.contains('/') {
-        let base = format!("http://{trimmed}");
-        return resolve_from_http(&base).await;
+        return resolve_from_http(&format!("http://{trimmed}"), target).await;
     }
-
-    Err(ChromeError::Endpoint {
-        endpoint: endpoint.into(),
-        message: "expected a port (9222), http:// host, or ws:// URL".into(),
-    })
+    Err(bad("expected a port (9222), http:// host, or ws:// URL"))
 }
 
-async fn resolve_from_http(base: &str) -> Result<ResolvedCdp, ChromeError> {
-    if let Ok(targets) = fetch_json_list(base).await
-        && let Some(page) = pick_best_page_target(&targets)
-        && let Some(ws) = page.web_socket_debugger_url.clone()
-    {
-        return Ok(ResolvedCdp::PageWs {
-            ws_url: ws,
-            target_id: Some(page.id.clone()),
-            url: Some(page.url.clone()),
-            http_base: Some(base.to_string()),
-        });
+async fn resolve_from_http(base: &str, target: Option<&str>) -> Result<ResolvedCdp, ChromeError> {
+    match fetch_json_list(base).await {
+        Ok(targets) => {
+            if let Some(page) = pick_page_target(&targets, target)?
+                && let Some(ws) = page.web_socket_debugger_url.clone()
+            {
+                return Ok(ResolvedCdp::PageWs {
+                    ws_url: ws,
+                    target_id: Some(page.id.clone()),
+                    url: Some(page.url.clone()),
+                    http_base: Some(base.to_string()),
+                });
+            }
+        }
+        // Some CDP proxies only expose /json/version; fall through to the browser socket.
+        Err(e) if target.is_some() => return Err(e),
+        Err(_) => {}
     }
-
     let version = fetch_json_version(base).await?;
     let ws_url = version
         .web_socket_debugger_url
@@ -459,29 +446,46 @@ async fn resolve_from_http(base: &str) -> Result<ResolvedCdp, ChromeError> {
     })
 }
 
-pub fn pick_best_page_target(targets: &[TargetInfo]) -> Option<&TargetInfo> {
+fn is_internal_url(url: &str) -> bool {
+    url.starts_with("chrome://")
+        || url.starts_with("devtools://")
+        || url.starts_with("chrome-extension://")
+        || url.starts_with("chrome-untrusted://")
+}
+
+/// Picks the page to record. `want` matches an exact target id first, then a URL or title
+/// substring (case-insensitive). Without `want`: the first non-internal page, else the first
+/// page. `Ok(None)` = no pages at all; an unmatched `want` is an error listing the candidates.
+pub fn pick_page_target<'a>(targets: &'a [TargetInfo], want: Option<&str>) -> Result<Option<&'a TargetInfo>, ChromeError> {
     let pages: Vec<&TargetInfo> = targets
         .iter()
         .filter(|t| t.target_type == "page" && t.web_socket_debugger_url.is_some())
         .collect();
-    if pages.is_empty() {
-        return None;
+    if let Some(want) = want.map(str::trim).filter(|w| !w.is_empty()) {
+        if let Some(p) = pages.iter().find(|t| t.id == want) {
+            return Ok(Some(*p));
+        }
+        let needle = want.to_ascii_lowercase();
+        if let Some(p) = pages.iter().find(|t| {
+            t.url.to_ascii_lowercase().contains(&needle) || t.title.to_ascii_lowercase().contains(&needle)
+        }) {
+            return Ok(Some(*p));
+        }
+        let available = pages
+            .iter()
+            .map(|t| format!("{} {}", t.id, t.url))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(ChromeError::TargetNotFound {
+            target: want.to_string(),
+            available,
+        });
     }
-    // Prefer a real http/https/file page over blank/chrome internal pages.
-    if let Some(p) = pages.iter().find(|t| {
-        t.url.starts_with("http://")
-            || t.url.starts_with("https://")
-            || t.url.starts_with("file://")
-    }) {
-        return Some(*p);
-    }
-    if let Some(p) = pages
+    Ok(pages
         .iter()
-        .find(|t| !t.url.starts_with("chrome://") && !t.url.starts_with("devtools://"))
-    {
-        return Some(*p);
-    }
-    Some(pages[0])
+        .find(|t| !is_internal_url(&t.url))
+        .or_else(|| pages.first())
+        .copied())
 }
 
 pub async fn fetch_json_version(http_base: &str) -> Result<VersionInfo, ChromeError> {
@@ -576,8 +580,14 @@ mod tests {
                 web_socket_debugger_url: Some("ws://127.0.0.1:9222/devtools/page/3".into()),
             },
         ];
-        let picked = pick_best_page_target(&targets).unwrap();
+        let picked = pick_page_target(&targets, None).unwrap().unwrap();
         assert_eq!(picked.id, "2");
+        assert_eq!(pick_page_target(&targets, Some("2")).unwrap().unwrap().id, "2");
+        assert_eq!(pick_page_target(&targets, Some("DASHBOARD")).unwrap().unwrap().id, "2");
+        assert!(matches!(
+            pick_page_target(&targets, Some("nope")),
+            Err(ChromeError::TargetNotFound { .. })
+        ));
     }
 
     #[test]

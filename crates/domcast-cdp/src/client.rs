@@ -62,7 +62,7 @@ impl CdpClient {
 
         let (mut write, mut read) = ws_stream.split();
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-        let (events_tx, _) = broadcast::channel::<CdpEvent>(4096);
+        let (events_tx, _) = broadcast::channel::<CdpEvent>(1 << 16);
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
 

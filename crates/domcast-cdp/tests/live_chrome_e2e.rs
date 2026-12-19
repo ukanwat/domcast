@@ -1,8 +1,12 @@
+//! Live headless-Chrome tests for the engine-first recorder (skipped when Chrome is missing).
+//! In sandboxed CI where Chrome's own sandbox cannot start, set `CHROME_NO_SANDBOX=1`.
+
 use domcast_cdp::{
-    CdpRecorder, EphemeralServer, RecordOpts, RenderOpts, VideoFormat, export_markdown_guide,
-    find_chrome_binary, render_video, verify_in_browser,
+    CdpClient, CdpRecorder, EphemeralServer, GuideOpts, RecordOpts, RenderOpts, VideoFormat,
+    export_markdown_guide, fetch_json_list, find_chrome_binary, render_video, verify_in_browser,
 };
-use domcast_format::{FLAG_SANITIZED, verify_invariants};
+use domcast_format::{EventPayload, FLAG_SANITIZED, NavKind, PtrKind, reconstruct_at, verify_invariants};
+use serde_json::json;
 use std::collections::HashMap;
 use std::process::Command;
 use std::time::Duration;
@@ -18,125 +22,196 @@ fn has_ffmpeg() -> bool {
         .unwrap_or(false)
 }
 
+fn site() -> HashMap<String, (String, Vec<u8>)> {
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" rx="12" fill="#2563eb"/></svg>"##.to_vec();
+    // 1x1 PNG, referenced relatively from the *stylesheet* (resolves against /css/).
+    let png = vec![
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+        0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0,
+        0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+        0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    let css = br#"body { margin: 0; font-family: sans-serif; background: #0f172a; color: #f8fafc; }
+.card { padding: 24px; background-image: url(img/dot.png); }
+.logo { width: 48px; height: 48px; }"#
+        .to_vec();
+    let page1 = br#"<!doctype html>
+<html><head><meta charset="utf-8"><title>Engine Page 1</title>
+<link rel="stylesheet" href="/css/site.css">
+<style id="dyn-style">.base { color: red; }</style>
+</head><body>
+<div class="card">
+  <img class="logo" src="/logo.svg" alt="Logo">
+  <h1 id="title">Hello Engine Capture</h1>
+  <p id="status">Count: 0</p>
+  <button id="btn" style="position:absolute;left:40px;top:220px;width:160px;height:40px">Increment</button>
+  <input id="name" style="position:absolute;left:40px;top:280px;width:160px;height:30px">
+  <div id="host"></div>
+  <ul id="list"></ul>
+  <canvas id="c" width="120" height="40"></canvas>
+</div>
+<script>
+  const ctx = document.getElementById('c').getContext('2d');
+  ctx.fillStyle = '#38bdf8'; ctx.fillRect(0, 0, 120, 40);
+  let n = 0;
+  document.getElementById('btn').addEventListener('click', () => {
+    n++; document.getElementById('status').textContent = 'Count: ' + n;
+  });
+  const sr = document.getElementById('host').attachShadow({ mode: 'closed' });
+  sr.innerHTML = '<span class="secret">inside closed shadow</span>';
+  const shadowSheet = new CSSStyleSheet();
+  shadowSheet.replaceSync('.secret { color: lime; }');
+  sr.adoptedStyleSheets = [shadowSheet];
+</script>
+</body></html>"#
+        .to_vec();
+    let page2 = br#"<!doctype html><html><head><title>Engine Page 2</title></head>
+<body><h2 id="second">Second page</h2></body></html>"#
+        .to_vec();
+
+    let mut routes = HashMap::new();
+    routes.insert("/".into(), ("text/html; charset=utf-8".into(), page1));
+    routes.insert("/page2".into(), ("text/html; charset=utf-8".into(), page2));
+    routes.insert("/css/site.css".into(), ("text/css".into(), css));
+    routes.insert("/css/img/dot.png".into(), ("image/png".into(), png));
+    routes.insert("/logo.svg".into(), ("image/svg+xml".into(), svg));
+    routes
+}
+
+/// A second CDP client on the recorded page, acting as the "user".
+async fn driver(port: u16, target_id: &str) -> CdpClient {
+    let targets = fetch_json_list(&format!("http://127.0.0.1:{port}")).await.unwrap();
+    let ws = targets
+        .iter()
+        .find(|t| t.id == target_id)
+        .and_then(|t| t.web_socket_debugger_url.clone())
+        .expect("recorded page target");
+    CdpClient::connect(&ws).await.unwrap()
+}
+
+async fn eval(c: &CdpClient, expr: &str) -> serde_json::Value {
+    c.eval_json(None, expr, true, Duration::from_secs(5)).await.unwrap()
+}
+
+async fn click(c: &CdpClient, x: f64, y: f64) {
+    for kind in ["mouseMoved", "mousePressed", "mouseReleased"] {
+        c.call(
+            "Input.dispatchMouseEvent",
+            json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": 1 }),
+        )
+        .await
+        .unwrap();
+    }
+}
+
 #[tokio::test]
-async fn live_headless_chrome_record_verify_render_guide() {
+async fn live_engine_first_record_verify_render_guide() {
     if find_chrome_binary().is_err() {
         eprintln!("skipping live Chrome test: Chrome binary not found");
         return;
     }
-
     let tmp = TempDir::new().unwrap();
+    let server = EphemeralServer::start(site()).await.unwrap();
 
-    // Serve a real multi-page site with external CSS, SVG image, and interactive canvas.
-    let svg_icon = br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><rect width="64" height="64" rx="12" fill="#2563eb"/><circle cx="32" cy="32" r="16" fill="#fff"/></svg>"##.to_vec();
-    let css = br#"
-body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #f8fafc; padding: 32px; }
-.card { max-width: 560px; margin: 0 auto; background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 24px; }
-.logo { width: 48px; height: 48px; }
-button { background: #2563eb; color: #fff; border: 0; padding: 10px 16px; border-radius: 8px; cursor: pointer; font-weight: 600; }
-button:hover { background: #1d4ed8; }
-"#.to_vec();
-    let page1 = br#"<!doctype html>
-<html>
-<head>
-  <meta charset="utf-8">
-  <title>Domcast Live E2E Page 1</title>
-  <link rel="stylesheet" href="/style.css">
-</head>
-<body>
-  <div class="card">
-    <img class="logo" src="/logo.svg" alt="Logo">
-    <h1 id="title">Hello Live Capture</h1>
-    <p id="status">Count: 0</p>
-    <button id="btn">Increment</button>
-    <canvas id="c" width="200" height="60" style="display:block;margin-top:16px;border-radius:8px"></canvas>
-  </div>
-  <script>
-    const ctx = document.getElementById('c').getContext('2d');
-    ctx.fillStyle = '#38bdf8';
-    ctx.fillRect(0, 0, 200, 60);
-    ctx.fillStyle = '#0f172a';
-    ctx.font = 'bold 16px sans-serif';
-    ctx.fillText('LIVE CANVAS', 40, 36);
-    let n = 0;
-    document.getElementById('btn').addEventListener('click', () => {
-      n++;
-      document.getElementById('status').textContent = 'Count: ' + n;
-    });
-  </script>
-</body>
-</html>"#.to_vec();
-
-    let mut routes = HashMap::new();
-    routes.insert("/".into(), ("text/html; charset=utf-8".into(), page1));
-    routes.insert("/style.css".into(), ("text/css; charset=utf-8".into(), css));
-    routes.insert("/logo.svg".into(), ("image/svg+xml".into(), svg_icon));
-    let server = EphemeralServer::start(routes).await.unwrap();
-
-    // 1. Record live page via CdpRecorder.
     let recorder = CdpRecorder::start(RecordOpts {
         url: Some(format!("{}/", server.base_url)),
         viewport_w: 800,
         viewport_h: 600,
-        dpr: 1.0,
         trace: true,
-        headless: true,
-        canvas_fps: 2,
+        canvas_fps: 4,
         ..Default::default()
     })
     .await
     .expect("start CdpRecorder");
 
-    tokio::time::sleep(Duration::from_millis(700)).await;
-    let mark_t = recorder
-        .mark("hero-loaded", Some("Hero screen loaded"), Some("#btn"), None)
-        .await
-        .expect("inject mark");
-    assert!(mark_t <= 10_000);
+    let user = driver(recorder.debug_port().unwrap(), recorder.target_id().unwrap()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // CSSOM edits (no text change in the DOM), a constructed sheet, and a parser-free subtree.
+    eval(&user, r#"
+        document.getElementById('dyn-style').sheet.insertRule('.late { color: blue; }', 1);
+        const doc = new CSSStyleSheet(); doc.replaceSync('h1 { outline: 3px solid orange; }');
+        document.adoptedStyleSheets = [doc];
+        document.getElementById('list').innerHTML = '<li>alpha</li><li>beta <b>bold</b></li>';
+        console.log('engine test log');
+    "#).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    click(&user, 120.0, 240.0).await; // #btn
+    click(&user, 120.0, 295.0).await; // #name
+    user.call("Input.insertText", json!({ "text": "hello" })).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let mark_t = recorder
+        .mark("before-nav", Some("Form filled"), Some("#btn"), None)
+        .await
+        .expect("mark");
+
+    user.call("Page.navigate", json!({ "url": format!("{}/page2", server.base_url) }))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
     let archive = recorder.stop().await.expect("stop CdpRecorder");
     server.shutdown();
 
-    // 2. Assert structural invariants & zero unresolved external URLs.
-    assert!((archive.flags & FLAG_SANITIZED) != 0, "must set FLAG_SANITIZED");
+    // Container-level guarantees.
+    assert!(archive.flags & FLAG_SANITIZED != 0);
     let violations = verify_invariants(&archive);
+    assert!(violations.is_empty(), "invariant violations: {violations:?}");
+    let doc = &archive.doc;
+    assert!(doc.assets.values().any(|a| a.mime == "image/png"), "css background image packed");
+    assert!(doc.assets.values().any(|a| a.mime.starts_with("image/svg")), "svg packed");
+
+    // Page 1 state at the marker, rebuilt purely from the recorded kf/mut events.
+    let vd = reconstruct_at(doc, mark_t).expect("reconstruct page 1");
+    let html = vd.to_html(vd.root_id, 64);
+    assert!(html.contains("Count: 1"), "click effect recorded: {html}");
+    assert!(html.contains("alpha") && html.contains("bold"), "dynamic subtree recorded");
+    assert!(html.contains("inside closed shadow"), "closed shadow DOM pierced");
+    assert!(html.contains(".late"), "insertRule captured from CSSOM: {html}");
+    assert!(html.contains("dcast://a/"), "stylesheet url() rewritten to packed asset");
+    assert!(!html.contains("site.css"), "<link> replaced by engine stylesheet text");
+    let sheets: Vec<&str> = vd.sheets.values().map(|s| s.css.as_str()).collect();
+    assert!(sheets.iter().any(|c| c.contains("outline")), "document adopted sheet: {sheets:?}");
+    assert!(sheets.iter().any(|c| c.contains("lime")), "shadow adopted sheet: {sheets:?}");
     assert!(
-        violations.is_empty(),
-        "expected 0 invariant violations, got: {violations:?}"
-    );
-    assert!(
-        !archive.doc.assets.is_empty(),
-        "expected captured offline assets (svg/canvas)"
-    );
-    assert!(
-        !archive.doc.meta.markers.is_empty(),
-        "expected injected marker to be recorded"
+        vd.inputs.values().any(|i| i.val.as_deref() == Some("hello")),
+        "typed value captured: {:?}",
+        vd.inputs
     );
 
-    let dcast_bytes = archive.encode().expect("encode .dcast");
-    let dcast_path = tmp.path().join("live.dcast");
-    std::fs::write(&dcast_path, &dcast_bytes).unwrap();
+    // Interaction + multi-page timeline.
+    let clicks: Vec<_> = doc
+        .events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::Ptr(p) if p.k == PtrKind::Click => Some(p.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(clicks.iter().any(|p| p.sel.as_deref() == Some("#btn")), "click target resolved: {clicks:?}");
+    assert!(doc.events.iter().any(|e| matches!(&e.payload, EventPayload::Can(_))), "canvas frame");
+    assert!(doc.events.iter().any(|e| matches!(&e.payload, EventPayload::Log(l) if l.text.contains("engine test log"))));
+    assert!(doc.meta.markers.iter().any(|m| m.name == "before-nav" && m.target_id.is_some()));
+    assert!(doc.events.iter().any(|e| matches!(&e.payload, EventPayload::Nav(n) if n.kind == NavKind::Load && n.epoch == 1)));
+    assert_eq!(doc.meta.pages.len(), 2, "pages: {:?}", doc.meta.pages);
+    let end = reconstruct_at(doc, doc.meta.duration_ms).expect("reconstruct page 2");
+    assert_eq!(end.epoch, 1);
+    assert!(end.to_html(end.root_id, 32).contains("Second page"));
 
-    // 3. Verify live replay in headless Chrome via player.min.js.
-    let report = verify_in_browser(&archive, &dcast_bytes, PLAYER_MIN_JS)
-        .await
-        .expect("verify_in_browser");
-    assert!(
-        report.passed,
-        "browser verify failed: {report:?}"
-    );
-    assert!(report.broken_images.is_empty(), "broken imgs: {:?}", report.broken_images);
-    assert!(report.failed_fonts.is_empty(), "failed fonts: {:?}", report.failed_fonts);
-    assert!(report.console_errors.is_empty(), "console errors: {:?}", report.console_errors);
-    assert!(report.page_errors.is_empty(), "page errors: {:?}", report.page_errors);
+    // Replay in a real browser via player.min.js.
+    let bytes = archive.encode().unwrap();
+    std::fs::write(tmp.path().join("live.dcast"), &bytes).unwrap();
+    let report = verify_in_browser(&archive, &bytes, PLAYER_MIN_JS).await.expect("verify_in_browser");
+    assert!(report.passed, "browser verify failed: {report:?}");
 
-    // 4. Export Markdown SOP guide.
     let md_path = tmp.path().join("guide.md");
-    let guide_rep = export_markdown_guide(
+    let guide = export_markdown_guide(
         &archive,
-        &dcast_bytes,
-        &domcast_cdp::GuideOpts {
+        &bytes,
+        &GuideOpts {
             output_md: md_path.clone(),
             player_js: PLAYER_MIN_JS.to_string(),
             crop_pad: 24,
@@ -144,18 +219,16 @@ button:hover { background: #1d4ed8; }
     )
     .await
     .expect("export_markdown_guide");
-    assert!(guide_rep.steps >= 1);
-    assert!(md_path.is_file());
-    assert!(guide_rep.assets_dir.join("step-01.png").is_file());
+    assert!(guide.steps >= 1);
+    assert!(guide.assets_dir.join("step-01.png").is_file());
 
-    // 5. Render deterministic MP4 via headless Chrome + ffmpeg.
     if has_ffmpeg() {
-        let mp4_path = tmp.path().join("live.mp4");
-        let render_rep = render_video(
+        let mp4 = tmp.path().join("live.mp4");
+        let rep = render_video(
             &archive,
-            &dcast_bytes,
+            &bytes,
             &RenderOpts {
-                output_path: mp4_path.clone(),
+                output_path: mp4.clone(),
                 format: VideoFormat::Mp4,
                 fps: 10,
                 width: Some(640),
@@ -168,9 +241,7 @@ button:hover { background: #1d4ed8; }
         )
         .await
         .expect("render_video mp4");
-        assert!(render_rep.frames >= 1);
-        assert!(render_rep.bytes > 1000);
-        let mp4_bytes = std::fs::read(&mp4_path).unwrap();
-        assert_eq!(&mp4_bytes[4..8], b"ftyp", "output should be a valid MP4 container");
+        assert!(rep.frames >= 1);
+        assert_eq!(&std::fs::read(&mp4).unwrap()[4..8], b"ftyp");
     }
 }
