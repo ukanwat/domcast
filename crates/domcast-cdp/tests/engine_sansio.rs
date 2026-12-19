@@ -448,3 +448,64 @@ fn drift_is_decided_by_event_order_not_time() {
         assert_eq!(drift, if event_before_response { 0 } else { 1 }, "event before response: {event_before_response}");
     }
 }
+
+
+/// A stylesheet that changes while every read of it is in flight (an animation editing its
+/// rules, e.g. a fundraising banner) must not keep a state read from completing. Re-reads of
+/// a changed sheet are scheduled by the next tick, never chained in front of the read.
+#[test]
+fn a_continuously_changing_sheet_never_starves_the_state_read() {
+    let mut page = Page { body: vec![(10, "p", "a".into())], input_value: String::new() };
+    let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    let setup = engine.setup_commands();
+    answer(&mut engine, &mut page, setup, 0);
+    tick(&mut engine, &mut page, 10);
+    tick(&mut engine, &mut page, 60);
+    assert!(engine.has_keyframe());
+    let added = json!({ "header": { "styleSheetId": "S1", "origin": "regular", "ownerNode": 4, "sourceURL": "", "isConstructed": false, "disabled": false } });
+    let cmds = engine.handle_event("CSS.styleSheetAdded", &added, 100);
+    answer(&mut engine, &mut page, cmds, 100);
+
+    // Each tick: answer every command; whenever the sheet is being read, it changes again.
+    let run_tick = |engine: &mut RecorderEngine<Collect>, now: u64| -> (usize, usize) {
+        let mut q = engine.tick(now);
+        let (mut sent, mut reads) = (0, 0);
+        while !q.is_empty() {
+            sent += 1;
+            assert!(sent < 500, "a tick's work must be bounded");
+            let cmd = q.remove(0);
+            let sheet_read = cmd.method == "CSS.getStyleSheetText" || matches!(cmd.followup, Followup::SheetObject { .. } | Followup::SheetRules { .. });
+            if sheet_read {
+                let more = engine.handle_event("CSS.styleSheetChanged", &json!({ "styleSheetId": "S1" }), now);
+                q.extend(more);
+            }
+            let more = match cmd.followup {
+                Followup::StructureA => {
+                    reads += 1;
+                    engine.handle_response(cmd.followup, Ok(&page.document()), now)
+                }
+                Followup::Values => engine.handle_response(cmd.followup, Ok(&page.snapshot()), now),
+                Followup::SheetSource { .. } => engine.handle_response(cmd.followup, Ok(&json!({ "text": format!("p{{color:#{:06x}}}", now) })), now),
+                Followup::Fonts => engine.handle_response(cmd.followup, Ok(&json!({ "result": { "value": "loaded" } })), now),
+                f => engine.handle_response(f, Err(()), now),
+            };
+            for (i, c) in more.into_iter().enumerate() {
+                q.insert(i, c);
+            }
+        }
+        (sent, reads)
+    };
+    // The heartbeat: a full read plus a re-read of every sheet. It completes.
+    let (sent, reads) = run_tick(&mut engine, 2000);
+    assert_eq!(reads, 1, "the full read ran ({sent} commands)");
+    assert!(!engine.read_in_flight(), "and completed");
+    // Later ticks keep reading the sheet once each, and state reads keep completing.
+    let before = engine.read_stats().reads;
+    for t in 0..20u64 {
+        engine.handle_event("DOM.characterDataModified", &json!({ "nodeId": 1010 }), 2010 + t * 10);
+        run_tick(&mut engine, 2010 + t * 10);
+        assert!(!engine.read_in_flight(), "tick {t}: read completed");
+    }
+    assert!(engine.read_stats().reads >= before + 20, "{:?}", engine.read_stats());
+}
