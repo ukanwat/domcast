@@ -81,6 +81,14 @@ await Promise.all([
     outfile: path.join(distDir, "player.min.js"),
     format: "iife",
     globalName: "__domcast__",
+    define: { "import.meta.url": "document.currentScript.src" },
+  }),
+  // Lazily loaded by the player only for recordings with pixel tiles or packed media.
+  build({
+    ...common,
+    entryPoints: [path.join(root, "src/media.ts")],
+    outfile: path.join(distDir, "media.min.js"),
+    format: "iife",
   }),
 ]);
 
@@ -90,7 +98,7 @@ execFileSync(tscBin, ["-p", path.join(root, "tsconfig.json")], {
   stdio: "inherit",
 });
 
-const targets = ["index.js", "element.js", "player.min.js", "extras.js"];
+const targets = ["index.js", "element.js", "player.min.js", "extras.js", "media.min.js"];
 let failed = false;
 
 console.log("\n@domcast/player bundle sizes (gate: <= 15,360 B gzipped):");
@@ -112,5 +120,7 @@ if (failed) {
 // The Rust crates embed the player with include_str!. Their copies are this build's output,
 // never edited or merged by hand.
 for (const crate of ["domcast-cli", "domcast-viewer"]) {
-  copyFileSync(path.join(distDir, "player.min.js"), path.resolve(root, "../../crates", crate, "assets/player.min.js"));
+  for (const file of ["player.min.js", "media.min.js"]) {
+    copyFileSync(path.join(distDir, file), path.resolve(root, "../../crates", crate, "assets", file));
+  }
 }

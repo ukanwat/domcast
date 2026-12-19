@@ -20,7 +20,8 @@
       "types": "./dist/extras.d.ts",
       "import": "./dist/extras.js"
     },
-    "./standalone": "./dist/player.min.js"
+    "./standalone": "./dist/player.min.js",
+    "./media": "./dist/media.min.js"
   },
   "files": [
     "dist"

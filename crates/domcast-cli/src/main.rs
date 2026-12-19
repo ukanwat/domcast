@@ -7,7 +7,7 @@ mod play;
 mod primitives;
 mod session;
 
-use assets::{PLAYER_MIN_JS, SKILL_MD, SKILL_REFERENCES};
+use assets::{SKILL_MD, SKILL_REFERENCES, player_with_media};
 use clap::{Args, Parser, Subcommand};
 use config::{
     CliConfig, SpeedSpec, is_json_mode, parse_color_scheme, parse_duration_ms, parse_range_ms,
@@ -1785,7 +1785,7 @@ async fn cmd_inspect(args: InspectArgs, json_mode: bool) -> Result<(), CliError>
                 .collect();
             let bytes = archive.encode().map_err(|e| CliError::bad_args("ENCODE_FAILED", e.to_string(), ""))?;
             Some(
-                domcast_cdp::layout_at(&archive, &bytes, PLAYER_MIN_JS, t_ms, &ids, args.styles)
+                domcast_cdp::layout_at(&archive, &bytes, &player_with_media(), t_ms, &ids, args.styles)
                     .await
                     .map_err(|e| CliError::browser("LAYOUT_FAILED", e.to_string(), "Boxes come from replaying in Chrome; ensure Chrome is installed."))?,
             )
@@ -1976,7 +1976,7 @@ async fn cmd_export(
                     height,
                     dpr: args.dpr,
                     wrapper_html,
-                    player_js: PLAYER_MIN_JS.to_string(),
+                    player_js: player_with_media(),
                     max_duration_ms: None,
                 },
             )
@@ -2026,7 +2026,7 @@ async fn cmd_export(
                 &dcast_bytes,
                 &GuideOpts {
                     output_md: args.out.clone(),
-                    player_js: PLAYER_MIN_JS.to_string(),
+                    player_js: player_with_media(),
                     crop_pad: args.crop_pad,
                 },
             )
@@ -2216,7 +2216,7 @@ async fn cmd_verify(args: VerifyArgs, json_mode: bool) -> Result<(), CliError> {
             CliError::bad_args("ENCODE_FAILED", e.to_string(), "")
         })?;
         Some(
-            verify_in_browser(&archive, &bytes, PLAYER_MIN_JS)
+            verify_in_browser(&archive, &bytes, &player_with_media())
                 .await
                 .map_err(|e| {
                     CliError::browser(

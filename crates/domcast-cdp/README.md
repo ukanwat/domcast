@@ -64,7 +64,7 @@ session.setup(); session.begin(); ... session.end() / finish()
 
 ### `EventSink`: where the recording goes
 
-`on_event` receives finished `.dcast` events in timeline order: `t` is ms since the first keyframe and never decreases, and the first event is a `kf` at `t=0`. `on_asset` receives the exact bytes Chrome loaded, keyed by URL (or by `canvas:<hash>` for `can` events). `on_end` receives the final `DcastMeta`. URLs in events are original page URLs. Packing them into `dcast://a/<hash>`, inlining `@import`, sanitizing and setting flags is `ArchiveSink`/`PendingArchive::finalize`'s job. A live sink (`rec --live`) would stream the same calls and resolve assets itself.
+`on_event` receives finished `.dcast` events in timeline order: `t` is ms since the first keyframe and never decreases, and the first event is a `kf` at `t=0`. `on_asset` receives the exact bytes Chrome loaded, keyed by URL (or by `tile:<hash>` for the access units of `tile` events). `on_end` receives the final `DcastMeta`. URLs in events are original page URLs. Packing them into `dcast://a/<hash>`, inlining `@import`, sanitizing and setting flags is `ArchiveSink`/`PendingArchive::finalize`'s job. A live sink (`rec --live`) would stream the same calls and resolve assets itself.
 
 ## Engine-first capture: who provides what
 
@@ -88,7 +88,7 @@ contributes only interaction signals.
 **In-page code (`engine::boot::INTERACTION_JS`)** is about 40 lines installed with `Page.addScriptToEvaluateOnNewDocument({worldName:"domcast", runImmediately:true})`. It runs only in an isolated world and reports through a `Runtime.addBinding` scoped to that world, so page scripts can neither see nor spoof it. It registers passive capture-phase listeners for pointer move/down/up/click, scroll, input/change, focus, selectionchange and resize. It never reads or serializes DOM or CSS.
 
 **Cannot come from the DOM/CSS domains:**
-- **Canvas pixels.** The engine reads `toDataURL('image/webp')` through `Runtime.callFunctionOn` on the canvas node (isolated world), deduplicated by hash. Tainted (cross-origin) canvases cannot be read and are skipped. A `Page.captureScreenshot` clip fallback is not implemented.
+- **Pixels of pixel-only elements** (canvas 2D/WebGL, `<video>` with a `blob:`/MediaSource or no source): video tiles from the engine's compositor (`Page.startScreencast`, plus a device-pixel `Page.captureScreenshot` at DPR > 1), cropped to each element's content box, encoded as VP9 per element (`domcast-tiles`, see its README). Tainted and WebGL canvases work alike; nothing is read through page JS. The screencast runs only while such elements exist. `RecordOpts { tiles: false }` falls back to the old `toDataURL` `can` snapshots.
 - **Live form state.** `value` and `checked` are not DOM attributes. Values come from `DOMSnapshot` at keyframes and from `callFunctionOn` on input events.
 - **Element scroll offsets between keyframes.** These are read by `callFunctionOn` when the reporter signals a scroll.
 
@@ -96,7 +96,8 @@ contributes only interaction signals.
 - Out-of-process (cross-site) iframes; this would need `Target.setAutoAttach` sessions.
 - Mutations inside same-process iframes after the keyframe (the player registers only top-document nodes).
 - Scroll positions of elements inside closed shadow roots; the reporter sees the retargeted host.
-- `<video>` frames.
+- Audio of MSE/blob videos (only their pixels are tiled), and pixels of protected (EME) video, which get a placeholder.
+- Tiles of pixel elements inside out-of-process iframes, and parts of a tile covered by other content are baked into it.
 
 ## Engine notes (verified against Chrome 158)
 

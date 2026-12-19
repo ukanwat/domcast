@@ -28,12 +28,12 @@ pub use sanitize::{
 };
 pub use schema::{
     ANNOTATION_KINDS, ASSET_URL_PREFIX, Annotation, AnnotationTarget, AssetEntry, AudioKind, AudioTrack, CanEvent,
-    MediaEvent, MediaKind, ColorScheme, CssEvent, CssOp,
+    ColorScheme, CssEvent, CssOp,
     DcastDocument, DcastEvent, DcastMeta, DomNode, EventPayload, FLAG_HAS_AUDIO, FLAG_HAS_TRACE,
     FLAG_SANITIZED, FORMAT_VERSION, FrameSnapshot, InpEvent, InputState, KfEvent, Locator, LogEvent,
-    LogLevel, MAGIC, MarkEvent, MarkerEntry, MutAdd, MutEvent, Namespace, NavEvent, NavKind,
+    LogLevel, MAGIC, MarkEvent, MarkerEntry, MediaEvent, MediaKind, MutAdd, MutEvent, Namespace, NavEvent, NavKind,
     NetEvent, PageEntry, PtrEvent, PtrKind, ScrEvent, SelEvent, ShadowMode, StyleSheetRecord,
-    TopLayerKind, TopLayerState, Viewport, VpEvent,
+    TileEvent, TopLayerKind, TopLayerState, Viewport, VpEvent,
 };
 pub use semdiff::{
     AssetDiff, AssetRef, ChangeOp, DiffSide, DiffSummary, DomChange, SemanticDiff, SheetRef,

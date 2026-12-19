@@ -296,7 +296,8 @@ pub(crate) trait Rewriter {
     fn pointer(&mut self, _ptr: &mut PtrEvent) {}
     /// A stylesheet of an iframe document whose `<iframe>` has `hit`.
     fn frame_sheet(&mut self, _hit: Hit, _css: &mut String) {}
-    /// A canvas/video bitmap of a node. Return false to drop it.
+    /// A node's pixels or playback: a `can` bitmap, a `tile` frame (its whole track goes with
+    /// it, as scope is a union over time) or a `media` state. Return false to drop it.
     fn canvas(&mut self, _hit: Hit) -> bool {
         true
     }
@@ -315,7 +316,9 @@ pub(crate) fn rewrite_timeline(
     // Nodes dropped from the patched stream (removed elements and everything under them).
     let mut gone: HashSet<Key> = HashSet::new();
     let mut orig: Option<VirtualDom> = None;
-    for ev in &mut doc.events {
+    // Tile frames and media states of dropped nodes (they carry no content to blank).
+    let mut drop = vec![false; doc.events.len()];
+    for (i, ev) in doc.events.iter_mut().enumerate() {
         // The original state after this event (anchors for re-linking `prev` siblings).
         match &ev.payload {
             EventPayload::Kf(kf) => orig = Some(VirtualDom::from_frame(kf.epoch, &kf.frame)),
@@ -390,6 +393,14 @@ pub(crate) fn rewrite_timeline(
                     can.asset.clear();
                 }
             }
+            EventPayload::Tile(tile) => {
+                let k = (tile.epoch, tile.id);
+                drop[i] = gone.contains(&k) || !rw.canvas(hit(scope, k));
+            }
+            EventPayload::Media(media) => {
+                let k = (media.epoch, media.id);
+                drop[i] = gone.contains(&k) || !rw.canvas(hit(scope, k));
+            }
             EventPayload::Ptr(ptr) => {
                 if let Some(id) = ptr.id
                     && scope.inside((ptr.epoch, id))
@@ -400,7 +411,8 @@ pub(crate) fn rewrite_timeline(
             _ => {}
         }
     }
-    doc.events.retain(|ev| match &ev.payload {
+    let mut drop = drop.into_iter();
+    doc.events.retain(|ev| !drop.next().unwrap_or(false) && match &ev.payload {
         EventPayload::Mut(m) => !m.is_empty(),
         EventPayload::Inp(inp) => inp.val.is_some() || inp.chk.is_some() || inp.sel.is_some(),
         EventPayload::Can(can) => !can.asset.is_empty(),

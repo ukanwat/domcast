@@ -404,8 +404,8 @@ impl VirtualDom {
                 self.canvas_assets
                     .insert(can.id, (can.asset.clone(), can.w, can.h));
             }
-            // Media playback state does not change the DOM.
-            EventPayload::Media(_) => {}
+            // Pixel tiles and media playback state do not change the DOM.
+            EventPayload::Tile(_) | EventPayload::Media(_) => {}
             EventPayload::Nav(nav) => {
                 self.url = nav.url.clone();
                 self.title = nav.title.clone();
@@ -1991,6 +1991,14 @@ pub fn verify_invariants(archive: &DcastArchive) -> Vec<InvariantViolation> {
                         can.asset
                     ),
                 ));
+            }
+            EventPayload::Tile(tile) => {
+                if let Some(a) = tile.a.as_ref().filter(|a| !doc.assets.contains_key(*a)) {
+                    violations.push(InvariantViolation::new(
+                        "DANGLING_TILE_ASSET",
+                        format!("@{:.2}s tile n{} references missing asset '{}'", ev.t as f64 / 1000.0, tile.id, a),
+                    ));
+                }
             }
             _ => {}
         }

@@ -1,4 +1,4 @@
-use crate::assets::PLAYER_MIN_JS;
+use crate::assets::{MEDIA_MIN_JS, PLAYER_MIN_JS};
 use crate::error::CliError;
 use axum::Router;
 use axum::extract::State;
@@ -62,6 +62,7 @@ pub async fn run_play_server(
     let app = Router::new()
         .route("/", get(serve_index))
         .route("/player.min.js", get(serve_player_js))
+        .route("/media.min.js", get(serve_media_js))
         .route("/recording.dcast", get(serve_dcast))
         .route("/events", get(serve_sse))
         .with_state(state);
@@ -158,6 +159,14 @@ async fn serve_player_js() -> Response {
     (
         [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
         PLAYER_MIN_JS,
+    )
+        .into_response()
+}
+
+async fn serve_media_js() -> Response {
+    (
+        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        MEDIA_MIN_JS,
     )
         .into_response()
 }

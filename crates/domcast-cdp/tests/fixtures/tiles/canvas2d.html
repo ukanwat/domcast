@@ -1,0 +1,26 @@
+<!doctype html><html><head><meta charset="utf-8"><title>canvas 2d</title>
+<style>body{margin:0;font:16px system-ui;background:#f4f1ea}h1{margin:16px 24px;font-size:20px}
+#c{display:block;margin:0 24px;width:480px;height:300px;border:4px solid #333;padding:6px;background:#fff}</style></head>
+<body><h1>Animated 2D canvas</h1><canvas id="c"></canvas><p style="margin:12px 24px">Text below the canvas.</p>
+<script>
+const c = document.getElementById('c'), dpr = devicePixelRatio || 1;
+c.width = 480 * dpr; c.height = 300 * dpr;
+const x = c.getContext('2d'); x.scale(dpr, dpr);
+const t0 = performance.now();
+function draw(now) {
+  if (window.__hold) return requestAnimationFrame(draw);
+  const t = (now - t0) / 1000;
+  const g = x.createLinearGradient(0, 0, 480, 300);
+  g.addColorStop(0, `hsl(${(t * 40) % 360},70%,60%)`); g.addColorStop(1, `hsl(${(t * 40 + 120) % 360},70%,45%)`);
+  x.fillStyle = g; x.fillRect(0, 0, 480, 300);
+  for (let i = 0; i < 6; i++) {
+    const a = t * (0.6 + i * 0.2) + i;
+    x.beginPath(); x.arc(240 + Math.cos(a) * (60 + i * 25), 150 + Math.sin(a * 1.3) * 90, 18 + i * 3, 0, 7);
+    x.fillStyle = `hsla(${i * 60},90%,${40 + i * 6}%,0.85)`; x.fill();
+  }
+  x.fillStyle = '#111'; x.font = 'bold 28px system-ui'; x.fillText('t = ' + t.toFixed(2) + ' s', 16, 40);
+  x.strokeStyle = '#fff'; x.lineWidth = 2; x.strokeRect(10.5, 10.5, 459, 279);
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+</script></body></html>

@@ -185,12 +185,25 @@ Every event is `[t_ms: number, code: string, payload: object]`:
 | `"ptr"` | `{ epoch: number, k: "m" \| "d" \| "u" \| "c", x: number, y: number, id?: number, tx?: number, ty?: number, sel?: string, label?: string, hover?: number[], focus?: number, fv?: boolean, loc?: Locator }` | Pointer move/down/up/click + hover/focus node IDs. `x`/`y` are raw viewport CSS px; `id` is the target node and `tx`/`ty` (0..1) the pointer offset within that node's border box, so a player can re-derive the cursor after edits reflow the layout (optional; older files omit them). `id` is the event's own target (keyboard-activated clicks carry the target's centre as `x`/`y`). `fv` = the focused element matches `:focus-visible` (absent = not visible); a blur is a `ptr` without `focus` |
 | `"sel"` | `{ epoch: number, aId: number, aOff: number, fId: number, fOff: number }` | Text selection range |
 | `"vp"` | `{ w: number, h: number, dpr: number }` | Viewport resize |
-| `"can"` | `{ epoch: number, id: number, asset: string, w: number, h: number }` | Canvas/video bitmap WebP snapshot |
+| `"can"` | `{ epoch: number, id: number, asset: string, w: number, h: number }` | Canvas bitmap snapshot (WebP). The recorder emits it only when tile capture is off (a build without the `tiles` feature, or the WASM engine without an injected encoder); with tiles, a canvas is a `tile` track (§4.1). Keyframes re-state whichever is in use |
+| `"tile"` | `{ epoch: number, id: number, w: number, h: number, box?: [number, number], a?: string, key?: true, codec?: string, drm?: true }` | One frame of an element's pixel tile (see §4.1) |
 | `"media"` | `{ epoch: number, id: number, k: "play" \| "pause" \| "seeked" \| "rate" \| "vol" \| "ended" \| "time", ct: number, p: boolean, r?: number, vol?: number, muted?: boolean }` | Playback state of a `<video>`/`<audio>` whose bytes are packed (see §4.2) |
 | `"nav"` | `{ epoch: number, url: string, title: string, kind: "load" \| "spa" }` | Navigation event (`load` is followed immediately by a `"kf"` in the new `epoch`) |
 | `"log"` | `{ lvl: "log" \| "info" \| "warn" \| "error", text: string }` | Optional console message (`--trace`) |
 | `"net"` | `{ method: string, url: string, status: number, durMs: number, reqBytes?: number, resBytes?: number, reqBody?: string, resBody?: string }` | Optional redacted network entry (`--trace`) |
 | `"mark"` | `{ name: string, label?: string, id?: number, sel?: string, data?: unknown }` | Named chapter/step marker (zero visual opinion) |
+
+### 4.1 Pixel tiles (`tile`)
+
+Pixels are used only where pixels are the only truth: the elements in `FrameSnapshot.opaque` (canvas 2D/WebGL, `<video>` whose source is `blob:`/MediaSource or absent). Each such element `(epoch, id)` has one video track:
+
+- Every `tile` event is one coded frame, stored as asset `a` (mime `video/x-dcast-tile`). `w`/`h` are the coded size in **device pixels** of the element's **content box**. Frames at the same size form one decodable run that starts with a `key: true` frame carrying the WebCodecs `codec` string and `box`, the content box in CSS px. A size change starts a new key frame.
+- The codec is whatever the `codec` string names; players configure WebCodecs `VideoDecoder` with it. The recorder writes **VP9** (royalty-free): profile 0, 8-bit 4:2:0, BT.601 limited range, signalled in the full string `vp09.00.<level>.08.01.06.06.06.00` (Chrome takes the colour space from the string, not the bitstream). The `<level>` is the smallest VP9 level that fits the tile.
+- A frame is emitted only when the element's pixels changed. There is a key frame at least every 2 s and at every engine `kf` (same `t`). So decoding at time `t` needs only the frames from the last key frame `<= t`, and a stream joiner never needs data from before the `kf` it starts at.
+- Parts of the box outside the viewport keep their last captured pixels.
+- `drm: true` (no `a`): the element plays protected (EME) media, whose pixels the compositor cannot expose. Players show a labelled placeholder in its box.
+- Files and live streams carry the same events. In a stream each access unit is an `ASSET` frame sent before its `tile` event.
+- Player: decode with WebCodecs `VideoDecoder` from the last key frame. Show the frame in the element's own box: a replayed `<video>` plays it directly; a `<canvas>` gets a child `<video data-dc-tile>` of size `box` (the replay document runs no script, so a canvas there renders its children, not a bitmap).
 
 ### 4.2 Synced media (`media`)
 

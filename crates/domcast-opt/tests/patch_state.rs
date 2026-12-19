@@ -409,3 +409,54 @@ fn unsupported_selector_features_are_errors_not_silent_misses() {
     assert_eq!(reconstruct_at(&a.doc, 0).unwrap().text_content(10), PH);
     assert!(domcast_format::SelectorList::parse("[xlink:href]").is_ok());
 }
+
+/// A redacted element loses its pixel tile track and its media playback state, and the tile and
+/// media bytes only it used are pruned; other elements keep theirs (SCHEMA §4.1/4.2).
+#[test]
+fn redaction_drops_tile_tracks_and_media_state_and_prunes_their_bytes() {
+    use domcast_format::EventPayload;
+    let mut a = doc(
+        json!([
+            [10, "div", {"class": "secret"}, [
+                [11, "canvas", {"width": "10", "height": "10"}, []],
+                [12, "video", {"src": "dcast://a/4444444444444444"}, []]
+            ]],
+            [20, "canvas", {"width": "10", "height": "10"}, []]
+        ]),
+        json!([
+            [100, "tile", {"epoch": 0, "id": 11, "w": 10, "h": 10, "box": [10.0, 10.0], "a": "1111111111111111", "key": true, "codec": "vp09.00.10.08.01.06.06.06.00"}],
+            [100, "tile", {"epoch": 0, "id": 20, "w": 10, "h": 10, "box": [10.0, 10.0], "a": "2222222222222222", "key": true, "codec": "vp09.00.10.08.01.06.06.06.00"}],
+            [150, "media", {"epoch": 0, "id": 12, "k": "play", "ct": 0.0, "p": false}],
+            [200, "tile", {"epoch": 0, "id": 11, "w": 10, "h": 10, "a": "3333333333333333"}]
+        ]),
+    );
+    for (hash, mime) in [("1111111111111111", "video/x-dcast-tile"), ("2222222222222222", "video/x-dcast-tile"), ("3333333333333333", "video/x-dcast-tile"), ("4444444444444444", "video/mp4")] {
+        a.assets.insert(hash.into(), format!("BYTES-{hash}").into_bytes());
+        a.doc.assets.insert(hash.into(), domcast_format::AssetEntry { off: 0, len: 0, mime: mime.into(), orig_url: None });
+    }
+    a.rebuild_asset_offsets().unwrap();
+    assert!(domcast_format::verify_invariants(&a).is_empty());
+    patch(&mut a, &redact(".secret"), &PatchOpts::default()).unwrap();
+    let back = DcastArchive::decode(&a.encode().unwrap()).unwrap();
+    let tiles: Vec<u32> = back.doc.events.iter().filter_map(|e| match &e.payload { EventPayload::Tile(t) => Some(t.id), _ => None }).collect();
+    assert_eq!(tiles, [20], "only the unredacted canvas keeps its track");
+    assert!(!back.doc.events.iter().any(|e| matches!(e.payload, EventPayload::Media(_))));
+    assert_eq!(back.doc.assets.keys().collect::<Vec<_>>(), ["2222222222222222"]);
+    assert!(domcast_format::verify_invariants(&back).is_empty(), "{:?}", domcast_format::verify_invariants(&back));
+}
+
+/// The same on a real tiles recording (domcast-format's canvas2d fixture): redacting the canvas
+/// leaves no tile events and no tile bytes, and the file still verifies.
+#[test]
+fn redacting_a_recorded_tiled_canvas_removes_its_track() {
+    use domcast_format::EventPayload;
+    let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../domcast-format/tests/fixtures/canvas2d-tiles.dcast")).unwrap();
+    let mut a = DcastArchive::decode(&bytes).unwrap();
+    let count = |a: &DcastArchive| a.doc.events.iter().filter(|e| matches!(e.payload, EventPayload::Tile(_))).count();
+    assert!(count(&a) > 10);
+    patch(&mut a, &redact("canvas"), &PatchOpts::default()).unwrap();
+    assert_eq!(count(&a), 0);
+    assert!(!a.doc.assets.values().any(|e| e.mime == "video/x-dcast-tile"));
+    let back = DcastArchive::decode(&a.encode().unwrap()).unwrap();
+    assert!(domcast_format::verify_invariants(&back).is_empty(), "{:?}", domcast_format::verify_invariants(&back));
+}

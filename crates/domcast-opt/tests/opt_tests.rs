@@ -746,3 +746,42 @@ fn optimize_is_idempotent() {
     assert_eq!(serde_json::to_string(&twice.doc).unwrap(), serde_json::to_string(&once.doc).unwrap());
     assert!(twice.encode().unwrap().len() <= once.encode().unwrap().len());
 }
+
+#[test]
+fn trim_and_cut_carry_tile_chains_and_media_state() {
+    let tree = DomNode::Element { id: 0, tag: "#doc".into(), attrs: BTreeMap::new(), children: vec![], ns: None };
+    let mut archive = base_archive(tree, vec![]);
+    let tile = |t: u64, a: &str, key: bool| {
+        let json = format!(r#"[{t},"tile",{{"epoch":0,"id":5,"w":64,"h":32,"a":"{a}"{}}}]"#, if key { r#","key":true,"codec":"vp09.00.21.08.01.06.06.06.00""# } else { "" });
+        serde_json::from_str::<DcastEvent>(&json).unwrap()
+    };
+    for (i, t) in [0u64, 100, 2000, 2100, 2200, 4000].into_iter().enumerate() {
+        archive.doc.events.push(tile(t, &format!("{i:016x}"), t % 2000 == 0));
+    }
+    archive.doc.events.push(serde_json::from_str(r#"[50,"media",{"epoch":0,"id":9,"k":"play","ct":1.0,"p":false,"r":2.0}]"#).unwrap());
+    archive.doc.events.push(DcastEvent::new(5000, EventPayload::Mark(MarkEvent { name: "end".into(), label: None, id: None, sel: None, data: None })));
+    archive.doc.events.sort_by_key(|e| e.t);
+
+    let tiles_at0 = |a: &DcastArchive| -> Vec<String> {
+        a.doc.events.iter().filter(|e| e.t == 0).filter_map(|e| match &e.payload {
+            EventPayload::Tile(t) => t.a.clone(),
+            _ => None,
+        }).collect()
+    };
+    // Trim from 2150: the chain is the key at 2000 plus the delta at 2100.
+    let out = edit(&archive, &EditOpts { trim: Some((2150, 5000)), ..Default::default() }).unwrap();
+    assert_eq!(tiles_at0(&out), vec![format!("{:016x}", 2), format!("{:016x}", 3)]);
+    let media = out.doc.events.iter().find_map(|e| match &e.payload {
+        EventPayload::Media(m) if e.t == 0 => Some(m.ct),
+        _ => None,
+    });
+    assert!((media.unwrap() - (1.0 + 2.1 * 2.0)).abs() < 1e-9, "ct advanced to the cut: {media:?}");
+
+    // Cut [150, 2150]: the bridge at 150 carries the same chain.
+    let out = edit(&archive, &EditOpts { cuts: vec![(150, 2150)], ..Default::default() }).unwrap();
+    let at150: Vec<String> = out.doc.events.iter().filter(|e| e.t == 150).filter_map(|e| match &e.payload {
+        EventPayload::Tile(t) => t.a.clone(),
+        _ => None,
+    }).collect();
+    assert_eq!(at150, vec![format!("{:016x}", 2), format!("{:016x}", 3)]);
+}

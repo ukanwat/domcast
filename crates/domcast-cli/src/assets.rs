@@ -3,6 +3,15 @@
 /// Compiled zero-dep `@domcast/player` bundle (`player.min.js`).
 pub const PLAYER_MIN_JS: &str = include_str!("../assets/player.min.js");
 
+/// Pixel tiles + synced media for the player (`media.min.js`), loaded lazily next to
+/// `player.min.js`; registers `globalThis.domcastMedia`.
+pub const MEDIA_MIN_JS: &str = include_str!("../assets/media.min.js");
+
+/// Both scripts as one, for pages that inline the player (exports, render, verify).
+pub fn player_with_media() -> String {
+    format!("{MEDIA_MIN_JS}\n{PLAYER_MIN_JS}")
+}
+
 /// Embedded broad agent skill (`skills/domcast/SKILL.md` and `references/*.md`).
 pub const SKILL_MD: &str = include_str!("../../../skills/domcast/SKILL.md");
 

@@ -27,6 +27,8 @@ object-src 'none'";
 const INDEX_HTML: &str = include_str!("ui/index.html");
 const VIEWER_JS: &str = include_str!("ui/viewer.js");
 const PLAYER_JS: &str = include_str!("../assets/player.min.js");
+/// Pixel tiles + synced media; the player loads it next to itself, only for recordings that need it.
+const MEDIA_JS: &str = include_str!("../assets/media.min.js");
 
 /// Per-window state shared with the protocol handler.
 #[derive(Debug, Default)]
@@ -68,6 +70,10 @@ pub fn handle(
         "/player.js" => ok(
             "text/javascript; charset=utf-8",
             PLAYER_JS.as_bytes().into(),
+        ),
+        "/media.min.js" => ok(
+            "text/javascript; charset=utf-8",
+            MEDIA_JS.as_bytes().into(),
         ),
         "/viewer.js" => ok(
             "text/javascript; charset=utf-8",
@@ -166,6 +172,7 @@ mod tests {
             "index.html <meta> CSP must equal protocol::CSP"
         );
         assert!(get("/player.js", &cur).body().len() > 10_000);
+        assert!(get("/media.min.js", &cur).body().len() > 1_000);
     }
 
     #[test]

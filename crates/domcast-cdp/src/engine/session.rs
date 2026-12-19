@@ -109,6 +109,11 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
         self.engine.lock().await.navigation_error().map(|s| s.to_string())
     }
 
+    /// Host CPU time spent on pixel tiles, in microseconds.
+    pub async fn tile_cpu_us(&self) -> u64 {
+        self.engine.lock().await.tile_cpu_us()
+    }
+
     pub async fn has_keyframe(&self) -> bool {
         self.engine.lock().await.has_keyframe()
     }

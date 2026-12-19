@@ -1,0 +1,7 @@
+# Any rustup user gets the toolchain the workspace needs, including the WebAssembly target
+# that root `pnpm test` builds (@domcast/core, @domcast/engine). See CONTRIBUTING.md.
+[toolchain]
+channel = "stable"
+targets = ["wasm32-unknown-unknown"]
+components = ["clippy", "rustfmt"]
+profile = "minimal"

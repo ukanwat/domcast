@@ -909,3 +909,42 @@ fn verifier_flags_unpacked_urls_in_image_set_import_and_src() {
         assert!(v.iter().any(|v| v.code == "EXTERNAL_CSS_URL"), "{css}: {v:?}");
     }
 }
+
+#[test]
+fn tile_and_media_events_round_trip_and_verify() {
+    let tile = r#"[40,"tile",{"epoch":0,"id":7,"w":960,"h":600,"box":[480.0,300.0],"a":"0011223344556677","key":true,"codec":"vp09.00.21.08.01.06.06.06.00"}]"#;
+    let delta = r#"[73,"tile",{"epoch":0,"id":7,"w":960,"h":600,"a":"8899aabbccddeeff"}]"#;
+    let drm = r#"[80,"tile",{"epoch":0,"id":9,"w":640,"h":360,"key":true,"drm":true}]"#;
+    let media = r#"[90,"media",{"epoch":0,"id":11,"k":"pause","ct":2.5,"p":true,"r":1.0,"muted":true}]"#;
+    for json in [tile, delta, drm, media] {
+        let ev: DcastEvent = serde_json::from_str(json).unwrap();
+        assert_eq!(serde_json::to_string(&ev).unwrap(), json, "byte-identical round trip");
+    }
+    let ev: DcastEvent = serde_json::from_str(tile).unwrap();
+    let EventPayload::Tile(t) = &ev.payload else { panic!() };
+    assert_eq!((t.key, t.css_box, t.codec.as_deref()), (true, Some([480.0, 300.0]), Some("vp09.00.21.08.01.06.06.06.00")));
+    // `r` defaults to 1 when omitted.
+    let ev: DcastEvent = serde_json::from_str(r#"[0,"media",{"epoch":0,"id":1,"k":"time","ct":0,"p":false}]"#).unwrap();
+    let EventPayload::Media(m) = &ev.payload else { panic!() };
+    assert_eq!((m.k, m.r), (MediaKind::Time, 1.0));
+
+    // A tile pointing at a missing asset is a structural violation.
+    let mut doc = make_base_doc(simple_tree(), Vec::new());
+    doc.events.push(serde_json::from_str(delta).unwrap());
+    let v = verify_invariants(&DcastArchive::new(doc));
+    assert!(v.iter().any(|x| x.code == "DANGLING_TILE_ASSET"), "{v:?}");
+}
+
+/// One decoder reads every event type: a real tiles recording (canvas 2D at DPR 2, recorded by
+/// the merged engine) decodes, verifies, and re-encodes to the same document.
+#[test]
+fn a_recorded_tiles_file_decodes_verifies_and_round_trips() {
+    let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/canvas2d-tiles.dcast")).unwrap();
+    let a = DcastArchive::decode(&bytes).unwrap();
+    let tiles: Vec<&TileEvent> = a.doc.events.iter().filter_map(|e| match &e.payload { EventPayload::Tile(t) => Some(t), _ => None }).collect();
+    assert!(tiles.len() > 10 && tiles[0].key && tiles[0].codec.as_deref().is_some_and(|c| c.starts_with("vp09.")));
+    assert!(tiles.iter().all(|t| t.a.as_ref().is_some_and(|k| a.doc.assets[k].mime == "video/x-dcast-tile")));
+    assert!(verify_invariants(&a).is_empty(), "{:?}", verify_invariants(&a));
+    let again = DcastArchive::decode(&a.encode().unwrap()).unwrap();
+    assert_eq!(serde_json::to_value(&again.doc).unwrap(), serde_json::to_value(&a.doc).unwrap());
+}

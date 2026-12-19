@@ -27,6 +27,7 @@ import type {
   StyleSheetRecord,
   TopLayerState,
 } from "./types";
+import type { MediaExt } from "./media";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const MATH_NS = "http://www.w3.org/1998/Math/MathML";
@@ -81,8 +82,10 @@ function baseCss(select: string, gutter: number | undefined): string {
     // Without scripts a <canvas> renders as its fallback content (an empty inline box). Lay it out
     // like the live replaced canvas: natural size and ratio from its width/height attributes
     // (author CSS still wins), baseline at its bottom, fallback content invisible, and no new
-    // stacking context (so no paint/content-visibility containment). Its pixels are its background.
-    "canvas{display:inline-block;contain:size;contain-intrinsic-size:attr(width px,300px) attr(height px,150px);aspect-ratio:attr(width type(<number>),300)/attr(height type(<number>),150);width:fit-content;min-width:0;min-height:0;overflow:hidden;white-space:nowrap;text-indent:-99in}canvas>*{display:none!important}" +
+    // stacking context (so no paint/content-visibility containment). Its pixels are its background
+    // (`can`) or its tile `<video data-dc-tile>` child. A replayed video without `controls` gets
+    // no native controls.
+    "canvas{display:inline-block;contain:size;contain-intrinsic-size:attr(width px,300px) attr(height px,150px);aspect-ratio:attr(width type(<number>),300)/attr(height type(<number>),150);width:fit-content;min-width:0;min-height:0;overflow:hidden;white-space:nowrap;text-indent:-99in}canvas>:not([data-dc-tile]){display:none!important}video:not([controls])::-webkit-media-controls{display:none!important}" +
     (gutter === undefined ? "" : gutter ? ":root{scrollbar-gutter:stable}" : "html{scrollbar-width:none}::-webkit-scrollbar{display:none}")
   );
 }
@@ -203,6 +206,8 @@ export class DcastRenderer {
 
   private animStartMs = new WeakMap<Animation, number>();
   private audioEntries: AudioEntry[] = [];
+  /** Pixel tiles + synced media (`media.min.js`), set once loaded. */
+  media: MediaExt | null = null;
   private audioInitialized = false;
 
   private currentKfIdx = -1;
@@ -417,6 +422,11 @@ export class DcastRenderer {
     await Promise.all(waits);
   }
 
+  private syncAudio(ms: number): void {
+    this.syncTracks(ms);
+    this.media?.sync(ms, this.playing, this.rate, this.muted);
+  }
+
   syncPlaybackState(playing: boolean, rate: number, ms: number): void {
     this.playing = playing;
     this.rate = rate;
@@ -435,6 +445,7 @@ export class DcastRenderer {
       }
     }
     this.audioEntries.length = 0;
+    this.media?.destroy();
     this.nodeMap.clear();
     this.frameDocs.clear();
     this.sheetMap.clear();
@@ -1524,7 +1535,7 @@ export class DcastRenderer {
     }
   }
 
-  private syncAudio(ms: number): void {
+  private syncTracks(ms: number): void {
     if (!this.dcast.audio || this.dcast.audio.length === 0) return;
     this.initAudio();
     for (const { el, track } of this.audioEntries) {
