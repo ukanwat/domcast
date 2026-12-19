@@ -40,12 +40,15 @@ pub struct Pacer {
     /// `(when, cumulative acknowledged)`, for rate samples.
     acks: VecDeque<(f64, u64)>,
     /// `(when, round trip, bytes of the write)` samples for the windowed minimum (a write's
-    /// own transmission time, size / rate, is taken off with the current rate estimate).
+    /// own transmission time is taken off: see `min_rtt`).
     rtts: VecDeque<(f64, f64, u64)>,
     /// When the last write with nothing ahead of it was acknowledged.
     exact_at: Option<f64>,
     /// Delivery rate estimate, bytes per ms.
     rate: f64,
+    /// `(when, delivery rate sample)`: their maximum over about ten round trips is the link's
+    /// rate as far as seen (what a write's own transmission time is measured with).
+    rate_samples: VecDeque<(f64, f64)>,
     /// The cap while in slow start.
     slow_start: Option<u64>,
     /// The viewer acknowledges bytes (a viewer that never does is not paced).
@@ -56,7 +59,7 @@ pub struct Pacer {
 
 impl Default for Pacer {
     fn default() -> Self {
-        Self { sent: 0, got: 0, writes: VecDeque::new(), acks: VecDeque::new(), rtts: VecDeque::new(), exact_at: None, rate: 0.0, slow_start: Some(MIN_CAP), active: false, now: 0.0 }
+        Self { sent: 0, got: 0, writes: VecDeque::new(), acks: VecDeque::new(), rtts: VecDeque::new(), exact_at: None, rate: 0.0, rate_samples: VecDeque::new(), slow_start: Some(MIN_CAP), active: false, now: 0.0 }
     }
 }
 
@@ -122,7 +125,8 @@ impl Pacer {
         // and the viewer's ack batching are allowed for).
         if let (Some(_), Some((at, size))) = (self.slow_start, newest) {
             let min = self.min_rtt();
-            let own = if self.rate > 0.0 { size as f64 / self.rate } else { 0.0 };
+            let link = self.link_rate();
+            let own = if link > 0.0 { size as f64 / link } else { 0.0 };
             if min.is_finite() && now - at - own > 1.25 * min + 25.0 {
                 self.end_slow_start();
             }
@@ -142,6 +146,11 @@ impl Pacer {
         let &(t0, n0) = self.acks.front().expect("pushed above");
         if now - t0 >= window * 0.5 {
             let sample = (self.got - n0) as f64 / (now - t0);
+            self.rate_samples.push_back((now, sample));
+            let keep = if rtt.is_finite() { (10.0 * rtt).max(1000.0) } else { RTT_WINDOW_MS };
+            while self.rate_samples.len() > 1 && self.rate_samples.front().is_some_and(|&(t, _)| now - t > keep) {
+                self.rate_samples.pop_front();
+            }
             if sample > self.rate {
                 self.rate = sample;
             } else if bulk_waiting {
@@ -159,11 +168,22 @@ impl Pacer {
         }
     }
 
-    /// The link's round trip: the smallest recent sample.
+    /// The link's rate as far as seen: the highest recent delivery sample (the smoothed
+    /// estimate is held down by the cap itself while the cap is what limits delivery).
+    fn link_rate(&self) -> f64 {
+        self.rate_samples.iter().map(|&(_, r)| r).fold(self.rate, f64::max)
+    }
+
+    /// The link's round trip: the smallest recent sample, less the write's own transmission
+    /// at the link's rate. The correction never takes more than half a sample: with a rate
+    /// seen below the link's it would overshoot, and a round trip estimated near zero holds
+    /// the cap at its floor, which keeps the rate seen low (A13: 1 ms on a 90 ms link, 8 KB
+    /// in flight, ~40 KB/s for 30 s).
     fn min_rtt(&self) -> f64 {
+        let link = self.link_rate();
         self.rtts
             .iter()
-            .map(|&(_, r, size)| if self.rate > 0.0 { (r - size as f64 / self.rate).max(1.0) } else { r })
+            .map(|&(_, r, size)| if link > 0.0 { (r - size as f64 / link).max(0.5 * r).max(1.0) } else { r })
             .fold(f64::INFINITY, f64::min)
     }
 
@@ -189,7 +209,7 @@ impl Pacer {
         }
         // Two bandwidth-delay products: room to find a faster link (the rate estimate rises
         // with what it delivers), and the queue stays under about one round trip.
-        ((2.0 * self.rate * rtt) as u64).max(2 * self.piece() as u64)
+        ((2.0 * self.rate * rtt) as u64).max(2 * self.piece() as u64).max(MIN_CAP)
     }
 
     /// May a bulk write go now? Not while the link's round trip needs measuring and bytes
@@ -221,7 +241,16 @@ mod tests {
     /// pacer, the worst queueing delay a small frame written after `settle` ms would see, and
     /// the bytes delivered in each 100 ms.
     fn simulate(rate: f64, owd: f64, ms: f64, settle: f64) -> (Pacer, f64, Vec<u64>) {
+        simulate_with(rate, owd, ms, settle, false)
+    }
+
+    /// `batched`: the viewer acknowledges as the player does, every 16 KB or 20 ms after the
+    /// first unacknowledged byte.
+    fn simulate_with(rate: f64, owd: f64, ms: f64, settle: f64, batched: bool) -> (Pacer, f64, Vec<u64>) {
         let mut p = Pacer::default();
+        let mut unacked_since: Option<f64> = None;
+        let mut acked_n = 0u64;
+        let mut got_n = 0u64;
         p.on_got(0, 0.0, false); // the viewer's opening GOT {n: 0}
         let mut now = 0.0;
         let mut link_free_at = 0.0f64; // when the link has finished sending everything written
@@ -246,7 +275,22 @@ mod tests {
                 let (t, n) = arrivals.pop_front().unwrap();
                 delivered[(t / 100.0) as usize] += n - last_n;
                 last_n = n;
-                acks.push_back((t + owd, n));
+                if batched {
+                    got_n = n;
+                    unacked_since.get_or_insert(t);
+                    if got_n - acked_n >= 16 * 1024 {
+                        acks.push_back((t + owd, got_n));
+                        acked_n = got_n;
+                        unacked_since = None;
+                    }
+                } else {
+                    acks.push_back((t + owd, n));
+                }
+            }
+            if let Some(since) = unacked_since.filter(|&s| now >= s + 20.0) {
+                acks.push_back((since + 20.0 + owd, got_n));
+                acked_n = got_n;
+                unacked_since = None;
             }
             while pongs.front().is_some_and(|&(t, _)| t <= now) {
                 let (t, sent) = pongs.pop_front().unwrap();
@@ -283,7 +327,10 @@ mod tests {
             let rtt_ms = 2.0 * owd;
             let bdp = rate * rtt_ms;
             let gate = ((bdp / MIN_CAP as f64).log2().max(0.0) + 3.0) * rtt_ms;
-            let (p, worst, delivered) = simulate(rate, owd, 8000.0, gate);
+            // Small frames: from one round trip later, once the queue slow start overshot by
+            // has drained (with the round trip measured as the link's, not under it, slow start
+            // runs to the link and the overshoot is real).
+            let (p, worst, delivered) = simulate(rate, owd, 8000.0, gate + rtt_ms);
             // From the gate on, every round trip carries at least 80% of the link (ack-clocked
             // sending is bursty within one).
             let from = (gate / 100.0).ceil() as usize;
@@ -295,6 +342,30 @@ mod tests {
             assert!(low >= 0.8, "{kbps} KB/s: {:.0}% of the link after the gate", low * 100.0);
             // Within 1.5 round trips, plus the piece on the wire.
             assert!(worst <= 1.5 * 2.0 * owd + p.piece() as f64 / rate, "{kbps} KB/s: a small frame waited {worst:.0} ms");
+        }
+    }
+
+    /// A13: a viewer joining FRA -> US East (90 ms) into 400 KB of stylesheets stayed at an
+    /// 8 KB cap and ~40 KB/s for 30 s: round-trip samples, corrected for a write's own
+    /// transmission with a low rate estimate, fell to 1 ms. With the player's batched acks,
+    /// the join reaches the link within a few round trips and the round trip stays the link's.
+    #[test]
+    fn a_join_with_batched_acks_reaches_the_link_and_keeps_its_round_trip() {
+        for (kbps, owd) in [(10_000.0, 45.0), (2_000.0, 45.0), (10_000.0, 80.0), (100.0, 45.0)] {
+            let rate = kbps * 1024.0 / 1000.0;
+            let rtt_ms = 2.0 * owd;
+            // log2(BDP / 16 KB) round trips of doubling, the join's probe, one for the ack
+            // batching, and two of slack.
+            let gate = (((rate * rtt_ms) / MIN_CAP as f64).log2().max(0.0) + 5.0) * rtt_ms;
+            let (p, _, delivered) = simulate_with(rate, owd, 6000.0, gate, true);
+            let (est, rtt, cap, _) = p.state();
+            let from = (gate / 100.0).ceil() as usize;
+            let per = (rtt_ms / 100.0).ceil() as usize;
+            let low = (from..delivered.len() - per).map(|i| delivered[i..i + per].iter().sum::<u64>() as f64 / (rate * 100.0 * per as f64)).fold(f64::INFINITY, f64::min);
+            eprintln!("{kbps} KB/s, rtt {rtt_ms}: lowest after {gate:.0} ms {:.0}%, cap {} KB, rate est {:.0} KB/s, rtt est {rtt:.0}", low * 100.0, cap / 1024, est / 1024.0);
+            assert!(low >= 0.7, "{kbps} KB/s: {:.0}% of the link after {gate:.0} ms", low * 100.0);
+            assert!(rtt >= 0.5 * rtt_ms, "{kbps} KB/s: round trip estimate {rtt:.0} ms on a {rtt_ms} ms link");
+            assert!(cap >= MIN_CAP);
         }
     }
 
