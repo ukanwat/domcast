@@ -485,3 +485,12 @@ h2 .sn { font: 400 13px/1 var(--mono); color: var(--accent-ink); letter-spacing:
   .rp-cap b { font-size: 18px; }
   .rp-foot .cmdline { display: none; }
 }
+.rp-cap .tabs { display: inline-flex; gap: 2px; }
+.rp-cap .tabs button { font-size: 12px; }
+.dbox.text { outline-color: var(--accent); outline-style: solid; background: var(--accent-wash); }
+.legend { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
+.legend i { display: inline-block; width: 10px; height: 10px; border: 1.5px solid; margin-left: 6px; }
+.legend i:first-child { margin-left: 0; }
+.legend i.added { border-color: var(--add); }
+.legend i.text { border-color: var(--accent); }
+.legend i.removed { border-color: var(--del); }

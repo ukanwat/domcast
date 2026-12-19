@@ -20,16 +20,6 @@ const install = [
   { k: "player", c: "curl -O https://utkarshkanwat.com/domcast/assets/player.min.js" },
   { k: "skill", c: "domcast skill install" },
 ];
-// Each use case: one big real recording, the file, and the command that made it.
-const cases = [
-  {
-    id: "demos",
-    title: "Product demos that stay editable",
-    file: "linear.dcast",
-    site: "linear.app",
-    cmd: "domcast rec linear.dcast https://linear.app/changelog",
-  },
-];
 ---
 
 <!doctype html>
@@ -99,12 +89,12 @@ const cases = [
         </div>
       </section>
 
-      {cases.map((c, i) => (
-        <section class="sec" id={c.id}>
-          <div class="wrap wide">
-            <figure class="rp" data-loop>
-              <div class="rp-cap"><span><b>{c.title}</b></span><span class="hide-sm">{c.site}</span></div>
-              <div class="rp-stage"><domcast-player data-src={`rec/${c.file}`} copy-mode></domcast-player></div>
+      <section class="sec" id="demos">
+        <div class="wrap wide">
+          <figure class="rp" data-steps="clicks" data-variants='[{"label":"as recorded","file":"bun.dcast"},{"label":"patched","file":"bun.v16.dcast"}]'>
+            <div class="rp-cap"><span><b>Update a demo without re-recording</b></span>
+              <span class="tabs" role="tablist" aria-label="Version"><button role="tab" aria-selected="true" data-variant="bun.dcast">as recorded</button><button role="tab" aria-selected="false" data-variant="bun.v16.dcast">patched</button></span></div>
+            <div class="rp-stage"><domcast-player data-src="rec/bun.dcast" copy-mode></domcast-player></div>
               <div class="tl">
                 <button class="play" type="button" aria-label="Play or pause" aria-pressed="false">
                   <svg class="i-play" viewBox="0 0 12 12" aria-hidden="true"><path fill="currentColor" d="M3 1.8v8.4L10 6z" /></svg>
@@ -113,14 +103,37 @@ const cases = [
                 <div class="ruler" role="slider" tabindex="0" aria-label="Recording time"></div>
                 <span class="time">0:00.0</span>
               </div>
-              <div class="rp-foot">
-                <a href={rec(c.file)} download>↓ {c.file} <span data-size-of={`rec/${c.file}`}></span></a>
-                <span class="cmdline"><span class="pr">$</span> {c.cmd}</span>
+            <div class="rp-steps" aria-label="Clicks"></div>
+            <div class="rp-foot">
+              <a href={rec("bun.v16.dcast")} download>↓ bun.v16.dcast <span data-size-of="rec/bun.v16.dcast"></span></a>
+              <span class="cmdline"><span class="pr">$</span> domcast patch bun.dcast -o bun.v16.dcast --replace "1.5.0=1.6.0"</span>
+            </div>
+          </figure>
+        </div>
+      </section>
+
+      <section class="sec" id="diff">
+        <div class="wrap wide">
+          <figure class="rp" data-diff="rec/astro.diff.json" data-variants='[{"label":"v4","file":"astro-v4.dcast"},{"label":"current","file":"astro-v7.dcast"}]'>
+            <div class="rp-cap"><span><b>See what changed between releases</b></span>
+              <span class="tabs" role="tablist" aria-label="Release"><button role="tab" aria-selected="false" data-variant="astro-v4.dcast">v4</button><button role="tab" aria-selected="true" data-variant="astro-v7.dcast">current</button></span></div>
+            <div class="rp-stage"><domcast-player data-src="rec/astro-v7.dcast" copy-mode></domcast-player></div>
+              <div class="tl">
+                <button class="play" type="button" aria-label="Play or pause" aria-pressed="false">
+                  <svg class="i-play" viewBox="0 0 12 12" aria-hidden="true"><path fill="currentColor" d="M3 1.8v8.4L10 6z" /></svg>
+                  <svg class="i-pause" viewBox="0 0 12 12" aria-hidden="true"><path fill="currentColor" d="M2.5 1.5h2.5v9H2.5zM7 1.5h2.5v9H7z" /></svg>
+                </button>
+                <div class="ruler" role="slider" tabindex="0" aria-label="Recording time"></div>
+                <span class="time">0:00.0</span>
               </div>
-            </figure>
-          </div>
-        </section>
-      ))}
+            <div class="rp-foot">
+              <span class="legend"><i class="added"></i>added <i class="text"></i>reworded <i class="removed"></i>removed</span>
+              <a href={rec("astro-v7.dcast")} download>↓ astro-v7.dcast</a>
+              <span class="cmdline"><span class="pr">$</span> domcast diff astro-v4.dcast astro-v7.dcast</span>
+            </div>
+          </figure>
+        </div>
+      </section>
 
       {/* TODO(recorder): "Bug reports" with vercel.com/pricing --trace once Geist Mono fonts are captured. */}
 
