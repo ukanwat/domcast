@@ -2,6 +2,7 @@ mod assets;
 mod config;
 mod error;
 mod export;
+mod mcp;
 mod play;
 mod session;
 
@@ -90,6 +91,8 @@ enum Commands {
     Verify(VerifyArgs),
     /// Install or print the embedded domcast agent skill (SKILL.md + references/)
     Skill(SkillArgs),
+    /// Serve the domcast tools over MCP on stdio (record_start/mark/stop, inspect, search, patch, export)
+    Mcp,
     /// Internal detached daemon subprocess for `start`/`mark`/`stop`
     #[command(name = "__daemon", hide = true)]
     Daemon(DaemonArgs),
@@ -542,6 +545,10 @@ async fn run(cli: Cli, cfg: CliConfig, json_mode: bool) -> Result<(), CliError> 
         Commands::Play(args) => cmd_play(args).await,
         Commands::Verify(args) => cmd_verify(args, json_mode).await,
         Commands::Skill(args) => cmd_skill(args, json_mode),
+        Commands::Mcp => {
+            mcp::serve();
+            Ok(())
+        }
         Commands::Daemon(args) => {
             let (w, h) = parse_viewport(&args.viewport)?;
             let scheme = parse_color_scheme(&args.color_scheme)?;
@@ -811,6 +818,7 @@ async fn cmd_rec(
 
     let bytes = write_archive(&out_path, &archive)?;
     let summary = inspect_summary(&archive.doc);
+    let duration_ms = archive.doc.meta.duration_ms.max(summary.duration_ms);
 
     if json_mode {
         println!(
@@ -819,7 +827,7 @@ async fn cmd_rec(
                 "ok": true,
                 "file": out_path.display().to_string(),
                 "bytes": bytes,
-                "duration_ms": summary.duration_ms,
+                "duration_ms": duration_ms,
                 "pages": summary.pages.len(),
                 "clicks": summary.clicks.len(),
                 "markers": summary.markers.len(),
@@ -832,7 +840,7 @@ async fn cmd_rec(
             "saved {} ({} bytes, {:.2}s, {} pages, {} assets)",
             out_path.display(),
             bytes,
-            summary.duration_ms as f64 / 1000.0,
+            duration_ms as f64 / 1000.0,
             summary.pages.len(),
             summary.stats.assets
         );

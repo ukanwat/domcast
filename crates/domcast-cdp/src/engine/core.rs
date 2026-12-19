@@ -92,6 +92,7 @@ pub enum Followup {
     Cookies,
     UserAgent,
     Pointer { t: u64, k: PtrKind, x: f64, y: f64 },
+    PointerBox { t: u64, event: Box<PtrEvent> },
     Take { t: u64, purpose: Purpose },
     Node { t: u64, purpose: Purpose, object_id: String },
     Field { t: u64, id: u32 },
@@ -1092,6 +1093,8 @@ impl<S: EventSink> RecorderEngine<S> {
                             label: None,
                             hover: None,
                             focus: None,
+                            tx: None,
+                            ty: None,
                         }),
                     );
                     return Vec::new();
@@ -1602,8 +1605,28 @@ impl<S: EventSink> RecorderEngine<S> {
                     label: id.filter(|_| detailed).and_then(|id| self.mirror.label_for(id)),
                     hover,
                     focus: self.focus,
+                    tx: None,
+                    ty: None,
                 };
-                self.push(t, EventPayload::Ptr(event));
+                match id.and_then(|id| self.mirror.nodes.get(&id)).map(|n| n.backend) {
+                    // The target's box gives the element-relative offset (tx/ty).
+                    Some(backend) if backend != 0 => vec![CdpCommand::new(
+                        "DOM.getBoxModel",
+                        json!({ "backendNodeId": backend }),
+                        Followup::PointerBox { t, event: Box::new(event) },
+                    )],
+                    _ => {
+                        self.push(t, EventPayload::Ptr(event));
+                        Vec::new()
+                    }
+                }
+            }
+            Followup::PointerBox { t, mut event } => {
+                if let Some((tx, ty)) = result.ok().and_then(|r| box_fraction(r, event.x, event.y)) {
+                    event.tx = Some(tx);
+                    event.ty = Some(ty);
+                }
+                self.push(t, EventPayload::Ptr(*event));
                 Vec::new()
             }
             Followup::Take { t, purpose } => {
@@ -1645,6 +1668,8 @@ impl<S: EventSink> RecorderEngine<S> {
                                 label: None,
                                 hover: None,
                                 focus: Some(id),
+                                tx: None,
+                                ty: None,
                             }),
                         );
                         Vec::new()
@@ -1965,6 +1990,28 @@ fn collect_adopted(node: &Value, out: &mut Vec<(u32, Vec<String>)>) {
     if let Some(d) = node.get("contentDocument") {
         collect_adopted(d, out);
     }
+}
+
+/// Fractional (0..1) position of viewport point `x,y` inside a `DOM.getBoxModel` border box.
+fn box_fraction(r: &Value, x: f64, y: f64) -> Option<(f64, f64)> {
+    let quad: Vec<f64> = r
+        .pointer("/model/border")?
+        .as_array()?
+        .iter()
+        .filter_map(|v| v.as_f64())
+        .collect();
+    if quad.len() != 8 {
+        return None;
+    }
+    let xs = [quad[0], quad[2], quad[4], quad[6]];
+    let ys = [quad[1], quad[3], quad[5], quad[7]];
+    let (x0, x1) = (xs.iter().copied().fold(f64::MAX, f64::min), xs.iter().copied().fold(f64::MIN, f64::max));
+    let (y0, y1) = (ys.iter().copied().fold(f64::MAX, f64::min), ys.iter().copied().fold(f64::MIN, f64::max));
+    if x1 - x0 <= 0.0 || y1 - y0 <= 0.0 {
+        return None;
+    }
+    let round = |v: f64| (v.clamp(0.0, 1.0) * 10_000.0).round() / 10_000.0;
+    Some((round((x - x0) / (x1 - x0)), round((y - y0) / (y1 - y0))))
 }
 
 fn str_at(v: &Value, ptr: &str) -> String {

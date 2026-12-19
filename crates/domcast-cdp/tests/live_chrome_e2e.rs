@@ -1,5 +1,6 @@
 //! Live headless-Chrome tests for the engine-first recorder (skipped when Chrome is missing).
 //! In sandboxed CI where Chrome's own sandbox cannot start, set `CHROME_NO_SANDBOX=1`.
+#![cfg(feature = "native")]
 
 use domcast_cdp::{
     CdpClient, CdpRecorder, EphemeralServer, GuideOpts, RecordOpts, RenderOpts, VideoFormat,
@@ -191,7 +192,12 @@ async fn live_engine_first_record_verify_render_guide() {
             _ => None,
         })
         .collect();
-    assert!(clicks.iter().any(|p| p.sel.as_deref() == Some("#btn")), "click target resolved: {clicks:?}");
+    let btn_click = clicks
+        .iter()
+        .find(|p| p.sel.as_deref() == Some("#btn"))
+        .unwrap_or_else(|| panic!("click target resolved: {clicks:?}"));
+    // Clicked at (120,240) on a 160x40 button at (40,220): 50% across, 50% down.
+    assert_eq!((btn_click.tx, btn_click.ty), (Some(0.5), Some(0.5)), "{btn_click:?}");
     assert!(doc.events.iter().any(|e| matches!(&e.payload, EventPayload::Can(_))), "canvas frame");
     assert!(doc.events.iter().any(|e| matches!(&e.payload, EventPayload::Log(l) if l.text.contains("engine test log"))));
     assert!(doc.meta.markers.iter().any(|m| m.name == "before-nav" && m.target_id.is_some()));

@@ -280,6 +280,8 @@ fn binary_roundtrip_and_asset_offsets() {
                 label: Some("Save".into()),
                 hover: Some(vec![8]),
                 focus: Some(8),
+                tx: None,
+                ty: None,
             }),
         ),
         DcastEvent::new(
@@ -588,6 +590,8 @@ fn virtual_dom_reconstruct_diff_search_playwright() {
             label: Some("Save".into()),
             hover: None,
             focus: Some(8),
+            tx: None,
+            ty: None,
         }),
     ));
     doc.events.push(DcastEvent::new(
@@ -772,4 +776,19 @@ fn selector_matching_edge_cases() {
         assert_eq!(snap.tree, kf.frame.tree);
     }
     let _ = &mut doc;
+}
+
+#[test]
+fn ptr_element_offsets_are_optional_and_round_trip() {
+    use domcast_format::{DcastEvent, EventPayload};
+    let old: DcastEvent = serde_json::from_str(r#"[10,"ptr",{"epoch":0,"k":"c","x":5,"y":6,"id":7}]"#).unwrap();
+    let EventPayload::Ptr(p) = &old.payload else { panic!("ptr") };
+    assert_eq!((p.id, p.tx, p.ty), (Some(7), None, None));
+    assert!(!serde_json::to_string(&old).unwrap().contains("tx"), "absent fields stay absent");
+
+    let new: DcastEvent = serde_json::from_str(r#"[10,"ptr",{"epoch":0,"k":"c","x":5,"y":6,"id":7,"tx":0.25,"ty":1}]"#).unwrap();
+    let EventPayload::Ptr(p) = &new.payload else { panic!("ptr") };
+    assert_eq!((p.tx, p.ty), (Some(0.25), Some(1.0)));
+    let again: DcastEvent = serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
+    assert_eq!(again, new);
 }

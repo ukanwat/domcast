@@ -874,6 +874,13 @@ pub struct PtrEvent {
     pub hover: Option<Vec<u32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<u32>,
+    /// Pointer position inside the target `id`'s border box as a fraction (0..1) of its
+    /// width, so players can re-derive the cursor when edits reflow the layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx: Option<f64>,
+    /// Like `tx`, for the height.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ty: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -195,6 +195,8 @@ fn make_sample_archive(with_pii: bool) -> DcastArchive {
                     label: Some("Upgrade".into()),
                     hover: None,
                     focus: None,
+                    tx: None,
+                    ty: None,
                 }),
             ),
             DcastEvent::new(
@@ -775,4 +777,67 @@ async fn live_cli_rec_and_session_attach_to_existing_browser_via_cdp() {
     assert!(msg.contains("no-such-tab") && msg.contains("attach-me"), "{msg}");
 
     server.shutdown();
+}
+
+#[test]
+fn mcp_stdio_initialize_list_and_call_match_cli_json() {
+    use std::io::{BufRead, BufReader, Write};
+    let tmp = TempDir::new().unwrap();
+    let file = tmp.path().join("mcp.dcast");
+    write_sample(&file, false);
+
+    let mut child = domcast_bin()
+        .arg("mcp")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut rpc = |msg: Value| -> Option<Value> {
+        writeln!(stdin, "{msg}").unwrap();
+        stdin.flush().unwrap();
+        msg.get("id")?;
+        Some(serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap())
+    };
+
+    let init = rpc(serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } } }))
+    .unwrap();
+    assert_eq!(init["result"]["serverInfo"]["name"], "domcast");
+    assert!(init["result"]["capabilities"]["tools"].is_object());
+    assert!(rpc(serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).is_none());
+
+    let list = rpc(serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).unwrap();
+    let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["record_start", "record_mark", "record_stop", "inspect", "search", "patch", "export"]);
+
+    // A tool result is exactly the CLI's --json output.
+    let call = rpc(serde_json::json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+        "name": "inspect", "arguments": { "file": file.to_str().unwrap() } } }))
+    .unwrap();
+    assert_eq!(call["result"]["isError"], false);
+    let via_mcp: Value = serde_json::from_str(call["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let via_cli: Value = serde_json::from_slice(&run(&["inspect", file.to_str().unwrap(), "--json"]).stdout).unwrap();
+    assert_eq!(via_mcp, via_cli);
+    assert_eq!(call["result"]["structuredContent"], via_cli);
+
+    let search = rpc(serde_json::json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+        "name": "search", "arguments": { "file": file.to_str().unwrap(), "query": "plan" } } }))
+    .unwrap();
+    assert_eq!(search["result"]["isError"], false, "{search}");
+
+    // Errors keep the self-correcting envelope and are flagged isError.
+    let missing = rpc(serde_json::json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
+        "name": "inspect", "arguments": { "file": tmp.path().join("nope.dcast").to_str().unwrap() } } }))
+    .unwrap();
+    assert_eq!(missing["result"]["isError"], true);
+    assert_eq!(missing["result"]["structuredContent"]["ok"], false);
+    assert!(missing["result"]["structuredContent"]["error"]["hint"].is_string());
+
+    let unknown = rpc(serde_json::json!({ "jsonrpc": "2.0", "id": 6, "method": "nope" })).unwrap();
+    assert_eq!(unknown["error"]["code"], -32601);
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
 }
