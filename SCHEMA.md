@@ -183,7 +183,7 @@ A `<video>`/`<audio>` with a fetchable source keeps its `src` (packed as `dcast:
 Both `domcast-format::sanitize` (Rust) and `@domcast/player` (JS) MUST enforce identically:
 - **Forbidden element tags (dropped with subtree):** `script`, `noscript`, `object`, `embed`, `applet`, `base`, `frame`, `frameset`
 - **Forbidden `<meta>`:** any `<meta>` with `http-equiv` matching `refresh` or `content-security-policy` (case-insensitive)
-- **Forbidden attributes:** any attribute starting with `on` (e.g., `onclick`, `onerror`, `onload`), `srcdoc` on `<iframe>`
+- **Forbidden attributes:** any attribute starting with `on` (e.g., `onclick`, `onerror`, `onload`), `autofocus` (page behaviour; focus is recorded state), `srcdoc` on `<iframe>`
 - **Forbidden URI schemes** in `href`, `src`, `xlink:href`, `action`, `formaction`, `poster`, `data`, CSS `url(...)`: `javascript:`, `vbscript:`, `data:text/html`
 - **Iframe replay sandbox:** `<iframe sandbox="allow-same-origin">` (NEVER `allow-scripts`), with injected `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline' blob: data:; img-src blob: data:; font-src blob: data:; media-src blob: data:;">`.
 

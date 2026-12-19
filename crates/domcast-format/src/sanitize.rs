@@ -67,7 +67,9 @@ pub fn is_forbidden_attr(tag: &str, attr_name: &str) -> bool {
     if lower == "srcdoc" {
         return true;
     }
-    false
+    // Page behaviour, not state: a replay runs none (focus is recorded as `ptr` focus/fv), and a
+    // player would only trigger the browser's blocked-autofocus warnings.
+    lower == "autofocus"
 }
 
 pub fn is_uri_attr(attr_name: &str) -> bool {

@@ -880,3 +880,12 @@ fn verifier_flags_unpacked_urls_in_image_set_import_and_src() {
         assert!(v.iter().any(|v| v.code == "EXTERNAL_CSS_URL"), "{css}: {v:?}");
     }
 }
+
+/// A replay runs no page behaviour: `autofocus` is stripped like event handlers (focus itself
+/// is recorded state).
+#[test]
+fn sanitizer_strips_autofocus() {
+    assert!(is_forbidden_attr("input", "autofocus"));
+    assert!(is_forbidden_attr("input", "AutoFocus"));
+    assert!(!is_forbidden_attr("input", "placeholder"));
+}
