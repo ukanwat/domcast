@@ -3,7 +3,9 @@
    Instrument Sans headings at 400, Source Serif 4 body at 300, #f2f2f2 page, rounded gradient
    cards holding a framed window on a photo wallpaper, pill tab bars, 3-up feature grids.
    Fonts are self-hosted (bundled under /domcast/_astro/). */
-@import "@fontsource-variable/geist";
+@import "@fontsource-variable/ibm-plex-sans";
+@import "@fontsource/ibm-plex-mono/400.css";
+@import "@fontsource/ibm-plex-mono/500.css";
 @import "@fontsource-variable/geist-mono";
 
 :root {
@@ -471,3 +473,24 @@ em { color: var(--accent); font-weight: 600; font-style: normal; }
 .avail { font-size: 12.5px !important; }
 .card-cap { font-size: 13.5px; line-height: 1.6; }
 .card-cap b { font-family: var(--sans); }
+
+/* Final type and shape: IBM Plex Sans (headings and body) and IBM Plex Mono (the mono hints),
+   normal tracking, headings at 600; corners cut to 4–6 px everywhere. */
+:root {
+  --sans: "IBM Plex Sans Variable", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+h1, h2, .final h2, .try h3 { font-family: var(--sans) !important; font-weight: 600; letter-spacing: -0.01em; }
+h1 { font-size: 54px; } h2 { font-size: 38px; }
+em { font-weight: 600; }
+.hero-panel, .card { border-radius: 6px !important; }
+.win, .lid, .host-frame, .term-pane { border-radius: 5px !important; }
+.lid { border-radius: 8px 8px 0 0 !important; }
+.laptop .screen, .host-player { border-radius: 3px 3px 0 0 !important; }
+.host-player { border-radius: 4px !important; }
+.mode-pill, .tabbar, .install, .pill-btn, .copy, .install .copy, .demo-tip, .demo-nav button, .faq summary::after { border-radius: 4px !important; }
+.tabbar button { border-radius: 3px !important; }
+.demo-progress i { border-radius: 1px !important; }
+@media (max-width: 860px) { h1 { font-size: 36px; } h2 { font-size: 28px; } }
+/* The nav keeps its original look: wordmark and [ docs ] [ github ] in Geist Mono. */
+.nav .wordmark, .nav .nav-link.mono { font-family: "Geist Mono Variable", ui-monospace, Menlo, monospace !important; }

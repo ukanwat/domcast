@@ -52,8 +52,9 @@ kill $chrome_pid 2>/dev/null || true
 cut=$("$domcast" inspect "$out/stripe.dcast" --json | node -e '
   const d = JSON.parse(require("fs").readFileSync(0));
   const click = d.clicks[0].t_ms, find = d.markers.find((m) => m.name === "find").t; // markers use t, clicks t_ms
-  if (!(find - 1300 > click + 20)) { console.error("no load wait to cut", click, find); process.exit(1); }
-  process.stdout.write(`${(click + 20) / 1000}s..${(find - 1300) / 1000}s`);')
+  // the pointer is still between the click and the find mark (agent.cjs moves after marking)
+  if (!(find - 600 > click + 20)) { console.error("no load wait to cut", click, find); process.exit(1); }
+  process.stdout.write(`${(click + 20) / 1000}s..${(find - 600) / 1000}s`);')
 "$domcast" edit "$out/stripe.dcast" --in-place --cut "$cut" --force --json >/dev/null
 
 # 1b. The product demo: a guided walkthrough with a mark per step (the marks become the tooltips),

@@ -23,8 +23,10 @@ async function click(page, loc) { await clickEl(page, loc); }
   await page.waitForLoadState('domcontentloaded');
   await page.locator('pre').first().waitFor({ state: 'visible', timeout: 15000 }).catch(() => {});
   await wait(1200);
-  await moveTo(page, 700, 420);
+  // Mark first, then move: make.sh cuts the load wait up to just before this mark, so the
+  // pointer must still be at rest there (a move split by the cut would jump).
   dc('mark', 'find', '--label', 'Find the server code', '--session', 'stripe');
+  await moveTo(page, 700, 420);
   for (let i = 0; i < 14; i++) { await page.mouse.wheel(0, 60); await wait(70); }
   await wait(1500);
   const code = page.locator('pre').first();

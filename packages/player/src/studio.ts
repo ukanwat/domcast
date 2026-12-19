@@ -129,6 +129,7 @@ export function attachStudio(el: HTMLElement & { player: DomcastPlayer | null },
       const q = ev[2];
       if (q.k === "d") down = true;
       if (q.k === "u" || q.k === "c") down = false;
+      if (!q.x && !q.y) continue; // (0,0) is "no pointer yet", not a position
       const last = samples[samples.length - 1];
       if (last && ev[0] - last.t < 4) { last.x = q.x; last.y = q.y; last.down = down; continue; }
       samples.push({ t: ev[0], x: q.x, y: q.y, down });
