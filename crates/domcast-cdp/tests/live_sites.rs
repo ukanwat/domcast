@@ -24,6 +24,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const PLAYER_MIN_JS: &str = include_str!("../../domcast-cli/assets/player.min.js");
+/// Pixel tiles + synced media: shipped next to the player, loaded for recordings that need it.
+const MEDIA_MIN_JS: &str = include_str!("../../domcast-cli/assets/media.min.js");
 const W: u32 = 1280;
 const H: u32 = 800;
 const SANITIZED: &[&str] = &["script", "noscript", "object", "embed", "applet", "base", "frame", "frameset"];
@@ -425,7 +427,7 @@ async fn run_site(site: &Site, out: &Path) -> SiteResult {
     std::fs::write(out.join(format!("{}.dcast", site.name)), &bytes).unwrap();
     let end_ms = archive.doc.meta.duration_ms;
     // `verify --browser`: what a viewer would see fails nothing.
-    let browser_check = match domcast_cdp::verify_in_browser(&archive, &bytes, PLAYER_MIN_JS).await {
+    let browser_check = match domcast_cdp::verify_in_browser(&archive, &bytes, &format!("{MEDIA_MIN_JS}\n{PLAYER_MIN_JS}")).await {
         Ok(b) if b.passed => "ok".to_string(),
         Ok(b) => format!(
             "FAIL fonts={:?} broken={:?} console={:?} page={:?}",
@@ -451,6 +453,7 @@ html, body {{ margin: 0; padding: 0; width: {W}px; height: {H}px; overflow: hidd
     let mut routes = HashMap::new();
     routes.insert("/".to_string(), ("text/html; charset=utf-8".to_string(), html.into_bytes()));
     routes.insert("/player.min.js".to_string(), ("application/javascript".to_string(), PLAYER_MIN_JS.as_bytes().to_vec()));
+    routes.insert("/media.min.js".to_string(), ("application/javascript".to_string(), MEDIA_MIN_JS.as_bytes().to_vec()));
     routes.insert("/r.dcast".to_string(), ("application/octet-stream".to_string(), bytes));
     let server = EphemeralServer::start(routes).await.unwrap();
     let chrome = launch_chrome(&ChromeLaunchOpts { viewport_w: W, viewport_h: H, ..Default::default() }).await.unwrap();

@@ -29,6 +29,8 @@ pub struct TransportEvent {
     pub method: String,
     pub params: Value,
     pub session: Option<String>,
+    /// Wire position of the event on its connection (0 when the transport does not track it).
+    pub seq: u64,
 }
 
 impl TransportEvent {
@@ -37,6 +39,7 @@ impl TransportEvent {
             method: method.into(),
             params,
             session: None,
+            seq: 0,
         }
     }
 
@@ -46,6 +49,7 @@ impl TransportEvent {
             method: method.into(),
             params,
             session: Some(session.into()),
+            seq: 0,
         }
     }
 }
@@ -88,6 +92,20 @@ pub trait CdpTransport: MaybeSend + MaybeSync {
         method: &str,
         params: Value,
     ) -> impl Future<Output = Result<Value, TransportError>> + MaybeSend;
+
+    /// Like [`Self::send`], but the result is handed back only after every event received
+    /// before the response (CDP delivers a connection's events and responses in order) has
+    /// been processed by the event loop. State reads use it, so the engine sees a read together
+    /// with every change reported before it. Transports that cannot observe that order (or
+    /// push-style hosts that deliver in order themselves) may keep this default.
+    fn send_ordered(
+        &self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> impl Future<Output = Result<Value, TransportError>> + MaybeSend {
+        self.send(session, method, params)
+    }
 
     /// Next event for the recorded page; `None` once the transport is closed.
     ///

@@ -164,9 +164,7 @@ fn state_reads_stream_kf_diffs_and_self_check() {
     // as drift (the event-driven path missed it).
     page.body[0].2 = "silent".into();
     assert_eq!(tick(&mut engine, &mut page, 1500), 1, "heartbeat read");
-    // Drift only once no event explained it within the window.
-    assert_eq!(engine.read_stats().drift, 0, "still explainable");
-    tick(&mut engine, &mut page, 2600);
+    // No event before the read marked it: drift, decided by order (no window, no clock).
     assert_eq!(engine.read_stats().drift, 1);
 
     let fin = engine.finalize_commands();
@@ -406,4 +404,47 @@ fn a_move_read_in_two_batches_is_never_duplicated() {
         assert!(html.contains(r#"<div id="b"><section>"#), "@{t}: {html}");
     }
     let _ = DcastArchive::new;
+}
+
+/// Drift is decided by wire order: a change whose DOM event precedes the heartbeat read's
+/// response is explained (not drift); the same change with no event before the response is.
+#[test]
+fn drift_is_decided_by_event_order_not_time() {
+    for event_before_response in [true, false] {
+        let mut page = Page { body: vec![(10, "p", "a".into())], input_value: String::new() };
+        let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
+        let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+        let setup = engine.setup_commands();
+        answer(&mut engine, &mut page, setup, 0);
+        tick(&mut engine, &mut page, 10);
+        tick(&mut engine, &mut page, 60);
+        assert!(engine.has_keyframe());
+
+        // The page adds a paragraph; the heartbeat read starts with nothing pending.
+        page.body.push((40, "p", "added".into()));
+        let mut q = engine.tick(2000);
+        while !q.is_empty() {
+            let cmd = q.remove(0);
+            if matches!(cmd.followup, Followup::StructureA) && event_before_response {
+                // On the wire the insertion event precedes this response: it is handled first.
+                let ins = json!({ "parentNodeId": 6, "previousNodeId": 10, "node": { "nodeId": 40, "backendNodeId": 40, "nodeType": 1, "localName": "p", "childNodeCount": 1 } });
+                engine.handle_event("DOM.childNodeInserted", &ins, 2000);
+            }
+            let r = match cmd.followup {
+                Followup::StructureA => Some(page.document()),
+                Followup::Values => Some(page.snapshot()),
+                Followup::Metrics => Some(json!({})),
+                _ => None,
+            };
+            let more = match &r {
+                Some(r) => engine.handle_response(cmd.followup, Ok(r), 2000),
+                None => engine.handle_response(cmd.followup, Err(()), 2000),
+            };
+            for (i, c) in more.into_iter().enumerate() {
+                q.insert(i, c);
+            }
+        }
+        let drift = engine.read_stats().drift;
+        assert_eq!(drift, if event_before_response { 0 } else { 1 }, "event before response: {event_before_response}");
+    }
 }
