@@ -250,6 +250,37 @@ pub struct Have {
 mod tests {
     use super::*;
 
+    /// `<prefix>NAME<sep>0xNN;` lines of a source: the frame types it declares.
+    fn frame_types(src: &str, prefix: &str, sep: &str) -> Vec<(String, u8)> {
+        src.lines()
+            .filter_map(|l| {
+                let (name, id) = l.strip_prefix(prefix)?.split_once(sep)?;
+                Some((name.to_string(), u8::from_str_radix(id.strip_prefix("0x")?.strip_suffix(';')?, 16).ok()?))
+            })
+            .collect()
+    }
+
+    /// Two messages with one id would each be read as the other, and nothing else would say so
+    /// (two branches once both took 0x0A). Read from the sources, so a new type is covered.
+    #[test]
+    fn frame_types_are_unique_and_the_player_has_the_same() {
+        let rust = frame_types(include_str!("frame.rs"), "pub const ", ": u8 = ");
+        assert!(rust.contains(&("KF".into(), KF)) && rust.len() >= 25, "{rust:?}");
+        let live = concat!(env!("CARGO_MANIFEST_DIR"), "/../../packages/player/src/live.ts");
+        let player = frame_types(&std::fs::read_to_string(live).expect(live), "const ", " = ");
+        assert!(player.len() >= 24, "{player:?}");
+        for all in [&rust, &player] {
+            for (i, (name, id)) in all.iter().enumerate() {
+                if let Some((other, _)) = all[..i].iter().find(|(_, o)| o == id) {
+                    panic!("{name} and {other} are both {id:#04x}");
+                }
+            }
+        }
+        for t in &player {
+            assert!(rust.contains(t), "the player's {} = {:#04x} is not frame.rs's", t.0, t.1);
+        }
+    }
+
     #[test]
     fn header_roundtrip_and_gzip_sniffing() {
         let small = encode_json(EVENTS, 7, &serde_json::json!([[1, "vp", {"w": 1, "h": 2, "dpr": 1.0}]]));
