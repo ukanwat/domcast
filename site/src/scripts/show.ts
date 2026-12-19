@@ -218,7 +218,7 @@ export function mountShow(root: HTMLElement) {
 
   tabs.forEach((t, i) => t.addEventListener("click", () => chapter(i)));
   // Arrow keys move between chapters when a tab has focus.
-  root.querySelector(".chapters")!.addEventListener("keydown", (e) => {
+  root.querySelector("[role=tablist]")!.addEventListener("keydown", (e) => {
     const k = (e as KeyboardEvent).key;
     if (k !== "ArrowRight" && k !== "ArrowLeft") return;
     e.preventDefault();
