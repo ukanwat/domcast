@@ -41,6 +41,9 @@ export interface LiveMediaStats {
   /** Audio runs played, and how often playback restarted after running dry. */
   runs: number;
   underruns: number;
+  /** Sound that landed later than the largest playout delay (1 s) allows: skipped, never played
+   *  out of time (a run played late lands on top of the next ones). */
+  late: number;
   /** Current playout delay (ms) from the audio anchor's cushion. */
   delayMs: number;
   /** The audio output's own latency (ms): sound is heard this long after it is played. */
@@ -130,7 +133,7 @@ export function createLiveMedia(host: LiveMediaHost) {
   const runs: Array<AudPayload & { t: number }> = [];
   const refs = new Map<string, number>();
   const ref = (a?: string): void => void (a && refs.set(a, (refs.get(a) || 0) + 1));
-  const stats: LiveMediaStats = { decoded: 0, shown: 0, skipped: 0, runs: 0, underruns: 0, delayMs: 0, outputMs: 0 };
+  const stats: LiveMediaStats = { decoded: 0, shown: 0, skipped: 0, runs: 0, underruns: 0, late: 0, delayMs: 0, outputMs: 0 };
   let epoch = -1;
   let indexed = 0;
   let indexedMedia = 0;
@@ -138,6 +141,8 @@ export function createLiveMedia(host: LiveMediaHost) {
   let gain: GainNode | null = null;
   let adec: AudioDecoder | null = null;
   let aconf = "";
+  /** Times (ms) of the packets given to the audio decoder whose output has not come yet. */
+  const sent: number[] = [];
   let feedingAudio = false;
   /** Audio time (s) at which engine time 0 plays; the cushion it was set with (s). */
   let anchor: number | null = null;
@@ -258,6 +263,7 @@ export function createLiveMedia(host: LiveMediaHost) {
         if (!adec || adec.state === "closed" || conf !== aconf) {
           adec?.close();
           aconf = conf;
+          sent.length = 0;
           adec = new AudioDecoder({ output: play, error: (e) => console.error(`domcast: live audio failed to decode: ${e.message}`) });
           adec.configure({ codec: r.codec, sampleRate: r.sr, numberOfChannels: r.ch });
         }
@@ -265,6 +271,7 @@ export function createLiveMedia(host: LiveMediaHost) {
         try {
           for (let o = 0, i = 0; o + 2 <= v.length; i++) {
             const n = v[o] | (v[o + 1] << 8);
+            sent.push(r.t + i * r.f);
             adec.decode(new EncodedAudioChunk({ type: "key", timestamp: (r.t + i * r.f) * 1000, duration: r.f * 1000, data: v.subarray(o + 2, o + 2 + n) }));
             o += 2 + n;
           }
@@ -280,7 +287,10 @@ export function createLiveMedia(host: LiveMediaHost) {
 
   const play = (ad: AudioData): void => {
     const c = ctx!;
-    const t = ad.timestamp / 1000;
+    // Each packet decodes to one output, in order: its time is the packet's. (The decoder's own
+    // output timestamps run on from the first one by decoded duration, ignoring the inputs':
+    // after one dropped or skipped run every later run would play behind its time.)
+    const t = sent.shift() ?? ad.timestamp / 1000;
     const buf = c.createBuffer(ad.numberOfChannels, ad.numberOfFrames, ad.sampleRate);
     let sound = false;
     for (let ch = 0; ch < ad.numberOfChannels; ch++) {
@@ -307,6 +317,11 @@ export function createLiveMedia(host: LiveMediaHost) {
       stats.underruns++;
       later(0.005 - spare + 0.02);
       at = anchor + t / 1000;
+      if (at - c.currentTime < 0.005) {
+        stats.late++;
+        schedule();
+        return;
+      }
     } else {
       // A while with room to spare in every run: give back the spare (lower delay).
       room = Math.min(room, spare);
@@ -325,7 +340,7 @@ export function createLiveMedia(host: LiveMediaHost) {
     const src = c.createBufferSource();
     src.buffer = buf;
     src.connect(gain!);
-    src.start(Math.max(at, c.currentTime));
+    src.start(at);
     stats.runs++;
     tap()?.("a", t, heardAt(t), buf.getChannelData(0));
     schedule();

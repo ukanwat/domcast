@@ -260,7 +260,8 @@ pub struct TileCapture {
     casting: bool,
     iso_ctx: Option<i64>,
     dpr: f64,
-    scrollbar: f64,
+    /// The window's width in CSS px (`innerWidth`: the layout viewport with its scrollbar).
+    view_w: f64,
     seq: u64,
     inflight: Option<InFlight>,
     queued: Option<Pending>,
@@ -285,7 +286,7 @@ impl TileCapture {
             casting: false,
             iso_ctx: None,
             dpr: 1.0,
-            scrollbar: 0.0,
+            view_w: 0.0,
             seq: 0,
             inflight: None,
             queued: None,
@@ -301,12 +302,12 @@ impl TileCapture {
     /// The opaque elements of the newest engine state (top document). Starts the screencast
     /// when the first appears and stops it when none are left, so pages without pixel
     /// elements cost nothing.
-    /// `dpr` is the page's device pixel ratio, `scrollbar` the vertical scrollbar gutter (CSS
-    /// px) the layout reserves.
-    pub fn set_targets(&mut self, targets: &[Target], iso_ctx: Option<i64>, dpr: f64, scrollbar: f64, now_ms: u64) -> Vec<TileCmd> {
+    /// `dpr` is the page's device pixel ratio, `view_w` the window's width in CSS px (0 if
+    /// unknown: the document's `clientWidth` stands in).
+    pub fn set_targets(&mut self, targets: &[Target], iso_ctx: Option<i64>, dpr: f64, view_w: f64, now_ms: u64) -> Vec<TileCmd> {
         self.iso_ctx = iso_ctx;
         self.dpr = if dpr > 0.0 { dpr } else { 1.0 };
-        self.scrollbar = scrollbar.max(0.0);
+        self.view_w = view_w.max(0.0);
         self.tracks.retain(|id, _| targets.iter().any(|t| t.id == *id));
         for t in targets {
             self.tracks.entry(t.id).or_insert_with(|| Track::new(t.backend, t.video));
@@ -438,9 +439,13 @@ impl TileCapture {
                 let num = |k: &str| vv.and_then(|v| v.get(k)).and_then(Value::as_f64);
                 let scroll_now = vv.map(|_| (num("pageX").unwrap_or(0.0), num("pageY").unwrap_or(0.0)));
                 // The window's width in CSS px (the space of the quads): frames and screenshots
-                // cover it, so their scale is image width / this. (Screencast metadata's
-                // `deviceWidth` is not reliable under emulation.)
-                let css_w = num("clientWidth").map(|w| w + self.scrollbar).unwrap_or(inf.frame.device_w);
+                // cover it, so their scale is image width / this. It is the viewport the engine
+                // knows, not the document's `clientWidth` plus a scrollbar width: a page that
+                // hides its scrollbar (a modal sets `overflow: hidden`) or reserves a gutter
+                // changes those, not the window (Commons' video dialog read 1295 for a 1280 px
+                // window, which sent every frame through a 2 s screenshot). (Screencast
+                // metadata's `deviceWidth` is not reliable under emulation.)
+                let css_w = if self.view_w > 0.0 { self.view_w } else { num("clientWidth").unwrap_or(inf.frame.device_w) };
                 self.last_processed_ms = Some(now_ms);
                 let mut cmds = self.process(inf, scroll_now, css_w);
                 cmds.extend(self.tick(now_ms));
@@ -884,6 +889,41 @@ mod tests {
             };
             q.extend(tc.on_response(c.followup, res.as_ref(), now));
         }
+    }
+
+    /// The frame's scale is image width / the window's CSS width (the viewport), never the
+    /// document's `clientWidth` plus a scrollbar: a page that reserves or drops a gutter (a modal
+    /// sets `overflow: hidden`, `scrollbar-gutter: stable`) changes those, not the window. Read
+    /// that way, a 1280 px window measured 1295 on Commons' video dialog and every frame went
+    /// through a full-page screenshot (~0.3 frames/s: the video stayed black).
+    #[test]
+    fn a_page_gutter_never_sends_dpr1_frames_through_screenshots() {
+        let mut tc = TileCapture::new(TileOpts { fps: 1000, ..Default::default() }, Box::new(RawFactory));
+        tc.set_targets(&[Target { id: 7, backend: 7, video: true }], None, 1.0, 100.0, 0);
+        let mut shots = 0;
+        let mut frames = 0;
+        for (i, client_w) in [100.0, 85.0, 115.0, 100.0].into_iter().enumerate() {
+            let now = 10 + i as u64 * 40;
+            let img = png_frame(100, 100, |x, y| if (20..60).contains(&x) && (40..60).contains(&y) { [i as u8 * 50, 0, 0] } else { [0, 0, 255] });
+            let p = json!({ "data": img, "sessionId": 1,
+                "metadata": { "deviceWidth": 100.0, "deviceHeight": 100.0, "scrollOffsetX": 0.0, "scrollOffsetY": 0.0, "offsetTop": 0.0 } });
+            let mut q: std::collections::VecDeque<TileCmd> = tc.on_frame(&p, now).into();
+            while let Some(c) = q.pop_front() {
+                let res = match c.method {
+                    "DOM.getBoxModel" => Some(quad(20.0, 40.0, 40.0, 20.0)),
+                    "Page.getLayoutMetrics" => Some(json!({ "cssVisualViewport": { "pageX": 0.0, "pageY": 0.0, "clientWidth": client_w } })),
+                    "Page.captureScreenshot" => {
+                        shots += 1;
+                        None
+                    }
+                    _ => None,
+                };
+                q.extend(tc.on_response(c.followup, res.as_ref(), now));
+            }
+            frames += tc.take_frames().len();
+        }
+        assert_eq!(shots, 0, "a DPR-1 frame is its own pixels");
+        assert_eq!(frames, 4, "every changed frame is encoded");
     }
 
     #[test]
