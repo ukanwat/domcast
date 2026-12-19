@@ -64,16 +64,44 @@ pub const INTERACTION_JS: &str = r#"(() => {
   addEventListener('resize', () => send({ k: 'v' }), o);
 })();"#;
 
-/// `callFunctionOn` body reading a sheet owner's live CSSOM (`this` = `<style>`/`<link>`).
-pub(crate) const READ_OWNED_SHEET_FN: &str = "function(){try{const s=this.sheet;if(!s)return null;return {t:Array.from(s.cssRules,r=>r.cssText).join('\\n'),b:s.href||this.ownerDocument.baseURI}}catch(e){return null}}";
+/// CSSOM serializer (JS) used only for sheets mutated through the CSSOM. Chrome's `cssText`
+/// loses `var()` shorthands that are followed by a longhand override in the same rule
+/// (`background: var(--x); background-size: 4px` serializes `background-image: ;`), so
+/// declaration blocks with empty values are rebuilt from `getPropertyValue(shorthand)` where
+/// the browser can still provide it.
+macro_rules! ser_js {
+    () => {
+        "const SH=['background','background-position','border','border-top','border-right','border-bottom','border-left','border-width','border-style','border-color','border-radius','border-image','border-block','border-inline','border-block-start','border-block-end','border-inline-start','border-inline-end','margin','margin-block','margin-inline','padding','padding-block','padding-inline','inset','inset-block','inset-inline','font','font-variant','flex','flex-flow','grid','grid-area','grid-template','grid-row','grid-column','gap','outline','overflow','transition','animation','list-style','text-decoration','text-emphasis','place-items','place-content','place-self','columns','column-rule','mask','scroll-margin','scroll-padding','container','offset','overscroll-behavior','contain-intrinsic-size','white-space'];\
+         const imp=(st,p)=>st.getPropertyPriority(p)?' !important':'';\
+         const decls=st=>{const t=st.cssText;if(!/:\\s*;/.test(t))return t;const out=[];for(const sh of SH){const v=st.getPropertyValue(sh);if(v&&v.includes('var('))out.push(sh+': '+v+imp(st,sh)+';');}for(let i=0;i<st.length;i++){const p=st[i];const v=st.getPropertyValue(p);if(v!=='')out.push(p+': '+v+imp(st,p)+';');}return out.join(' ');};\
+         const ser=rules=>Array.from(rules,r=>{if(r.selectorText!==undefined&&r.style){const inner=r.cssRules&&r.cssRules.length?' '+ser(r.cssRules):'';return r.selectorText+' { '+decls(r.style)+inner+' }';}if(r.cssRules&&!r.style){const t=r.cssText;return t.slice(0,t.indexOf('{'))+'{\\n'+ser(r.cssRules)+'\\n}';}return r.cssText;}).join('\\n');\
+         const sheetOf=(n,i)=>typeof i==='number'?(n.adoptedStyleSheets||[])[i]:n.sheet;\
+         const baseOf=(n,s)=>s.href||(n.ownerDocument||n).baseURI;"
+    };
+}
 
-/// `callFunctionOn` body reading `adoptedStyleSheets[i]` of a document or shadow root.
-pub(crate) const READ_ADOPTED_SHEET_FN: &str = "function(i){try{const s=this.adoptedStyleSheets[i];if(!s)return null;const d=this.ownerDocument||this;return {t:Array.from(s.cssRules,r=>r.cssText).join('\\n'),b:d.baseURI}}catch(e){return null}}";
+/// `callFunctionOn` body: CSSOM text of `this.sheet` (owner element) or
+/// `this.adoptedStyleSheets[i]` (document / shadow root). Returns `{t, b}` (text, base URL).
+pub(crate) const READ_SHEET_FN: &str = concat!(
+    "function(i){try{",
+    ser_js!(),
+    "const s=sheetOf(this,i);if(!s)return null;return {t:ser(s.cssRules),b:baseOf(this,s)};}catch(e){return null}}"
+);
 
-/// `callFunctionOn` body reading a form control's live state.
-pub(crate) const READ_FIELD_FN: &str = "function(){const t=(this.localName||'').toLowerCase();return {tag:t,type:(this.type||'').toLowerCase(),v:typeof this.value==='string'?this.value:null,c:typeof this.checked==='boolean'?this.checked:null,s:typeof this.selectedIndex==='number'?this.selectedIndex:null}}";
-
-pub(crate) const READ_SCROLL_FN: &str = "function(){return [this.scrollLeft||0,this.scrollTop||0]}";
+/// `callFunctionOn` body: checks the sheet's source text `src` against its live CSSOM by
+/// top-level rule count (source re-parsed in the isolated world). `{ok:true}` = the source is
+/// exact; otherwise the CSSOM was changed before we saw it and `{ok:false, t, b}` carries the
+/// CSSOM text. Cross-origin sheets (unreadable `cssRules`) cannot be scripted, so their source
+/// is exact.
+pub(crate) const VERIFY_SHEET_FN: &str = concat!(
+    "function(src,i){try{",
+    ser_js!(),
+    "const s=sheetOf(this,i);if(!s)return {ok:true};let rules;try{rules=s.cssRules}catch(e){return {ok:true}}\
+     let imports=0;for(const r of rules){if(r.styleSheet!==undefined&&r.href!==undefined)imports++;}\
+     const c=new CSSStyleSheet();try{c.replaceSync(src)}catch(e){}\
+     if(c.cssRules.length===rules.length-imports)return {ok:true};\
+     return {ok:false,t:ser(rules),b:baseOf(this,s)};}catch(e){return {ok:true}}}"
+);
 
 /// `callFunctionOn` body reading canvas pixels (fails for tainted canvases).
 pub(crate) const READ_CANVAS_FN: &str = "function(){try{if(!this.width||!this.height)return null;return {d:this.toDataURL('image/webp',0.85),w:this.width,h:this.height}}catch(e){return null}}";

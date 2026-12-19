@@ -43,7 +43,7 @@ pub use client::{CdpClient, CdpError, CdpEvent};
 #[cfg(feature = "native")]
 pub use guide::{GuideError, GuideOpts, GuideReport, export_markdown_guide};
 #[cfg(feature = "native")]
-pub use recorder::{CdpRecorder, RecorderError, WsTransport};
+pub use recorder::{CdpRecorder, RecordReport, RecorderError, WsTransport};
 #[cfg(feature = "native")]
 pub use render::{RenderError, RenderOpts, RenderReport, VideoFormat, render_video};
 #[cfg(feature = "native")]

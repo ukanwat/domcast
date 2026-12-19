@@ -5,7 +5,11 @@
 
 use super::transport::MaybeSend;
 use crate::assets::{collect_external_subresource_urls, infer_mime, rewrite_archive_assets};
-use domcast_format::{DcastArchive, DcastDocument, DcastEvent, DcastMeta, FLAG_HAS_TRACE, FLAG_SANITIZED};
+use domcast_format::{
+    DcastArchive, DcastDocument, DcastEvent, DcastMeta, DomNode, EventPayload, FLAG_HAS_TRACE,
+    FLAG_SANITIZED, FrameSnapshot, KfEvent, reconstruct_at,
+};
+use std::hash::{Hash, Hasher};
 use std::collections::{BTreeMap, HashMap};
 
 /// Receives a recording incrementally.
@@ -16,11 +20,88 @@ use std::collections::{BTreeMap, HashMap};
 ///   `dcast://a/<hash>` is the sink's job, using the bytes from `on_asset`).
 /// - `on_asset`: exact bytes for a URL the page loaded (or a `canvas:<hash>` key referenced by a
 ///   `can` event). The same key may arrive again with newer bytes; last wins.
-/// - `on_end`: called once with the final metadata (pages, markers, duration); nothing follows.
+/// - `on_end`: called once with the final metadata (pages, markers, duration) and the page's
+///   final state `(epoch, frame)` read at stop. Replaying the stream must reproduce that
+///   frame; sinks can verify it (see [`ArchiveSink`]). Nothing follows.
 pub trait EventSink: MaybeSend {
     fn on_event(&mut self, event: DcastEvent);
     fn on_asset(&mut self, key: &str, mime: &str, bytes: Vec<u8>);
-    fn on_end(&mut self, meta: DcastMeta);
+    fn on_end(&mut self, meta: DcastMeta, final_state: Option<(u32, FrameSnapshot)>);
+}
+
+/// Result of replaying a recording against the page's final state.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct SelfCheck {
+    /// Replay matched the final state (before any correction).
+    pub ok: bool,
+    pub expected_nodes: usize,
+    pub replayed_nodes: usize,
+    pub structure_match: bool,
+    pub text_match: bool,
+    /// A corrective keyframe was appended so the file ends in the true state.
+    pub corrected: bool,
+}
+
+/// (node count, order-sensitive structure hash, text hash) of a tree.
+fn fingerprint(tree: &DomNode) -> (usize, u64, u64) {
+    fn walk(n: &DomNode, count: &mut usize, s: &mut impl Hasher, t: &mut impl Hasher) {
+        *count += 1;
+        n.id().hash(s);
+        match n {
+            DomNode::Element { tag, attrs, children, .. } => {
+                tag.hash(s);
+                attrs.hash(s);
+                children.len().hash(s);
+                for c in children {
+                    walk(c, count, s, t);
+                }
+            }
+            DomNode::ShadowRoot { children, sheets, .. } => {
+                "#s".hash(s);
+                sheets.hash(s);
+                for c in children {
+                    walk(c, count, s, t);
+                }
+            }
+            DomNode::Text { id, text } | DomNode::Comment { id, text } => {
+                (id, text).hash(t);
+            }
+            DomNode::Doctype { name, .. } => name.hash(s),
+            DomNode::Frame { frame, .. } => walk(&frame.tree, count, s, t),
+        }
+    }
+    let (mut count, mut s, mut t) = (
+        0,
+        std::collections::hash_map::DefaultHasher::new(),
+        std::collections::hash_map::DefaultHasher::new(),
+    );
+    walk(tree, &mut count, &mut s, &mut t);
+    (count, s.finish(), t.finish())
+}
+
+/// Replays `doc` to its end with domcast-format's reconstructor and compares with the final
+/// state. On mismatch, appends a corrective keyframe.
+fn self_check(doc: &mut DcastDocument, epoch: u32, frame: FrameSnapshot) -> SelfCheck {
+    doc.events.sort_by_key(|e| e.t);
+    let end = doc.events.last().map(|e| e.t).unwrap_or(0).max(doc.meta.duration_ms);
+    let expected = fingerprint(&frame.tree);
+    let replayed = reconstruct_at(doc, end)
+        .ok()
+        .filter(|vd| vd.epoch == epoch)
+        .map(|vd| fingerprint(&vd.to_frame_snapshot().tree));
+    let mut check = SelfCheck {
+        expected_nodes: expected.0,
+        replayed_nodes: replayed.map(|r| r.0).unwrap_or(0),
+        structure_match: replayed.is_some_and(|r| r.0 == expected.0 && r.1 == expected.1),
+        text_match: replayed.is_some_and(|r| r.2 == expected.2),
+        ..Default::default()
+    };
+    check.ok = check.structure_match && check.text_match;
+    if !check.ok {
+        doc.events.push(DcastEvent::new(end, EventPayload::Kf(KfEvent { epoch, frame })));
+        check.corrected = true;
+    }
+    check
 }
 
 #[derive(Debug, Clone)]
@@ -36,6 +117,7 @@ pub struct ArchiveSink {
     events: Vec<DcastEvent>,
     assets: HashMap<String, Asset>,
     meta: Option<DcastMeta>,
+    final_state: Option<(u32, FrameSnapshot)>,
 }
 
 impl ArchiveSink {
@@ -47,20 +129,24 @@ impl ArchiveSink {
         self.assets.contains_key(key)
     }
 
-    /// The finished recording (empty if `on_end` has not been called).
+    /// The finished recording (empty if `on_end` has not been called), self-checked against
+    /// the final page state.
     pub fn take(&mut self) -> Option<PendingArchive> {
         let meta = self.meta.take()?;
+        let mut doc = DcastDocument {
+            v: 1,
+            meta,
+            assets: BTreeMap::new(),
+            audio: Vec::new(),
+            events: std::mem::take(&mut self.events),
+        };
+        let self_check = self.final_state.take().map(|(epoch, frame)| self_check(&mut doc, epoch, frame));
         Some(PendingArchive {
-            archive: DcastArchive::new(DcastDocument {
-                v: 1,
-                meta,
-                assets: BTreeMap::new(),
-                audio: Vec::new(),
-                events: std::mem::take(&mut self.events),
-            }),
+            archive: DcastArchive::new(doc),
             assets: std::mem::take(&mut self.assets),
             cookies: None,
             user_agent: None,
+            self_check,
         })
     }
 }
@@ -82,8 +168,9 @@ impl EventSink for ArchiveSink {
         }
     }
 
-    fn on_end(&mut self, meta: DcastMeta) {
+    fn on_end(&mut self, meta: DcastMeta, final_state: Option<(u32, FrameSnapshot)>) {
         self.meta = Some(meta);
+        self.final_state = final_state;
     }
 }
 
@@ -96,6 +183,8 @@ pub struct PendingArchive {
     /// `Cookie` header of the recorded page, for an authenticated fetch fallback.
     pub cookies: Option<String>,
     pub user_agent: Option<String>,
+    /// Replay of the stream vs. the page's final state (`None` if no final state was read).
+    pub self_check: Option<SelfCheck>,
 }
 
 impl PendingArchive {

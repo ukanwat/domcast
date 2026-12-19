@@ -92,6 +92,13 @@ impl CdpTransport for WsTransport {
     }
 }
 
+/// Stop-time verification and capture cost of a recording.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RecordReport {
+    pub self_check: Option<crate::engine::SelfCheck>,
+    pub reads: crate::engine::ReadStats,
+}
+
 /// Active recording of one page.
 pub struct CdpRecorder {
     session: Arc<RecordingSession<WsTransport>>,
@@ -157,7 +164,7 @@ impl CdpRecorder {
         let run_task = tokio::spawn(async move { runner.run().await });
         let ticker = session.clone();
         let tick_task = tokio::spawn(async move {
-            let mut every = tokio::time::interval(Duration::from_millis(100));
+            let mut every = tokio::time::interval(Duration::from_millis(50));
             loop {
                 every.tick().await;
                 ticker.tick().await;
@@ -206,14 +213,31 @@ impl CdpRecorder {
 
     /// Finishes the recording and returns the sanitized archive. A launched Chrome is shut
     /// down; an attached browser and its tab are left open (only our CDP session closes).
-    pub async fn stop(mut self) -> Result<DcastArchive, RecorderError> {
-        // Let in-flight interaction/mutation events land, then stop the event loop.
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        self.session.tick().await;
+    pub async fn stop(self) -> Result<DcastArchive, RecorderError> {
+        Ok(self.stop_with_report().await?.0)
+    }
+
+    /// Like [`stop`](Self::stop), also returning the stop-time self-check and state-read
+    /// statistics.
+    pub async fn stop_with_report(mut self) -> Result<(DcastArchive, RecordReport), RecorderError> {
+        // Let in-flight events land, then stop the event loop; `finish` does a final state read.
+        tokio::time::sleep(Duration::from_millis(100)).await;
         for t in self.tasks.drain(..) {
             t.abort();
         }
         let mut pending = self.session.finish().await;
+        let report = RecordReport {
+            self_check: pending.self_check.clone(),
+            reads: self.session.read_stats().await,
+        };
+        if let Some(check) = &report.self_check
+            && !check.ok
+        {
+            eprintln!(
+                "domcast: warning: replay drifted from the page ({} vs {} nodes, text match: {}); appended a corrective keyframe",
+                check.replayed_nodes, check.expected_nodes, check.text_match
+            );
+        }
         fetch_missing(&mut pending).await;
         let archive = pending.finalize()?;
 
@@ -221,7 +245,7 @@ impl CdpRecorder {
         if let Some(chrome) = self.chrome.take() {
             chrome.shutdown().await;
         }
-        Ok(archive)
+        Ok((archive, report))
     }
 }
 

@@ -454,10 +454,24 @@ struct PlayArgs {
 #[derive(Args)]
 struct VerifyArgs {
     /// Input .dcast archive
-    input: PathBuf,
+    #[arg(required_unless_present = "live")]
+    input: Option<PathBuf>,
     /// Also replay in headless Chrome to check images, fonts, console/CSP errors, and seek latency
     #[arg(long)]
     browser: bool,
+    /// Record URL (or the attached --cdp tab when URL is omitted) for --duration and check that
+    /// replaying the recording reproduces the page's final DOM (node count, structure, text)
+    #[arg(long, value_name = "URL", num_args = 0..=1, default_missing_value = "")]
+    live: Option<String>,
+    /// Recording length for --live
+    #[arg(long, default_value = "3s")]
+    duration: String,
+    /// Existing browser for --live
+    #[arg(long)]
+    cdp: Option<String>,
+    /// Tab on --cdp for --live: target id or URL/title substring
+    #[arg(long)]
+    target: Option<String>,
 }
 
 #[derive(Args)]
@@ -782,7 +796,7 @@ async fn cmd_rec(
         eprintln!("finalizing recording...");
     }
 
-    let mut archive = recorder.stop().await.map_err(|e| {
+    let (mut archive, report) = recorder.stop_with_report().await.map_err(|e| {
         CliError::browser("RECORD_STOP_FAILED", e.to_string(), "Retry the recording.")
     })?;
 
@@ -832,6 +846,8 @@ async fn cmd_rec(
                 "clicks": summary.clicks.len(),
                 "markers": summary.markers.len(),
                 "assets": summary.stats.assets,
+                "self_check": report.self_check,
+                "capture": report.reads,
             }))
             .unwrap()
         );
@@ -1914,8 +1930,79 @@ async fn cmd_play(args: PlayArgs) -> Result<(), CliError> {
     play::run_play_server(args.input, args.wrapper, args.port, args.open, args.watch).await
 }
 
+/// `domcast verify --live`: record, then check the stream replays to the page's final state.
+async fn cmd_verify_live(args: VerifyArgs, json_mode: bool) -> Result<(), CliError> {
+    let url = args.live.clone().filter(|u| !u.is_empty());
+    if url.is_none() && args.cdp.is_none() {
+        return Err(CliError::bad_args(
+            "LIVE_NEEDS_TARGET",
+            "--live needs a URL or an existing browser via --cdp",
+            "Use `domcast verify --live https://example.com` or `domcast verify --live --cdp 9222`.",
+        ));
+    }
+    let duration = parse_duration_ms(&args.duration)?;
+    let recorder = CdpRecorder::start(RecordOpts {
+        emulate: args.cdp.is_none(),
+        url: url.clone(),
+        cdp_endpoint: args.cdp.clone(),
+        target: args.target.clone(),
+        ..Default::default()
+    })
+    .await
+    .map_err(session::recorder_start_error)?;
+    tokio::time::sleep(Duration::from_millis(duration)).await;
+    let (archive, report) = recorder.stop_with_report().await.map_err(|e| {
+        CliError::browser("RECORD_STOP_FAILED", e.to_string(), "Retry the verification.")
+    })?;
+    let violations = verify_invariants(&archive);
+    let replay_ok = report.self_check.as_ref().is_some_and(|c| c.ok);
+    let ok = replay_ok && violations.is_empty();
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": ok,
+                "url": archive.doc.meta.url,
+                "self_check": report.self_check,
+                "capture": report.reads,
+                "violations": violations,
+            }))
+            .unwrap()
+        );
+    } else if let Some(c) = &report.self_check {
+        println!(
+            "verify --live {}: replay {} ({} / {} nodes, structure {}, text {}), {} state reads avg {:.1} ms max {} ms",
+            archive.doc.meta.url,
+            if c.ok { "matches" } else { "DRIFTED" },
+            c.replayed_nodes,
+            c.expected_nodes,
+            c.structure_match,
+            c.text_match,
+            report.reads.reads,
+            report.reads.total_ms as f64 / report.reads.reads.max(1) as f64,
+            report.reads.max_ms
+        );
+    }
+    if !ok {
+        return Err(CliError::policy(
+            "LIVE_REPLAY_DRIFT",
+            format!(
+                "replay does not reproduce the final page state (self_check={:?}, violations={})",
+                report.self_check,
+                violations.len()
+            ),
+            "Report the URL: the recorder's state diff or the reconstructor disagree.",
+        ));
+    }
+    Ok(())
+}
+
 async fn cmd_verify(args: VerifyArgs, json_mode: bool) -> Result<(), CliError> {
-    let archive = read_archive(&args.input)?;
+    if args.live.is_some() {
+        return cmd_verify_live(args, json_mode).await;
+    }
+    let input = args.input.clone().unwrap_or_default();
+    let archive = read_archive(&input)?;
     let violations = verify_invariants(&archive);
     let sanitized = (archive.flags & FLAG_SANITIZED) != 0;
 
@@ -1955,7 +2042,7 @@ async fn cmd_verify(args: VerifyArgs, json_mode: bool) -> Result<(), CliError> {
     } else {
         println!(
             "verify {}: sanitized={} violations={} {}",
-            args.input.display(),
+            input.display(),
             sanitized,
             violations.len(),
             if let Some(ref br) = browser_report {

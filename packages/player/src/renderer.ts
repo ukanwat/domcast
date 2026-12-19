@@ -459,6 +459,24 @@ export class DcastRenderer {
       this.setViewport(frame.vp);
       this.colorScheme = frame.colorScheme || this.dcast.meta.colorScheme || "light";
       this.iframe.style.background = this.colorScheme === "dark" ? "#0d1117" : "#fff";
+      // A frame's `prefers-color-scheme` follows its iframe element's used color-scheme, so the
+      // recorded scheme applies whatever the host page's or viewer's preference is.
+      this.iframe.style.colorScheme = this.colorScheme;
+    }
+
+    // The document mode comes only from parsing: a doctype inserted later never leaves quirks
+    // mode. Re-create the document so it parses in the recorded mode.
+    const tree = frame.tree;
+    const wantsStandards =
+      !!tree && tree[1] === "#doc" && ((tree[3] as DomNode[] | undefined) || []).some((c) => c[1] === "#d");
+    if ((doc.compatMode === "CSS1Compat") !== wantsStandards) {
+      try {
+        doc.open();
+        doc.write(`${wantsStandards ? "<!DOCTYPE html>" : ""}<html><head></head><body></body></html>`);
+        doc.close();
+      } catch {
+        // Keep the existing document if it cannot be rewritten
+      }
     }
 
     const head = this.ensureSafeHead(doc);
@@ -544,6 +562,17 @@ export class DcastRenderer {
       const built = this.buildNode(doc, rootTree, undefined, isRoot, pendingFrames, adoptedMap);
       if (built) body.appendChild(built);
     }
+
+    // The recorded color scheme, ahead of the page's own color-scheme meta (the first wins);
+    // the CSP meta stays the head's first child.
+    const docHead = doc.head || head;
+    docHead.querySelector("meta[data-dc-scheme]")?.remove();
+    const schemeMeta = doc.createElement("meta");
+    schemeMeta.setAttribute("name", "color-scheme");
+    schemeMeta.setAttribute("content", frame.colorScheme || this.colorScheme);
+    schemeMeta.setAttribute("data-dc-scheme", "");
+    const cspMeta = docHead.querySelector('meta[http-equiv="Content-Security-Policy"]');
+    docHead.insertBefore(schemeMeta, cspMeta ? cspMeta.nextSibling : docHead.firstChild);
 
     // Apply document-level adoptedStyleSheets in exact order
     const docAdoptedIds = frame.adoptedSheets || [...adoptedMap.keys()];

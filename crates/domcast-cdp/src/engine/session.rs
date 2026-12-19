@@ -100,6 +100,10 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
         let _ = self.execute(cmds).await;
     }
 
+    pub async fn read_stats(&self) -> super::core::ReadStats {
+        self.engine.lock().await.read_stats().clone()
+    }
+
     pub async fn has_keyframe(&self) -> bool {
         self.engine.lock().await.has_keyframe()
     }

@@ -482,6 +482,7 @@ dependencies = [
  "domcast-format",
  "futures-util",
  "hex",
+ "image",
  "regex",
  "reqwest",
  "serde",
