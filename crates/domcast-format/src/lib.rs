@@ -7,7 +7,9 @@ pub mod sanitize;
 pub mod schema;
 pub mod selector;
 pub mod state;
+pub mod urls;
 
+pub use urls::{ElementIndex, SrcsetCandidate, UrlAttr, format_srcset, is_self_contained_url, parse_srcset, subresource_attr};
 pub use codec::{DcastArchive, DcastError, HEADER_LEN, Result};
 pub use sanitize::{
     FORBIDDEN_TAGS, SanitizeStats, URI_ATTRS, css_has_forbidden_uri, extract_css_urls,

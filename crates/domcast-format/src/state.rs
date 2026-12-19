@@ -1854,16 +1854,32 @@ pub fn verify_invariants(archive: &DcastArchive) -> Vec<InvariantViolation> {
     }
 
     // Walk events for security & offline subresource invariants.
+    let mut elements = crate::urls::ElementIndex::default();
     for ev in &doc.events {
         match &ev.payload {
             EventPayload::Kf(kf) => {
+                elements.add_tree(&kf.frame.tree);
                 verify_frame_invariants(doc, &kf.frame, ev.t, &mut violations);
             }
             EventPayload::Mut(m) => {
                 for add in &m.add {
+                    elements.add_tree(&add.n);
                     verify_node_invariants(doc, &add.n, ev.t, &mut violations);
                 }
                 for (id, name, val) in &m.attr {
+                    if let Some(v) = val {
+                        let unpacked: Vec<String> = match elements.subresource_attr(*id, name) {
+                            crate::urls::UrlAttr::None => Vec::new(),
+                            crate::urls::UrlAttr::Single => vec![v.clone()],
+                            crate::urls::UrlAttr::Srcset => crate::urls::parse_srcset(v).into_iter().map(|c| c.url).collect(),
+                        };
+                        for u in unpacked.iter().filter(|u| !crate::urls::is_self_contained_url(u)) {
+                            violations.push(InvariantViolation::new(
+                                "EXTERNAL_SUBRESOURCE_URL",
+                                format!("@{:.2}s node n{id} sets {name}='{u}' (not a packed asset)", ev.t as f64 / 1000.0),
+                            ));
+                        }
+                    }
                     if is_forbidden_attr("", name) {
                         violations.push(InvariantViolation::new(
                             "FORBIDDEN_ATTR",
@@ -1994,24 +2010,17 @@ fn verify_node_invariants(
                 if k.eq_ignore_ascii_case("style") {
                     verify_css_invariants(doc, v, t_ms, violations);
                 }
-                // Check external subresource URLs (allowing `<a href>` and `<area href>`).
-                if is_subresource_attr(&lower_tag, k, attrs, *ns) {
-                    if k.eq_ignore_ascii_case("srcset") {
-                        for part in v.split(',') {
-                            let u = part.split_whitespace().next().unwrap_or("");
-                            if is_external_http_url(u) {
-                                violations.push(InvariantViolation::new(
-                                    "EXTERNAL_SUBRESOURCE_URL",
-                                    format!("@{:.2}s <{tag} srcset> references '{u}'", t_ms as f64 / 1000.0),
-                                ));
-                            }
-                        }
-                    } else if is_external_http_url(v) {
-                        violations.push(InvariantViolation::new(
-                            "EXTERNAL_SUBRESOURCE_URL",
-                            format!("@{:.2}s <{tag} {k}> references '{v}'", t_ms as f64 / 1000.0),
-                        ));
-                    }
+                // Subresource URLs must be packed or self-contained (navigation URLs load nothing).
+                let unpacked: Vec<String> = match crate::urls::subresource_attr(&lower_tag, &k.to_ascii_lowercase(), *ns) {
+                    crate::urls::UrlAttr::None => Vec::new(),
+                    crate::urls::UrlAttr::Single => vec![v.clone()],
+                    crate::urls::UrlAttr::Srcset => crate::urls::parse_srcset(v).into_iter().map(|c| c.url).collect(),
+                };
+                for u in unpacked.iter().filter(|u| !crate::urls::is_self_contained_url(u)) {
+                    violations.push(InvariantViolation::new(
+                        "EXTERNAL_SUBRESOURCE_URL",
+                        format!("@{:.2}s <{tag} {k}> references '{u}' (not a packed asset)", t_ms as f64 / 1000.0),
+                    ));
                 }
                 verify_dcast_refs_in_str(doc, v, t_ms, violations);
             }
@@ -2035,38 +2044,6 @@ fn verify_node_invariants(
             verify_frame_invariants(doc, frame, t_ms, violations);
         }
         DomNode::Doctype { .. } | DomNode::Text { .. } | DomNode::Comment { .. } => {}
-    }
-}
-
-fn is_subresource_attr(
-    lower_tag: &str,
-    attr: &str,
-    attrs: &BTreeMap<String, String>,
-    ns: Option<Namespace>,
-) -> bool {
-    let k = attr.to_ascii_lowercase();
-    match lower_tag {
-        "img" | "source" => matches!(k.as_str(), "src" | "srcset"),
-        "video" => matches!(k.as_str(), "src" | "poster"),
-        "audio" => k == "src",
-        "link" => {
-            if k != "href" {
-                return false;
-            }
-            attrs
-                .iter()
-                .find(|(ak, _)| ak.eq_ignore_ascii_case("rel"))
-                .map(|(_, rel)| {
-                    rel.split_whitespace()
-                        .any(|tok| tok.eq_ignore_ascii_case("stylesheet") || tok.eq_ignore_ascii_case("icon") || tok.eq_ignore_ascii_case("preload"))
-                })
-                .unwrap_or(false)
-        }
-        "image" | "use" => {
-            (ns == Some(Namespace::Svg) || lower_tag == "image" || lower_tag == "use")
-                && matches!(k.as_str(), "href" | "xlink:href")
-        }
-        _ => false,
     }
 }
 

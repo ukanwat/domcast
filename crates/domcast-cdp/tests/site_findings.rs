@@ -119,3 +119,68 @@ slot.addEventListener('click', (e) => {
     let end = reconstruct_at(&archive.doc, archive.doc.meta.duration_ms).unwrap();
     assert!(!end.nodes.contains_key(&id), "and was replaced afterwards");
 }
+
+/// Every subresource URL in a recording is the packed asset Chrome loaded, or it is gone:
+/// `<link>` of any rel (icon, apple-touch-icon, manifest, preload), and `srcset` candidates.
+/// Nothing in the file makes a replay request anything (no CSP errors in the player).
+#[tokio::test]
+async fn every_subresource_url_is_packed_or_removed() {
+    if find_chrome_binary().is_err() {
+        return;
+    }
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'><rect width='10' height='10' fill='red'/></svg>";
+    let page = r#"<!doctype html><html><head><title>urls</title>
+<link rel="icon" href="/favicon-missing.ico">
+<link rel="apple-touch-icon" href="/touch-missing.png">
+<link rel="manifest" href="/site.webmanifest">
+<link rel="preload" as="image" href="/pre.svg">
+<link rel="prefetch" href="/next-page.html">
+</head><body>
+<img id=pic src="/pre.svg" srcset="data:image/png;base64,iVBORw0KGgo=, /never-loaded-2x.png 2x">
+<a id=nav href="/elsewhere">a link</a>
+</body></html>"#;
+    let server = EphemeralServer::start(routes(&[
+        ("/", "text/html; charset=utf-8", page),
+        ("/pre.svg", "image/svg+xml", svg),
+    ]))
+    .await
+    .unwrap();
+    let recorder = CdpRecorder::start(RecordOpts {
+        url: Some(format!("{}/", server.base_url)),
+        viewport_w: 800,
+        viewport_h: 600,
+        canvas_fps: 0,
+        ..Default::default()
+    })
+    .await
+    .expect("start");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let (archive, _) = recorder.stop_with_report().await.expect("stop");
+
+    let violations = domcast_format::verify_invariants(&archive);
+    assert!(violations.is_empty(), "{violations:?}");
+    let json = serde_json::to_string(&archive.doc).unwrap();
+    for raw in ["favicon-missing", "touch-missing", "site.webmanifest", "next-page.html", "never-loaded-2x"] {
+        if let Some(i) = json.find(raw) {
+            panic!("{raw} left in the recording: ...{}...", &json[i.saturating_sub(300)..(i + 100).min(json.len())]);
+        }
+    }
+    let end = reconstruct_at(&archive.doc, archive.doc.meta.duration_ms).unwrap();
+    let attr = |sel: &str, k: &str| {
+        let id = end.query_selector_all(sel).unwrap()[0];
+        match end.nodes.get(&id) {
+            Some(domcast_format::VNode::Element { attrs, .. }) => attrs.get(k).cloned(),
+            _ => None,
+        }
+    };
+    assert!(
+        attr("link[rel=preload]", "href").is_some_and(|h| h.starts_with("dcast://a/")),
+        "loaded preload is packed: {:?} assets {:?}",
+        attr("link[rel=preload]", "href"),
+        archive.doc.assets.values().map(|a| a.orig_url.clone()).collect::<Vec<_>>()
+    );
+    assert_eq!(attr("link[rel=icon]", "href"), None, "unloaded icon href removed");
+    let srcset = attr("#pic", "srcset").unwrap_or_default();
+    assert!(srcset.starts_with("data:image/png;base64,iVBORw0KGgo="), "data: candidate kept whole: {srcset}");
+    assert_eq!(attr("#nav", "href").as_deref(), Some("/elsewhere"), "navigation URLs load nothing and stay");
+}

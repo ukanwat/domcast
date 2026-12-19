@@ -1,7 +1,8 @@
 use base64::Engine;
 use domcast_format::{
-    ASSET_URL_PREFIX, DcastArchive, DomNode, EventPayload, FrameSnapshot, Namespace,
-    extract_css_urls, is_external_http_url,
+    ASSET_URL_PREFIX, DcastArchive, DomNode, ElementIndex, EventPayload, FrameSnapshot, SrcsetCandidate,
+    UrlAttr, extract_css_urls, format_srcset, is_external_http_url, is_self_contained_url, parse_srcset,
+    subresource_attr,
 };
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
@@ -297,18 +298,13 @@ fn collect_node_urls(node: &DomNode, base: &str, out: &mut HashSet<String>) {
                 let lk = k.to_ascii_lowercase();
                 if lk == "style" {
                     collect_css_urls(v, base, out);
-                } else if is_subresource_attr(&lower_tag, &lk, attrs, *ns) {
-                    if lk == "srcset" {
-                        for part in v.split(',') {
-                            if let Some(u) = part.split_whitespace().next()
-                                && let Some(abs) = resolve_url(u, base)
-                            {
-                                out.insert(abs);
-                            }
-                        }
-                    } else if let Some(abs) = resolve_url(v, base) {
-                        out.insert(abs);
-                    }
+                } else {
+                    let urls: Vec<String> = match subresource_attr(&lower_tag, &lk, *ns) {
+                        UrlAttr::None => Vec::new(),
+                        UrlAttr::Single => vec![v.clone()],
+                        UrlAttr::Srcset => parse_srcset(v).into_iter().map(|c| c.url).collect(),
+                    };
+                    out.extend(urls.iter().filter_map(|u| resolve_url(u, base)));
                 }
             }
             if lower_tag == "style" {
@@ -334,43 +330,9 @@ fn collect_node_urls(node: &DomNode, base: &str, out: &mut HashSet<String>) {
     }
 }
 
-fn is_subresource_attr(
-    lower_tag: &str,
-    lower_attr: &str,
-    attrs: &std::collections::BTreeMap<String, String>,
-    ns: Option<Namespace>,
-) -> bool {
-    match lower_tag {
-        "img" | "source" => matches!(lower_attr, "src" | "srcset"),
-        "video" => matches!(lower_attr, "src" | "poster"),
-        "audio" => lower_attr == "src",
-        "link" => {
-            if lower_attr != "href" {
-                return false;
-            }
-            attrs
-                .iter()
-                .find(|(ak, _)| ak.eq_ignore_ascii_case("rel"))
-                .map(|(_, rel)| {
-                    rel.split_whitespace().any(|tok| {
-                        tok.eq_ignore_ascii_case("stylesheet")
-                            || tok.eq_ignore_ascii_case("icon")
-                            || tok.eq_ignore_ascii_case("preload")
-                    })
-                })
-                .unwrap_or(false)
-        }
-        "image" | "use" => {
-            (ns == Some(Namespace::Svg) || lower_tag == "image" || lower_tag == "use")
-                && matches!(lower_attr, "href" | "xlink:href")
-        }
-        _ => false,
-    }
-}
-
-/// Rewrites every known URL (`url_to_hash`) to `dcast://a/<hash>` and neutralizes any
-/// remaining unreachable external `http(s)://` subresource URLs so the zero-external-URL
-/// structural invariant always holds.
+/// Rewrites every subresource URL to the packed asset Chrome loaded (`dcast://a/<hash>`);
+/// a subresource URL with no packed asset is removed (the one rule of
+/// [`domcast_format::urls`]), so a replay never requests anything.
 pub fn rewrite_archive_assets(
     archive: &mut DcastArchive,
     url_to_hash: &HashMap<String, String>,
@@ -379,6 +341,7 @@ pub fn rewrite_archive_assets(
     let default_base = archive.doc.meta.url.clone();
     let mut visited_imports = HashSet::new();
     let mut style_text_ids = HashSet::new();
+    let mut elements = ElementIndex::default();
     for ev in &archive.doc.events {
         match &ev.payload {
             EventPayload::Kf(kf) => collect_style_text_ids(&kf.frame.tree, false, &mut style_text_ids),
@@ -392,6 +355,11 @@ pub fn rewrite_archive_assets(
     }
 
     for ev in &mut archive.doc.events {
+        match &ev.payload {
+            EventPayload::Kf(kf) => elements.add_tree(&kf.frame.tree),
+            EventPayload::Mut(m) => m.add.iter().for_each(|a| elements.add_tree(&a.n)),
+            _ => {}
+        }
         match &mut ev.payload {
             EventPayload::Kf(kf) => {
                 let base = kf.frame.url.clone();
@@ -425,22 +393,13 @@ pub fn rewrite_archive_assets(
                         &mut visited_imports,
                     );
                 }
-                for (_, name, val) in &mut m.attr {
-                    if let Some(v) = val {
-                        let lk = name.to_ascii_lowercase();
-                        if lk == "style" {
-                            *v = rewrite_css(
-                                v,
-                                &default_base,
-                                url_to_hash,
-                                css_texts_by_url,
-                                &mut visited_imports,
-                            );
-                        } else if lk == "srcset" {
-                            *v = rewrite_srcset(v, &default_base, url_to_hash);
-                        } else if matches!(lk.as_str(), "src" | "poster" | "xlink:href") {
-                            *v = rewrite_single_url(v, &default_base, url_to_hash);
-                        }
+                for (id, name, val) in &mut m.attr {
+                    let Some(v) = val else { continue };
+                    if name.eq_ignore_ascii_case("style") {
+                        *v = rewrite_css(v, &default_base, url_to_hash, css_texts_by_url, &mut visited_imports);
+                    } else {
+                        // An unpacked subresource URL becomes an attribute removal.
+                        *val = rewrite_url_attr(elements.subresource_attr(*id, name), v, &default_base, url_to_hash);
                     }
                 }
             }
@@ -528,33 +487,20 @@ fn rewrite_node(
             ..
         } => {
             let lower_tag = tag.to_ascii_lowercase();
-            // Snapshot attrs for link rel lookup
-            let attrs_clone = attrs.clone();
+            let mut gone = Vec::new();
             for (k, v) in attrs.iter_mut() {
                 let lk = k.to_ascii_lowercase();
                 if lk == "style" {
                     *v = rewrite_css(v, base, url_to_hash, css_texts_by_url, visited_imports);
-                } else if is_subresource_attr(&lower_tag, &lk, &attrs_clone, *ns) {
-                    if lk == "srcset" {
-                        *v = rewrite_srcset(v, base, url_to_hash);
-                    } else if lower_tag == "link" {
-                        // Stylesheets are already captured inline in `frame.sheets`; neutralize external link href
-                        if let Some(hash) = lookup_url_hash(v, base, url_to_hash) {
-                            *v = DcastArchive::asset_url(hash);
-                        } else if is_external_http_url(v) {
-                            v.clear();
-                        }
-                    } else {
-                        *v = rewrite_single_url(v, base, url_to_hash);
-                    }
+                    continue;
+                }
+                match rewrite_url_attr(subresource_attr(&lower_tag, &lk, *ns), v, base, url_to_hash) {
+                    Some(new) => *v = new,
+                    None => gone.push(k.clone()),
                 }
             }
-            // Drop emptied subresource `<link>` hrefs so invariant checks stay clean
-            if lower_tag == "link"
-                && let Some(h) = attrs.get("href")
-                && h.is_empty()
-            {
-                attrs.remove("href");
+            for k in gone {
+                attrs.remove(&k);
             }
             if lower_tag == "style" {
                 for c in children.iter_mut() {
@@ -586,40 +532,30 @@ fn rewrite_node(
     }
 }
 
-fn rewrite_srcset(srcset: &str, base: &str, url_to_hash: &HashMap<String, String>) -> String {
-    let mut parts_out = Vec::new();
-    for part in srcset.split(',') {
-        let trimmed = part.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let mut iter = trimmed.split_whitespace();
-        let Some(url_part) = iter.next() else {
-            continue;
-        };
-        let descriptor: Vec<&str> = iter.collect();
-        let rewritten = rewrite_single_url(url_part, base, url_to_hash);
-        if rewritten.is_empty() {
-            continue;
-        }
-        if descriptor.is_empty() {
-            parts_out.push(rewritten);
-        } else {
-            parts_out.push(format!("{rewritten} {}", descriptor.join(" ")));
-        }
+/// One subresource URL: the packed asset (keeping a `#fragment`, e.g. SVG sprites), a
+/// self-contained URL as is, else `None`.
+fn packed_url(raw: &str, base: &str, url_to_hash: &HashMap<String, String>) -> Option<String> {
+    if is_self_contained_url(raw) {
+        return Some(raw.to_string());
     }
-    parts_out.join(", ")
+    let hash = lookup_url_hash(raw, base, url_to_hash)?;
+    let frag = raw.split_once('#').map(|(_, f)| format!("#{f}")).unwrap_or_default();
+    Some(format!("{}{frag}", DcastArchive::asset_url(hash)))
 }
 
-fn rewrite_single_url(raw: &str, base: &str, url_to_hash: &HashMap<String, String>) -> String {
-    if let Some(hash) = lookup_url_hash(raw, base, url_to_hash) {
-        return DcastArchive::asset_url(hash);
+/// The value an attribute keeps under the URL rule; `None` = remove the attribute.
+fn rewrite_url_attr(kind: UrlAttr, v: &str, base: &str, url_to_hash: &HashMap<String, String>) -> Option<String> {
+    match kind {
+        UrlAttr::None => Some(v.to_string()),
+        UrlAttr::Single => packed_url(v, base, url_to_hash),
+        UrlAttr::Srcset => {
+            let kept: Vec<SrcsetCandidate> = parse_srcset(v)
+                .into_iter()
+                .filter_map(|c| Some(SrcsetCandidate { url: packed_url(&c.url, base, url_to_hash)?, descriptor: c.descriptor }))
+                .collect();
+            (!kept.is_empty()).then(|| format_srcset(&kept))
+        }
     }
-    if is_external_http_url(raw) {
-        // Never leave unresolved external http(s) subresource URLs behind.
-        return String::new();
-    }
-    raw.to_string()
 }
 
 pub fn rewrite_css(

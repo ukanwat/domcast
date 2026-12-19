@@ -470,6 +470,8 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     last_release_t: u64,
 
     captured: HashSet<String>,
+    /// URLs whose latest response was an error (the resource tree still lists their bodies).
+    unsuccessful: HashSet<String>,
     pending_requests: HashMap<String, (String, Option<String>, String)>,
     net: HashMap<String, NetPending>,
 }
@@ -587,6 +589,7 @@ impl<S: EventSink> RecorderEngine<S> {
             last_canvas_t: 0,
             last_release_t: 0,
             captured: HashSet::new(),
+            unsuccessful: HashSet::new(),
             pending_requests: HashMap::new(),
             net: HashMap::new(),
         }
@@ -1112,7 +1115,8 @@ impl<S: EventSink> RecorderEngine<S> {
                 if let Some(n) = self.net.get_mut(&req_id) {
                     n.status = p.pointer("/response/status").and_then(|s| s.as_u64()).unwrap_or(0) as u16;
                 }
-                if !req_id.is_empty() && is_http(&url) {
+                self.note_status(&url, p);
+                if !req_id.is_empty() && is_http(&url) && is_success(p) {
                     let mime = p.pointer("/response/mimeType").and_then(|v| v.as_str()).map(|s| s.to_string());
                     self.pending_requests.insert(req_id, (url, mime, str_at(p, "/type")));
                 }
@@ -1808,6 +1812,14 @@ impl<S: EventSink> RecorderEngine<S> {
     }
 
     /// Drops the live values of a node that left the state.
+    fn note_status(&mut self, url: &str, response: &Value) {
+        if is_success(response) {
+            self.unsuccessful.remove(url);
+        } else {
+            self.unsuccessful.insert(url.to_string());
+        }
+    }
+
     fn forget_values(&mut self, id: u32) {
         self.values.inputs.remove(&id);
         self.values.current_src.remove(&id);
@@ -2478,7 +2490,9 @@ impl<S: EventSink> RecorderEngine<S> {
                 collect_frame_resources(&r["frameTree"], &mut resources);
                 resources
                     .into_iter()
-                    .filter(|(_, url, res_type, _)| is_http(url) && !is_non_asset_type(res_type) && !self.captured.contains(url))
+                    .filter(|(_, url, res_type, _)| {
+                        is_http(url) && !is_non_asset_type(res_type) && !self.captured.contains(url) && !self.unsuccessful.contains(url)
+                    })
                     .map(|(frame_id, url, res_type, mime)| {
                         CdpCommand::new(
                             "Page.getResourceContent",
@@ -2917,7 +2931,8 @@ impl<S: EventSink> RecorderEngine<S> {
             "Network.responseReceived" => {
                 let req = format!("{session}|{}", str_at(p, "/requestId"));
                 let url = str_at(p, "/response/url");
-                if is_http(&url) {
+                self.note_status(&url, p);
+                if is_http(&url) && is_success(p) {
                     let mime = p.pointer("/response/mimeType").and_then(|v| v.as_str()).map(|s| s.to_string());
                     self.pending_requests.insert(req, (url, mime, str_at(p, "/type")));
                 }
@@ -3373,11 +3388,20 @@ fn is_non_asset_type(res_type: &str) -> bool {
     matches!(res_type, "Document" | "Script" | "XHR" | "Fetch" | "WebSocket" | "EventSource")
 }
 
+/// A `Network.responseReceived` whose body is the resource (2xx, or a revalidated 304), not an
+/// error page: only those are what the browser loaded.
+fn is_success(p: &Value) -> bool {
+    let status = p.pointer("/response/status").and_then(|s| s.as_u64()).unwrap_or(0);
+    (200..300).contains(&status) || status == 304
+}
+
 fn collect_frame_resources(frame_tree: &Value, out: &mut Vec<(String, String, String, String)>) {
     let frame_id = str_at(frame_tree, "/frame/id");
     for r in frame_tree.get("resources").and_then(|v| v.as_array()).into_iter().flatten() {
         let url = str_at(r, "/url");
-        if !url.is_empty() {
+        // A failed or cancelled load rendered nothing: it is not an asset.
+        let failed = r.get("failed").and_then(|f| f.as_bool()) == Some(true) || r.get("canceled").and_then(|f| f.as_bool()) == Some(true);
+        if !url.is_empty() && !failed {
             out.push((frame_id.clone(), url, str_at(r, "/type"), str_at(r, "/mimeType")));
         }
     }
