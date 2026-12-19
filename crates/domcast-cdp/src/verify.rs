@@ -4,7 +4,7 @@ use crate::server::EphemeralServer;
 use domcast_format::DcastArchive;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::broadcast;
@@ -274,4 +274,111 @@ html, body {{ margin: 0; padding: 0; width: {w}px; height: {h}px; overflow: hidd
         seek_latency_ms,
         passed,
     })
+}
+
+/// Layout of one node of a replay at a given time: border box in recorded-viewport CSS px,
+/// and (on request) a few computed styles.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct NodeLayout {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub visible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "s")]
+    pub styles: Option<BTreeMap<String, String>>,
+}
+
+/// Lays the recording out at `t_ms` in headless Chrome (the player, 1:1 at the recorded
+/// viewport) and returns the boxes of `ids`. A `.dcast` stores no geometry: layout comes from
+/// the same engine that recorded it.
+pub async fn layout_at(
+    archive: &DcastArchive,
+    dcast_bytes: &[u8],
+    player_js: &str,
+    t_ms: u64,
+    ids: &[u32],
+    with_styles: bool,
+) -> Result<BTreeMap<u32, NodeLayout>, VerifyBrowserError> {
+    let w = archive.doc.meta.viewport.w.max(320);
+    let h = archive.doc.meta.viewport.h.max(240);
+    let html = format!(
+        r#"<!doctype html><html><head><meta charset="utf-8"><link rel="icon" href="data:,"><style>
+html, body {{ margin: 0; padding: 0; width: {w}px; height: {h}px; overflow: hidden; }}
+#mount {{ width: {w}px; height: {h}px; }}
+</style><script src="/player.min.js"></script></head><body><div id="mount"></div><script>
+(async () => {{
+  window.__domcastPlayer = await window.domcast.createPlayer(document.getElementById('mount'), {{ src: '/recording.dcast', fit: 'none' }});
+}})();
+</script></body></html>"#
+    );
+    let mut routes: HashMap<String, (String, Vec<u8>)> = HashMap::new();
+    routes.insert("/".into(), ("text/html; charset=utf-8".into(), html.into_bytes()));
+    routes.insert("/player.min.js".into(), ("application/javascript; charset=utf-8".into(), player_js.as_bytes().to_vec()));
+    routes.insert("/recording.dcast".into(), ("application/octet-stream".into(), dcast_bytes.to_vec()));
+    let server = EphemeralServer::start(routes).await?;
+    let chrome = launch_chrome(&ChromeLaunchOpts {
+        headless: true,
+        viewport_w: w,
+        viewport_h: h,
+        initial_url: Some("about:blank".into()),
+        ..Default::default()
+    })
+    .await?;
+    let result = async {
+        let ws_url = chrome
+            .page_targets()
+            .await?
+            .into_iter()
+            .find(|t| t.target_type == "page" && t.web_socket_debugger_url.is_some())
+            .and_then(|t| t.web_socket_debugger_url)
+            .ok_or_else(|| VerifyBrowserError::PlayerInit("no page target".into()))?;
+        let client = CdpClient::connect(&ws_url).await?;
+        client.call("Page.navigate", json!({ "url": format!("{}/", server.base_url) })).await?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Ok(v) = client.eval_json(None, "Boolean(window.__domcastPlayer)", false, Duration::from_secs(3)).await
+                && v.as_bool() == Some(true)
+            {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(VerifyBrowserError::PlayerInit("timed out waiting for player".into()));
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        let ids_js = serde_json::to_string(ids).unwrap_or_else(|_| "[]".into());
+        let expr = format!(
+            r#"(async () => {{
+  const p = window.__domcastPlayer; let ctx = null;
+  const off = p.onFrame((ms, c) => {{ ctx = c; }});
+  await p.seek({t_ms}); off();
+  const out = {{}};
+  for (const id of {ids_js}) {{
+    const r = p.rect(id); if (!r) continue;
+    const o = {{ x: r.x, y: r.y, w: r.w, h: r.h, visible: r.visible }};
+    if ({with_styles} && ctx) {{
+      let el = ctx.byId(id); if (el && el.nodeType === 3) el = el.parentElement;
+      if (el && el.nodeType === 1) {{
+        const cs = el.ownerDocument.defaultView.getComputedStyle(el);
+        o.s = {{ display: cs.display, position: cs.position, color: cs.color, background: cs.backgroundColor,
+                font: cs.fontSize + ' ' + cs.fontWeight + ' ' + cs.fontFamily.split(',')[0].trim(),
+                opacity: cs.opacity, visibility: cs.visibility, z: cs.zIndex, overflow: cs.overflow }};
+      }}
+    }}
+    out[id] = o;
+  }}
+  return out;
+}})()"#
+        );
+        let v = client.eval_json(None, &expr, true, Duration::from_secs(30)).await?;
+        client.close();
+        let map: BTreeMap<String, NodeLayout> =
+            serde_json::from_value(v).map_err(|e| VerifyBrowserError::PlayerInit(format!("layout result: {e}")))?;
+        Ok(map.into_iter().filter_map(|(k, l)| Some((k.parse().ok()?, l))).collect())
+    }
+    .await;
+    chrome.shutdown().await;
+    server.shutdown();
+    result
 }

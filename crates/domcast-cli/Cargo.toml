@@ -9,6 +9,7 @@ name = "domcast"
 path = "src/main.rs"
 
 [dependencies]
+regex.workspace = true
 domcast-format = { path = "../domcast-format" }
 domcast-opt = { path = "../domcast-opt" }
 domcast-cdp = { path = "../domcast-cdp" }

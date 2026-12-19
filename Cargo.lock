@@ -519,6 +519,7 @@ dependencies = [
  "domcast-format",
  "domcast-opt",
  "futures-util",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",

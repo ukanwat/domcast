@@ -571,7 +571,7 @@ async fn run(cli: Cli, cfg: CliConfig, json_mode: bool) -> Result<(), CliError> 
         Commands::Patch(args) => cmd_patch(args, force, quiet, json_mode),
         Commands::Edit(args) => cmd_edit(args, force, quiet, json_mode),
         Commands::Concat(args) => cmd_concat(args, force, json_mode),
-        Commands::Inspect(args) => cmd_inspect(args, json_mode),
+        Commands::Inspect(args) => cmd_inspect(args, json_mode).await,
         Commands::Export(args) => cmd_export(args, force, quiet, json_mode).await,
         Commands::Play(args) => cmd_play(args).await,
         Commands::Verify(args) => cmd_verify(args, json_mode).await,
@@ -1469,7 +1469,7 @@ fn cmd_concat(args: ConcatArgs, force: bool, json_mode: bool) -> Result<(), CliE
     Ok(())
 }
 
-fn cmd_inspect(args: InspectArgs, json_mode: bool) -> Result<(), CliError> {
+async fn cmd_inspect(args: InspectArgs, json_mode: bool) -> Result<(), CliError> {
     let archive = read_archive(&args.input)?;
 
     if args.to_playwright {
@@ -1687,10 +1687,35 @@ fn cmd_inspect(args: InspectArgs, json_mode: bool) -> Result<(), CliError> {
                 args.max_chars
             );
         }
-        if json_mode {
-            println!("{}", serde_json::to_string_pretty(&res).unwrap());
+        // Geometry is not stored in a recording: lay the replay out at `t` (same engine).
+        let layout = if args.boxes || args.styles {
+            let ids: Vec<u32> = NODE_REF_RE
+                .captures_iter(&res.content)
+                .filter_map(|c| c[1].parse().ok())
+                .collect::<std::collections::BTreeSet<u32>>()
+                .into_iter()
+                .take(2000)
+                .collect();
+            let bytes = archive.encode().map_err(|e| CliError::bad_args("ENCODE_FAILED", e.to_string(), ""))?;
+            Some(
+                domcast_cdp::layout_at(&archive, &bytes, PLAYER_MIN_JS, t_ms, &ids, args.styles)
+                    .await
+                    .map_err(|e| CliError::browser("LAYOUT_FAILED", e.to_string(), "Boxes come from replaying in Chrome; ensure Chrome is installed."))?,
+            )
         } else {
-            println!("{}", res.content);
+            None
+        };
+        if json_mode {
+            let mut v = serde_json::to_value(&res).unwrap();
+            if let Some(l) = &layout {
+                v["layout"] = serde_json::to_value(l).unwrap();
+            }
+            println!("{}", serde_json::to_string_pretty(&v).unwrap());
+        } else {
+            match &layout {
+                Some(l) => println!("{}", annotate_layout(&res.content, l)),
+                None => println!("{}", res.content),
+            }
         }
         return Ok(());
     }
@@ -1961,6 +1986,31 @@ async fn cmd_play(args: PlayArgs) -> Result<(), CliError> {
         ));
     }
     play::run_play_server(args.input, args.wrapper, args.port, args.open, args.watch).await
+}
+
+/// `[node=n42]` references in `inspect --at` output.
+static NODE_REF_RE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"\[node=n(\d+)\]").unwrap());
+
+/// Appends each node's box (and styles) to its `[node=nN]` reference.
+fn annotate_layout(content: &str, layout: &std::collections::BTreeMap<u32, domcast_cdp::NodeLayout>) -> String {
+    NODE_REF_RE
+        .replace_all(content, |c: &regex::Captures<'_>| {
+            let Some(l) = c[1].parse::<u32>().ok().and_then(|id| layout.get(&id)) else {
+                return c[0].to_string();
+            };
+            let mut out = format!("[node=n{} box={},{} {}x{}", &c[1], l.x.round(), l.y.round(), l.w.round(), l.h.round());
+            if !l.visible {
+                out.push_str(" not-visible");
+            }
+            if let Some(s) = &l.styles {
+                let parts: Vec<String> = s.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                out.push_str(&format!(" style({})", parts.join("; ")));
+            }
+            out.push(']');
+            out
+        })
+        .into_owned()
 }
 
 /// No state was coalesced away beyond the lag bound, the event-driven reads missed nothing, and

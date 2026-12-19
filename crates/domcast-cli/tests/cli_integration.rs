@@ -998,3 +998,24 @@ fn rec_of_an_unreachable_url_fails_unless_error_pages_are_allowed() {
     assert_eq!(out.status.code(), Some(6));
     assert!(v["violations"].as_array().unwrap().iter().any(|x| x["code"] == "ERROR_PAGE"), "{v}");
 }
+
+/// `inspect --at --boxes` shows boxes in text and JSON: geometry comes from laying the replay
+/// out at that time in Chrome (a recording stores none).
+#[test]
+fn inspect_at_boxes_shows_boxes_in_text_and_json() {
+    if domcast_cdp::find_chrome_binary().is_err() {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("sample.dcast");
+    write_sample(&path, false);
+    let out = run(&["inspect", path.to_str().unwrap(), "--at", "0s", "--boxes"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(text.contains(" box="), "{text}");
+    let out = run(&["inspect", path.to_str().unwrap(), "--at", "0s", "--boxes", "--styles", "--json"]);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let layout = v["layout"].as_object().expect("layout");
+    assert!(!layout.is_empty());
+    assert!(layout.values().any(|l| l["w"].as_f64().unwrap_or(0.0) > 0.0 && l["s"]["display"].is_string()), "{v}");
+}

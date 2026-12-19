@@ -839,3 +839,20 @@ fn diff_text_formats_input_changes_without_debug_output() {
     assert!(text.contains("input [n8]: unchecked -> checked"), "{text}");
     assert!(text.contains("input [n9]: option #0 -> option #2"), "{text}");
 }
+
+/// One `mark` is one marker: the summary takes markers from `mark` events (the record), not
+/// from both the events and the `meta.markers` index of them.
+#[test]
+fn one_mark_is_one_marker() {
+    let mut doc = make_base_doc(simple_tree(), vec![]);
+    doc.meta.markers = vec![MarkerEntry { t: 100, name: "step".into(), label: Some("Step 1".into()), target_id: None, data: None }];
+    doc.events.push(DcastEvent::new(
+        100,
+        EventPayload::Mark(MarkEvent { name: "step".into(), label: Some("Step 1".into()), id: None, sel: None, data: None }),
+    ));
+    let s = inspect_summary(&doc);
+    assert_eq!(s.markers.len(), 1, "{:?}", s.markers);
+    // Index-only files (no mark events) still list their markers.
+    doc.events.pop();
+    assert_eq!(inspect_summary(&doc).markers.len(), 1);
+}

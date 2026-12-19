@@ -880,7 +880,9 @@ pub fn inspect_summary(doc: &DcastDocument) -> TimelineSummary {
     let mut clicks = Vec::new();
     let mut console_errors = Vec::new();
     let mut failed_network = Vec::new();
-    let mut markers = doc.meta.markers.clone();
+    // Markers come from the `mark` events (the record); `meta.markers` is only an index of
+    // them, used when a file has no `mark` events.
+    let mut markers = Vec::new();
     let mut keyframes = 0usize;
 
     for ev in &doc.events {
@@ -925,6 +927,9 @@ pub fn inspect_summary(doc: &DcastDocument) -> TimelineSummary {
         }
     }
 
+    if markers.is_empty() {
+        markers = doc.meta.markers.clone();
+    }
     let total_asset_bytes: u64 = doc.assets.values().map(|a| a.len).sum();
     TimelineSummary {
         title: doc.meta.title.clone(),
