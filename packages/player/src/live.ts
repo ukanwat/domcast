@@ -972,12 +972,25 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     let down = false;
     // The local pointer, in replica coordinates (null: outside it).
     let pt: { x: number; y: number; down: boolean } | null = null;
-    // The page changed under a still pointer: what is under it now is hovered, as in a browser.
+    // The page changed under a still pointer: what is under it now is hovered, as in a browser,
+    // down through shadow roots and frames (a frame's element is never the one hovered: what
+    // is under the pointer in its document is, as the pointer's own events say).
     const hoverAt = (): void => {
       const rd = mountEl.querySelector("iframe")?.contentDocument;
       if (!pt || !rd) return;
-      let el = rd.elementFromPoint?.(pt.x, pt.y) ?? null;
-      for (let inner; el?.shadowRoot && (inner = el.shadowRoot.elementFromPoint(pt.x, pt.y)) && inner !== el; ) el = inner;
+      let [x, y] = [pt.x, pt.y];
+      let el = rd.elementFromPoint?.(x, y) ?? null;
+      for (let inner: Element | null | undefined; el; el = inner) {
+        const d = /^i?frame$/i.test(el.tagName) ? (el as HTMLIFrameElement).contentDocument : null;
+        if (d) {
+          const b = el.getBoundingClientRect();
+          const cs = getComputedStyle(el);
+          x -= b.left + el.clientLeft + parseFloat(cs.paddingLeft);
+          y -= b.top + el.clientTop + parseFloat(cs.paddingTop);
+          inner = d.elementFromPoint?.(x, y);
+        } else inner = el.shadowRoot?.elementFromPoint(x, y);
+        if (!inner || inner === el) break;
+      }
       player?.renderer.pointer(el, pt.down);
     };
     // A press says what it was aimed at: the node under the pointer and where in its box, so
@@ -1066,10 +1079,16 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       const r = (type: string, fn: (e: never) => void, passive = true): void => w.addEventListener(type, fn as EventListener, { capture: true, signal, passive });
       const at = (e: MouseEvent): [number, number] => toTop(rd, top, e.clientX, e.clientY);
       // A press on a scrollbar drags the replica's own (its scrolls are sent as offsets).
+      // Only a scrollbar that is there: the strip between the target's padding box and its border,
+      // in its own (untransformed) box. A press elsewhere outside the padding box is the page's
+      // (overflowing text, a stretched link's ::after, a scaled element's edge).
       const onBar = (e: MouseEvent): boolean => {
-        const t = origin(e);
-        const b = t === rd.documentElement ? { left: 0, top: 0 } : t.getBoundingClientRect();
-        return t.clientWidth > 0 && (e.clientX - b.left - t.clientLeft >= t.clientWidth || e.clientY - b.top - t.clientTop >= t.clientHeight);
+        const t = origin(e) as HTMLElement;
+        if (t === rd.documentElement) return e.clientX >= t.clientWidth || e.clientY >= t.clientHeight;
+        const cs = rd.defaultView?.getComputedStyle(t);
+        if (!cs || !(t.offsetWidth > 0)) return false;
+        const bar = (x: number, client: number, offset: number, start: number, end: string): boolean => x >= client && x < offset - start - parseFloat(end) && client < offset - start - parseFloat(end);
+        return bar(e.offsetX, t.clientWidth, t.offsetWidth, t.clientLeft, cs.borderRightWidth) || bar(e.offsetY, t.clientHeight, t.offsetHeight, t.clientTop, cs.borderBottomWidth);
       };
       // Hover and :active are where the viewer's pointer is: local state, at once.
       r("mousemove", (e: MouseEvent) => {
