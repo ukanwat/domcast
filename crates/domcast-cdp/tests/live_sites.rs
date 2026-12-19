@@ -47,10 +47,6 @@ const KNOWN_PIXEL_FAILURES: &[(&str, &str)] = &[
         "shoelace",
         "the table of contents is `position: sticky`: layout is identical live and in the replay (to 0.001 px, rows at fractional offsets), but Chrome composites the sticky element into its own layer in a top-level page and not inside the replay iframe (LayerTree: 1 sticky layer live, 0 in the replay), so glyphs on fractional rows snap 1 px differently (~0.2%)",
     ),
-    (
-        "posthog",
-        "a JS-driven demo starts a 300 ms opacity transition just before the freeze: at the frozen instant the recording puts it ~24 ms in, while the live page shows it about half done; the gap between DevTools' animation freeze and the recording's clock for compositor-run transitions is not resolved (it is not a constant offset: the marquee lines up within 1 px). The site's `verify --browser` also has an intermittent play/seek DOM difference (pre-existing)",
-    ),
 ];
 
 const SANITIZED: &[&str] = &["script", "noscript", "object", "embed", "applet", "base", "frame", "frameset"];
