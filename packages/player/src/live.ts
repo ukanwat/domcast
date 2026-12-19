@@ -1,5 +1,5 @@
 import { decodeAssetBytes } from "./decode";
-import { LateAssets } from "./live-assets";
+import { LateAssets, unquote } from "./live-assets";
 import { LiveState } from "./live-state";
 import { loadMedia, needsMedia } from "./load-media";
 import { type LiveHooks, createPlayer, mountPlayer } from "./player";
@@ -336,6 +336,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       assets.arrived(hash);
       landed();
       if (gated()) gateSoon();
+      holdText(); // (it may have what is held)
     };
     if (old) {
       const renderer = player?.renderer;
@@ -486,9 +487,10 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   // wheel input aimed at it and the local scroll has ended. Then it takes the page's offset,
   // which is the same unless the page itself moved or clamped it.
   /** `pv`: the value this viewer showed right after the op (what the page should ack). */
-  /** An edit is anchored to the text after it (`tail` chars), so typing at the end stays at
+  /** `word`: an input method's.
+   *  An edit is anchored to the text after it (`tail` chars), so typing at the end stays at
    *  the end whatever the page's value is when it is re-applied. */
-  type EditOp = { k: "edit"; s: number; id: number; tail: number; del: number; ins: string; base: string; pv: string };
+  type EditOp = { k: "edit"; s: number; id: number; tail: number; del: number; ins: string; base: string; pv: string; word?: boolean };
   type ScrollOp = { k: "scroll"; s: number; id: number };
   /** An option chosen in the viewer's own picker of a `<select>` (the browser draws pickers). */
   type ChoiceOp = { k: "choice"; s: number; id: number; i: number };
@@ -598,19 +600,84 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     } else if (predictable(active)) keyboard?.focus({ preventScroll: true });
   };
 
-  // Which font draws a character is known only once the page has drawn it: a font here may be a
-  // subset without it, and one the page falls back to is not here at all. So a typed character
-  // the page has not shown yet has its place in the text (value, caret) but is not painted, until
-  // the page's own frame brings it, with the font it needs (`closure`). The rest is as before.
+  // Which font draws a character the page has not shown yet is known here only when the font list
+  // says so with what is here (`faceHere`). Then it is painted at once. Else a font here may be a
+  // subset without it, and one the page falls back to is not here at all: the character has its
+  // place in the text (value, caret) but is not painted, until the page's own frame brings it,
+  // with the font it needs (`closure`). The rest is as before.
+  /** A face of `d` with the blank font's bytes, for the characters `range`. */
+  const blank = (d: Document, family: string, range: string): FontFace => {
+    const face = new (d.defaultView as unknown as typeof globalThis).FontFace(family, Uint8Array.from(atob(BLANK), (c) => c.charCodeAt(0)), { unicodeRange: range });
+    d.fonts.add(face);
+    return face;
+  };
+  /** By document: a canvas that draws with its fonts, over a blank font for all it has not. */
+  const probes = new WeakMap<Document, CanvasRenderingContext2D>();
+  /** Whether the face the page draws `text` in, in `el`, is here and has it. The page takes the
+   *  first family of the list that has it, so each one before must be here whole without it (or
+   *  be known to be nowhere: `dc-none`), and the one that has it must be the one for this weight
+   *  and style. What a family has is the browser's answer, whatever the file: drawn with that
+   *  family over the blank font, it leaves something. */
+  const faceHere = (el: Element, text: string): boolean => {
+    // (An emoji's font is not the list's first that has it.)
+    if (/\p{Emoji_Presentation}|[\u200d\ufe0f]/u.test(text)) return false;
+    const d = el.ownerDocument;
+    const cs = getComputedStyle(el);
+    let x = probes.get(d);
+    if (!x) {
+      blank(d, "dc-blank", "U+0-10FFFF");
+      probes.set(d, (x = d.createElement("canvas").getContext("2d")!));
+    }
+    const rules = [...d.styleSheets].flatMap((s) => {
+      try {
+        return [...s.cssRules].filter((r) => r.constructor.name === "CSSFontFaceRule") as CSSFontFaceRule[];
+      } catch {
+        return [];
+      }
+    });
+    const parts = [...subsets].flatMap(([h, v]) => (v < Infinity ? [assetUrls.get(h)!] : []));
+    // (In either case: `text-transform`.)
+    const chars = [...new Set(text + text.toUpperCase() + text.toLowerCase())];
+    for (const [name] of cs.fontFamily.matchAll(/"(?:\\.|[^"\\])*"|[^\s,][^,]*/g)) {
+      const fam = unquote(name);
+      const mine = rules.filter((r) => unquote(r.style.getPropertyValue("font-family")) === fam);
+      if (!mine.length) return false;
+      if (mine.every((r) => r.cssText.includes('local("dc-none")'))) continue;
+      const font = `${cs.fontStyle} ${cs.fontWeight} 32px ${name}`;
+      if (!d.fonts.check(font, text)) return false;
+      x.font = `${font},dc-blank`;
+      const has = chars.filter((c) => {
+        const m = x.measureText(c);
+        return m.width > 0 || m.actualBoundingBoxAscent + m.actualBoundingBoxDescent > 0;
+      });
+      if (has.length === chars.length)
+        // A platform font is mapped by the faces the page has used: this one is of the text's own
+        // weight and style, or the page may have another.
+        return mine.some((r) => {
+          if ((r.parentStyleSheet?.ownerNode as Element | null)?.hasAttribute("data-dc-base") !== true) return true;
+          const [lo, hi = lo] = r.style.getPropertyValue("font-weight").split(" ").map((w) => ({ normal: 400, bold: 700 })[w] ?? +w);
+          return +cs.fontWeight >= lo && +cs.fontWeight <= hi && (r.style.getPropertyValue("font-style") || "normal").split(" ")[0] === cs.fontStyle.split(" ")[0];
+        });
+      if (has.length || mine.some((r) => r.cssText.includes("dcast://a/") || parts.some((u) => r.cssText.includes(u)))) return false;
+    }
+    return false;
+  };
   /** Inputs with such text: their `style` before and with the blank font put first for it. */
   const holding = new Map<HTMLElement, { chars: string; face: FontFace; was: string | null; now: string | null }>();
   const undrawn = (c: string): boolean => c > "\xff" && (!drawn.has(c) || [...assets.lacks].some(([h, chars]) => chars.includes(c) && inDoc(h)));
   const holdText = (): void => {
     const want = new Map<HTMLElement, string>();
     for (const o of ops) {
-      const el = o.k === "edit" && [...o.ins].some(undrawn) && (rnode(o.id) as HTMLInputElement | null);
+      const fresh = o.k === "edit" ? [...o.ins].filter(undrawn) : [];
+      const el = o.k === "edit" && fresh.length && (rnode(o.id) as HTMLInputElement | null);
+      if (!el) continue;
       // Whole characters as read (a letter and its marks): a browser draws each in one font.
-      if (el) for (const { segment } of new Intl.Segmenter().segment(el.value)) if ([...segment].some(undrawn)) want.set(el, (want.get(el) ?? "") + segment);
+      const segments = new Set(Array.from(new Intl.Segmenter().segment(el.value), (s) => s.segment));
+      const held = [...segments].filter((g) => fresh.some((c) => g.includes(c)) && !faceHere(el, g));
+      // An input method's word goes, and comes back, whole (but for letters the rest has too).
+      const rest = el.value.replace(o.ins, "").toLowerCase();
+      if (held.length && o.word) held.push(...[...o.ins].filter((c) => !rest.includes(c.toLowerCase())));
+      if (held.length) want.set(el, (want.get(el) ?? "") + held.join(""));
     }
     for (const [el, h] of holding) {
       // (A `style` the page wrote meanwhile is the page's.)
@@ -627,8 +694,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       const d = el.ownerDocument;
       // (In either case: `text-transform`.)
       const range = [...new Set(chars + chars.toUpperCase() + chars.toLowerCase())].map((c) => `U+${c.codePointAt(0)!.toString(16)}`).join();
-      const face = new (d.defaultView as unknown as typeof globalThis).FontFace("dc-hold", Uint8Array.from(atob(BLANK), (c) => c.charCodeAt(0)), { unicodeRange: range });
-      d.fonts.add(face);
+      const face = blank(d, "dc-hold", range);
       const was = el.getAttribute("style");
       el.style.setProperty("font-family", `dc-hold,${getComputedStyle(el).fontFamily}`, "important");
       holding.set(el, { chars, face, was, now: el.getAttribute("style") });
@@ -1485,12 +1551,12 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         while (p < from.length - q && p < to.length - q && from[p] === to[p]) p++;
         return { p, q, ins: to.slice(p, to.length - q) };
       };
-      const record = (el: HTMLInputElement | HTMLTextAreaElement, s: number, from: string): void => {
+      const record = (el: HTMLInputElement | HTMLTextAreaElement, s: number, from: string, word = false): void => {
         const id = rid(el);
         const to = el.value;
         if (id === null || from === to) return;
         const { p, q, ins } = splice(from, to, el.selectionEnd);
-        ops.push({ k: "edit", s, id, tail: q, del: from.length - p - q, ins, base: remoteVal.get(id) ?? from, pv: to });
+        ops.push({ k: "edit", s, id, tail: q, del: from.length - p - q, ins, base: remoteVal.get(id) ?? from, pv: to, word });
         pstats.edits.made++;
         reconcile();
       };
@@ -1498,7 +1564,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
        *  page gets it as the text that changed. Text put in place of the selection goes to the
        *  page's own; otherwise it says where it went (`away`: a field that may not be the
        *  focused one). A field no `beforeinput` announced was set whole. */
-      const edit = (el: HTMLInputElement | HTMLTextAreaElement, was?: Field, away = false): void => {
+      const edit = (el: HTMLInputElement | HTMLTextAreaElement, was?: Field, away = false, word = false): void => {
         const id = rid(el);
         const to = el.value;
         const from = was?.v ?? (id !== null && ops.some((o) => o.k === "edit" && o.id === id) ? predicted.get(`edit:${id}`) : remoteVal.get(id!)) ?? "";
@@ -1508,7 +1574,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         const text = to.slice(a, to.length - (from.length - b));
         const own = !away && text && a === was?.a && b === was.b && deepActive(rd) === el;
         now(own ? { k: "text", text } : { k: "text", text, id, sel: [a, b] });
-        record(el, inputSeq, from);
+        record(el, inputSeq, from, word);
       };
       const PREDICTED_INPUT = /^(insertText|insertReplacementText|insertFromPaste|insertFromDrop|insertCompositionText|deleteContentBackward|deleteContentForward)$/;
       r(
@@ -1547,7 +1613,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         if (!hasControl || !predictable(t)) return;
         composingId = null;
         before.delete(t);
-        edit(t, composed);
+        edit(t, composed, false, true);
       });
       r(
         "keydown",

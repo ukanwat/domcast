@@ -26,7 +26,7 @@ function visibleFonts(doc: Document): Map<string, string> {
   return out;
 }
 
-const unquote = (f: string): string => f.trim().replace(/^["']|["']$/g, "").toLowerCase();
+export const unquote = (f: string): string => f.trim().replace(/^["']|["']$/g, "").toLowerCase();
 
 /** Whether visible text (`used`, see visibleFonts) is drawn with this face: its family, its style
  *  (normal or not), a weight in its range, and a character in its `unicode-range` (a browser

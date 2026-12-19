@@ -210,7 +210,8 @@ describe("live: a keyframe of the same document", () => {
     text.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, cancelable: true, composed: true, inputType: "insertReplacementText" }));
     text.value = "banana";
     text.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType: "insertReplacementText" }));
-    expect(sentInputs().slice(-3).map((i) => i.commands ?? i.text ?? i.t)).toEqual([["selectAll"], "keyUp", "banana"]);
+    expect(sentInputs().at(-1)).toEqual({ k: "text", text: "banana" });
+    expect(sentInputs().filter((i) => i.k === "text").length).toBe(1);
   });
 
   it("the page's JS dialog is drawn by the viewer; the answer goes to the page", async () => {
