@@ -121,6 +121,7 @@ function tileCodec(post: (m: CodecOut) => void): (m: CodecIn) => void {
     while (tr.q.length) {
       const idx = tr.q.shift()!;
       try {
+        if (!tr.frames[idx].data) throw new Error("its bytes are not in the file");
         let k = idx;
         while (k > 0 && !tr.frames[k].key) k--;
         if (!tr.dec || tr.dec.state === "closed" || tr.at < k - 1 || tr.at >= idx) {
@@ -286,6 +287,8 @@ class PixelTrack {
     if (!f.tile) {
       const url = f.a && this.host.assetUrls.get(f.a);
       if (url) void this.decoded(idx, url);
+      // (A live stream's may still be on the way.) A file without the bytes can't show it.
+      else if (!this.host.live) this.result({ id: this.id, idx, err: "its image is not in the file" });
       return;
     }
     const why = f.drm ? "Protected video (DRM): not recorded" : !HAS_CODEC ? "Video tile needs WebCodecs" : this.broken;
@@ -298,7 +301,7 @@ class PixelTrack {
         return { key: fr.key, codec: fr.codec, data: u ? await (await fetch(u)).arrayBuffer() : undefined };
       }),
     ).then((frames) => this.codec()({ id: this.id, frames }));
-    void this.sent.then(() => this.codec()({ id: this.id, idx }));
+    void this.sent.then(() => this.codec()({ id: this.id, idx }), (e) => this.result({ id: this.id, idx, err: String(e) }));
   }
 
   /** A codec result for this track. */
@@ -365,7 +368,8 @@ class PixelTrack {
   }
 }
 
-type Host = { v: HTMLVideoElement; el: HTMLElement; at: number; busy: boolean; url?: string; bad?: boolean; wake?: () => void };
+/** `left`: `el` is no longer the video's (its document was rebuilt): ends the wait for its picture. */
+type Host = { v: HTMLVideoElement; el: HTMLElement; at: number; busy: boolean; url?: string; bad?: boolean; wake?: () => void; left?: () => void };
 
 export function create(host: MediaHost): MediaExt {
   const tiles = new Map<string, PixelTrack>();
@@ -386,6 +390,21 @@ export function create(host: MediaHost): MediaExt {
   const trans = new Map<number, Map<string, Transition>>();
   /** Each video's recorded box styles over time, by epoch:id. */
   const vstyles = new Map<string, Array<{ t: number; css: string }>>();
+  /** The box style each video has now: what was set (as it reads back), and what it replaced. */
+  const styled = new WeakMap<Element, { css: string; set: string[][] }>();
+  const applyVstyle = (el: HTMLElement, css: string): void => {
+    const st = el.style, was = styled.get(el);
+    if (was?.css === css && was.set.every(([p, v]) => st.getPropertyValue(p) === v)) return;
+    // The whole state at t, never on top of an earlier one: a property the video no longer has
+    // goes back to what the page's own style says.
+    for (const [p, v, old, prio] of was?.set || []) if (st.getPropertyValue(p) === v) st.setProperty(p, old, prio);
+    const set = css.split(";").filter(Boolean).map((d) => {
+      const i = d.indexOf(":"), p = d.slice(0, i), old = [st.getPropertyValue(p), st.getPropertyPriority(p)];
+      st.setProperty(p, d.slice(i + 1), "important");
+      return [p, st.getPropertyValue(p), ...old];
+    });
+    styled.set(el, { css, set });
+  };
   const addVstyle = (epoch: number, t: number, list: [number, string][] | undefined): void => {
     for (const [id, css] of list || []) {
       const k = `${epoch}:${id}`;
@@ -508,10 +527,13 @@ export function create(host: MediaHost): MediaExt {
       await im.decode?.().catch(() => {});
       // Shown once the element itself has loaded it. (Firefox's decode() right after a new src
       // resolves for the picture before it, still up: a seek ended with the old frame.)
+      // An element whose document went away never loads it, before this or during: the frame goes to
+      // the video's new one instead (`wake`).
+      if (h.el !== el) return URL.revokeObjectURL(url);
+      const left = new Promise<void>((r) => (h.left = r));
       const loaded = new Promise((r) => (el.onload = el.onerror = r));
       el.setAttribute("src", url);
-      await loaded;
-      await (el as HTMLImageElement).decode?.().catch(() => {});
+      await Promise.race([left, loaded.then(() => (el as HTMLImageElement).decode?.()).catch(() => {})]);
       if (h.url) URL.revokeObjectURL(h.url);
       h.url = url;
       h.at = at;
@@ -644,7 +666,9 @@ export function create(host: MediaHost): MediaExt {
           }
         }
       }
-      for (const [key, tr] of trans.get(epoch) || []) {
+      // In the order they started (the recorder may learn of one late): of two on one property the
+      // later one applies, and a Web Animation made later wins.
+      for (const [key, tr] of [...(trans.get(epoch) || [])].sort((a, b) => a[1].t - b[1].t)) {
         const el = host.byId(tr.id) as Element | null;
         let a = running.get(key);
         if (!el || ms < tr.t || ms > tr.t + (tr.delay || 0) + tr.d) {
@@ -667,11 +691,7 @@ export function create(host: MediaHost): MediaExt {
         const [e, id] = key.split(":").map(Number);
         const el = e === epoch ? (host.byId(id) as HTMLElement | null) : null;
         const s = list[lastAt(list, ms)];
-        if (el?.style && s) for (const d of s.css.split(";")) {
-          const i = d.indexOf(":");
-          const [p, v] = [d.slice(0, i), d.slice(i + 1)];
-          if (el.style.getPropertyValue(p) !== v) el.style.setProperty(p, v, "important");
-        }
+        if (el?.style && s) applyVstyle(el, s.css);
       }
       for (const [key, list] of media) {
         const [e, id] = key.split(":").map(Number);
@@ -695,7 +715,10 @@ export function create(host: MediaHost): MediaExt {
           v.src = src;
           hosts.set(key, (h = { v, el, at: -1, busy: false }));
         }
-        h.el = el;
+        if (h.el !== el) {
+          h.el = el;
+          h.left?.();
+        }
         syncMedia(h.v, s, ms, playing, rate, muted);
         touched.set(h, id);
         void frame(h);

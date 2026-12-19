@@ -1,0 +1,32 @@
+<!doctype html>
+<!-- Two views on one place: a WebGL-like animated canvas (1.2 s to 2.4 s only) and a moving DOM
+     view that lies there before and after. A second canvas is never shown. -->
+<meta charset="utf-8">
+<style>
+  body { margin: 0; background: #fff }
+  .view { position: absolute; left: 20px; top: 20px; width: 200px; height: 160px; visibility: hidden }
+  .on { visibility: visible }
+  #dom { background: rgb(0, 90, 200) }
+  #dom i { position: absolute; top: 20px; width: 60px; height: 60px; background: #fff; animation: m .7s linear infinite alternate }
+  @keyframes m { to { transform: translateX(140px) } }
+  #never { position: absolute; left: 260px; top: 20px; opacity: 0 }
+</style>
+<div class="view on" id="dom"><i></i></div>
+<div class="view" id="gl"><canvas id="a" width="200" height="160"></canvas></div>
+<div id="never"><canvas id="b" width="120" height="120"></canvas></div>
+<dialog id="dlg"><button>Close</button></dialog>
+<script>
+  const [a, b] = ['a', 'b'].map((i) => document.getElementById(i).getContext('2d'));
+  let n = 0;
+  setInterval(() => {
+    n++;
+    for (const c of [a, b]) {
+      c.fillStyle = 'rgb(200,30,30)'; c.fillRect(0, 0, 200, 160);
+      c.fillStyle = 'rgb(250,220,40)'; c.fillRect((n * 6) % 140, 40, 50, 50);
+    }
+  }, 40);
+  const show = (id) => { for (const v of document.querySelectorAll('.view')) v.classList.toggle('on', v.id === id); };
+  setTimeout(() => show('gl'), 1200);
+  setTimeout(() => show('dom'), 2400);
+  setTimeout(() => document.getElementById('dlg').showModal(), 2700);
+</script>

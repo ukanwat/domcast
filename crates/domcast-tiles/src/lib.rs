@@ -15,6 +15,8 @@
 //! 2. read each target's content quad (`DOM.getBoxModel`) and the current scroll
 //!    (`Page.getLayoutMetrics`); a quad read after the frame is shifted by the scroll delta
 //!    between the frame (its own metadata) and the read, so window scroll never smears tiles;
+//!    an element the engine does not paint (hidden, transparent, skipped: `checkVisibility()`) has
+//!    no pixels of its own there, only what lies at its place, so it gives none until it paints;
 //! 3. crop the visible part into the element's persistent buffer (parts scrolled out of view
 //!    keep their last pixels), skip unchanged buffers, encode the rest.
 //!
@@ -138,8 +140,10 @@ pub enum TileFollowup {
     Box { seq: u64, id: u32 },
     /// Scroll position after the quads of frame `seq`; the frame is processed now.
     Metrics { seq: u64 },
-    /// Isolated-world handle of a video, for the protection check.
-    DrmNode { id: u32 },
+    /// Isolated-world handle of a target, for what only its own API tells (painted, protected).
+    Node { id: u32 },
+    /// Whether the engine paints the target at frame `seq`.
+    Painted { seq: u64, id: u32 },
     DrmCheck { id: u32 },
     /// Device-pixel screenshot of the viewport (`vw` CSS px wide) for changed targets (id,
     /// content quad in viewport CSS px). Always used, even if newer frames were read since: a
@@ -174,6 +178,16 @@ pub struct Target {
     pub video: bool,
 }
 
+/// A target's isolated-world object.
+#[derive(Debug, Clone, PartialEq)]
+enum Handle {
+    None,
+    Asked,
+    Ready(String),
+    /// It has none (gone, or no isolated world answered).
+    Failed,
+}
+
 struct Track {
     backend: u64,
     video: bool,
@@ -192,6 +206,9 @@ struct Track {
     drm: bool,
     drm_checked_ms: Option<u64>,
     drm_inflight: bool,
+    handle: Handle,
+    /// The engine paints it (as of the last frame read).
+    painted: bool,
     /// Live: coded size as a fraction of `w`x`h` (one of [`SCALES`]), and its pixels.
     scale: f64,
     scaled: Vec<u8>,
@@ -220,6 +237,8 @@ impl Track {
             drm: false,
             drm_checked_ms: None,
             drm_inflight: false,
+            handle: Handle::None,
+            painted: true,
             scale: 1.0,
             scaled: Vec::new(),
             live: false,
@@ -252,11 +271,16 @@ struct Pending {
 struct InFlight {
     frame: Pending,
     quads: BTreeMap<u32, [f64; 4]>,
+    /// Targets the engine does not paint.
+    hidden: Vec<u32>,
 }
 
 /// How often a `<video>` target is re-checked for protection (EME keys are set after load).
 const DRM_RECHECK_MS: u64 = 2000;
 const DRM_FN: &str = "function(){return !!this.mediaKeys}";
+/// The engine's own answer to whether an element paints: `display`, `visibility`, `opacity` (its
+/// own and its ancestors', across shadow trees) and `content-visibility`.
+const PAINTED_FN: &str = "function(){return this.checkVisibility({visibilityProperty:true,opacityProperty:true,contentVisibilityAuto:true})}";
 
 /// Sans-IO tile capture (see the crate docs).
 pub struct TileCapture {
@@ -311,14 +335,20 @@ impl TileCapture {
     /// `dpr` is the page's device pixel ratio, `view_w` the window's width in CSS px (0 if
     /// unknown: the document's `clientWidth` stands in).
     pub fn set_targets(&mut self, targets: &[Target], iso_ctx: Option<i64>, dpr: f64, view_w: f64, now_ms: u64) -> Vec<TileCmd> {
-        self.iso_ctx = iso_ctx;
+        if self.iso_ctx != iso_ctx {
+            // Handles live in the isolated world that made them.
+            self.iso_ctx = iso_ctx;
+            for tr in self.tracks.values_mut() {
+                tr.handle = Handle::None;
+            }
+        }
         self.dpr = if dpr > 0.0 { dpr } else { 1.0 };
         self.view_w = view_w.max(0.0);
         self.tracks.retain(|id, _| targets.iter().any(|t| t.id == *id));
         for t in targets {
             self.tracks.entry(t.id).or_insert_with(|| Track::new(t.backend, t.video));
         }
-        let mut cmds = self.drm_checks(now_ms);
+        let mut cmds = self.element_reads(now_ms);
         if !self.tracks.is_empty() && !self.casting {
             self.casting = true;
             let mut p = json!({ "format": self.opts.format, "everyNthFrame": 1 });
@@ -342,6 +372,9 @@ impl TileCapture {
         self.shot_inflight = false;
         for tr in self.tracks.values_mut() {
             tr.drm_inflight = false;
+            if tr.handle == Handle::Asked {
+                tr.handle = Handle::None;
+            }
         }
     }
 
@@ -355,13 +388,14 @@ impl TileCapture {
         let start = Clock::start();
         for (&id, tr) in self.tracks.iter_mut() {
             if tr.drm {
-                if tr.w > 0 {
+                if tr.w > 0 && tr.painted {
                     self.out.push(drm_frame(id, tr, now_ms));
                 }
                 continue;
             }
             tr.force_key = true;
-            if tr.buf.is_empty() {
+            // (Not painted now: its key frame is the first one it paints.)
+            if tr.buf.is_empty() || !tr.painted {
                 continue;
             }
             if let Some(f) = encode(id, tr, now_ms) {
@@ -402,7 +436,7 @@ impl TileCapture {
     /// Starts reading the queued frame when idle and the frame budget allows; re-checks
     /// videos for protection. Call from the engine's tick too.
     pub fn tick(&mut self, now_ms: u64) -> Vec<TileCmd> {
-        let mut cmds = self.drm_checks(now_ms);
+        let mut cmds = self.element_reads(now_ms);
         let gap = 1000 / u64::from(self.opts.fps.max(1));
         if !self.shot_inflight
             && self.inflight.is_none()
@@ -419,6 +453,10 @@ impl TileCapture {
         if self.last_processed_ms.is_some_and(|l| now_ms < l + gap) {
             return cmds;
         }
+        // A frame waits until each target can be asked whether it paints.
+        if self.tracks.values().any(|tr| tr.handle == Handle::Asked) {
+            return cmds;
+        }
         // The link takes no more for now: the newest frame waits here, uncoded.
         if self.opts.budget.as_ref().is_some_and(|b| b.load(std::sync::atomic::Ordering::Relaxed) == 0) {
             return cmds;
@@ -432,9 +470,12 @@ impl TileCapture {
                 params: json!({ "backendNodeId": tr.backend }),
                 followup: TileFollowup::Box { seq, id },
             });
+            if let Handle::Ready(oid) = &tr.handle {
+                cmds.push(call_on(oid, PAINTED_FN, TileFollowup::Painted { seq, id }));
+            }
         }
         cmds.push(TileCmd { method: "Page.getLayoutMetrics", params: json!({}), followup: TileFollowup::Metrics { seq } });
-        self.inflight = Some(InFlight { frame, quads: BTreeMap::new() });
+        self.inflight = Some(InFlight { frame, quads: BTreeMap::new(), hidden: Vec::new() });
         cmds
     }
 
@@ -506,20 +547,19 @@ impl TileCapture {
                 self.cpu_us += start.elapsed_us();
                 Vec::new()
             }
-            TileFollowup::DrmNode { id } => {
-                match result.and_then(|r| r.pointer("/object/objectId")).and_then(Value::as_str) {
-                    Some(oid) => vec![TileCmd {
-                        method: "Runtime.callFunctionOn",
-                        params: json!({ "objectId": oid, "functionDeclaration": DRM_FN, "returnByValue": true }),
-                        followup: TileFollowup::DrmCheck { id },
-                    }],
-                    None => {
-                        if let Some(tr) = self.tracks.get_mut(&id) {
-                            tr.drm_inflight = false;
-                        }
-                        Vec::new()
-                    }
+            TileFollowup::Node { id } => {
+                let oid = result.and_then(|r| r.pointer("/object/objectId")).and_then(Value::as_str);
+                if let Some(tr) = self.tracks.get_mut(&id) {
+                    tr.handle = oid.map_or(Handle::Failed, |o| Handle::Ready(o.to_string()));
                 }
+                self.tick(now_ms)
+            }
+            TileFollowup::Painted { seq, id } => {
+                let painted = result.and_then(|r| r.pointer("/result/value")).and_then(Value::as_bool);
+                if let (Some(inf), Some(false)) = (self.inflight.as_mut().filter(|_| seq == self.seq), painted) {
+                    inf.hidden.push(id);
+                }
+                Vec::new()
             }
             TileFollowup::DrmCheck { id } => {
                 let drm = result.and_then(|r| r.pointer("/result/value")).and_then(Value::as_bool) == Some(true);
@@ -538,22 +578,28 @@ impl TileCapture {
         std::mem::take(&mut self.out)
     }
 
-    fn drm_checks(&mut self, now_ms: u64) -> Vec<TileCmd> {
+    /// What only the elements themselves tell: their handles, then whether a video is protected.
+    fn element_reads(&mut self, now_ms: u64) -> Vec<TileCmd> {
         let Some(ctx) = self.iso_ctx else {
             return Vec::new();
         };
         let mut cmds = Vec::new();
         for (&id, tr) in self.tracks.iter_mut() {
+            if tr.handle == Handle::None {
+                tr.handle = Handle::Asked;
+                cmds.push(TileCmd {
+                    method: "DOM.resolveNode",
+                    params: json!({ "backendNodeId": tr.backend, "executionContextId": ctx, "objectGroup": "domcast-tiles" }),
+                    followup: TileFollowup::Node { id },
+                });
+            }
+            let Handle::Ready(oid) = &tr.handle else { continue };
             if !tr.video || tr.drm || tr.drm_inflight || tr.drm_checked_ms.is_some_and(|t| now_ms < t + DRM_RECHECK_MS) {
                 continue;
             }
             tr.drm_inflight = true;
             tr.drm_checked_ms = Some(now_ms);
-            cmds.push(TileCmd {
-                method: "DOM.resolveNode",
-                params: json!({ "backendNodeId": tr.backend, "executionContextId": ctx, "objectGroup": "domcast-tiles" }),
-                followup: TileFollowup::DrmNode { id },
-            });
+            cmds.push(call_on(oid, DRM_FN, TileFollowup::DrmCheck { id }));
         }
         cmds
     }
@@ -561,7 +607,12 @@ impl TileCapture {
     fn process(&mut self, inf: InFlight, scroll_now: Option<(f64, f64)>, css_w: f64) -> Vec<TileCmd> {
         let start = Clock::start();
         let mut cmds = Vec::new();
-        let InFlight { frame, quads } = inf;
+        let InFlight { frame, mut quads, hidden } = inf;
+        for (id, tr) in self.tracks.iter_mut() {
+            // (No box: not rendered.)
+            tr.painted = quads.contains_key(id) && !hidden.contains(id);
+        }
+        quads.retain(|id, _| !hidden.contains(id));
         let decoded = (!quads.is_empty())
             .then(|| base64::engine::general_purpose::STANDARD.decode(frame.data.as_bytes()).ok())
             .flatten()
@@ -677,6 +728,14 @@ impl TileCapture {
             p["quality"] = json!(self.opts.quality);
         }
         TileCmd { method: "Page.captureScreenshot", params: p, followup: TileFollowup::Shot { targets, vw, at } }
+    }
+}
+
+fn call_on(object: &str, function: &str, followup: TileFollowup) -> TileCmd {
+    TileCmd {
+        method: "Runtime.callFunctionOn",
+        params: json!({ "objectId": object, "functionDeclaration": function, "returnByValue": true }),
+        followup,
     }
 }
 
@@ -1072,6 +1131,54 @@ mod tests {
         assert!(same.ok() && same.ssim > 0.999, "{same:?}");
         let black = compare_region(&rf, 64, 64, &vec![0; 64 * 64 * 3], 64, 64).unwrap();
         assert!(!black.ok(), "a mostly-dark recording replayed all black must fail: {black:?}");
+    }
+
+    /// An element the page does not paint (a `visibility: hidden` view) has no pixels: what a crop
+    /// at its box shows is whatever lies there. It gives no frames, not at a keyframe either;
+    /// painted again, its next frame is a key frame.
+    #[test]
+    fn an_element_that_is_not_painted_gives_no_frames() {
+        let mut tc = TileCapture::new(TileOpts { fps: 1000, ..Default::default() }, Box::new(RawFactory));
+        let answer = |tc: &mut TileCapture, cmds: Vec<TileCmd>, painted: bool, now: u64| {
+            let mut q: std::collections::VecDeque<TileCmd> = cmds.into();
+            while let Some(c) = q.pop_front() {
+                let res = match c.method {
+                    "DOM.resolveNode" => Some(json!({ "object": { "objectId": "o1" } })),
+                    "Runtime.callFunctionOn" => Some(json!({ "result": { "value": painted } })),
+                    "DOM.getBoxModel" => Some(quad(0.0, 0.0, 10.0, 10.0)),
+                    "Page.getLayoutMetrics" => Some(json!({ "cssVisualViewport": { "pageX": 0.0, "pageY": 0.0, "clientWidth": 100.0 } })),
+                    _ => None,
+                };
+                q.extend(tc.on_response(c.followup, res.as_ref(), now));
+            }
+        };
+        let frame = |tc: &mut TileCapture, v: u8, now: u64| {
+            let p = json!({ "data": png_frame(100, 100, |_, _| [v, v, v]), "sessionId": 1,
+                "metadata": { "deviceWidth": 100.0, "deviceHeight": 100.0, "scrollOffsetX": 0.0, "scrollOffsetY": 0.0, "offsetTop": 0.0 } });
+            tc.on_frame(&p, now)
+        };
+        // The first frame is here before the element can be asked: it waits, never guesses.
+        let resolve = tc.set_targets(&[Target { id: 1, backend: 1, video: false }], Some(5), 1.0, 0.0, 0);
+        let early = frame(&mut tc, 9, 10);
+        assert!(!early.iter().any(|c| c.method == "DOM.getBoxModel"));
+        answer(&mut tc, resolve, false, 10);
+        answer(&mut tc, early, false, 10);
+        assert!(tc.take_frames().is_empty(), "hidden from the start");
+        tc.on_keyframe(20);
+        assert!(tc.take_frames().is_empty());
+        for (v, painted, now, want) in [(50, true, 30, 1), (60, false, 40, 0), (70, false, 50, 0)] {
+            let cmds = frame(&mut tc, v, now);
+            answer(&mut tc, cmds, painted, now);
+            let f = tc.take_frames();
+            assert_eq!(f.len(), want, "at {now}");
+            assert!(f.iter().all(|f| f.key && f.bytes.iter().all(|&b| b == v)));
+        }
+        tc.on_keyframe(60);
+        assert!(tc.take_frames().is_empty(), "no key frame of a hidden element");
+        let cmds = frame(&mut tc, 80, 70);
+        answer(&mut tc, cmds, true, 70);
+        let f = tc.take_frames();
+        assert_eq!((f.len(), f[0].key), (1, true), "painted again: from a key frame");
     }
 
     #[test]

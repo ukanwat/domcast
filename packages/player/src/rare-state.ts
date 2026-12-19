@@ -40,7 +40,18 @@ export function applyTopLayer(prev: Set<number>, next: TopLayerState[], byId: (i
         if (typeof el.showModal === "function") {
           // Captured DOM carries open="" (set by showModal), which would leave it non-modal.
           if (el.open && !el.matches(":modal")) el.removeAttribute("open");
-          if (!el.open) el.showModal();
+          if (!el.open) {
+            // showModal() moves the browser's focus into the dialog. Focus is recorded state here
+            // (`data-dc-s`), never the viewer's: an inert dialog has nothing to focus. (A sandboxed
+            // frame may not take focus anyway: Chrome logs a permissions policy violation.)
+            const inert = el.inert;
+            el.inert = true;
+            try {
+              el.showModal();
+            } finally {
+              el.inert = inert;
+            }
+          }
         } else {
           el.setAttribute("open", "");
         }

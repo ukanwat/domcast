@@ -76,12 +76,21 @@ fn state_samples(archive: &DcastArchive) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// In the page: reaches each sample by playback (fast, through the incremental path), then by a
-/// fresh seek from the end, and reports what differs from the recorded state and between paths.
-const STATE_JS: &str = r#"async (samples, dur) => {
+/// Playback speed of the state check: at least 16x, and never more than ~8 s for the whole file.
+fn state_rate(duration_ms: u64) -> f64 {
+    (duration_ms as f64 / 8000.0).max(16.0)
+}
+
+/// A step that does not finish in this time counts as stuck: verify reports it and stops there.
+/// (It is far above what any step takes: seeks run in tens of ms, playback in 8 s at most.)
+const STEP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// In the page: `play(s)` reaches a sample by playback (fast, through the incremental path),
+/// `seek(s, i)` by a fresh seek from the end; each reports what differs from the recorded state,
+/// and the seek what differs from playback's. (One call per step, so each one is bounded.)
+const STATE_JS: &str = r#"(dur, rate) => {
   const p = window.__domcastPlayer;
-  let byId = () => null;
-  const off = p.onFrame((_ms, ctx) => { byId = ctx.byId; });
+  const byId = (id) => p.node(id);
   // The newest replay document: a new one is built in its own iframe (shown when its gate opens).
   const F = () => [...document.querySelectorAll('iframe')].pop();
   const dom = () => {
@@ -126,22 +135,34 @@ const STATE_JS: &str = r#"async (samples, dur) => {
     return { bad, dom: dom() };
   };
   const settle = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-  const out = [];
-  await window.__dcSeek(0);
-  p.setRate(16);
+  // Where two DOMs first differ, cut to what matters: the first differing line of each, around the
+  // first differing character.
+  const differ = (a, b) => {
+    const x = a.split('\n'), y = b.split('\n');
+    let i = 0; while (i < x.length && x[i] === y[i]) i++;
+    const u = x[i] || '(nothing)', v = y[i] || '(nothing)';
+    let k = 0; while (k < u.length && u[k] === v[k]) k++;
+    const cut = (l) => (k > 40 ? l.slice(0, 20) + '…' + l.slice(k - 20, k + 60) : l.slice(0, 100));
+    return `play has ${cut(u)} | seek has ${cut(v)}`;
+  };
   const played = [];
-  for (const s of samples) { await p.playUntil(s.t); await settle(); played.push(read(s)); }
-  p.setRate(1);
-  for (let i = 0; i < samples.length; i++) {
-    const s = samples[i];
-    await window.__dcSeek(dur); await window.__dcSeek(s.t); await settle();
-    const seek = read(s);
-    if (seek.dom !== played[i].dom) seek.bad.push('playback and seek reach different DOM at this time');
-    out.push({ t: s.t, path: 'play', mismatches: played[i].bad });
-    out.push({ t: s.t, path: 'seek', mismatches: seek.bad });
-  }
-  off();
-  return out;
+  window.__dcState = {
+    async play(s) {
+      if (!played.length) await window.__dcSeek(0);
+      p.setRate(rate);
+      await window.__dcTry(s.t, p.playUntil(s.t)); await settle();
+      p.setRate(1);
+      const r = read(s); played.push(r.dom);
+      return r.bad;
+    },
+    async seek(s, i) {
+      await window.__dcSeek(dur); await window.__dcSeek(s.t); await settle();
+      const r = read(s);
+      if (r.dom !== played[i]) r.bad.push('playback and seek reach different DOM at this time: ' + differ(played[i], r.dom));
+      return r.bad;
+    },
+  };
+  return true;
 }"#;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,8 +198,12 @@ struct TileSample {
     run: Vec<Vec<u8>>,
 }
 
-/// Up to 2 instants (middle and last frame) for each of up to 4 tracks, in the last epoch
-/// a track appears in. Only VP9 tracks (the recorder's codec) are decodable here.
+/// Instants compared per track.
+const TILE_CHECKS: usize = 2;
+
+/// For each of up to 4 tracks (in the last epoch a track appears in), the instants to try, best
+/// first: the last and the middle frame, then ones spread over the track, for a track whose
+/// element is not on screen at those. Only VP9 tracks (the recorder's codec) are decodable here.
 fn tile_samples(archive: &DcastArchive) -> (Vec<TileSample>, Vec<TileRegionCheck>) {
     use domcast_format::EventPayload;
     let mut tracks: std::collections::BTreeMap<(u32, u32), Vec<(u64, &domcast_format::TileEvent)>> = Default::default();
@@ -201,16 +226,20 @@ fn tile_samples(archive: &DcastArchive) -> (Vec<TileSample>, Vec<TileRegionCheck
         }
         let n = frames.len();
         let mut idxs = vec![n - 1];
-        if n > 2 {
-            idxs.push(n / 2);
+        for i in std::iter::once(n / 2).chain((0..8).map(|k| n * k / 8)) {
+            if n > 2 && !idxs.contains(&i) {
+                idxs.push(i);
+            }
+        }
+        if let Some(k) = (0..n).rev().find(|&k| frames[k].1.key) {
+            let codec = frames[k].1.codec.clone().unwrap_or_default();
+            if !codec.starts_with("vp09.") {
+                skipped.push(TileRegionCheck { id, t: frames[n - 1].0, ssim: None, mad: None, ok: true, note: Some(format!("codec {codec} not checked")) });
+                continue;
+            }
         }
         for i in idxs {
             let k = (0..=i).rev().find(|&k| frames[k].1.key).unwrap_or(0);
-            let codec = frames[k].1.codec.clone().unwrap_or_default();
-            if !codec.starts_with("vp09.") {
-                skipped.push(TileRegionCheck { id, t: frames[i].0, ssim: None, mad: None, ok: true, note: Some(format!("codec {codec} not checked")) });
-                continue;
-            }
             let run = frames[k..=i]
                 .iter()
                 .filter_map(|(_, t)| t.a.as_ref().and_then(|a| archive.assets.get(a)).cloned())
@@ -223,23 +252,20 @@ fn tile_samples(archive: &DcastArchive) -> (Vec<TileSample>, Vec<TileRegionCheck
 
 const TILE_RESTORE_JS: &str = "window.__dcTileCheck && window.__dcTileCheck(), true";
 
-/// In the page: seeks, then returns the on-screen content box (page px) of node `id`'s pixels.
+/// In the page: seeks, then returns the on-screen content box (page px) of node `id`'s pixels;
+/// null if the replay has no such element, `{hidden: true}` if it has it but does not paint it at
+/// `t` (the same question the recorder asks the page: `checkVisibility`) or not in the viewport.
 const TILE_RECT_JS: &str = r#"async (id, t) => {
   const p = window.__domcastPlayer;
   // Resolves once the frame is painted (or the failure is recorded).
   await window.__dcSeek(t);
-  const r = p.rect(id);
-  if (!r || !r.visible) return null;
-  const doc = document.querySelector('iframe').contentDocument;
-  // The node is the canvas/video whose box is exactly the player's rect for it (not a hit
-  // test: other content may lie on top of it).
-  const near = (a, b) => Math.abs(a - b) < 0.5;
-  // A replayed <video> is an <img data-dc-video> (the recorded video's id and box).
-  const el = [...doc.querySelectorAll('canvas, img[data-dc-video]')].find((e) => {
-    const b = e.getBoundingClientRect();
-    return near(b.left, r.x) && near(b.top, r.y) && near(b.width, r.w) && near(b.height, r.h);
-  });
-  if (!el) return null;
+  const el = p.node(id), r = p.rect(id);
+  if (!el || !el.isConnected || !r) return null;
+  const vp = p.meta().viewport;
+  if (!el.checkVisibility({ visibilityProperty: true, opacityProperty: true, contentVisibilityAuto: true })
+    || !(r.w > 0 && r.h > 0 && r.x + r.w > 0 && r.y + r.h > 0 && r.x < vp.w && r.y < vp.h)) return { hidden: true };
+  // The newest replay document (see STATE_JS).
+  const frame = [...document.querySelectorAll('iframe')].pop(), doc = frame.contentDocument;
   // Only the element's own pixels: everything else is hidden (layout kept) for the screenshot,
   // so content lying over it in the page does not count. Undone by TILE_RESTORE_JS.
   // The recorded pixels are the composited result, ancestor effects included (e.g. a stats
@@ -264,7 +290,7 @@ const TILE_RECT_JS: &str = r#"async (id, t) => {
   const w = box.width - px('borderLeftWidth') - px('borderRightWidth') - px('paddingLeft') - px('paddingRight');
   const h = box.height - px('borderTopWidth') - px('borderBottomWidth') - px('paddingTop') - px('paddingBottom');
   // The replay iframe's own page rect already includes the fit transform's offset.
-  const s = r.screen.w / r.w, f = document.querySelector('iframe').getBoundingClientRect();
+  const s = r.screen.w / r.w, f = frame.getBoundingClientRect();
   return { x: f.left + x * s, y: f.top + y * s, w: w * s, h: h * s };
 }"#;
 
@@ -293,7 +319,8 @@ html, body {{ margin: 0; padding: 0; width: {w}px; height: {h}px; overflow: hidd
 <body><div id="mount"></div><script>
 // A seek resolves once its frame is complete; one that can't complete it is recorded, not thrown.
 window.__dcUnpainted = [];
-window.__dcSeek = (t) => window.__domcastPlayer.seek(t).catch((e) => {{ window.__dcUnpainted.push(t + ' ms: ' + e.message); }});
+window.__dcTry = (t, done) => done.catch((e) => {{ window.__dcUnpainted.push(t + ' ms: ' + e.message); }});
+window.__dcSeek = (t) => window.__dcTry(t, window.__domcastPlayer.seek(t));
 window.__domcastReady = (async () => {{
   window.__domcastPlayer = await window.domcast.createPlayer(document.getElementById('mount'), {{
     src: '/recording.dcast', fit: 'contain', syncAnimations: true
@@ -487,23 +514,36 @@ window.__domcastReady = (async () => {{
 
     // Pixel tiles: every sampled region must show the recorded pixels.
     let (samples, mut tile_regions) = tile_samples(archive);
+    // Per track: instants compared, and the last one it was not on screen at.
+    let mut seen: BTreeMap<u32, (usize, Option<u64>)> = BTreeMap::new();
     for s in samples {
+        let (compared, off_screen) = seen.entry(s.id).or_default();
+        if *compared >= TILE_CHECKS {
+            continue;
+        }
         let mut check = TileRegionCheck { id: s.id, t: s.t, ssim: None, mad: None, ok: false, note: None };
         let Some(reference) = tile_reference(&s.run) else {
             // A check that cannot run never passes silently.
             check.note = Some("this domcast build has no VP9 decoder (built without the `tiles` feature): tile pixels not checked".into());
             tile_regions.push(check);
+            *compared = TILE_CHECKS;
             continue;
         };
-        let rect = client
-            .eval_json(None, &format!("({TILE_RECT_JS})({}, {})", s.id, s.t), true, Duration::from_secs(15))
-            .await
-            .ok()
-            .filter(|v| !v.is_null());
+        let rect = client.eval_json(None, &format!("({TILE_RECT_JS})({}, {})", s.id, s.t), true, STEP_TIMEOUT).await;
+        // Not on screen at this instant: no pixels to compare, so another one is taken.
+        if rect.as_ref().is_ok_and(|r| r["hidden"] == true) {
+            *off_screen = Some(s.t);
+            continue;
+        }
+        *compared += 1;
         match (reference, rect) {
             (None, _) => check.note = Some("recorded tile frames do not decode".into()),
-            (_, None) => check.note = Some("element not visible in the replay".into()),
-            (Some((rw, rh, rgb)), Some(r)) => {
+            (_, Err(e)) => {
+                check.note = Some(format!("not checked: {e}"));
+                *compared = TILE_CHECKS; // (stuck, or broken the same way at every instant)
+            }
+            (_, Ok(r)) if r.is_null() => check.note = Some("the replay has no such element".into()),
+            (Some((rw, rh, rgb)), Ok(r)) => {
                 let shot = client.call("Page.captureScreenshot", json!({ "format": "png" })).await;
                 let _ = client.eval_json(None, TILE_RESTORE_JS, false, Duration::from_secs(5)).await;
                 let shot = shot?;
@@ -533,30 +573,35 @@ window.__domcastReady = (async () => {{
         tile_regions.push(check);
     }
 
+    for (id, (compared, off_screen)) in seen {
+        if let (0, Some(t)) = (compared, off_screen) {
+            // Pixels nobody sees (older recorders kept the tiles of hidden elements): nothing to
+            // show, nothing wrong. Said, not counted as compared.
+            tile_regions.push(TileRegionCheck { id, t, ssim: None, mad: None, ok: true, note: Some("never on screen at the sampled times: nothing to compare".into()) });
+        }
+    }
+
     // Recorded state: what was on screen, by playback and by seek.
     let samples = state_samples(archive);
-    let state_checks: Vec<StateCheck> = if samples.is_empty() {
-        Vec::new()
-    } else {
-        let expr = format!("({STATE_JS})({}, {duration_ms})", serde_json::Value::Array(samples));
-        let v = client.eval_json(None, &expr, true, Duration::from_secs(120)).await?;
-        v.as_array()
-            .into_iter()
-            .flatten()
-            .map(|c| {
-                let mismatches: Vec<String> = c["mismatches"]
-                    .as_array()
-                    .map(|a| a.iter().filter_map(|m| m.as_str().map(str::to_string)).collect())
-                    .unwrap_or_default();
-                StateCheck {
-                    t: c["t"].as_u64().unwrap_or(0),
-                    path: c["path"].as_str().unwrap_or("").to_string(),
-                    ok: mismatches.is_empty(),
-                    mismatches,
-                }
-            })
-            .collect()
-    };
+    let mut state_checks: Vec<StateCheck> = Vec::new();
+    if !samples.is_empty() {
+        client.eval_json(None, &format!("({STATE_JS})({duration_ms}, {})", state_rate(duration_ms)), false, STEP_TIMEOUT).await?;
+        let steps = samples.iter().map(|s| ("play", s)).chain(samples.iter().map(|s| ("seek", s)));
+        for (n, (path, s)) in steps.enumerate() {
+            let expr = format!("window.__dcState.{path}({s}, {})", n % samples.len());
+            let res = client.eval_json(None, &expr, true, STEP_TIMEOUT).await;
+            let stuck = res.is_err();
+            let mismatches: Vec<String> = match res {
+                Ok(v) => v.as_array().into_iter().flatten().filter_map(|m| m.as_str().map(str::to_string)).collect(),
+                // Later steps start from this one's state: they would tell nothing.
+                Err(e) => vec![format!("the replay did not get here ({e}); later times not checked")],
+            };
+            state_checks.push(StateCheck { t: s["t"].as_u64().unwrap_or(0), path: path.into(), ok: mismatches.is_empty(), mismatches });
+            if stuck {
+                break;
+            }
+        }
+    }
 
     // Every console/page error the page logged so far is collected: the sentinel is logged after
     // them, and events arrive in order, so the collector has seen them all when it sees it.

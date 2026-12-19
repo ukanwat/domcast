@@ -100,22 +100,32 @@ function barsCss(bars: Bars): string {
  *  and nested frame inherits it exactly as live. */
 function baseCss(select: string, gutter: number | undefined, bars: string, live?: boolean): string {
   return (
+    treeCss(bars, live) +
+    `html,body{user-select:${select};-webkit-user-select:${select};}` +
+    // The recorded gutter is the document scroller's only: inner scrollers keep their own (a
+    // global ::-webkit-scrollbar rule also removed theirs, e.g. a `scrollbar-gutter: stable` box).
+    (gutter === undefined ? "" : gutter ? ":root{scrollbar-gutter:stable;--dc-sw:auto}" : "html{scrollbar-width:none}")
+  );
+}
+
+/** The player's rules for every tree of a replay: each document, and each shadow tree (which a
+ *  document's rules do not reach; see `#treeInto`). */
+function treeCss(bars: string, live?: boolean): string {
+  return (
     // Scroll offsets are recorded state (`scroll`, `scr`): the replay never moves them by itself,
     // so no scroll anchoring (the live page's anchoring is already in the recorded offsets).
     // CSS transitions are history (they start from the style before a change, which a seek never
-    // had): a replay starts none, so every path shows a change's end state. A live replica is
+    // had): a replay starts none, so every path shows a change's end state. (In a layer: there an
+    // `!important` wins over the page's own, whatever its selector.) A live replica is
     // changed forward only, as the page is: its transitions run natively, for the page's changes
     // and the viewer's own pointer state alike, as in a browser (live.ts).
-    `*{overflow-anchor:none!important}${__LIVE__ && live ? "" : "*,::before,::after{transition:none!important}"}html,body{user-select:${select};-webkit-user-select:${select};}` +
+    `*{overflow-anchor:none!important}${__LIVE__ && live ? "" : "@layer dc{*,::before,::after{transition:none!important}}"}` +
     // Without scripts a <canvas> renders as its fallback content (an empty inline box). Lay it out
     // like the live replaced canvas: natural size and ratio from its width/height attributes
-    // (author CSS still wins), baseline at its bottom, fallback content invisible, and no new
-    // stacking context (so no paint/content-visibility containment). Its pixels are its background
-    // (media.min.js). (A replay has no <video>: see buildNode.)
-    "canvas{display:inline-block;contain:size;contain-intrinsic-size:attr(width px,300px) attr(height px,150px);aspect-ratio:attr(width type(<number>),300)/attr(height type(<number>),150);width:fit-content;min-width:0;min-height:0;overflow:hidden;white-space:nowrap;text-indent:-99in}canvas>*{display:none!important}" +
-    // The recorded gutter is the document scroller's only: inner scrollers keep their own (a
-    // global ::-webkit-scrollbar rule also removed theirs, e.g. a `scrollbar-gutter: stable` box).
-    (gutter === undefined ? "" : gutter ? ":root{scrollbar-gutter:stable;--dc-sw:auto}" : "html{scrollbar-width:none}") +
+    // (author CSS still wins, wherever it stands: no specificity), baseline at its bottom, fallback
+    // content invisible, and no new stacking context (so no paint/content-visibility containment).
+    // Its pixels are its background (media.min.js). (A replay has no <video>: see buildNode.)
+    ":where(canvas){display:inline-block;contain:size;contain-intrinsic-size:attr(width px,300px) attr(height px,150px);aspect-ratio:attr(width type(<number>),300)/attr(height type(<number>),150);width:fit-content;min-width:0;min-height:0;overflow:hidden;white-space:nowrap;text-indent:-99in}canvas>*{display:none!important}" +
     bars
   );
 }
@@ -246,7 +256,7 @@ export class DcastRenderer {
   #styleTexts = new Map<Element, Array<[number, string]>>();
   #styleOfText = new Map<number, Element>();
   readonly #cssTexts: Map<string, string>;
-  #barSheets = new WeakMap<Document, CSSStyleSheet>();
+  #treeSheets = new WeakMap<Document, CSSStyleSheet>();
   #gateFor?: Document;
   #gateLoad?: Promise<unknown>;
   gated = false;
@@ -518,10 +528,11 @@ export class DcastRenderer {
         // shows it when they land): not a failure.
         // (Firefox's decode() right after a new src is about the picture before it, still up: the
         // element loads the new one first.)
-        if (n.nodeName === "IMG" && img.decode && src && !(__LIVE__ && this.#tracker && src.startsWith("dcast:"))) waits.push(
+        // A new src meanwhile (a video's next frame) rejects the decode of the one before: the new one's turn.
+        const shown = (src: string | null): Promise<unknown> =>
           new Promise((r) => (img.complete ? r(0) : ["load", "error"].map((e) => img.addEventListener(e, r))))
-            .then(() => img.decode()).catch(() => bad.push(id)),
-        );
+            .then(() => img.decode()).catch(() => (img.getAttribute("src") === src ? bad.push(id) : shown(img.getAttribute("src"))));
+        if (n.nodeName === "IMG" && "decode" in img && src && !(__LIVE__ && this.#tracker && src.startsWith("dcast:"))) waits.push(shown(src));
       }
       if (doc.fonts) waits.push(doc.fonts.ready);
     }
@@ -599,7 +610,7 @@ export class DcastRenderer {
     this.#anims.clear();
     this.#sheetMap.clear();
     this.#sheetCssText.clear();
-    this.#barSheets = new WeakMap();
+    this.#treeSheets = new WeakMap();
     this.#styleTexts.clear();
     this.#styleOfText.clear();
     if (__LIVE__) this.#tracker?.reset();
@@ -854,7 +865,7 @@ export class DcastRenderer {
     this.#buildInto(target, sChildren);
     if (isShadowRoot(target)) {
       this.#shadows.add(target);
-      this.#barsInto(target);
+      this.#treeInto(target);
       if (sheetIds?.length) this.#applyAdoptedSheets(target, sheetIds);
     }
   }
@@ -1015,7 +1026,7 @@ export class DcastRenderer {
         sheets.push(sheet);
       }
       owner.adoptedStyleSheets = sheets;
-      if (isShadowRoot(owner)) this.#barsInto(owner);
+      if (isShadowRoot(owner)) this.#treeInto(owner);
       return;
     }
 
@@ -1517,14 +1528,14 @@ export class DcastRenderer {
     }
   }
 
-  /** The scrollbar rules reach into shadow trees too (a document's rules do not). */
-  #barsInto(root: ShadowRoot): void {
+  /** The player's rules reach into shadow trees too (a document's rules do not). */
+  #treeInto(root: ShadowRoot): void {
     const doc = root.ownerDocument;
-    const C = this.#bars && sheetCtor(doc);
+    const C = sheetCtor(doc);
     if (!C) return;
-    let s = this.#barSheets.get(doc);
-    if (!s) this.#barSheets.set(doc, (s = new C()));
-    if (s.cssRules.length === 0) s.replaceSync(this.#bars);
+    let s = this.#treeSheets.get(doc);
+    if (!s) this.#treeSheets.set(doc, (s = new C()));
+    if (s.cssRules.length === 0) s.replaceSync(treeCss(this.#bars, __LIVE__ && this.#localPointer));
     if (!root.adoptedStyleSheets.includes(s)) root.adoptedStyleSheets = [...root.adoptedStyleSheets, s];
   }
 

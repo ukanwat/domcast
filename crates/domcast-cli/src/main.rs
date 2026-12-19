@@ -2622,6 +2622,11 @@ async fn cmd_verify(args: VerifyArgs, json_mode: bool) -> Result<(), CliError> {
                     eprintln!("  [REPLAY_STATE] @{:.2}s ({}): {m}", c.t as f64 / 1000.0, c.path);
                 }
             }
+            for c in br.tile_regions.iter().filter(|c| c.ok) {
+                if let Some(note) = &c.note {
+                    eprintln!("  [TILE_PIXELS] node {}: {note}", c.id);
+                }
+            }
             for c in br.tile_regions.iter().filter(|c| !c.ok) {
                 eprintln!(
                     "  [TILE_PIXELS] node {} @{:.2}s does not show its recorded pixels (ssim {:?}, mean abs diff {:?}){}",
