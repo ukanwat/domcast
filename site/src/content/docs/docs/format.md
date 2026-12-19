@@ -228,7 +228,7 @@ A `<video>`/`<audio>` with a fetchable source keeps its `src` (packed as `dcast:
 Both `domcast-format::sanitize` (Rust) and `@domcast/player` (JS) MUST enforce identically:
 - **Forbidden element tags (dropped with subtree):** `script`, `noscript`, `object`, `embed`, `applet`, `base`, `frame`, `frameset`
 - **Forbidden `<meta>`:** any `<meta>` with `http-equiv` matching `refresh` or `content-security-policy` (case-insensitive)
-- **Forbidden attributes:** any attribute starting with `on` (e.g., `onclick`, `onerror`, `onload`), `srcdoc` on `<iframe>`
+- **Forbidden attributes:** any attribute starting with `on` (e.g., `onclick`, `onerror`, `onload`), `autofocus` (page behaviour; focus is recorded state), `srcdoc` on `<iframe>`
 - **Forbidden URI schemes** in `href`, `src`, `xlink:href`, `action`, `formaction`, `poster`, `data`, CSS `url(...)`: `javascript:`, `vbscript:`, `data:text/html`
 - **Replay is a closed document:** clicks never navigate the replay or change its recorded state (capture-phase `preventDefault`); a clicked link is reported to the embedder (`player.on("link", {ms, href, nodeId})`), which decides what to do.
 - **Interaction state is recorded state:** in style-rule selectors only (not at-rule preludes, declarations, strings, comments, escapes, or after a pseudo-element) the player rewrites `:hover`, `:active`, `:focus`, `:focus-visible`, `:focus-within` to `.dc-hover`, `.dc-active`, `.dc-focus`, `.dc-focus-visible`, `.dc-focus-within` and `:defined` to `:not([data-dc-undefined])`, and sets those classes from `ptr` (`hover` chain; `:active` and `:focus-within` on the element and its flat-tree ancestors). Same specificity as the pseudo-class.
