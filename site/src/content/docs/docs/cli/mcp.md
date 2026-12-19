@@ -1,4 +1,9 @@
-# mcp and skill: the same tools for agents
+---
+title: mcp and skill
+description: The same tools for agents.
+sidebar:
+  order: 11
+---
 
 `domcast mcp` serves the CLI as MCP tools over stdio. Tool results are the CLI's `--json` output.
 Tools: `record_start`, `record_mark`, `record_stop`, `inspect`, `search`, `patch`, `export`.

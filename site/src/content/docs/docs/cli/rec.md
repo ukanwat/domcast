@@ -1,4 +1,9 @@
-# rec, start, mark, stop: record
+---
+title: rec, start, mark, stop
+description: Record.
+sidebar:
+  order: 1
+---
 
 Records a page into a `.dcast`. domcast reads the page through Chrome's DevTools protocol: the
 DOM and CSS come from the engine, and the bytes of images and fonts the page actually loaded go

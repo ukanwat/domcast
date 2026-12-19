@@ -1,0 +1,36 @@
+---
+title: Architecture
+description: Five parts, one job each, and the invariants the tests check.
+---
+
+{/* Mirrors ARCHITECTURE.md (repo root on the integration branch). TODO(merge): generate this page from it once it lands here. */}
+
+The whole system is five parts. Each part has one job and one interface, and there are no second paths.
+
+```text
+ Chrome engine ──CDP──▶ [1 Capture] ──events──▶ [3 Sink] ──▶ .dcast file
+                            ▲                       └──────▶ live stream (same events)
+                            │                                        │
+                  [5 Input] ◀── viewer input ◀───────────────────────┤
+                                                                     ▼
+                                              [4 Player] renders events (file or live)
+                   [2 Format] = the event + asset schema every part speaks
+```
+
+1. **Capture** (`domcast-cdp`). Reads page *state* from Chrome's engine. DOM and CSS events only say
+   where something changed; an engine read says what changed. Page JavaScript never serialises the
+   DOM; it only reports user interaction from an isolated world. Each element's truth comes from its
+   source: DOM for DOM, real media bytes for media files, pixel tiles only for canvas, WebGL and MSE video.
+2. **Format** (`domcast-format`, [the format page](../format/)). A keyframe holds the full state, events
+   are diffs between states, and assets are content-addressed bytes. One format serves files, streams,
+   the CLI, WebAssembly and the player.
+3. **Sink.** A file sink writes `.dcast`. A stream sink sends the same events over a WebSocket, with late
+   join at the current keyframe, resume by sequence number, and redaction before anything leaves the
+   machine. A slow consumer gets the newest state, never a queue.
+4. **Player** (`@domcast/player`). Applies events to a sandboxed iframe; the same code plays files and
+   live streams. Replays are closed documents: no scripts, no network, inert links.
+5. **Input** (live control only). The viewer is a remote keyboard, mouse, touch screen and file picker.
+   All input goes through Chrome's own Input, Page and Browser domains, as an OS would deliver it.
+
+**Invariants (tested):** a recording verifies itself against the engine's final state; replay matches
+live (elements, words, pixels); a stream equals the file; nothing in a recording points outside it.

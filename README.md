@@ -29,15 +29,15 @@ The CLI is one Rust binary. Every command has `--json`, keeps progress off stdou
 
 | | |
 |---|---|
-| [`rec`](docs/rec.md), `start` / `mark` / `stop` | record a page in a Chrome it launches, one you attach to (`--cdp`), or around a command (`-- cmd`) |
-| [`play`](docs/play.md) | local preview server |
-| [`inspect`](docs/inspect.md) | summary, DOM at a moment (`--at`), diff between moments, [search](docs/search.md), assets, console/network traces, a Playwright test |
-| [`patch`](docs/patch.md) | rewrite or redact text, nodes, attributes, inputs and traces across the whole file; `--verify-no-pii` |
-| [`edit`](docs/edit.md), [`concat`](docs/concat.md) | trim, cut, speed, compress idle time, audio; join files |
-| [`export`](docs/export.md) | standalone `.html`, `.mp4`, `.webm`, `.gif`, Markdown guide |
-| [`verify`](docs/verify.md) | check a file, replay it in headless Chrome, or compare a live page with its replay |
+| [`rec`](site/src/content/docs/docs/cli/rec.md), `start` / `mark` / `stop` | record a page in a Chrome it launches, one you attach to (`--cdp`), or around a command (`-- cmd`) |
+| [`play`](site/src/content/docs/docs/cli/play.md) | local preview server |
+| [`inspect`](site/src/content/docs/docs/cli/inspect.md) | summary, DOM at a moment (`--at`), diff between moments, [search](site/src/content/docs/docs/cli/search.md), assets, console/network traces, a Playwright test |
+| [`patch`](site/src/content/docs/docs/cli/patch.md) | rewrite or redact text, nodes, attributes, inputs and traces across the whole file; `--verify-no-pii` |
+| [`edit`](site/src/content/docs/docs/cli/edit.md), [`concat`](site/src/content/docs/docs/cli/concat.md) | trim, cut, speed, compress idle time, audio; join files |
+| [`export`](site/src/content/docs/docs/cli/export.md) | standalone `.html`, `.mp4`, `.webm`, `.gif`, Markdown guide |
+| [`verify`](site/src/content/docs/docs/cli/verify.md) | check a file, replay it in headless Chrome, or compare a live page with its replay |
 | `opt` | dedupe assets, WebP images, subset fonts, rebalance keyframes |
-| [`mcp`](docs/mcp.md), `skill` | the same tools over MCP, and a SKILL.md for agents |
+| [`mcp`](site/src/content/docs/docs/cli/mcp.md), `skill` | the same tools over MCP, and a SKILL.md for agents |
 
 <!-- TODO(merge): add rows once merged and checked against --help:
   - live streaming, `domcast live` / `rec --stream` (w25-stream): built on top of the same format. A stream is
@@ -47,7 +47,7 @@ The CLI is one Rust binary. Every command has `--json`, keeps progress off stdou
   - video tiles for canvas / WebGL / MSE video (w3-tiles)
 -->
 
-The player, [`@domcast/player`](docs/player.md), is under 15 KB gzipped and has no dependencies. Drop in the element:
+The player, [`@domcast/player`](site/src/content/docs/docs/player.mdx), is under 15 KB gzipped and has no dependencies. Drop in the element:
 
 ```html
 <script src="player.min.js"></script>
@@ -113,7 +113,7 @@ $ domcast inspect todo.dcast --at 7.0s
 
 ## Examples
 
-- [site/](site/) is the project page. Its recordings are made by [site/recordings/make.sh](site/recordings/make.sh):
+- [site/](site/) is the project page and the docs (Astro + Starlight). Its recordings are made by [site/recordings/make.sh](site/recordings/make.sh):
   a local app plus Hacker News, text.npr.org and danluu.com, driven by Playwright over the CDP endpoint that
   `rec -- cmd` provides.
 - [examples/minimal-player](examples/minimal-player/), [guided-tour](examples/guided-tour/),
@@ -131,7 +131,9 @@ $ domcast inspect todo.dcast --at 7.0s
 
 ## Docs
 
-[docs/](docs/README.md) has one page per command, plus the [player](docs/player.md). The format is specified
+The docs live at [utkarshkanwat.com/domcast/docs](https://utkarshkanwat.com/domcast/docs/) (source in
+[site/src/content/docs](site/src/content/docs/docs/)): getting started, one page per command, the
+[player](site/src/content/docs/docs/player.mdx), agents, and more. The format is specified
 in [SCHEMA.md](SCHEMA.md) and the design is in [DESIGN.md](DESIGN.md).
 <!-- TODO(merge): link STREAM.md (lands with w25-stream) -->
 

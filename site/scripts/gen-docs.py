@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""Writes docs/<primitive>.md. The "Reference" block on each page is the binary's own
-`--help`, so the docs can't list a flag the CLI doesn't have.
+"""Writes the generated docs pages into site/src/content/docs/docs/:
 
-    python3 docs/gen.py [path/to/domcast]      # default: target/release/domcast
-    python3 docs/gen.py --check                # exit 1 if any page is out of date
+- cli/<command>.md: intro + examples written here, and a "Reference" block that is the
+  binary's own `--help`, so the docs can't list a flag the CLI doesn't have;
+- format.md from SCHEMA.md, architecture.md from ARCHITECTURE.md (when present).
+
+    python3 site/scripts/gen-docs.py [path/to/domcast]   # default: target/release/domcast
+    python3 site/scripts/gen-docs.py --check             # exit 1 if any page is out of date
 """
 import pathlib
 import re
 import subprocess
 import sys
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-DOCS = ROOT / "docs"
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+DOCS = ROOT / "site/src/content/docs/docs"
 args = [a for a in sys.argv[1:] if a != "--check"]
 BIN = args[0] if args else str(ROOT / "target/release/domcast")
 CHECK = "--check" in sys.argv[1:]
@@ -21,7 +24,7 @@ GLOBAL = {"--json", "--quiet", "--verbose", "--force", "--config", "--help"}
 
 def help_text(*cmd):
     out = subprocess.run([BIN, *cmd, "--help"], capture_output=True, text=True, check=True).stdout
-    # Global flags are documented once in docs/README.md.
+    # Global flags are documented once on the CLI overview page.
     keep = [l for l in out.splitlines() if not any(re.search(rf"(^|\s){g}\b", l) for g in GLOBAL)]
     return "\n".join(keep).rstrip()
 
@@ -79,9 +82,10 @@ domcast play demo.dcast --port 0 --watch --wrapper ./my-page.html
 - `--at <time>`: the DOM at that moment as an accessibility-style tree with node ids
   (`--selector`, `--around`, `--depth`, `--max-chars` to narrow it; `--raw-html` for HTML);
 - `--diff t1..t2`: what changed between two moments;
-- `--search <text>`: see [search](search.md);
+- `--search <text>`: see [search](../search/);
 - `--assets`, `--console`, `--network`: the asset table and recorded traces (`rec --trace`);
 - `--to-playwright`: a Playwright test that repeats the recorded interactions.""",
+        todo="<!-- TODO(merge): `domcast diff a.dcast b.dcast` (two recordings or two moments) and `domcast annotate` land from w3-primitives; give them their own pages after merging. -->",
         examples="""```sh
 domcast inspect demo.dcast
 domcast inspect demo.dcast --json --fields pages,clicks,errors
@@ -167,6 +171,18 @@ domcast concat part1.dcast part2.dcast -o both.dcast --json
 ```""",
         cmds=[("concat",)],
     ),
+    "opt": dict(
+        title="opt: make a file smaller",
+        intro="""Deduplicates assets, converts PNG/JPEG to WebP, subsets fonts to the characters the recording
+uses, and rebalances keyframes (which sets how fast random seeking is). `rec --opt` and
+`stop --opt` run it for you. `--dry-run` prints the before/after numbers without writing.""",
+        examples="""```sh
+domcast opt raw.dcast -o small.dcast --json
+domcast opt raw.dcast --in-place --webp-quality 75 --keyframe-every 5s
+domcast opt raw.dcast --dry-run --json      # {"bytes_before": …, "bytes_after": …, "stats": {…}}
+```""",
+        cmds=[("opt",)],
+    ),
     "export": dict(
         title="export: html, mp4, webm, gif, markdown",
         intro="""Turns a recording into something else, picked by the output extension (or `--to`):
@@ -225,72 +241,31 @@ domcast skill show
     ),
 }
 
-PLAYER = """# player: `<domcast-player>` and the headless API
+OVERVIEW = """---
+title: CLI overview
+description: One Rust binary. Every command has --json, fixed exit codes, and no prompts.
+sidebar:
+  order: 0
+---
 
-`@domcast/player` plays `.dcast` files in any modern browser. It has no dependencies and the
-standalone bundle (`player.min.js`) is under 15 KB gzipped. The recording is mounted in a sandboxed
-iframe with a strict CSP: no scripts from the recording run, and it can't make network requests.
+`domcast` is one binary. Each command does one thing to a `.dcast` file (or records one), and they
+compose however you like. Each command's page ends with its own `--help`, generated from the binary.
 
-## Element
-
-```html
-<script src="player.min.js"></script>
-<domcast-player src="demo.dcast" controls copy-mode search autoplay loop></domcast-player>
-```
-
-Attributes: `src`, `controls`, `copy-mode`, `search`, `fit` (`contain` | `cover` | `none`),
-`autoplay`, `loop`, `rate`. The element fires `load` (detail: `meta()`) and exposes the API below as
-`element.player`.
-
-## API
-
-```ts
-import { createPlayer } from "@domcast/player";
-
-const player = await createPlayer(el, { src: "demo.dcast", fit: "contain", copyMode: true });
-await player.seek(4200);
-await player.playUntil(8500);
-player.play(); player.pause(); player.setRate(1.5);
-
-player.search("review");          // [{ ms, nodeId, snippet, rect }]
-player.rect("#create-btn");       // { x, y, w, h, visible, screen } | null
-player.cursor();                  // { x, y, screen, down, clicking, targetId?, selector? }
-const undo = player.injectCSS(".card { outline: 2px solid red }");
-const off = player.onFrame((ms, ctx) => { /* ctx: { ms, doc, byId, query, rect, cursor } */ });
-player.on("click", (e) => {});    // also: navigate, marker, console, network, state, time
-player.meta();                    // { durationMs, viewport, pages, clicks, markers, hasAudio, … }
-player.setCopyMode(true);
-player.destroy();
-```
-
-The full types are in [packages/player/src/types.ts](../packages/player/src/types.ts).
-
-<!-- TODO(merge): @domcast/core (w25-core) and live streams (w25-stream) add a stream source; document here after merging. -->
-"""
-
-INDEX = """# domcast docs
-
-One page per primitive. Each page's reference block is the CLI's own `--help`
-(regenerate with `python3 docs/gen.py`).
-
-| | |
+| Command | What it does |
 |---|---|
-| [rec, start, mark, stop](rec.md) | record a page |
-| [play](play.md) | preview locally |
-| [inspect](inspect.md) | summary, DOM at a time, diff, assets, traces, Playwright test |
-| [search](search.md) | find text anywhere in the timeline |
-| [patch](patch.md) | rewrite or redact the file |
-| [edit](edit.md) | trim, cut, speed, idle, audio |
-| [concat](concat.md) | join recordings |
-| [export](export.md) | html, mp4, webm, gif, markdown |
-| [verify](verify.md) | check a file, replay it, compare with a live page |
-| [mcp and skill](mcp.md) | for agents |
-| [player](player.md) | `<domcast-player>` and the JS API |
+| [`rec`, `start`, `mark`, `stop`](rec/) | record a page |
+| [`play`](play/) | preview locally |
+| [`inspect`](inspect/) | summary, DOM at a time, diff, assets, traces, Playwright test |
+| [search](search/) | find text anywhere in the timeline |
+| [`patch`](patch/) | rewrite or redact the file |
+| [`edit`](edit/) | trim, cut, speed, idle, audio |
+| [`concat`](concat/) | join recordings |
+| [`opt`](opt/) | make a file smaller |
+| [`export`](export/) | html, mp4, webm, gif, markdown |
+| [`verify`](verify/) | check a file, replay it, compare with a live page |
+| [`mcp`, `skill`](mcp/) | for agents |
 
-The file format is in [SCHEMA.md](../SCHEMA.md), the design in [DESIGN.md](../DESIGN.md).
-
-<!-- TODO(merge): live streaming (`domcast live`, `rec --stream`; see STREAM.md) is built on the same event
-format and lands from the w25-stream branch. Add a page here after merging. -->
+<!-- TODO(merge): add `diff`, `annotate` (w3-primitives) and `live` (w25-stream) rows after merging, then re-run the generator. -->
 
 ## Options every command takes
 
@@ -309,8 +284,10 @@ error, `6` a policy check failed (`--verify-no-pii`). Errors under `--json` look
 """
 
 
-def render(name, p):
-    parts = [f"# {p['title']}", p["intro"]]
+def render(order, name, p):
+    title, _, desc = p["title"].partition(": ")
+    front = f"---\ntitle: {title}\ndescription: {desc[:1].upper() + desc[1:]}.\nsidebar:\n  order: {order}\n---\n"
+    parts = [front + "\n" + p["intro"]]
     if p.get("todo"):
         parts.append(p["todo"])
     parts += ["## Examples", p["examples"]]
@@ -319,10 +296,20 @@ def render(name, p):
     return "\n\n".join(parts) + "\n"
 
 
+def format_page():
+    schema = (ROOT / "SCHEMA.md").read_text()
+    body = schema.split("\n", 1)[1].lstrip() if schema.startswith("# ") else schema
+    return (
+        "---\ntitle: The .dcast format\ndescription: The v1 container, event types and sanitizer contract.\n---\n\n"
+        ":::note\nThis page is [SCHEMA.md](https://github.com/ukanwat/domcast/blob/main/SCHEMA.md), copied in by "
+        "`site/scripts/gen-docs.py`.\n:::\n\n" + body
+    )
+
+
 def main():
-    files = {f"{n}.md": render(n, p) for n, p in PAGES.items()}
-    files["player.md"] = PLAYER
-    files["README.md"] = INDEX
+    files = {f"cli/{n}.md": render(i + 1, n, p) for i, (n, p) in enumerate(PAGES.items())}
+    files["cli/index.md"] = OVERVIEW
+    files["format.md"] = format_page()
     stale = []
     for fname, text in files.items():
         path = DOCS / fname
@@ -330,9 +317,10 @@ def main():
             if not path.exists() or path.read_text() != text:
                 stale.append(fname)
         else:
+            path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
     if stale:
-        print("out of date:", ", ".join(stale), "(run python3 docs/gen.py)")
+        print("out of date:", ", ".join(stale), "(run python3 site/scripts/gen-docs.py)")
         sys.exit(1)
     print("ok" if CHECK else f"wrote {len(files)} pages")
 

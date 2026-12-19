@@ -1,8 +1,12 @@
-# player: `<domcast-player>` and the headless API
+---
+title: Player
+description: "@domcast/player: the <domcast-player> element and the headless JS API."
+---
 
-`@domcast/player` plays `.dcast` files in any modern browser. It has no dependencies and the
-standalone bundle (`player.min.js`) is under 15 KB gzipped. The recording is mounted in a sandboxed
-iframe with a strict CSP: no scripts from the recording run, and it can't make network requests.
+`@domcast/player` plays `.dcast` files in the browser. It has no dependencies; the standalone
+bundle (`player.min.js`) is under 15 KB gzipped and the build fails if it grows past that. The
+recording is mounted in a sandboxed iframe with a strict CSP: scripts from the recording don't
+run and it can't make network requests.
 
 ## Element
 
@@ -12,8 +16,8 @@ iframe with a strict CSP: no scripts from the recording run, and it can't make n
 ```
 
 Attributes: `src`, `controls`, `copy-mode`, `search`, `fit` (`contain` | `cover` | `none`),
-`autoplay`, `loop`, `rate`. The element fires `load` (detail: `meta()`) and exposes the API below as
-`element.player`.
+`autoplay`, `loop`, `rate`. The element fires `load` (with `meta()` as `detail`) and exposes the
+API below as `element.player`.
 
 ## API
 
@@ -36,6 +40,13 @@ player.setCopyMode(true);
 player.destroy();
 ```
 
-The full types are in [packages/player/src/types.ts](../packages/player/src/types.ts).
+`src` takes a URL, `ArrayBuffer`, `Uint8Array`, `Blob` or an already-decoded document. Full types:
+[packages/player/src/types.ts](https://github.com/ukanwat/domcast/blob/main/packages/player/src/types.ts).
 
-<!-- TODO(merge): @domcast/core (w25-core) and live streams (w25-stream) add a stream source; document here after merging. -->
+## Extras
+
+The repo also has small adapters built on this API: `@domcast/react` (a `useDomcast` hook),
+`@domcast/remotion` (a `<Domcast>` component that follows Remotion's frame clock) and
+`@domcast/playwright` (record from a Playwright test).
+
+{/* TODO(merge): live sources (`src="ws://…"`, `player.liveStats()`) land with w25-stream; document here after merging. */}

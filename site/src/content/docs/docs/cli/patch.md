@@ -1,4 +1,9 @@
-# patch: rewrite or redact the file
+---
+title: patch
+description: Rewrite or redact the file.
+sidebar:
+  order: 5
+---
 
 Changes the recording itself: every keyframe, mutation, input value and trace, so the change
 holds at every point in the timeline and the original text is no longer in the file. Ops:

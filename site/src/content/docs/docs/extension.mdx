@@ -1,0 +1,27 @@
+---
+title: Chrome extension and editor
+description: Record the current tab from the toolbar, then trim and redact in the browser.
+---
+
+{/* TODO(merge): the editor and the engine-based extension land from w3-wasm-engine. Check the steps against the built extension after merging. */}
+
+:::caution[Being merged]
+On the main branch the extension still records with an in-page content script. The version described
+here records through [`@domcast/engine`](../engine/) and ships the editor; it lands from its own branch.
+:::
+
+The Chrome extension (`packages/extension`) records the active tab without a terminal. The engine
+version records through `chrome.debugger`, the same DevTools protocol the CLI uses, so its files are
+the same as `domcast rec` makes.
+
+The editor is a static page that opens a `.dcast` (file picker or drop), previews it with the player,
+and lets you trim and redact (PII preset, text or regex, CSS selector) with undo, then export. Edits
+run in [`@domcast/core`](../core/), so an edit there equals the same `domcast` command. Nothing is
+uploaded. The extension ships the editor and opens it on your recording when you press Stop.
+
+To load the extension from source:
+
+```sh
+pnpm install && pnpm -C packages/extension build
+# chrome://extensions → Developer mode → Load unpacked → packages/extension/dist
+```

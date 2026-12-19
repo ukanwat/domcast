@@ -1,4 +1,9 @@
-# export: html, mp4, webm, gif, markdown
+---
+title: export
+description: Html, mp4, webm, gif, markdown.
+sidebar:
+  order: 9
+---
 
 Turns a recording into something else, picked by the output extension (or `--to`):
 

@@ -1,4 +1,9 @@
-# edit: change the timeline
+---
+title: edit
+description: Change the timeline.
+sidebar:
+  order: 6
+---
 
 Trims, cuts, speeds up, squeezes idle pauses, and adds or strips audio. Nothing is re-encoded:
 it's the same events on a new clock.

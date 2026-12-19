@@ -1,4 +1,9 @@
-# inspect: read a recording without watching it
+---
+title: inspect
+description: Read a recording without watching it.
+sidebar:
+  order: 3
+---
 
 Prints what's in a recording as text or JSON, sized for reading by a model:
 
@@ -7,9 +12,11 @@ Prints what's in a recording as text or JSON, sized for reading by a model:
 - `--at <time>`: the DOM at that moment as an accessibility-style tree with node ids
   (`--selector`, `--around`, `--depth`, `--max-chars` to narrow it; `--raw-html` for HTML);
 - `--diff t1..t2`: what changed between two moments;
-- `--search <text>`: see [search](search.md);
+- `--search <text>`: see [search](../search/);
 - `--assets`, `--console`, `--network`: the asset table and recorded traces (`rec --trace`);
 - `--to-playwright`: a Playwright test that repeats the recorded interactions.
+
+<!-- TODO(merge): `domcast diff a.dcast b.dcast` (two recordings or two moments) and `domcast annotate` land from w3-primitives; give them their own pages after merging. -->
 
 ## Examples
 

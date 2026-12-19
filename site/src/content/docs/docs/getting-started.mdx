@@ -1,0 +1,58 @@
+---
+title: Getting started
+description: Install domcast, make a recording, play it, share it.
+---
+
+import { Steps } from "@astrojs/starlight/components";
+
+You need Chrome or Chromium installed for recording (domcast drives it over the DevTools protocol)
+and a Rust toolchain to build the CLI.
+
+<Steps>
+
+1. **Install the CLI.**
+
+   ```sh
+   cargo install --git https://github.com/ukanwat/domcast domcast-cli
+   ```
+
+   {/* TODO(release): replace with prebuilt binaries / crates.io once published. */}
+
+2. **Record a page.** domcast opens Chrome; browse, then press Ctrl+C to stop.
+
+   ```sh
+   domcast rec demo.dcast https://news.ycombinator.com --headed
+   ```
+
+   Without `--headed` Chrome runs headless, which is what you want when a script or an agent is
+   driving it: add `--duration 10s`, or wrap the script with `domcast rec demo.dcast URL -- node drive.js`.
+   When the recording stops, domcast replays it against the browser's final state and prints the
+   result as `self_check`.
+
+3. **Look at it.**
+
+   ```sh
+   domcast play demo.dcast --open      # local preview in your browser
+   domcast inspect demo.dcast          # or read it as text
+   ```
+
+4. **Share it.** Export one self-contained HTML file (player and recording inlined), or a GIF/MP4
+   when you need pixels.
+
+   ```sh
+   domcast export demo.dcast -o demo.html
+   domcast export demo.dcast -o demo.gif --fps 12 --size 800x512
+   ```
+
+   Or put the `.dcast` next to a page that loads the [player](../player/).
+
+</Steps>
+
+Before sharing anything recorded from a real account, check it:
+
+```sh
+domcast inspect demo.dcast --search "you@company.com"
+domcast patch demo.dcast -o share.dcast --replace "you@company.com=alex@example.com" --verify-no-pii
+```
+
+Next: the [CLI overview](../cli/) or the [agent setup](../agents/).

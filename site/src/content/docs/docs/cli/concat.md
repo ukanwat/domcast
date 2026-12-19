@@ -1,4 +1,9 @@
-# concat: join recordings
+---
+title: concat
+description: Join recordings.
+sidebar:
+  order: 7
+---
 
 Joins recordings into one timeline, in order. Each input keeps its own pages; the result's
 `pages` list covers all of them.

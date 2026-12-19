@@ -1,4 +1,9 @@
-# play: preview locally
+---
+title: play
+description: Preview locally.
+sidebar:
+  order: 2
+---
 
 Serves a recording on a local port with the player, for looking at it in a browser.
 `--watch` reloads when the file (or `--wrapper`) changes.

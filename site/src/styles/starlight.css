@@ -1,0 +1,29 @@
+/* Docs theme: same palette as the landing page. */
+:root {
+  --sl-color-accent-low: #18203d;
+  --sl-color-accent: #6d8cff;
+  --sl-color-accent-high: #c9d4ff;
+  --sl-color-white: #f4f5f8;
+  --sl-color-gray-1: #e2e4ea;
+  --sl-color-gray-2: #b8bcc8;
+  --sl-color-gray-3: #8a90a0;
+  --sl-color-gray-4: #555b6b;
+  --sl-color-gray-5: #2c303b;
+  --sl-color-gray-6: #1a1d25;
+  --sl-color-black: #0e1015;
+}
+:root[data-theme="light"] {
+  --sl-color-accent-low: #e3e9ff;
+  --sl-color-accent: #3557d6;
+  --sl-color-accent-high: #1c2f78;
+  --sl-color-white: #0e1015;
+  --sl-color-gray-1: #1a1d25;
+  --sl-color-gray-2: #2c303b;
+  --sl-color-gray-3: #555b6b;
+  --sl-color-gray-4: #8a90a0;
+  --sl-color-gray-5: #d5d8e0;
+  --sl-color-gray-6: #eef0f4;
+  --sl-color-gray-7: #f7f8fa;
+  --sl-color-black: #ffffff;
+}
+.site-title { font-weight: 650; letter-spacing: -0.01em; }

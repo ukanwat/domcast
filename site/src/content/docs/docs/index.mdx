@@ -1,0 +1,20 @@
+---
+title: domcast docs
+description: Record web pages as DOM, not pixels, into one small file you can play, search, inspect, edit and export.
+---
+
+import { CardGrid, LinkCard } from "@astrojs/starlight/components";
+
+domcast records a web page as the page itself (DOM, CSS, fonts, images) rather than as pixels.
+A recording is one self-contained `.dcast` file. It plays in a browser through a small player, and
+the CLI can inspect it, search it, patch it, cut it and export it. Everything has a `--json` mode
+and an MCP tool, because agents do most of this work.
+
+<CardGrid>
+  <LinkCard title="Getting started" href="getting-started/" description="Install, record, play, share." />
+  <LinkCard title="CLI" href="cli/" description="One page per command, with its real --help." />
+  <LinkCard title="Player" href="player/" description="<domcast-player> and the JS API." />
+  <LinkCard title="Agents" href="agents/" description="MCP server and the agent skill." />
+  <LinkCard title="Format" href="format/" description="The .dcast container and events." />
+  <LinkCard title="Architecture" href="architecture/" description="The five parts and their invariants." />
+</CardGrid>

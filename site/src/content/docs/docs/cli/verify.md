@@ -1,4 +1,9 @@
-# verify: check a recording
+---
+title: verify
+description: Check a recording.
+sidebar:
+  order: 10
+---
 
 Checks a file's structure and sanitization (no scripts or event handlers survive).
 `--browser` also replays it in headless Chrome and reports broken images, failed fonts, console

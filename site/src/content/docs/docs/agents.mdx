@@ -1,0 +1,43 @@
+---
+title: Agents (MCP and skill)
+description: The same tools over MCP, plus an installable SKILL.md.
+---
+
+Agents are the main users of domcast: they drive the browser, record, inspect and edit, and people
+watch and share the result. Every CLI command has `--json` output and fixed exit codes, and
+`domcast mcp` serves the core of it as MCP tools over stdio.
+
+## MCP server
+
+```json
+{
+  "mcpServers": {
+    "domcast": { "command": "domcast", "args": ["mcp"] }
+  }
+}
+```
+
+Or with Claude Code: `claude mcp add domcast -- domcast mcp`.
+
+| Tool | Same as |
+|---|---|
+| `record_start`, `record_mark`, `record_stop` | `domcast start` / `mark` / `stop` |
+| `inspect` | `domcast inspect` (summary, `at`, `diff`, `console`, `network`, `to_playwright`) |
+| `search` | `domcast inspect --search` |
+| `patch` | `domcast patch` |
+| `export` | `domcast export` |
+
+Tool results are the CLI's `--json` output.
+
+## Skill
+
+```sh
+domcast skill install                    # claude, codex, cursor, agy
+domcast skill install --agent claude
+domcast skill show
+```
+
+The skill is a cheatsheet of commands, flags, exit codes and how to read recordings without
+flooding the context window. It's compiled into the binary, so it always matches the CLI you have.
+
+See [`mcp` and `skill`](../cli/mcp/) for the full reference.

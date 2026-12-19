@@ -1,4 +1,9 @@
-# search: find text anywhere in the timeline
+---
+title: search
+description: Find text anywhere in the timeline.
+sidebar:
+  order: 4
+---
 
 Text in a `.dcast` is text, so you can search every state the page was in, not just the
 current frame. On the command line it's `inspect --search`; over MCP it's the `search` tool;
