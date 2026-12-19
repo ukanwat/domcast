@@ -64,7 +64,9 @@ lab() { # <out> <lab.mjs args...>: one driver run, with its load
   [ $rc = 0 ] || { tail -5 "$out.log" | sed 's/t=[0-9a-f]*/t=…/g' >&2; exit 1; }
   echo "$(basename "$out"): peak load $(awk '{print $3}' "$out.load" | sort -n | tail -1), exceptions $(cat "$out/console.jsonl" 2>/dev/null | wc -l | tr -d ' ')"
 }
-live() { build "$1"; mkdir -p "$(dirname "$2")"; start "$1" > "$2.start"; lab "$2" live "$(link)" http://127.0.0.1:9100 "$2"; }
+# Without the page's checkpoints a run cannot show a missing effect: no run then.
+probed() { for _ in 1 2 3 4 5 6; do curl -s -m 5 http://127.0.0.1:9100/lab | grep -q '"counter"' && return; sleep 1; done; echo "local.sh: the probe does not see the lab page" >&2; exit 1; }
+live() { build "$1"; mkdir -p "$(dirname "$2")"; start "$1" > "$2.start"; probed; lab "$2" live "$(link)" http://127.0.0.1:9100 "$2"; }
 real() { # <out> <a live run: its viewport>
   local w h; read -r w h < <(python3 -c "import json;o=json.load(open('$2/meta.json'))['off'];print(round(o['w']),round(o['h']))")
   mkdir -p "$(dirname "$1")"; lab "$1" real http://127.0.0.1:8080/ "$1" "$w" "$h"
