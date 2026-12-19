@@ -2384,6 +2384,16 @@ impl<S: EventSink> RecorderEngine<S> {
                 self.trigger(now_ms);
             }
             if self.dirty.full || heartbeat {
+                if heartbeat && !self.dirty.full && self.shown_current() {
+                    // The heartbeat re-reads every state class, not only the DOM: an event that
+                    // was missed (or never sent) cannot leave sheets or the top layer stale.
+                    self.top_dirty = true;
+                    let mut sids: Vec<String> = self.sheets.keys().cloned().collect();
+                    sids.sort();
+                    for sid in sids {
+                        cmds.extend(self.read_sheet(&sid));
+                    }
+                }
                 cmds.extend(self.begin_read(now_ms));
             } else if self.shown_current() && !self.dirty.is_empty() {
                 cmds.extend(self.begin_subtree(now_ms));
