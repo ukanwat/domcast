@@ -243,7 +243,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     assetUrls.set(hash, URL.createObjectURL(blob));
     if (blob.type.startsWith("text/css")) cssTexts.set(hash, bytes ? new TextDecoder().decode(bytes) : await blob.text());
     assets.arrived(hash);
-    if (gated) requestAnimationFrame(() => requestAnimationFrame(styleGate));
+    if (gated()) requestAnimationFrame(() => requestAnimationFrame(styleGate));
   };
 
   // Tells the server which missing assets the shown state uses, stylesheet texts first, then
@@ -258,66 +258,10 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     asked = key;
   };
 
-  // A new document is shown once its layout is the page's, as in a browser: its stylesheets
-  // are here (render-blocking), and the fonts it uses are here and loaded (text set in a
-  // fallback font reflows, and clicks land elsewhere). The server sends stylesheets, then
-  // fonts, first among its bulk bytes, on the one ordered socket, so they always come (or
-  // come as `MISSING`); after a reconnect HAVE/WANT asks again. The fonts the recording has
-  // bytes for are the faces the page loaded.
-  let gated = false;
-  const fontRules = (d: Document): CSSStyleDeclaration[] => {
-    const out: CSSStyleDeclaration[] = [];
-    for (const sh of d.styleSheets) {
-      let rules: CSSRuleList;
-      try {
-        rules = sh.cssRules;
-      } catch {
-        continue;
-      }
-      for (const r of rules) if (r.constructor.name === "CSSFontFaceRule") out.push((r as CSSFontFaceRule).style);
-    }
-    return out;
-  };
-  // A face whose bytes are still on the way (and not MISSING).
-  const fontRefsPending = (faces: CSSStyleDeclaration[]): boolean =>
-    faces.some((f) => [...f.getPropertyValue("src").matchAll(/dcast:\/\/a\/([0-9a-f]{16,64})/g)].some((m) => !assets.isGone(m[1])));
-  // The faces in use: those the recording has bytes for (the faces the page loaded). Each is
-  // loaded explicitly (a hidden replica lays out nothing, so nothing would trigger it); the
-  // gate ends when every load settles, loaded or failed.
-  let fontsFor: Document | null = null;
-  let fontLoad: Promise<unknown> | null = null;
-  const loadFaces = (d: Document, faces: CSSStyleDeclaration[]): Promise<unknown> =>
-    Promise.allSettled(
-      faces
-        .filter((f) => /blob:/.test(f.getPropertyValue("src")))
-        .map((f) => {
-          const cp = parseInt(/U\+([0-9A-F]+)/i.exec(f.getPropertyValue("unicode-range"))?.[1] ?? "41", 16);
-          const font = `${f.getPropertyValue("font-style") || "normal"} ${(f.getPropertyValue("font-weight") || "400").split(" ")[0]} 16px ${f.getPropertyValue("font-family")}`;
-          return d.fonts.load(font, String.fromCodePoint(cp < 0x21 ? 0x41 : cp));
-        }),
-    );
-  const styleGate = (): void => {
-    const f = mountEl.querySelector("iframe");
-    if (!f || !player) return;
-    const d = f.contentDocument;
-    gated = assets.pendingTexts() > 0;
-    if (!gated && d?.fonts) {
-      const faces = fontRules(d);
-      if (fontRefsPending(faces)) gated = true;
-      else if (fontsFor !== d) {
-        gated = true;
-        if (!fontLoad) {
-          const load = (fontLoad = loadFaces(d, faces));
-          void load.then(() => {
-            if (fontLoad === load) fontLoad = null;
-            fontsFor = d;
-            styleGate();
-          });
-        }
-      }
-    }
-    f.style.visibility = gated ? "hidden" : "";
-  };
+  // A new document is shown once its layout is the page's (stylesheets, fonts in use): the
+  // renderer's gate, the same as for files. It is checked again as assets land.
+  const gated = (): boolean => !!player?.gated();
+  const styleGate = (): void => player?.gate();
 
   // Assets the server skipped because we announced them: load from the cache before applying.
   const ensureAssets = async (text: string, evs: DcastEvent[]): Promise<void> => {
@@ -517,11 +461,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     if (!player) return;
     player.refresh();
     if (live) void player.seek(head());
-    if (evs.some((e) => e[1] === "kf")) {
-      fontsFor = null;
-      fontLoad = null;
-    }
-    if (gated || evs.some((e) => e[1] === "kf")) styleGate();
+    if (gated()) styleGate();
     if (!wantRaf) wantRaf = requestAnimationFrame(askWant);
     afterApply();
     // The page's values just landed: apply an ack that names this frame, then re-apply the
@@ -641,7 +581,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       }
       case MISSING:
         for (const h of v.missing ?? []) assets.unavailable(h);
-        if (gated) styleGate();
+        if (gated()) styleGate();
         break;
       case NAV_RESULT:
         if (pendingNav && v.s === pendingNav.s) {
@@ -1109,7 +1049,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     },
     loading: () => !!pendingNav,
     debugNav: () => ({ pendingNav, epoch }),
-    debugAssets: () => ({ missing: assets.missing(), pendingTexts: assets.pendingTexts(), have: assetUrls.size, gated }),
+    debugAssets: () => ({ missing: assets.missing(), pendingTexts: assets.pendingTexts(), have: assetUrls.size, gated: gated() }),
     stop: () => nav("stop"),
     navError: () => navError,
     onControl: (fn) => {

@@ -287,6 +287,8 @@ export interface AssetTracker {
   key(el: Element, name: string): object;
   /** A new document: forget every write. */
   reset(): void;
+  /** The document's layout waits for bytes still on the way (stylesheet texts, fonts). */
+  holds(doc: Document): boolean;
 }
 
 export interface ScreenBox {

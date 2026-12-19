@@ -163,6 +163,25 @@ export class LateAssets implements AssetTracker {
     return this.gone.has(hash);
   }
 
+  /** The document's layout waits for bytes on the way: stylesheet texts, or fonts (an
+   *  @font-face whose source is still a ref, not reported missing). */
+  holds(doc: Document): boolean {
+    if (this.texts.size) return true;
+    for (const sh of doc.styleSheets) {
+      let rules: CSSRuleList;
+      try {
+        rules = sh.cssRules;
+      } catch {
+        continue;
+      }
+      for (const r of rules) {
+        if (r.constructor.name !== "CSSFontFaceRule") continue;
+        for (const m of (r as CSSFontFaceRule).style.getPropertyValue("src").matchAll(REF)) if (!this.gone.has(m[0].slice(10))) return true;
+      }
+    }
+    return false;
+  }
+
   /** Stylesheet texts the shown state uses that are not here. */
   pendingTexts(): number {
     return this.texts.size;

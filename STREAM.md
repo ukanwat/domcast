@@ -234,3 +234,21 @@ The first frame of a page was mostly CSS: YouTube 836 of 890 KB gzip, GitHub 546
   - Simulated, joining mid-burst: ≥80% of the link within log2(BDP / 16 KB) + 3 round trips (10 MB/s: 700 ms at 90 ms RTT, 1.4 s at 160 ms). Small frames wait at most 1.5 RTT plus one piece.
 - **A ref the server cannot back is never waited for.** The hub sends `0x14 MISSING {missing}` right after the frame that references it, and for a `WANT` of it. The viewer stops waiting at once, as a browser does on a load error, so a stylesheet whose text is missing is an absent sheet. Tested on both ends (`a_ref_without_its_asset_is_sent_as_missing`, and the player's `live-style-gate`).
 
+
+### Player: file-format support (core) and live-only parts
+
+For the core/optional split at merge. `player.min.js` here is 14,967 B gzip after the renderer's private members became ES `#private` fields, which esbuild minifies.
+
+**Core** (`renderer.ts`, `decode.ts`, `sanitize.ts`; every file needs these):
+- Stylesheet text as `text/css` assets: `cssOf`, `setSheetText`, and `<style>` text children (`styleTexts`, `styleOfText`, mut add/txt/rem).
+- Per-asset `enc` decoding (`decodeAssetBytes`).
+- Scrollbars as recorded on every scroller (`barsCss`, `barsInto` for shadow trees).
+- The first-paint gate (`gate()`): explicit font loads, then wait for them to settle. Files settle at once.
+
+**Live-only** (`live.ts`, `live-assets.ts`, in `player-live.min.js`):
+- `LateAssets`: indexing writes that use assets still on the way, swapping rules when they land, `holds()` for pending stylesheet texts and fonts, and `MISSING`.
+- Prediction, `WANT`, pacing acks.
+
+The renderer reaches these through one optional hook, `AssetTracker`: `track`, `miss`, `edited`, `key`, `reset` and `holds`. Without a tracker each write runs once.
+- What is left in the renderer for it is the call sites: `track()`, `ruleCss()`, and the attribute-key branch in `setAttr`, about 0.3 KB raw.
+- These could move behind the hook entirely if the split needs the bytes.

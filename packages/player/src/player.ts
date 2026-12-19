@@ -202,6 +202,9 @@ export async function createPlayer(
 export interface LiveHooks {
   /** Events were appended to the document. */
   refresh(): void;
+  /** Checks the first-paint gate again (an asset landed). */
+  gate(): void;
+  gated(): boolean;
 }
 
 /** Mounts a player on a decoded recording. A live stream keeps appending to `decoded.doc`
@@ -559,6 +562,8 @@ export async function mountPlayer(
       renderer.reindex();
       cachedSearchIndex = null;
     },
+    gate: () => renderer.gate(),
+    gated: () => renderer.gated,
 
     seek,
     play,
