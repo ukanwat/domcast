@@ -540,3 +540,59 @@ async fn nested_oopif_changes_are_recorded_without_drift() {
     assert_eq!(report.reads.drift, 0, "{:?}", report.reads);
     assert!(seen.len() >= 6, "nested frame states recorded: {seen:?} reads {:?}", report.reads);
 }
+
+/// Cross-site navigations in one recording (HN -> GitHub -> Wikipedia: each a renderer swap)
+/// are separate documents: a keyframe, an epoch and a `nav` each, the self-check passes, no
+/// drift, and the file replays clean in the player. Needs the network: DOMCAST_LIVE_SITES=1.
+#[tokio::test]
+async fn cross_site_navigations_are_separate_documents() {
+    if std::env::var("DOMCAST_LIVE_SITES").as_deref() != Ok("1") || find_chrome_binary().is_err() {
+        return;
+    }
+    let urls = ["https://news.ycombinator.com/", "https://github.com/", "https://en.wikipedia.org/wiki/Web_browser"];
+    let recorder = CdpRecorder::start(RecordOpts {
+        url: Some(urls[0].into()),
+        viewport_w: 1280,
+        viewport_h: 800,
+        canvas_fps: 0,
+        ..Default::default()
+    })
+    .await
+    .expect("start");
+    let user = user_of(&recorder).await;
+    for url in &urls[1..] {
+        let kf0 = recorder.session().read_stats().await.keyframes;
+        user.call("Page.navigate", json!({ "url": url })).await.unwrap();
+        // The new document's keyframe (liveness guard only).
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while recorder.session().read_stats().await.keyframes == kf0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+    }
+    let (archive, report) = recorder.stop_with_report().await.expect("stop");
+    let pages: Vec<&str> = archive.doc.meta.pages.iter().map(|p| p.url.as_str()).collect();
+    eprintln!("pages {pages:?} reads {:?}", report.reads);
+    assert!(pages.len() >= 3, "{pages:?}");
+    for (p, host) in pages.iter().zip(["news.ycombinator.com", "github.com", "wikipedia.org"]) {
+        assert!(p.contains(host), "{pages:?}");
+    }
+    let epochs: std::collections::BTreeSet<u32> = archive
+        .doc
+        .events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::Kf(k) => Some(k.epoch),
+            _ => None,
+        })
+        .collect();
+    assert!(epochs.len() >= 3, "a new epoch per document: {epochs:?}");
+    let navs = archive.doc.events.iter().filter(|e| matches!(e.payload, EventPayload::Nav(_))).count();
+    assert!(navs >= 2, "nav events: {navs}");
+    assert!(report.self_check.unwrap().ok);
+    assert_eq!(report.reads.drift, 0, "{:?}", report.reads);
+    assert!(domcast_format::verify_invariants(&archive).is_empty(), "{:?}", domcast_format::verify_invariants(&archive));
+    let bytes = archive.encode().unwrap();
+    let browser = domcast_cdp::verify_in_browser(&archive, &bytes, include_str!("../../domcast-cli/assets/player.min.js")).await.unwrap();
+    assert!(browser.passed, "{browser:?}");
+}
