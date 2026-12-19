@@ -187,6 +187,9 @@ pub struct RecordReport {
     pub frames_loading_at_stop: usize,
     /// References in the document the browser never loaded (stripped, not fetched).
     pub unresolved: Vec<String>,
+    /// References the page did load and show whose bytes the browser could not give again: the
+    /// recording is not faithful.
+    pub lost: Vec<crate::engine::LostAsset>,
     /// Host CPU time spent on pixel tiles (screencast decode, crop, encode), microseconds.
     pub tile_cpu_us: u64,
     /// The final engine state read (the instant the recording ends).
@@ -417,6 +420,7 @@ impl CdpRecorder {
             reads: self.session.read_stats().await,
             final_frame: pending.final_frame.clone(),
             unresolved: Vec::new(),
+            lost: pending.lost_assets(),
             tile_cpu_us: self.session.tile_cpu_us().await,
         };
         if let Some(check) = &report.self_check

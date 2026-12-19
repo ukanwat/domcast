@@ -205,6 +205,7 @@ impl ArchiveSink {
         Some(PendingArchive {
             archive: DcastArchive::new(doc),
             assets: std::mem::take(&mut self.assets),
+            lost: BTreeMap::new(),
             self_check,
             final_frame,
         })
@@ -255,12 +256,21 @@ impl EventSink for ArchiveSink {
     }
 }
 
+/// A resource the page loaded and shows whose bytes could not be recorded.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LostAsset {
+    pub url: String,
+    pub reason: String,
+}
+
 /// A recorded document whose external URLs are not yet packed. Bytes come only from what the
 /// browser loaded; [`missing_urls`](Self::missing_urls) lists references it never loaded, which
 /// [`finalize`](Self::finalize) strips (they were not rendered).
 pub struct PendingArchive {
     archive: DcastArchive,
     assets: HashMap<String, Asset>,
+    /// See [`super::RecorderEngine::lost`].
+    pub(super) lost: BTreeMap<String, String>,
     /// Replay of the stream vs. the page's final state (`None` if no final state was read).
     pub self_check: Option<SelfCheck>,
     /// The page's final state read at stop (before packing/sanitizing).
@@ -280,6 +290,18 @@ impl PendingArchive {
             .collect();
         urls.sort();
         urls
+    }
+
+    /// The [`missing_urls`](Self::missing_urls) the page did show and whose bytes the browser
+    /// could not give: the recording lacks something that was on screen.
+    pub fn lost_assets(&self) -> Vec<LostAsset> {
+        self.missing_urls()
+            .into_iter()
+            .filter_map(|url| {
+                let reason = self.lost.get(url.split('#').next().unwrap_or(&url))?.clone();
+                Some(LostAsset { url, reason })
+            })
+            .collect()
     }
 
     pub fn add_asset(&mut self, url: String, mime: Option<&str>, bytes: Vec<u8>) {

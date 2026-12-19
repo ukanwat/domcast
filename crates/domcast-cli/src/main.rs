@@ -1186,7 +1186,7 @@ async fn cmd_rec(
 
     // Saved either way; a recording that drifted from the page or coalesced states away
     // beyond the lag bound is reported as a failure, never as ok.
-    let faithful = report.self_check.as_ref().is_some_and(|c| c.ok) && capture_faithful(&report.reads);
+    let faithful = report.self_check.as_ref().is_some_and(|c| c.ok) && capture_faithful(&report.reads) && report.lost.is_empty();
     let result = json!({
         "ok": faithful,
         "file": out_path.display().to_string(),
@@ -1200,21 +1200,28 @@ async fn cmd_rec(
         "capture": report.reads,
         "stream": stream_stats,
         "unresolved_refs": report.unresolved.len(),
+        "lost_assets": report.lost,
         "frames_loading_at_stop": report.frames_loading_at_stop,
     });
     if !faithful {
         return Err(CliError::policy(
             "CAPTURE_NOT_FAITHFUL",
             format!(
-                "saved {}, but the recording is not faithful to the page (self_check ok={}, late_reads={} over {} ms, drift={}, unreadable_frames={})",
+                "saved {}, but the recording is not faithful to the page (self_check ok={}, late_reads={} over {} ms, drift={}, unreadable_frames={}, lost_assets={}{})",
                 out_path.display(),
                 report.self_check.as_ref().is_some_and(|c| c.ok),
                 report.reads.late_reads,
                 report.reads.lag_bound_ms,
                 report.reads.drift,
-                report.reads.unreadable_frames
+                report.reads.unreadable_frames,
+                report.lost.len(),
+                lost_list(&report.lost)
             ),
-            "The page changed faster than it could be read, or a change was missed; see `capture` and report the URL.",
+            if report.lost.is_empty() {
+                "The page changed faster than it could be read, or a change was missed; see `capture` and report the URL."
+            } else {
+                LOST_HINT
+            },
         )
         .with_result(result));
     }
@@ -1356,6 +1363,16 @@ async fn cmd_stop(args: StopArgs, force: bool, json_mode: bool) -> Result<(), Cl
     check_output_path(&args.out, force, false)?;
     let sf = session::load_session(args.session.as_deref())?;
     let resp = session::send_stop(&sf, &args.out, args.opt).await?;
+    // Saved either way, as `rec` does; a file the page shows and the recording lacks is a failure.
+    let lost: Vec<domcast_cdp::engine::LostAsset> = serde_json::from_value(resp["lost_assets"].clone()).unwrap_or_default();
+    if !lost.is_empty() {
+        return Err(CliError::policy(
+            "CAPTURE_NOT_FAITHFUL",
+            format!("saved {}, but the recording lacks files the page shows (lost_assets={}{})", args.out.display(), lost.len(), lost_list(&lost)),
+            LOST_HINT,
+        )
+        .with_result(resp));
+    }
 
     if args.verify {
         let archive = read_archive(&args.out)?;
@@ -2440,6 +2457,17 @@ fn capture_faithful(reads: &domcast_cdp::engine::ReadStats) -> bool {
     reads.late_reads == 0 && reads.drift == 0 && reads.unreadable_frames == 0
 }
 
+const LOST_HINT: &str = "The page shows files the browser could not give again (`lost_assets`): start the recorder before the page loads (pass the URL to `rec`/`start`), or reload the page while recording.";
+
+/// `: <url> (<reason>); ...` of the files a recording lacks (the first few).
+fn lost_list(lost: &[domcast_cdp::engine::LostAsset]) -> String {
+    let mut out: Vec<String> = lost.iter().take(5).map(|l| format!("{} ({})", l.url, l.reason)).collect();
+    if lost.len() > 5 {
+        out.push(format!("{} more", lost.len() - 5));
+    }
+    if out.is_empty() { String::new() } else { format!(": {}", out.join("; ")) }
+}
+
 /// Stop failures: no captured state is its own error (exit 5) rather than an empty file.
 fn recorder_stop_error(e: domcast_cdp::RecorderError) -> CliError {
     match e {
@@ -2477,13 +2505,14 @@ async fn cmd_verify_live(args: VerifyArgs, json_mode: bool) -> Result<(), CliErr
     let (archive, report) = recorder.stop_with_report().await.map_err(recorder_stop_error)?;
     let violations = verify_invariants(&archive);
     let replay_ok = report.self_check.as_ref().is_some_and(|c| c.ok);
-    let ok = replay_ok && capture_faithful(&report.reads) && violations.is_empty();
+    let ok = replay_ok && capture_faithful(&report.reads) && report.lost.is_empty() && violations.is_empty();
     let result = json!({
         "ok": ok,
         "url": archive.doc.meta.url,
         "self_check": report.self_check,
         "capture": report.reads,
         "unresolved_refs": report.unresolved.len(),
+        "lost_assets": report.lost,
         "frames_loading_at_stop": report.frames_loading_at_stop,
         "violations": violations,
     });
@@ -2509,11 +2538,13 @@ async fn cmd_verify_live(args: VerifyArgs, json_mode: bool) -> Result<(), CliErr
         return Err(CliError::policy(
             "LIVE_REPLAY_DRIFT",
             format!(
-                "the recording is not faithful to the page (self_check={:?}, late_reads={}, drift={}, violations={})",
+                "the recording is not faithful to the page (self_check={:?}, late_reads={}, drift={}, violations={}, lost_assets={}{})",
                 report.self_check,
                 report.reads.late_reads,
                 report.reads.drift,
-                violations.len()
+                violations.len(),
+                report.lost.len(),
+                lost_list(&report.lost)
             ),
             "Report the URL: the recorder's state diff or the reconstructor disagree.",
         )

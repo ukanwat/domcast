@@ -233,7 +233,12 @@ pub enum Followup {
     ResponseBody { url: String, also: Vec<String>, mime: Option<String>, res_type: String },
     /// Resource sweep of the page (`session: None`) or of a child frame session.
     ResourceTree { session: Option<String> },
-    ResourceContent { url: String, mime: String, res_type: String },
+    /// The bytes the renderer still holds of `res`, listed when the page was at document `doc_gen`.
+    ResourceContent { res: Resource, doc_gen: u64 },
+    /// The bytes of `res` from the browser's own loader: a stream, then its chunks (see
+    /// [`RecorderEngine::load_resource`]).
+    ResourceLoad { res: Resource },
+    ResourceChunk { res: Resource, stream: String, bytes: Vec<u8> },
     Pointer { t: u64, k: PtrKind, x: f64, y: f64 },
     /// Re-read of what is under a still pointer (after a scroll or mutation, or moves made while
     /// a probe was in flight): a `ptr` with the hover chain if it changed.
@@ -353,11 +358,18 @@ impl CdpCommand {
         matches!(
             self.followup,
             Followup::ResponseBody { .. }
+                | Followup::ResourceTree { .. }
                 | Followup::ResourceContent { .. }
                 | Followup::FontSnapshot { .. }
                 | Followup::FontNodes { .. }
                 | Followup::FontsOf { .. }
         )
+    }
+
+    /// Asks the browser's loader for a resource (it may come from the network, so it takes as
+    /// long as it takes): runs next to every other read, never before one.
+    pub fn is_resource_load(&self) -> bool {
+        matches!(self.followup, Followup::ResourceLoad { .. })
     }
 
     /// Reads a stylesheet's text or rules (no tree state): may run off the event loop and the
@@ -443,6 +455,20 @@ const DEFER_MAX: usize = 1024;
 enum KfReason {
     NewDocument,
     Refresh,
+}
+
+/// A resource a renderer lists as loaded (`Page.getResourceTree`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Resource {
+    /// Child session of the frame that loaded it (`None` = the page's).
+    session: Option<String>,
+    frame: String,
+    url: String,
+    /// `Network.ResourceType`.
+    kind: String,
+    mime: String,
+    /// Size of its decoded body.
+    size: u64,
 }
 
 struct NetPending {
@@ -730,6 +756,15 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     elements_added: bool,
 
     captured: HashSet<String>,
+    /// Renderers (`None` = the page's, else a child session) that hold resources no network
+    /// event of ours reported: read at the next tick.
+    sweep: BTreeSet<Option<String>>,
+    /// Requests (`session|id`) whose start was reported to us.
+    requested: HashSet<String>,
+    /// Resources the page loaded whose bytes could not be had, and why.
+    lost: BTreeMap<String, String>,
+    /// Media the page had not loaded to its end, by the size it had: no file to pack (yet).
+    unfinished: HashMap<String, u64>,
     /// The next full read must use `DOM.getDocument` (first read, new document, resync).
     need_get_document: bool,
     /// The structure read being received came from `getDocument` (its node ids are current).
@@ -799,6 +834,7 @@ impl<S: EventSink> RecorderEngine<S> {
     /// `created_at` is the RFC 3339 recording start time (the host owns the wall clock).
     pub fn with_sink(opts: RecordOpts, created_at: impl Into<String>, sink: S) -> Self {
         let tiles = if opts.tiles { native_tiles(opts.tile_budget.clone()) } else { None };
+        let attach = opts.url.is_none();
         Self {
             sink,
             nav_url: opts.url.clone().unwrap_or_default(),
@@ -900,6 +936,11 @@ impl<S: EventSink> RecorderEngine<S> {
             fonts: FontState::default(),
             elements_added: false,
             captured: HashSet::new(),
+            // Attaching to a page: what it already loaded.
+            sweep: attach.then_some(None).into_iter().collect(),
+            requested: HashSet::new(),
+            lost: BTreeMap::new(),
+            unfinished: HashMap::new(),
             unsuccessful: HashSet::new(),
             unreadable: HashSet::new(),
             nav_error: None,
@@ -1173,6 +1214,7 @@ impl<S: EventSink> RecorderEngine<S> {
         if self.live() && mime != TILE_MIME && mime != AUD_MIME && (mime.starts_with("video/") || mime.starts_with("audio/")) {
             return;
         }
+        self.lost.remove(&key);
         self.sink.on_asset(&key, mime, bytes);
         self.captured.insert(key);
     }
@@ -1733,6 +1775,7 @@ impl<S: EventSink> RecorderEngine<S> {
             }
             "Network.requestWillBeSent" => {
                 self.note_redirect(String::new(), p);
+                self.requested.insert(format!("|{}", str_at(p, "/requestId")));
                 if self.opts.trace {
                     self.net.insert(
                         str_at(p, "/requestId"),
@@ -1761,6 +1804,7 @@ impl<S: EventSink> RecorderEngine<S> {
             }
             "Network.loadingFinished" | "Network.loadingFailed" => {
                 let req_id = str_at(p, "/requestId");
+                self.note_finished(None, &req_id, method);
                 if let Some(n) = self.net.remove(&req_id) {
                     let end = p.get("timestamp").and_then(|t| t.as_f64()).unwrap_or(n.start);
                     let res_bytes = p.get("encodedDataLength").and_then(|b| b.as_f64()).map(|b| b as u64);
@@ -1813,6 +1857,10 @@ impl<S: EventSink> RecorderEngine<S> {
                     // A document restored from the back/forward cache is the painted document it
                     // was: no paint event comes for it.
                     self.painted = str_at(p, "/type") == "BackForwardCacheRestore";
+                    if self.painted {
+                        // Nor any network event: it may have loaded before we attached.
+                        self.sweep.insert(None);
+                    }
                     self.top_loader = str_at(p, "/frame/loaderId");
                     self.trigger(now_ms);
                 } else if let Some(owner) = self.frame_owner(&str_at(p, "/frame/id")) {
@@ -3843,6 +3891,12 @@ impl<S: EventSink> RecorderEngine<S> {
                 self.flush_held();
             }
         }
+        if self.dialog.is_none() {
+            let sweep = std::mem::take(&mut self.sweep);
+            cmds.extend(sweep.into_iter().map(|session| {
+                CdpCommand::new("Page.getResourceTree", json!({}), Followup::ResourceTree { session: session.clone() }).on(session.as_deref())
+            }));
+        }
         // Sheets that changed while they were read (or that the heartbeat re-reads): a few per
         // tick, queued after this tick's state read, so a page with hundreds of sheets (or one
         // that edits them continuously) never keeps the state reads from starting.
@@ -3900,8 +3954,8 @@ impl<S: EventSink> RecorderEngine<S> {
         cmds
     }
 
-    /// Final state read plus the bytes renderers still hold that no network event reported
-    /// (e.g. served from cache before attach). Nothing is ever fetched outside the browser.
+    /// Final state read plus the resources renderers list as loaded that no network event
+    /// reported (e.g. loaded before attach). Nothing is ever fetched outside the browser.
     pub fn finalize_commands(&mut self, now_ms: u64) -> Vec<CdpCommand> {
         // A read in flight is superseded by the final read: what it held is emitted first.
         self.read = None;
@@ -4332,30 +4386,100 @@ impl<S: EventSink> RecorderEngine<S> {
             Followup::ResourceTree { session } => {
                 let Ok(r) = result else { return Vec::new() };
                 let mut resources = Vec::new();
-                collect_frame_resources(&r["frameTree"], &mut resources);
+                collect_frame_resources(session.as_deref(), &r["frameTree"], &mut resources);
+                // Still arriving: its bytes come with its end.
+                let arriving: HashSet<&String> = self.pending_requests.values().map(|(url, ..)| url).collect();
+                let doc_gen = self.doc_gen;
                 resources
                     .into_iter()
-                    .filter(|(_, url, res_type, _)| {
-                        is_http(url) && !is_non_asset_type(res_type) && !self.captured.contains(url) && !self.unsuccessful.contains(url)
-                    })
-                    .map(|(frame_id, url, res_type, mime)| {
+                    .filter(|r| is_http(&r.url) && !is_non_asset_type(&r.kind) && !arriving.contains(&r.url))
+                    .filter(|r| !self.captured.contains(&r.url) && !self.unsuccessful.contains(&r.url) && !self.lost.contains_key(&r.url))
+                    // Live, a media file is never packed.
+                    .filter(|r| self.unfinished.get(&r.url) != Some(&r.size) && !(self.live() && r.kind == "Media"))
+                    .map(|res| {
+                        let session = res.session.clone();
                         CdpCommand::new(
                             "Page.getResourceContent",
-                            json!({ "frameId": frame_id, "url": url }),
-                            Followup::ResourceContent { url, mime, res_type },
+                            json!({ "frameId": res.frame, "url": res.url }),
+                            Followup::ResourceContent { res, doc_gen },
                         )
                         .on(session.as_deref())
                     })
                     .collect()
             }
-            Followup::ResourceContent { url, mime, res_type } => {
-                if let Ok(r) = result
-                    && !self.captured.contains(&url)
-                {
-                    let mime = (!mime.is_empty()).then_some(mime);
-                    self.store_body(r, "content", url, mime.as_deref(), &res_type);
+            Followup::ResourceContent { res, doc_gen } => {
+                if self.captured.contains(&res.url) || res.size == 0 {
+                    return Vec::new();
                 }
-                Vec::new()
+                match result.ok().filter(|r| r["content"].as_str().is_some_and(|c| !c.is_empty())) {
+                    Some(r) => {
+                        let mime = (!res.mime.is_empty()).then_some(res.mime);
+                        self.store_body(r, "content", res.url, mime.as_deref(), &res.kind);
+                        Vec::new()
+                    }
+                    // The renderer keeps the bytes of every image it can show: this one is broken.
+                    None if res.kind == "Image" && doc_gen == self.doc_gen => Vec::new(),
+                    None if matches!(res.kind.as_str(), "Font" | "Media" | "Image" | "Stylesheet" | "TextTrack") => vec![Self::load_resource(res)],
+                    None => {
+                        self.lost.insert(res.url, "the renderer no longer holds it".into());
+                        Vec::new()
+                    }
+                }
+            }
+            Followup::ResourceLoad { res } => {
+                let answer = result.map(|r| r["resource"].clone()).unwrap_or(Value::Null);
+                let stream = str_at(&answer, "/stream");
+                if answer["success"].as_bool() != Some(true) || stream.is_empty() {
+                    let why = match (answer["httpStatusCode"].as_f64(), answer["netErrorName"].as_str()) {
+                        (Some(s), _) if s >= 400.0 => format!("the server now answers {s}"),
+                        (_, Some(e)) => e.to_string(),
+                        _ => "the browser could not load it again".into(),
+                    };
+                    self.lost.insert(res.url, why);
+                    return Vec::new();
+                }
+                // An unencoded body's size is known before it is read.
+                let header = |name: &str| {
+                    let h = answer["headers"].as_object()?;
+                    h.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).and_then(|(_, v)| v.as_str())
+                };
+                let len = header("content-length").and_then(|l| l.trim().parse::<u64>().ok()).filter(|_| header("content-encoding").is_none());
+                let session = res.session.clone();
+                if let Some(len) = len.filter(|&l| l != res.size) {
+                    self.other_bytes(res, len);
+                    return vec![CdpCommand::new("IO.close", json!({ "handle": stream }), Followup::Ignore).on(session.as_deref())];
+                }
+                vec![Self::next_chunk(res, stream, Vec::new())]
+            }
+            Followup::ResourceChunk { res, stream, mut bytes } => {
+                let session = res.session.clone();
+                let chunk = result.ok().and_then(|r| {
+                    let data = r["data"].as_str()?;
+                    let data = if r["base64Encoded"].as_bool() == Some(true) {
+                        base64::engine::general_purpose::STANDARD.decode(data).ok()?
+                    } else {
+                        data.as_bytes().to_vec()
+                    };
+                    Some((data, r["eof"].as_bool() == Some(true)))
+                });
+                match chunk {
+                    None => {
+                        self.lost.insert(res.url, "its bytes stopped arriving".into());
+                    }
+                    Some((data, eof)) => {
+                        bytes.extend(data);
+                        let got = bytes.len() as u64;
+                        if got > res.size || (eof && got != res.size) {
+                            self.other_bytes(res, got);
+                        } else if eof {
+                            let mime = infer_mime(&res.url, (!res.mime.is_empty()).then_some(res.mime.as_str()), &bytes);
+                            self.emit_asset(res.url, &mime, bytes);
+                        } else {
+                            return vec![Self::next_chunk(res, stream, bytes)];
+                        }
+                    }
+                }
+                vec![CdpCommand::new("IO.close", json!({ "handle": stream }), Followup::Ignore).on(session.as_deref())]
             }
             Followup::Pointer { t, k, x, y } => {
                 self.hover_probe = self.hover_probe.saturating_sub(1);
@@ -4824,6 +4948,8 @@ impl<S: EventSink> RecorderEngine<S> {
         let mut cmds = Vec::new();
         if str_at(p, "/targetInfo/type") == "iframe" {
             self.child_sessions.insert(session.clone(), str_at(p, "/targetInfo/targetId"));
+            // It may have loaded before we attached to it.
+            self.sweep.insert(Some(session.clone()));
             // A (re)attach is a fresh chance to read it.
             self.unreadable.remove(&session);
             self.dirty.children.insert(session.clone());
@@ -4844,6 +4970,7 @@ impl<S: EventSink> RecorderEngine<S> {
         let session = str_at(p, "/sessionId");
         self.loading_frames.retain(|f| !f.starts_with(&format!("{session}|")));
         self.unreadable.remove(&session);
+        self.sweep.remove(&Some(session));
         if let Some(frame) = self.child_sessions.remove(&str_at(p, "/sessionId")) {
             self.fonts.forget_frame(&frame);
             if let Some(old) = self.child_frames.remove(&frame) {
@@ -4914,10 +5041,12 @@ impl<S: EventSink> RecorderEngine<S> {
             }
             "Network.requestWillBeSent" => {
                 self.note_redirect(format!("{session}|"), p);
+                self.requested.insert(format!("{session}|{}", str_at(p, "/requestId")));
                 Vec::new()
             }
             "Network.loadingFinished" | "Network.loadingFailed" => {
                 let raw_req = str_at(p, "/requestId");
+                self.note_finished(Some(session), &raw_req, method);
                 let also = self.redirected_from.remove(&format!("{session}|{raw_req}")).unwrap_or_default();
                 match self.pending_requests.remove(&format!("{session}|{raw_req}")) {
                     Some((url, mime, res_type)) if method == "Network.loadingFinished" && !is_non_asset_type(&res_type) => {
@@ -5273,6 +5402,51 @@ impl<S: EventSink> RecorderEngine<S> {
     }
 
     /// A request (key `prefix` + its id) was redirected: the URL it left is one of its URLs.
+    /// A request ended. One whose start was never reported was in flight when we attached: its
+    /// response went unseen, so its renderer is asked for the resource.
+    fn note_finished(&mut self, session: Option<&str>, request: &str, method: &str) {
+        let ours = self.requested.remove(&format!("{}|{request}", session.unwrap_or("")));
+        if !ours && method == "Network.loadingFinished" {
+            self.sweep.insert(session.map(str::to_string));
+        }
+    }
+
+    /// Asks the browser for a resource the page loaded and its renderer no longer holds: Blink
+    /// drops the bytes of fonts and media once it decoded them. The browser's own loader answers
+    /// from its cache under the page's partition, and asks the server again only when the cache
+    /// may not (`no-store`). Without `includeCredentials` it sends cookies to the page's own
+    /// origin alone (the fetch standard's "same-origin", also across redirects).
+    fn load_resource(res: Resource) -> CdpCommand {
+        let session = res.session.clone();
+        CdpCommand::new(
+            "Network.loadNetworkResource",
+            json!({ "frameId": res.frame, "url": res.url, "options": { "disableCache": false, "includeCredentials": false } }),
+            Followup::ResourceLoad { res },
+        )
+        .on(session.as_deref())
+    }
+
+    fn next_chunk(res: Resource, stream: String, bytes: Vec<u8>) -> CdpCommand {
+        let session = res.session.clone();
+        CdpCommand::new("IO.read", json!({ "handle": stream, "size": 1 << 20 }), Followup::ResourceChunk { res, stream, bytes })
+            .on(session.as_deref())
+    }
+
+    /// `got` bytes (at least) where the page had loaded `res.size`: not what it shows.
+    fn other_bytes(&mut self, res: Resource, got: u64) {
+        if res.kind == "Media" && got > res.size {
+            // It played from a part of the file; it never had all of it.
+            self.unfinished.insert(res.url, res.size);
+        } else {
+            self.lost.insert(res.url, format!("the server now answers with other bytes ({got}, the page had loaded {})", res.size));
+        }
+    }
+
+    /// Resources the page loaded whose bytes the browser could not give again, with the reason.
+    pub fn lost(&self) -> &BTreeMap<String, String> {
+        &self.lost
+    }
+
     fn note_redirect(&mut self, prefix: String, p: &Value) {
         let from = str_at(p, "/redirectResponse/url");
         if is_http(&from) {
@@ -5514,18 +5688,25 @@ fn is_whole_range(p: &Value) -> bool {
     start.trim() == "0" && end.trim().parse::<u64>().is_ok_and(|e| e + 1 == total)
 }
 
-fn collect_frame_resources(frame_tree: &Value, out: &mut Vec<(String, String, String, String)>) {
+fn collect_frame_resources(session: Option<&str>, frame_tree: &Value, out: &mut Vec<Resource>) {
     let frame_id = str_at(frame_tree, "/frame/id");
     for r in frame_tree.get("resources").and_then(|v| v.as_array()).into_iter().flatten() {
         let url = str_at(r, "/url");
         // A failed or cancelled load rendered nothing: it is not an asset.
         let failed = r.get("failed").and_then(|f| f.as_bool()) == Some(true) || r.get("canceled").and_then(|f| f.as_bool()) == Some(true);
         if !url.is_empty() && !failed {
-            out.push((frame_id.clone(), url, str_at(r, "/type"), str_at(r, "/mimeType")));
+            out.push(Resource {
+                session: session.map(str::to_string),
+                frame: frame_id.clone(),
+                url,
+                kind: str_at(r, "/type"),
+                mime: str_at(r, "/mimeType"),
+                size: r.get("contentSize").and_then(|s| s.as_f64()).unwrap_or(0.0) as u64,
+            });
         }
     }
     for c in frame_tree.get("childFrames").and_then(|v| v.as_array()).into_iter().flatten() {
-        collect_frame_resources(c, out);
+        collect_frame_resources(session, c, out);
     }
 }
 

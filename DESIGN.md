@@ -64,8 +64,11 @@ serializing the DOM from page JavaScript.
   rules (CSS-in-JS inserts rules without changing any source text). Constructable and adopted
   sheets, shadow roots (open and closed) and out-of-process iframes are covered.
 - **Bytes** of images, fonts, stylesheets and media are the ones Chrome loaded
-  (`Network.getResponseBody`). Nothing is fetched outside the browser: a reference Chrome never
-  loaded is dropped and reported as unresolved.
+  (`Network.getResponseBody`). For a page that loaded before domcast attached, they come from the
+  renderer, or from the browser's own loader and cache (it sends no cookies to other origins).
+  Nothing is fetched outside the browser: a reference Chrome never loaded is dropped and reported
+  as unresolved, and a file the page shows that Chrome cannot give again fails the recording
+  (`lost_assets`).
 - **Page JS** only reports interaction (pointer, scroll, input, focus, selection, resize) from an
   isolated world the page can't see or spoof.
 - **Pixels** only where pixels are the only truth. A `<video>`/`<audio>` with a real file stores

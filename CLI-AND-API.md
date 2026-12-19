@@ -71,6 +71,11 @@ refused unless `--allow-any-scheme`, because its content would go into a shareab
 When a recording stops, domcast replays it against the browser's final DOM and reports the
 result as `self_check` (`expected_nodes`, `replayed_nodes`, `structure_match`, `text_match`).
 
+Attaching to a page that is already open (`rec --cdp`, `start --cdp`) records what recording it
+from its navigation would, fonts and media included. A file the page shows that the browser can't
+give again (e.g. a one-time URL marked `no-store`) is listed in `lost_assets` with the reason; the
+recording is saved, and `rec` and `stop` exit 6 (`CAPTURE_NOT_FAITHFUL`).
+
 **Background sessions**, for callers that can't hold a process open:
 ```bash
 domcast start https://example.com --json          # {"ok":true,"session":"s1","pid":…,"control_port":…}
