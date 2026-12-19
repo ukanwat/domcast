@@ -175,6 +175,7 @@ fn make_sample_archive(with_pii: bool) -> DcastArchive {
         },
         assets: BTreeMap::new(),
         audio: vec![],
+        annotations: vec![],
         events: vec![
             DcastEvent::new(0, EventPayload::Kf(KfEvent { epoch: 0, frame })),
             DcastEvent::new(

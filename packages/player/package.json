@@ -16,6 +16,10 @@
       "types": "./dist/element.d.ts",
       "import": "./dist/element.js"
     },
+    "./extras": {
+      "types": "./dist/extras.d.ts",
+      "import": "./dist/extras.js"
+    },
     "./standalone": "./dist/player.min.js"
   },
   "files": [

@@ -4,6 +4,7 @@ mod error;
 mod export;
 mod mcp;
 mod play;
+mod primitives;
 mod session;
 
 use assets::{PLAYER_MIN_JS, SKILL_MD, SKILL_REFERENCES};
@@ -83,6 +84,10 @@ enum Commands {
     Concat(ConcatArgs),
     /// Token-safe 3-level recording inspection, diff, search, and Playwright export
     Inspect(InspectArgs),
+    /// Semantic diff between two recordings (or two moments): elements, text, assets, styles
+    Diff(primitives::DiffArgs),
+    /// Add, list, or remove data-only annotations (note | chapter | callout)
+    Annotate(primitives::AnnotateArgs),
     /// Export .dcast to standalone .html, .mp4, .webm, .gif, or Markdown SOP (.md)
     Export(ExportArgs),
     /// Start local preview server with live-reload SSE
@@ -431,6 +436,15 @@ struct ExportArgs {
     /// Padding (px) around target elements in Markdown guide crops
     #[arg(long, default_value_t = 48)]
     crop_pad: u32,
+    /// Freeze this moment (e.g. 3.2s) as a static, script-free HTML page instead of a player
+    #[arg(long)]
+    at: Option<String>,
+    /// Experimental: lay the page out at another viewport (WxH) (html only)
+    #[arg(long)]
+    viewport: Option<String>,
+    /// Experimental: replay with another color scheme, light|dark (html only)
+    #[arg(long)]
+    theme: Option<String>,
 }
 
 #[derive(Args)]
@@ -569,6 +583,8 @@ async fn run(cli: Cli, cfg: CliConfig, json_mode: bool) -> Result<(), CliError> 
         Commands::Edit(args) => cmd_edit(args, force, quiet, json_mode),
         Commands::Concat(args) => cmd_concat(args, force, json_mode),
         Commands::Inspect(args) => cmd_inspect(args, json_mode),
+        Commands::Diff(args) => primitives::cmd_diff(args, json_mode),
+        Commands::Annotate(args) => primitives::cmd_annotate(args, force, json_mode),
         Commands::Export(args) => cmd_export(args, force, quiet, json_mode).await,
         Commands::Play(args) => cmd_play(args).await,
         Commands::Verify(args) => cmd_verify(args, json_mode).await,
@@ -1724,7 +1740,36 @@ async fn cmd_export(
     json_mode: bool,
 ) -> Result<(), CliError> {
     check_output_path(&args.out, force, false)?;
-    let archive = read_archive(&args.input)?;
+    let (retarget_vp, retarget_scheme) =
+        primitives::retarget_flags(args.viewport.as_deref(), args.theme.as_deref())?;
+    let html_out = matches!(
+        args.to.as_deref().map(|s| s.to_ascii_lowercase()).or_else(|| {
+            args.out.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase())
+        }).as_deref(),
+        Some("html" | "htm")
+    );
+    if !html_out && (args.at.is_some() || retarget_vp.is_some() || retarget_scheme.is_some()) {
+        return Err(CliError::bad_args(
+            "UNSUPPORTED_FLAG",
+            "--at, --viewport and --theme apply to HTML export only",
+            "Export to a .html file (or pass --to html).",
+        ));
+    }
+    if args.at.is_some() {
+        return primitives::export_frozen(
+            &args.input,
+            &args.out,
+            args.at.as_deref(),
+            retarget_vp,
+            retarget_scheme,
+            quiet,
+            json_mode,
+        );
+    }
+    let mut archive = read_archive(&args.input)?;
+    // Experimental retarget: the embedded recording itself is rewritten, so the bundled player
+    // needs no extra code.
+    domcast_format::retarget_document(&mut archive.doc, retarget_vp, retarget_scheme);
     let dcast_bytes = archive.encode().map_err(|e| {
         CliError::bad_args("ENCODE_FAILED", e.to_string(), "")
     })?;

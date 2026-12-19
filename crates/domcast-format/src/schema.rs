@@ -93,6 +93,9 @@ pub struct DcastDocument {
     pub audio: Vec<AudioTrack>,
     #[serde(default)]
     pub events: Vec<DcastEvent>,
+    /// Data-only annotations on the timeline (notes, chapters, callouts); never rendered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub annotations: Vec<Annotation>,
 }
 
 impl DcastDocument {
@@ -173,6 +176,39 @@ pub struct MarkerEntry {
     pub target_id: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<serde_json::Value>,
+}
+
+/// Annotation kinds a writer may use. Readers keep unknown kinds (forward compatible).
+pub const ANNOTATION_KINDS: &[&str] = &["note", "chapter", "callout"];
+
+/// A data-only annotation on the timeline (`SCHEMA.md` §2). Players expose it; they never paint it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Annotation {
+    pub id: String,
+    #[serde(deserialize_with = "de_u64_round")]
+    pub t: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_opt_u64_round"
+    )]
+    pub dur: Option<u64>,
+    /// `note` | `chapter` | `callout` (see [`ANNOTATION_KINDS`]).
+    pub kind: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<AnnotationTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<serde_json::Value>,
+}
+
+/// What an annotation points at: a node id in the epoch active at `t`, and/or a CSS selector.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AnnotationTarget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sel: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

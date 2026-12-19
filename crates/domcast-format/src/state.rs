@@ -4,7 +4,7 @@ use crate::sanitize::{
     is_forbidden_attr, is_forbidden_meta, is_forbidden_tag, is_uri_attr,
 };
 use crate::schema::{
-    ASSET_URL_PREFIX, ColorScheme, CssOp, DcastDocument, DcastEvent, DomNode, EventPayload,
+    ASSET_URL_PREFIX, Annotation, ColorScheme, CssOp, DcastDocument, DcastEvent, DomNode, EventPayload,
     FORMAT_VERSION, FrameSnapshot, InputState, Locator, LogEvent, LogLevel, MarkerEntry, Namespace,
     NavKind, NetEvent, PageEntry, PtrKind, ShadowMode, StyleSheetRecord, TopLayerState, Viewport,
 };
@@ -872,6 +872,8 @@ pub struct TimelineSummary {
     pub console_errors: Vec<ConsoleErrorSummary>,
     pub failed_network: Vec<FailedNetSummary>,
     pub markers: Vec<MarkerEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub annotations: Vec<Annotation>,
     pub stats: SizeStats,
 }
 
@@ -938,6 +940,7 @@ pub fn inspect_summary(doc: &DcastDocument) -> TimelineSummary {
         console_errors,
         failed_network,
         markers,
+        annotations: doc.annotations.clone(),
         stats: SizeStats {
             events: doc.events.len(),
             keyframes,
@@ -1003,6 +1006,28 @@ pub fn format_summary(s: &TimelineSummary) -> String {
                 m.t as f64 / 1000.0,
                 m.name,
                 lbl
+            ));
+        }
+    }
+    if !s.annotations.is_empty() {
+        out.push_str("Annotations:\n");
+        for a in &s.annotations {
+            let dur = a.dur.map(|d| format!("+{:.2}s", d as f64 / 1000.0)).unwrap_or_default();
+            let target = a
+                .target
+                .as_ref()
+                .map(|t| match (t.id, &t.sel) {
+                    (Some(id), _) => format!(" [n{id}]"),
+                    (None, Some(sel)) => format!(" [{sel}]"),
+                    (None, None) => String::new(),
+                })
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "  @{:.2}s{dur} {} {}{target} \"{}\"\n",
+                a.t as f64 / 1000.0,
+                a.id,
+                a.kind,
+                a.text
             ));
         }
     }
@@ -1260,7 +1285,7 @@ fn render_semantic_node(
     }
 }
 
-fn semantic_role<'a>(lower_tag: &str, attrs: &'a BTreeMap<String, String>) -> Option<&'a str> {
+pub(crate) fn semantic_role<'a>(lower_tag: &str, attrs: &'a BTreeMap<String, String>) -> Option<&'a str> {
     if let Some(r) = attrs.get("role")
         && !r.trim().is_empty()
     {

@@ -138,16 +138,86 @@ domcast inspect bug.dcast --assets [--json]
 
 # Generate a runnable Playwright reproduction test directly from the recording
 domcast inspect bug.dcast --to-playwright [-o repro.spec.ts]
+
+# Semantic diff between TWO recordings (or two moments of one): final states by default
+domcast diff before.dcast after.dcast [--at-a 3s] [--at-b 4.5s] [--max-changes 200] [--json]
+# Example output:
+#   diff A@12.30s -> B@10.00s: 1 added, 1 removed, 1 changed, 1 text, 1 assets, 0 stylesheets
+#   - html > body > ul#list > li:nth-of-type(2) listitem "Walk dog" (2 nodes) [a:n23]
+#   ~ html > body > button button "Add todo" [a:n35 b:n35]
+#       @disabled: (none) -> ""
+#   ~ html > body > p#status > #text text: "Saved 2 minutes ago" -> "Saved just now" [a:n33 b:n33]
+#   + html > body > ul#list > li:nth-of-type(3) listitem "Call mom" (2 nodes) [b:n27]
+#   ~ asset d3cf…5f28 -> 2d17…2d8c image/png (2982 B -> 40340 B) https://app.test/logo.png
+```
+
+**How `diff` matches elements** (node ids are per recording, so it never uses them): the two
+trees are aligned top-down. Under every matched parent, content children (elements, non-blank
+text, shadow roots, iframe documents) are aligned in order by a longest common subsequence,
+first on an *identity key* — `tag + role + identity`, identity being the `id` attribute, the test
+id (`data-testid`/`data-test-id`/`data-test`), or else the accessible name (`aria-label`, `alt`,
+`placeholder`, `title`, `name`, then the first 80 characters of text) — then, inside each gap that
+leaves, on the *kind key* `tag + role` (text: "text"). Pairs from the second pass are the same
+element with changed name, text or attributes. Unmatched nodes are reported once, at their subtree
+root, as removed (A) or added (B). Paths are CSS-like (`#id` where present, `:nth-of-type(k)`,
+` >> ` into a shadow root or iframe document). Assets are compared by content hash among those the
+compared states reference; a removed and an added asset with the same original URL are one
+changed asset, and attribute/text values compare asset references by original URL so a changed
+image is reported once. Stylesheets are compared by content. `--json` returns
+`{ a, b, identical, summary, changes[], assets{added,removed,changed}, styles{added,removed}, truncated }`.
+Exit `0` whether or not the states differ (read `identical`); `2` for a timestamp outside a
+recording; `3` for a missing file or a timestamp before the first keyframe.
+
+```bash
+# Data-only annotations track (immutable by default: -o out.dcast or --in-place; --dry-run)
+domcast annotate demo.dcast add --at 3.2s [--dur 2s] [--kind note|chapter|callout] --text "Click Save" \
+  [--target n42 | --selector "#save"] [--id step-2] [--meta '{"step":2}'] (-o out.dcast | --in-place)
+domcast annotate demo.dcast list [--kind chapter] [--range 1s..5s] [--json]
+domcast annotate demo.dcast rm a1 a3 (-o out.dcast | --in-place)
+# `inspect` lists annotations in its summary. Exit 2: bad kind/time/selector/--meta JSON,
+# duplicate id, or neither -o nor --in-place; 3: --target node not present at --at, unknown id; 4: -o exists.
 ```
 
 ---
 
 ### 2.4 Export, Preview & Agent Skill
+
+**Frozen pages (`export --at`).** Same guarantees as replay (`SCHEMA.md` §5): sanitized, every
+asset inlined as a `data:` URL, remote subresource URLs dropped (hyperlinks kept), iframes
+`sandbox="allow-same-origin"` with their documents in `srcdoc`, and a `default-src 'none'` CSP, so
+the page runs no script and makes no request. It restores form state, hover/focus/active classes,
+canvas bitmaps (as backgrounds), shadow roots (declarative `<template shadowrootmode>`), open
+dialogs/popovers, and the document scroll position (CSS `scroll-initial-target`). The recorded
+color-scheme preference is resolved in the page's CSS (`prefers-color-scheme` queries and
+`color-scheme: light dark`), so it looks the same under any OS setting. Open it at the reported
+`viewport` to match the recording; it reflows like any page at other sizes. Not reproducible
+without script, and listed in `approximations` when present: scroll positions of inner scrolled
+elements, text selection, and page `::backdrop` styles of modal dialogs. The HTML parser may
+restructure DOM that no parser produces (e.g. a `<div>` inside a `<p>` built by script).
+
+**Experimental viewport/theme retarget (`--viewport WxH --theme light|dark`; in code
+`retarget()` from `@domcast/player/extras`).** Both rewrite the recording itself
+(`domcast_format::retarget_document`: the viewport size in meta, top-level keyframes and `vp`
+events, and the color scheme in meta and top-level keyframes), so the player bundled by
+`export -o demo.html --viewport …` needs no extra code. The page lays out live at the new viewport and evaluates
+`prefers-color-scheme` for the new scheme. Exact: DOM, CSS, form state. Approximate: recorded
+scroll offsets are applied as-is (the content at that offset differs after reflow); the cursor
+follows its target element through the `ptr` event's `tx`/`ty` element-relative coordinates where
+recorded (`retargetCursor(player)`; `player.cursor()` itself stays at the raw recorded `x`/`y`); canvas/video bitmaps keep their recorded pixels.
+Not available for mp4/webm/gif/md export.
 ```bash
 # Auto-inferred export by extension (or --to html|mp4|webm|gif|guide)
 domcast export demo.dcast -o demo.html [--template minimal|tour|./my-wrapper.html]
 domcast export demo.dcast -o launch.mp4 [--fps 60] [--scale 2] [--wrapper ./my-scene.html]
 domcast export demo.dcast -o guide.md   [--crop-pad 48]    # Markdown + crisp element-cropped PNGs
+
+# Freeze one moment as a standalone, offline, script-free HTML page (the DOM itself, not a player)
+domcast export demo.dcast --at 3.2s -o page.html [--json]
+# -> { "t_ms": 3200, "viewport": [1280, 800], "scroll": [0, 640], "assets_inlined": 12, "approximations": [...] }
+
+# EXPERIMENTAL: replay at another viewport / color scheme (html export only)
+domcast export demo.dcast -o demo.html --viewport 390x844 --theme dark          # player bundle
+domcast export demo.dcast --at 3.2s -o page.html --viewport 390x844 --theme dark # frozen page
 
 # Local live preview server (auto-reloads on file change while iterating on `patch` or custom wrapper HTML!)
 domcast play demo.dcast [--wrapper ./my-scene.html] [--port 4173]
@@ -209,7 +279,26 @@ player.on("console",  (e) => { /* ms, level, text */ });
 player.on("network",  (e) => { /* ms, method, url, status, durMs */ });
 
 const meta = player.meta();               // { durationMs, viewport, pages, clicks, markers, hasAudio }
+
+const doc = player.doc();                 // the decoded (and transformed) document, read-only
+// createPlayer(el, { src, transform: (doc) => doc }) rewrites the document before it renders;
+// "time" events from playback carry `from` (the time playback advanced from; absent on seek).
 player.destroy();
+```
+
+**Optional add-ons (`@domcast/player/extras`, ~0.65 KB gzip; core pays nothing).** They attach
+through the general hooks above (`doc()`, `on("time")`, `rect()`, `transform`):
+```ts
+import { annotations, retarget, retargetCursor } from "@domcast/player/extras";
+
+// Annotations track (data only; nothing is painted)
+const track = annotations(player);
+track.list();                             // [{ id, t, dur?, kind, text, target?, meta? }] sorted by t
+track.on((a) => { /* once when playback passes a.t (not on seek) */ });
+
+// EXPERIMENTAL: replay at another viewport / color scheme (layout reflows live; see §2.4)
+const retargeted = await createPlayer(el, { src, transform: retarget({ viewport: { w: 390, h: 844 }, colorScheme: "dark" }) });
+const cursor = retargetCursor(retargeted).cursor(); // follows the target element via ptr tx/ty
 ```
 **Why `rect().screen` + `cursor().screen` matter:** Developers and agents can position any React/Tailwind tooltip, pulsing hotspot, spotlight mask, or cursor follower directly over a responsively resized player with **zero scale/offset math**.
 

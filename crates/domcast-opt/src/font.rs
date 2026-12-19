@@ -325,11 +325,10 @@ fn write_sfnt(sfnt_version: u32, mut tables: BTreeMap<[u8; 4], Vec<u8>>) -> Opti
 
 fn sfnt_checksum(data: &[u8]) -> u32 {
     let mut sum = 0u32;
-    let mut chunks = data.chunks_exact(4);
-    for c in &mut chunks {
-        sum = sum.wrapping_add(u32::from_be_bytes([c[0], c[1], c[2], c[3]]));
+    let (words, rem) = data.as_chunks::<4>();
+    for w in words {
+        sum = sum.wrapping_add(u32::from_be_bytes(*w));
     }
-    let rem = chunks.remainder();
     if !rem.is_empty() {
         let mut buf = [0u8; 4];
         buf[..rem.len()].copy_from_slice(rem);

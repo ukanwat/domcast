@@ -1,6 +1,6 @@
 use domcast_format::{
     AudioKind, AudioTrack, DcastArchive, DcastError, DcastEvent, EventPayload, FLAG_HAS_AUDIO,
-    FLAG_HAS_TRACE, FLAG_SANITIZED, KfEvent, Result, reconstruct_at,
+    FLAG_HAS_TRACE, FLAG_SANITIZED, KfEvent, Result, reconstruct_at, retime_annotations,
 };
 
 #[derive(Debug, Clone)]
@@ -148,6 +148,12 @@ fn apply_trim(archive: &mut DcastArchive, start: u64, end: u64) -> Result<()> {
         }
     });
 
+    retime_annotations(
+        &mut archive.doc.annotations,
+        |t| t >= start && t <= end,
+        |t| t.clamp(start, end) - start,
+    );
+
     // Update audio tracks.
     for track in &mut archive.doc.audio {
         if track.start_ms < start {
@@ -230,6 +236,11 @@ fn apply_cut(archive: &mut DcastArchive, start: u64, end: u64) -> Result<()> {
             false
         }
     });
+    retime_annotations(
+        &mut archive.doc.annotations,
+        |t| t < start || t >= end,
+        |t| if t < start { t } else if t >= end { t - cut_len } else { start },
+    );
     for track in &mut archive.doc.audio {
         if track.start_ms >= end {
             track.start_ms -= cut_len;
@@ -281,6 +292,7 @@ fn apply_compress_idle(archive: &mut DcastArchive, threshold_ms: u64, target_ms:
     for a in &mut archive.doc.audio {
         a.start_ms = map_t(a.start_ms);
     }
+    retime_annotations(&mut archive.doc.annotations, |_| true, map_t);
     // Trailing idle (after the last event) is an idle gap too.
     let mut new_duration = map_t(duration);
     let tail = duration.saturating_sub(prev_t);
@@ -362,6 +374,7 @@ fn apply_speed(
     for a in &mut archive.doc.audio {
         a.start_ms = map_t(a.start_ms);
     }
+    retime_annotations(&mut archive.doc.annotations, |_| true, map_t);
     archive.doc.meta.duration_ms = map_t(max_t);
     Ok(())
 }
@@ -436,6 +449,15 @@ pub fn concat(archives: Vec<DcastArchive>) -> Result<DcastArchive> {
         for mut marker in part.doc.meta.markers {
             marker.t = marker.t.saturating_add(t_offset);
             base.doc.meta.markers.push(marker);
+        }
+        for mut ann in part.doc.annotations {
+            ann.t = ann.t.saturating_add(t_offset);
+            // Annotation ids are unique per file; a clashing id from a later part gets the
+            // part's epoch bump as a suffix.
+            if base.doc.annotations.iter().any(|a| a.id == ann.id) {
+                ann.id = format!("{}-{part_epoch_bump}", ann.id);
+            }
+            base.doc.annotations.push(ann);
         }
 
         // Merge events with timestamp offset + bumped epoch.

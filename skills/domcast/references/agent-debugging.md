@@ -46,6 +46,17 @@ Compare DOM, style, and network changes across the failing interaction:
 domcast inspect bug.dcast --diff 3.9s..4.3s --json
 ```
 
+### Compare Two Recordings (works / broken, before / after a fix)
+`domcast diff` aligns the two DOM trees by identity (`id`, test id, role + accessible name), not by
+node id, so it compares recordings from different sessions, builds or browsers:
+```bash
+domcast diff works.dcast broken.dcast --json                 # final states
+domcast diff before.dcast after.dcast --at-a 4.2s --at-b 3.9s --json
+```
+Read `identical` first, then `summary`, then `changes[]` (`op`: added | removed | changed | text,
+with `path`, `role`, `name`, `attrs`, `input`, `text`), `assets` (changed bytes behind the same URL)
+and `styles`. `--max-changes` caps the list (stderr notes truncation; counts stay complete).
+
 ### Timeline Search & Asset Audit
 ```bash
 # Find the exact ms an error string first appeared across the whole timeline
