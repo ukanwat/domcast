@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>@domcast/core browser smoke</title>
+<style>
+  body { font: 14px/1.4 ui-monospace, monospace; margin: 16px; }
+  #status { font-size: 20px; font-weight: bold; }
+  .pass { color: #15803d; } .fail { color: #b91c1c; }
+  pre { white-space: pre-wrap; background: #f4f4f5; padding: 8px; }
+</style>
+</head>
+<body>
+<div id="status">running…</div>
+<pre id="out"></pre>
+<script type="module">
+  // Loads the web build exactly as a browser app would (conditional export "default").
+  import { decode, inspect, patch, redactPii, verify } from "../../lib/web.js";
+
+  const hex = async (u8) =>
+    [...new Uint8Array(await crypto.subtle.digest("SHA-256", u8))].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const report = {};
+  try {
+    const bytes = new Uint8Array(await (await fetch("../fixtures/todo.dcast")).arrayBuffer());
+    const { doc, flags, assets } = await decode(bytes);
+    report.decode = { title: doc.meta.title, events: doc.events.length, flags, assets: assets.size };
+    report.summary = await inspect(bytes);
+    report.at = await inspect(bytes, { at: 3000, selector: "#list" });
+    const rules = [
+      { op: "redact", selector: ".user-email" },
+      { op: "replace", match: "re:/release/i", with: "launch" },
+    ];
+    const patched = await patch(bytes, rules);
+    report.patch = { report: patched.report, sha256: await hex(patched.bytes), bytes: patched.bytes.length };
+    report.patchedAt = await inspect(patched.bytes, { at: 3000, selector: "header, #list" });
+    const redacted = await redactPii(bytes);
+    report.redactPii = { report: redacted.report, sha256: await hex(redacted.bytes) };
+    report.verify = await verify(bytes);
+    // The opt module is a separate, lazily loaded wasm file.
+    const { opt } = await import("../../lib/opt.web.js");
+    const optimized = await opt(bytes);
+    report.opt = { report: optimized.report, sha256: await hex(optimized.bytes) };
+    report.ok = true;
+  } catch (e) {
+    report.ok = false;
+    report.error = `${e.code ?? ""} ${e.message}\n${e.stack}`;
+  }
+  document.getElementById("status").textContent = report.ok ? "PASS" : "FAIL";
+  document.getElementById("status").className = report.ok ? "pass" : "fail";
+  document.getElementById("out").textContent = [
+    `decode: ${JSON.stringify(report.decode)}`,
+    `inspect @3s #list:\n${report.at?.content ?? ""}`,
+    `patch: ${JSON.stringify(report.patch)}`,
+    `patched @3s:\n${report.patchedAt?.content ?? ""}`,
+    `redactPii: ${JSON.stringify(report.redactPii?.report)}`,
+    `verify: ${JSON.stringify(report.verify)}`,
+    `opt: ${JSON.stringify(report.opt?.report)}`,
+    report.error ?? "",
+  ].join("\n\n");
+  await fetch("/__report", { method: "POST", body: JSON.stringify(report) }).catch(() => {});
+</script>
+</body>
+</html>

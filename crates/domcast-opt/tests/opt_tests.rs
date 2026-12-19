@@ -688,3 +688,52 @@ fn edit_piecewise_speed_ranges() {
     assert_eq!(sped.doc.events[2].t, 5000);
     assert_eq!(sped.doc.meta.duration_ms, 9000);
 }
+
+#[test]
+fn redact_pii_clears_every_verify_no_pii_finding_and_keeps_non_luhn_digits() {
+    let tree = DomNode::Element {
+        id: 0,
+        tag: "#doc".into(),
+        attrs: BTreeMap::new(),
+        children: vec![DomNode::Element {
+            id: 1,
+            tag: "p".into(),
+            attrs: BTreeMap::from([("title".into(), "bob@corp.io".into())]),
+            children: vec![DomNode::Text {
+                id: 2,
+                text: "Card 4532 0151 1283 0366, order 1234567890123456, key AKIAIOSFODNN7EXAMPLE".into(),
+            }],
+            ns: None,
+        }],
+        ns: None,
+    };
+    let mut archive = base_archive(tree, vec![]);
+    archive.doc.events.push(DcastEvent::new(
+        1000,
+        EventPayload::Log(LogEvent {
+            lvl: LogLevel::Info,
+            text: "user alice@secretcorp.com cost $5".into(),
+        }),
+    ));
+    assert_eq!(verify_no_pii(&archive).len(), 4);
+
+    let report = redact_pii(&mut archive).unwrap();
+    assert_eq!(report.total_matches, 4);
+    assert!(verify_no_pii(&archive).is_empty());
+    let dom = reconstruct_at(&archive.doc, 0).unwrap();
+    assert_eq!(
+        dom.text_content(1),
+        "Card [REDACTED], order 1234567890123456, key [REDACTED]"
+    );
+    let EventPayload::Log(log) = &archive.doc.events[1].payload else {
+        panic!("expected log event");
+    };
+    // `$` in surrounding text is kept literally.
+    assert_eq!(log.text, "user [REDACTED] cost $5");
+}
+
+#[test]
+fn compress_idle_opts_caps_target() {
+    assert_eq!(compress_idle_opts(900), (900, 300));
+    assert_eq!(compress_idle_opts(3000), (3000, 500));
+}
