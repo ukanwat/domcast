@@ -28,8 +28,10 @@ export function loadMedia(url?: string): Promise<MediaGlobal["domcastMedia"]> {
 }
 
 /** An event the media module plays (pixels, media, sound, recorded animations and transitions,
- *  videos' boxes): a file loads the module at mount if it has one, a stream when one arrives. */
+ *  videos' boxes; in the file player also the top layer and content-visibility boxes, which its
+ *  build leaves out: see rare-state.ts): a file loads the module at mount if it has one (or audio
+ *  tracks), a stream when one arrives. */
 export function needsMedia([, c, p]: DcastEvent): boolean {
-  const q = (c === "kf" ? (p as { frame: object }).frame : p) as { trans?: unknown; tr?: unknown; vstyle?: unknown; anims?: unknown; anim?: unknown };
-  return /^(tile|can|media|aud)$/.test(c) || !!(q.trans || q.tr || q.vstyle || q.anims || q.anim);
+  const q = (c === "kf" ? (p as { frame: object }).frame : p) as { trans?: unknown; tr?: unknown; vstyle?: unknown; anims?: unknown; anim?: unknown; topLayer?: unknown; top?: unknown; sizes?: unknown; size?: unknown };
+  return /^(tile|can|media|aud)$/.test(c) || !!(q.trans || q.tr || q.vstyle || q.anims || q.anim || (!__LIVE__ && (q.topLayer || q.top || q.sizes || q.size)));
 }

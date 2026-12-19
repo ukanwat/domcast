@@ -376,14 +376,16 @@ STREAM.md has the protocol and its limits.
 
 Attributes: `src`, `controls`, `copy-mode`, `search`, `fit` (`contain` | `cover` | `none`),
 `autoplay`, `loop`, `rate`. The element exposes the API below as `element.player`. Put
-`media.min.js` next to `player.min.js`: it's loaded only for recordings with pixel tiles or
-synced media. `player-live.min.js` is `player.min.js` plus live mode (`src="ws://…"`).
+`media.min.js` next to `player.min.js`: it's loaded only for recordings with pixel tiles,
+synced media and audio tracks, recorded animations and transitions, a top layer (modal dialogs,
+popovers) or `content-visibility: auto` boxes. `player-live.min.js` is `player.min.js` plus live
+mode (`src="ws://…"`).
 
 ### 3.2 `@domcast/player`
 
 `player.min.js` is at most 16,384 B gzipped (the build fails above that). On its own it plays
-DOM-only recordings; recordings with canvas/WebGL/MSE tiles or synced media also load
-`media.min.js`.
+recordings with none of the above; the others also load `media.min.js` (what it carries is
+listed in 3.1).
 
 ```ts
 import { createPlayer } from "@domcast/player";

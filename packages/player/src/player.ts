@@ -525,8 +525,8 @@ export async function mountPlayer(
     return hits;
   };
 
-  // media.min.js: pixels, synced media, recorded animations and transitions, videos' boxes.
-  if (doc.events.some(needsMedia)) {
+  // media.min.js: pixels, synced media and sound, recorded animations and transitions, videos' boxes.
+  if (doc.audio?.length || doc.events.some(needsMedia)) {
     const m = await loadMedia(opts.mediaModule);
     if (m && !destroyed) renderer.media = m.create({ doc, assetUrls, byId: (id) => renderer.byId(id), anims: () => renderer.animations() });
     // Never drop pixels silently: without the module canvases and videos replay empty.

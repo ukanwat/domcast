@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import path from "node:path";
 
 const here = path.dirname(new URL(import.meta.url).pathname);
-const all = ["cssom-realm", "doc-mode", "top-layer", "links", "seek-paint", "file-first-frame", "seek-fail", "canvas-box", "pseudo-state", "hover-state", "frames", "gzip-bomb", "color-scheme", "data-image", "element", "layout-state", "play-seek", "engines", "animations", "video", "focus", "scrollbars", "live-fonts", "doc-swap", "live-first-paint", "platform-fonts", "live-press", "live-hover-frame", "live-hover-transition"];
+const all = ["cssom-realm", "doc-mode", "top-layer", "rare-state", "links", "seek-paint", "file-first-frame", "seek-fail", "canvas-box", "pseudo-state", "hover-state", "frames", "gzip-bomb", "color-scheme", "data-image", "element", "layout-state", "play-seek", "engines", "animations", "video", "focus", "scrollbars", "live-fonts", "doc-swap", "live-first-paint", "platform-fonts", "live-press", "live-hover-frame", "live-hover-transition"];
 const only = process.argv.slice(2);
 const failed = [];
 for (const name of only.length ? only : all) {

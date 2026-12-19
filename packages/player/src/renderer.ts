@@ -12,7 +12,6 @@ import {
 } from "./sanitize";
 import type {
   AssetTracker,
-  AudioTrack,
   CssPayload,
   DcastDocument,
   DcastEvent,
@@ -29,6 +28,7 @@ import type {
   TopLayerState,
 } from "./types";
 import type { MediaExt } from "./media";
+import { applySizes, applyTopLayer } from "./rare-state";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const MATH_NS = "http://www.w3.org/1998/Math/MathML";
@@ -66,11 +66,6 @@ interface PendingFrame {
   iframe: HTMLIFrameElement;
   id: number;
   frame: FrameSnapshot;
-}
-
-interface AudioEntry {
-  el: HTMLAudioElement;
-  track: AudioTrack;
 }
 
 /** CSSStyleSheet constructor of the realm that owns `doc` (cross-realm constructed sheets throw NotAllowedError). */
@@ -256,6 +251,14 @@ export class DcastRenderer {
   gated = false;
   #tracker?: AssetTracker;
   #topLayerIds = new Set<number>();
+  /** The build under way: the document it creates nodes in, whether that is the top document
+   *  (whose sheets are kept by id), the nested frames to render once their <iframe>s are connected,
+   *  and the frame's recorded adopted sheets. A nested frame's build replaces it: frames render
+   *  after their parent's build. */
+  #bDoc!: Document;
+  #bRoot = true;
+  #bFrames: PendingFrame[] = [];
+  #bAdopted = new Map<number, StyleSheetRecord>();
 
   /** Elements currently carrying each recorded-state token of `data-dc-s` (`hover`, `focus`, ...). */
   #stateEls = new Map<string, Element[]>();
@@ -283,10 +286,8 @@ export class DcastRenderer {
   #nowMs = 0;
   /** Animations the player paused (not the page). */
   #frozen = new WeakSet<Animation>();
-  #audioEntries: AudioEntry[] = [];
-  /** Pixel tiles + synced media (`media.min.js`), set once loaded. */
+  /** Pixel tiles + synced media and sound (`media.min.js`), set once loaded. */
   media: MediaExt | null = null;
-  #audioInitialized = false;
 
   #currentKfIdx = -1;
   #currentEventIdx = 0;
@@ -522,7 +523,6 @@ export class DcastRenderer {
   }
 
   #syncAudio(ms: number): void {
-    this.#syncTracks(ms);
     this.media?.sync(ms, this.#playing, this.#rate, this.#muted);
   }
 
@@ -534,16 +534,6 @@ export class DcastRenderer {
   }
 
   destroy(): void {
-    for (const entry of this.#audioEntries) {
-      try {
-        entry.el.pause();
-        entry.el.removeAttribute("src");
-        entry.el.load?.();
-      } catch {
-        // Ignore teardown errors
-      }
-    }
-    this.#audioEntries.length = 0;
     this.media?.destroy();
     this.#nodeMap.clear();
     this.#frameDocs.clear();
@@ -712,11 +702,13 @@ export class DcastRenderer {
       }
     }
 
-    const pendingFrames: PendingFrame[] = [];
+    const pendingFrames: PendingFrame[] = (this.#bFrames = []);
     const localSheets = new Map<number, CSSStyleSheet | HTMLStyleElement>();
 
     // Apply recorded stylesheets
-    const adoptedMap = new Map<number, StyleSheetRecord>();
+    const adoptedMap = (this.#bAdopted = new Map<number, StyleSheetRecord>());
+    this.#bDoc = doc;
+    this.#bRoot = isRoot;
     for (const sheet of frame.sheets || []) {
       if (sheet.adopted) {
         adoptedMap.set(sheet.id, sheet);
@@ -741,19 +733,19 @@ export class DcastRenderer {
           this.#applyDoctype(doc, child[2] as string);
           this.#registerNode(child[0], doc.doctype || doc);
         } else if (child[1].toLowerCase() === "html") {
-          this.#populateHtmlNode(doc, head, body, child, isRoot, pendingFrames, adoptedMap);
+          this.#populateHtmlNode(head, body, child);
         } else {
-          this.#buildInto(doc, body, [child], undefined, isRoot, pendingFrames, adoptedMap);
+          this.#buildInto(body, [child]);
         }
       }
     } else if (rootTree) {
-      this.#buildInto(doc, body, [rootTree], undefined, isRoot, pendingFrames, adoptedMap);
+      this.#buildInto(body, [rootTree]);
     }
 
     // Apply document-level adoptedStyleSheets in exact order
     // Absent = the document adopts nothing (shadow roots list their own adopted sheets).
     const docAdoptedIds = frame.adoptedSheets || [];
-    this.#applyAdoptedSheets(doc, head, docAdoptedIds, adoptedMap, isRoot);
+    this.#applyAdoptedSheets(doc, docAdoptedIds);
 
     // Also store adopted sheets that weren't referenced yet into sheetMap
     if (isRoot) {
@@ -808,16 +800,8 @@ export class DcastRenderer {
 
   /** `<html>` and its `<head>`/`<body>` are the document's own: their ids and attributes are
    *  set on them, their children built into them. */
-  #populateHtmlNode(
-    doc: Document,
-    head: HTMLHeadElement,
-    body: HTMLElement,
-    node: DomNode,
-    isRoot: boolean,
-    pendingFrames: PendingFrame[],
-    adoptedMap: Map<number, StyleSheetRecord>,
-  ): void {
-    const html = doc.documentElement;
+  #populateHtmlNode(head: HTMLHeadElement, body: HTMLElement, node: DomNode): void {
+    const html = this.#bDoc.documentElement;
     const fill = (el: Element, [id, tag, attrs]: DomNode): void => {
       this.#registerNode(id, el);
       for (const [k, v] of Object.entries((attrs as Record<string, string> | undefined) || {})) {
@@ -829,36 +813,21 @@ export class DcastRenderer {
       const cTag = child[1].toLowerCase();
       const part = cTag === "head" ? head : cTag === "body" ? body : null;
       if (part) fill(part, child);
-      this.#buildInto(doc, part || html, part ? (child[3] as DomNode[] | undefined) : [child], undefined, isRoot, pendingFrames, adoptedMap);
+      this.#buildInto(part || html, part ? (child[3] as DomNode[] | undefined) : [child]);
     }
   }
 
   /** Builds `children` and appends them to `parent`. */
-  #buildInto(
-    doc: Document,
-    parent: Node,
-    children: DomNode[] | undefined,
-    ns: "svg" | "math" | undefined,
-    isRoot: boolean,
-    pendingFrames: PendingFrame[],
-    adoptedMap: Map<number, StyleSheetRecord>,
-  ): void {
+  #buildInto(parent: Node, children: DomNode[] | undefined, ns?: "svg" | "math"): void {
     for (const child of children || []) {
-      const built = this.#buildNode(doc, child, ns, isRoot, pendingFrames, adoptedMap);
+      const built = this.#buildNode(child, ns);
       if (built) parent.appendChild(built);
     }
   }
 
   /** A shadow root (`#s`) recorded on `el`, with its children and adopted sheets. An element
    *  that can't host one keeps the children itself. */
-  #buildShadow(
-    doc: Document,
-    el: Element,
-    n: DomNode,
-    isRoot: boolean,
-    pendingFrames: PendingFrame[],
-    adoptedMap: Map<number, StyleSheetRecord>,
-  ): void {
+  #buildShadow(el: Element, n: DomNode): void {
     const [sId, , , sheetIds, sChildren] = n as [number, "#s", "open" | "closed", number[]?, DomNode[]?];
     let target: ShadowRoot | Element = el;
     try {
@@ -867,11 +836,11 @@ export class DcastRenderer {
       // Not a valid shadow host
     }
     this.#registerNode(sId, target);
-    this.#buildInto(doc, target, sChildren, undefined, isRoot, pendingFrames, adoptedMap);
+    this.#buildInto(target, sChildren);
     if (isShadowRoot(target)) {
       this.#shadows.add(target);
       this.#barsInto(target);
-      if (sheetIds?.length) this.#applyAdoptedSheets(target, target, sheetIds, adoptedMap, isRoot);
+      if (sheetIds?.length) this.#applyAdoptedSheets(target, sheetIds);
     }
   }
 
@@ -890,14 +859,8 @@ export class DcastRenderer {
     }
   }
 
-  #buildNode(
-    doc: Document,
-    node: DomNode,
-    parentNs: "svg" | "math" | undefined,
-    isRoot: boolean,
-    pendingFrames: PendingFrame[],
-    adoptedMap: Map<number, StyleSheetRecord>,
-  ): Node | null {
+  #buildNode(node: DomNode, parentNs: "svg" | "math" | undefined): Node | null {
+    const doc = this.#bDoc;
     const id = node[0];
     if (node[1] === "#d") {
       return null;
@@ -990,15 +953,15 @@ export class DcastRenderer {
         lowerTag === "foreignobject" ? undefined : ns;
       for (const child of children) {
         if (child[1] === "#s") {
-          this.#buildShadow(doc, el, child, isRoot, pendingFrames, adoptedMap);
+          this.#buildShadow(el, child);
         } else if (child[1] === "#f" && lowerTag === "iframe") {
-          pendingFrames.push({
+          this.#bFrames.push({
             iframe: el as HTMLIFrameElement,
             id,
             frame: child[2] as FrameSnapshot,
           });
         } else {
-          this.#buildInto(doc, el, [child], childParentNs, isRoot, pendingFrames, adoptedMap);
+          this.#buildInto(el, [child], childParentNs);
         }
       }
     }
@@ -1018,14 +981,9 @@ export class DcastRenderer {
     return el;
   }
 
-  #applyAdoptedSheets(
-    owner: Document | ShadowRoot,
-    fallbackParent: Element | Document | ShadowRoot,
-    sheetIds: number[],
-    adoptedMap: Map<number, StyleSheetRecord>,
-    isRoot: boolean,
-  ): void {
+  #applyAdoptedSheets(owner: Document | ShadowRoot, sheetIds: number[]): void {
     const doc = owner.nodeType === 9 ? (owner as Document) : (owner as ShadowRoot).ownerDocument;
+    const isRoot = this.#bRoot;
     if (supportsAdoptedSheets(owner)) {
       const sheets: CSSStyleSheet[] = [];
       for (const sid of sheetIds) {
@@ -1034,7 +992,7 @@ export class DcastRenderer {
           sheets.push(existing);
           continue;
         }
-        const rec = adoptedMap.get(sid);
+        const rec = this.#bAdopted.get(sid);
         if (!rec) continue;
         const sheet = new (sheetCtor(doc)!)();
         if (isRoot) this.#keepSheet(sid, sheet, rec.css);
@@ -1048,18 +1006,14 @@ export class DcastRenderer {
 
     // Fallback for environments without constructable stylesheets (e.g., jsdom)
     for (const sid of sheetIds) {
-      const rec = adoptedMap.get(sid);
+      const rec = this.#bAdopted.get(sid);
       const css = rec ? rec.css : this.#sheetCssText.get(sid);
       if (css === undefined) continue;
       const el = doc.createElement("style");
       el.setAttribute("data-dc-adopted", String(sid));
       if (isRoot) this.#keepSheet(sid, el, css);
       else this.#setSheetText(el, css);
-      if (fallbackParent !== doc) {
-        fallbackParent.appendChild(el);
-      } else if (doc.head) {
-        doc.head.appendChild(el);
-      }
+      (owner === doc ? doc.head : owner)?.appendChild(el);
     }
   }
 
@@ -1129,8 +1083,9 @@ export class DcastRenderer {
     }
 
     if (m.add) {
-      const pendingFrames: PendingFrame[] = [];
-      const emptyAdopted = new Map<number, StyleSheetRecord>();
+      const pendingFrames: PendingFrame[] = (this.#bFrames = []);
+      this.#bAdopted = new Map();
+      this.#bRoot = true;
       for (const entry of m.add) {
         const parent = this.#nodeMap.get(entry.p);
         // A document holds its doctype and one root element, which only keyframes set.
@@ -1138,7 +1093,8 @@ export class DcastRenderer {
         const n = entry.n;
 
         if (n[1] === "#s" && parent.nodeType === 1) {
-          this.#buildShadow(doc, parent as Element, n, true, pendingFrames, emptyAdopted);
+          this.#bDoc = doc;
+          this.#buildShadow(parent as Element, n);
           continue;
         }
 
@@ -1171,7 +1127,8 @@ export class DcastRenderer {
           : parentEl?.namespaceURI === MATH_NS
             ? "math"
             : undefined;
-        const built = this.#buildNode(parent.ownerDocument || doc, n, pNs, true, pendingFrames, emptyAdopted);
+        this.#bDoc = parent.ownerDocument || doc;
+        const built = this.#buildNode(n, pNs);
         if (!built) continue;
 
         // Protect CSP meta: never let mutations insert before it in <head>
@@ -1303,7 +1260,9 @@ export class DcastRenderer {
       const ownerNode = c.ownerId ? this.#nodeMap.get(c.ownerId) : doc;
       if (ownerNode === doc || isShadowRoot(ownerNode)) {
         const target = ownerNode as Document | ShadowRoot;
-        this.#applyAdoptedSheets(target, target, c.sheetIds, new Map(), true);
+        this.#bAdopted = new Map();
+        this.#bRoot = true;
+        this.#applyAdoptedSheets(target, c.sheetIds);
       }
     }
   }
@@ -1318,55 +1277,9 @@ export class DcastRenderer {
   }
 
   #applyTopLayer(next: TopLayerState[]): void {
-    const nextIds = new Set(next.map((t) => t.id));
-    for (const oldId of this.#topLayerIds) {
-      if (!nextIds.has(oldId)) {
-        const el = this.#nodeMap.get(oldId) as (HTMLDialogElement & { hidePopover?: () => void }) | undefined;
-        if (!el) continue;
-        // Leave the top layer, then keep the recorded `open` attribute (a non-modal show()).
-        // close() needs `open`, and removing the attribute alone leaves a modal in the top layer.
-        const wasOpen = el.hasAttribute("open");
-        try {
-          if (el.matches(":modal")) {
-            el.setAttribute("open", "");
-            el.close();
-          }
-        } catch {
-          // No dialog/:modal support
-        }
-        if (wasOpen) el.setAttribute("open", "");
-        else el.removeAttribute("open");
-        try {
-          el.hidePopover?.();
-        } catch {
-          // Not a showing popover
-        }
-      }
-    }
-    for (const item of next) {
-      const el = this.#nodeMap.get(item.id) as (HTMLDialogElement & { showPopover?: () => void }) | undefined;
-      if (!el) continue;
-      if (item.kind === "dialog-modal") {
-        try {
-          if (typeof el.showModal === "function") {
-            // Captured DOM carries open="" (set by showModal), which would leave it non-modal.
-            if (el.open && !el.matches(":modal")) el.removeAttribute("open");
-            if (!el.open) el.showModal();
-          } else {
-            el.setAttribute("open", "");
-          }
-        } catch {
-          el.setAttribute("open", "");
-        }
-      } else {
-        try {
-          el.showPopover?.();
-        } catch {
-          // Already showing
-        }
-      }
-    }
-    this.#topLayerIds = nextIds;
+    // The file player's is in media.min.js (see rare-state.ts).
+    const top = __LIVE__ ? applyTopLayer : this.media?.top;
+    if (top) this.#topLayerIds = top(this.#topLayerIds, next, (id) => this.#nodeMap.get(id));
   }
 
   /**
@@ -1376,21 +1289,8 @@ export class DcastRenderer {
    * recording). Playback and seek reach the same offsets at the same t.
    */
   #applyState(): void {
-    // A `content-visibility: auto` element has its recorded box (border box, from the engine).
-    // Live, its size depends on whether it was rendered, and on what it last rendered at: state
-    // the replay neither shares (a seek never rendered it) nor should depend on (whether the
-    // replay is on screen decides what renders). So the box is set, not left to rendering.
-    for (const [id, wh] of this.#sizeState) {
-      const el = this.#nodeMap.get(id) as HTMLElement | undefined;
-      const cs = el?.style && el.ownerDocument.defaultView?.getComputedStyle(el);
-      if (!cs) continue;
-      for (const [i, d, a, b] of [[0, "width", "left", "right"], [1, "height", "top", "bottom"]] as const) {
-        const edge = cs.boxSizing[0] === "b" ? [] : [`padding-${a}`, `padding-${b}`, `border-${a}-width`, `border-${b}-width`];
-        const v = wh ? `${Math.max(0, edge.reduce((n, p) => n - parseFloat(cs.getPropertyValue(p)), wh[i]))}px` : "";
-        // Setting "" removes it (the element is no longer recorded as content-visibility: auto).
-        if (el.style.getPropertyValue(d) !== v) el.style.setProperty(d, v, "important");
-      }
-    }
+    // Recorded boxes first (see applySizes; the file player's is in media.min.js).
+    (__LIVE__ ? applySizes : this.media?.boxes)?.(this.#sizeState, (id) => this.#nodeMap.get(id));
     for (const [id, [x, y]] of this.#scrollState) {
       const n = id === 0 ? this.getDoc() : this.#nodeMap.get(id);
       const el = (n?.nodeType === 9 ? (n as Document).scrollingElement : n) as Element | null | undefined;
@@ -1562,57 +1462,6 @@ export class DcastRenderer {
         anim.currentTime = Math.max(0, ms - start);
       } catch (e) {
         console.debug("domcast: animation not timed", e);
-      }
-    }
-  }
-
-  #initAudio(): void {
-    if (this.#audioInitialized) return;
-    this.#audioInitialized = true;
-    const tracks = this.#dcast.audio;
-    if (!tracks || tracks.length === 0 || typeof Audio === "undefined") return;
-    for (const track of tracks) {
-      const url = this.#assetUrls.get(track.asset);
-      if (!url) continue;
-      try {
-        const el = new Audio(url);
-        el.preload = "auto";
-        el.volume = Math.max(0, Math.min(1, track.gain ?? 1));
-        el.muted = this.#muted;
-        this.#audioEntries.push({ el, track });
-      } catch {
-        // Ignore unsupported audio environment
-      }
-    }
-  }
-
-  #syncTracks(ms: number): void {
-    if (!this.#dcast.audio || this.#dcast.audio.length === 0) return;
-    this.#initAudio();
-    for (const { el, track } of this.#audioEntries) {
-      const trackLocalSec = (ms - track.startMs + (track.offsetMs ?? 0)) / 1000;
-      const inRange = ms >= track.startMs;
-      try {
-        el.playbackRate = this.#rate;
-        if (!inRange) {
-          if (!el.paused) el.pause();
-          el.currentTime = Math.max(0, (track.offsetMs ?? 0) / 1000);
-          continue;
-        }
-        if (Math.abs(el.currentTime - trackLocalSec) > 0.15) {
-          el.currentTime = Math.max(0, trackLocalSec);
-        }
-        if (this.#playing && !this.#muted) {
-          if (el.paused) {
-            el.play()?.catch(() => {
-              // Ignore autoplay restriction rejections
-            });
-          }
-        } else if (!el.paused) {
-          el.pause();
-        }
-      } catch {
-        // Ignore audio seek errors before metadata loads
       }
     }
   }

@@ -187,9 +187,8 @@ The CLI is one Rust binary:
 | [`mcp`](site/src/content/docs/docs/cli/mcp.md), `skill` | the same tools over MCP, and the agent skill |
 
 The player, [`@domcast/player`](site/src/content/docs/docs/player.mdx), has no dependencies.
-`player.min.js` is 16,216 B gzipped (the build fails above 16,384 B) and plays DOM-only recordings.
-Recordings with canvas/WebGL tiles or synced media also load `media.min.js` (4,919 B gzipped), which
-should sit next to it.
+`player.min.js` is 15,761 B gzipped (the build fails above 16,384 B). Recordings with pixel tiles, synced media and audio tracks, recorded animations and transitions, a top layer (modal dialogs, popovers) or `content-visibility: auto` boxes also load
+`media.min.js` (7,921 B gzipped), which should sit next to it.
 
 ```html
 <script src="player.min.js"></script>

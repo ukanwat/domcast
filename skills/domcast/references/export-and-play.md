@@ -52,8 +52,8 @@ URL (or `--cdp` tab) and checks that the replay reproduces the page's final DOM.
 <domcast-player src="run.dcast" controls copy-mode search></domcast-player>
 ```
 
-`player.min.js` is at most 16 KB gzipped and plays DOM-only recordings. Keep `media.min.js` next
-to it: it's loaded only for recordings with canvas/WebGL/MSE tiles or synced media. The replay
+`player.min.js` is at most 16 KB gzipped. Keep `media.min.js` next to it: it's loaded only for
+recordings with pixel tiles, synced media and audio tracks, recorded animations and transitions, a top layer (modal dialogs, popovers) or `content-visibility: auto` boxes. The replay
 runs in a sandboxed iframe with no scripts and no network; clicked links are reported, not followed.
 
 ```ts
