@@ -23,6 +23,7 @@ const progress = $(".nav-progress");
 const onScroll = () => {
   const max = document.documentElement.scrollHeight - innerHeight;
   progress.style.setProperty("--p", String(max > 0 ? scrollY / max : 0));
+  progress.parentElement!.classList.toggle("scrolled", scrollY > 8);
 };
 addEventListener("scroll", onScroll, { passive: true });
 onScroll();
@@ -109,7 +110,9 @@ const cache: Record<string, string> = {};
 async function showTab(name: string) {
   for (const b of document.querySelectorAll<HTMLElement>("[data-tab]")) b.setAttribute("aria-selected", String(b.dataset.tab === name));
   cache[name] ??= await fetch(url(tabs[name].file)).then((r) => r.text());
-  inspectOut.replaceChildren(...(tabs[name].show?.(cache[name]) ?? colour(cache[name])));
+  const flag = document.querySelector<HTMLElement>(`[data-tab="${name}"]`)!.textContent;
+  const cmd = Object.assign(document.createElement("span"), { className: "c", textContent: `$ domcast inspect todo.dcast ${flag}\n\n` });
+  inspectOut.replaceChildren(cmd, ...(tabs[name].show?.(cache[name]) ?? colour(cache[name])));
   inspectOut.scrollTop = 0;
   inspectJump.replaceChildren();
   for (const [ms, label] of tabs[name].jumps(cache[name]).slice(0, 8)) {

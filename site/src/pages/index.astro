@@ -14,7 +14,7 @@ const copyIcons = `<svg class="cp" viewBox="0 0 16 16" fill="none" stroke="curre
 ---
 
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="light">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -30,7 +30,7 @@ const copyIcons = `<svg class="cp" viewBox="0 0 16 16" fill="none" stroke="curre
       // Same key the docs use (Starlight's, renamed to domcast:theme). '' = follow the system.
       (() => {
         const stored = localStorage.getItem("domcast:theme");
-        const theme = stored || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+        const theme = stored || "light"; // light by default; the toggle remembers dark
         document.documentElement.dataset.theme = theme;
       })();
     </script>
@@ -41,8 +41,9 @@ const copyIcons = `<svg class="cp" viewBox="0 0 16 16" fill="none" stroke="curre
       <div class="wrap nav-in">
         <a class="wordmark" href={base} aria-label="domcast home">dom<i aria-hidden="true"></i>cast</a>
         <nav aria-label="Main">
-          <a href={docs}>Docs</a>
-          <a href={repo}>GitHub</a>
+          <a href={docs}>[ docs ]</a>
+          <a class="hide-sm" href={`${docs}format/`}>[ spec ]</a>
+          <a href={repo}>[ github ]</a>
           <button class="icon-btn theme" type="button" aria-label="Switch between light and dark">
             <svg class="i-moon" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M6.2 1.6a6.5 6.5 0 1 0 8.2 8.2A5.5 5.5 0 0 1 6.2 1.6z" /></svg>
             <svg class="i-sun" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="3" /><path d="M8 1v1.5M8 13.5V15M1 8h1.5M13.5 8H15M3 3l1 1M12 12l1 1M3 13l1-1M12 4l1-1" /></svg>
@@ -55,7 +56,8 @@ const copyIcons = `<svg class="cp" viewBox="0 0 16 16" fill="none" stroke="curre
     <main class="frame">
       <section class="hero">
         <div class="wrap">
-          <h1>Screen recordings you can edit like code.</h1>
+          <p class="kicker"><span class="rec-dot" aria-hidden="true"></span>an open format for web recordings · MIT</p>
+          <h1>Screen recordings you can <em>edit like code</em>.</h1>
           <p class="lead">domcast records the page itself, not pixels. Try it on the recording below.</p>
           <div class="actions">
             <div class="cmd" data-copy={install}>
@@ -66,10 +68,11 @@ const copyIcons = `<svg class="cp" viewBox="0 0 16 16" fill="none" stroke="curre
             <a class="btn solid" href={`${docs}getting-started/`}>Get started <span class="arr">→</span></a>
           </div>
 
+          <div class="figcap fig1"><span><b>fig. 1</b> a live replay, not a video</span><span class="hide-sm">hover to inspect · select text · search · scrub</span></div>
           <div class="bench" id="bench" data-autoplay data-start="7000" data-pin="li:last-child label">
             <div class="bench-bar">
               <span class="rec-dot" aria-hidden="true"></span>
-              <span class="file">todo.dcast</span><span class="file-meta"><span data-size-of="rec/todo.dcast">6.2 KB</span> · live replay, not a video</span>
+              <span class="file">todo.dcast</span><span class="file-meta" data-size-of="rec/todo.dcast">6.2 KB</span>
               <span class="sep"></span>
               <div class="modes" role="group" aria-label="What the pointer does">
                 <button type="button" data-mode="inspect" aria-pressed="true">Inspect <kbd>I</kbd></button>
@@ -106,15 +109,13 @@ const copyIcons = `<svg class="cp" viewBox="0 0 16 16" fill="none" stroke="curre
 
       <section class="sec" id="inspect">
         <div class="wrap">
-          <div class="mark-row"><span><span class="ts">01</span>inspect</span></div>
           <div class="sec-head">
-            <h2>Read it without watching it.</h2>
+            <h2><span class="sn">§1</span>Read it without watching it.</h2>
             <p><code>domcast inspect</code> prints a recording as text or JSON, so an agent can check it.</p>
           </div>
           <div class="split">
             <div class="panel fit">
               <div class="panel-h">
-                <span class="prompt">$ domcast inspect todo.dcast</span><span class="sp"></span>
                 <div class="tabs" role="tablist" aria-label="inspect flags">
                   <button role="tab" aria-selected="true" data-tab="at">--at 7s</button>
                   <button role="tab" aria-selected="false" data-tab="search">--search review</button>
@@ -135,9 +136,8 @@ const copyIcons = `<svg class="cp" viewBox="0 0 16 16" fill="none" stroke="curre
 
       <section class="sec" id="edit">
         <div class="wrap">
-          <div class="mark-row"><span><span class="ts">02</span>edit</span></div>
           <div class="sec-head">
-            <h2>Change it after recording.</h2>
+            <h2><span class="sn">§2</span>Change it after recording.</h2>
             <p>Restyle a replay live, or rewrite the file so the old text is gone for good.</p>
             {/* TODO(patch): show --redact here once it also covers nodes added by later mutations. */}
           </div>
@@ -162,9 +162,8 @@ const copyIcons = `<svg class="cp" viewBox="0 0 16 16" fill="none" stroke="curre
 
       <section class="sec" id="real">
         <div class="wrap">
-          <div class="mark-row"><span><span class="ts">03</span>real sites</span></div>
           <div class="sec-head">
-            <h2>Works on the real web.</h2>
+            <h2><span class="sn">§3</span>Works on the real web.</h2>
             <p>Three recordings of live sites, unedited. Press play.</p>
           </div>
           <div class="gal">
@@ -186,9 +185,8 @@ const copyIcons = `<svg class="cp" viewBox="0 0 16 16" fill="none" stroke="curre
 
       <section class="sec" id="compare">
         <div class="wrap">
-          <div class="mark-row"><span><span class="ts">04</span>compare</span></div>
           <div class="sec-head">
-            <h2>Why not just a video?</h2>
+            <h2><span class="sn">§4</span>Why not just a video?</h2>
             <p>Use video when you need pixels; domcast exports to MP4 too.</p>
           </div>
           <div class="table-scroll">
@@ -210,9 +208,8 @@ const copyIcons = `<svg class="cp" viewBox="0 0 16 16" fill="none" stroke="curre
 
       <section class="sec" id="start">
         <div class="wrap">
-          <div class="mark-row"><span><span class="ts">05</span>start</span></div>
           <div class="sec-head">
-            <h2>Three commands.</h2>
+            <h2><span class="sn">§5</span>Three commands.</h2>
             <p>Recording needs Chrome. Playback needs only a browser.</p>
           </div>
           <ol class="steps">
