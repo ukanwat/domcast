@@ -87,6 +87,8 @@ const LIVE_BITS_PER_PIXEL: f64 = 0.1;
 /// a track codes larger again only when the budget exceeds that swing, so a probe never
 /// flips its size.
 const SCALE_UP_MARGIN: f64 = 1.25;
+/// A track's rate ceiling allows for at least this frame rate (its first frames, a still).
+const LIVE_MIN_FPS: f64 = 15.0;
 
 #[derive(Debug, Clone)]
 pub struct TileOpts {
@@ -100,7 +102,8 @@ pub struct TileOpts {
     pub quality: u8,
     /// Live: the bits/s all tracks together may produce, kept current by the stream from its
     /// viewers' links. Tracks are then constant-rate (their share of it), and a track whose
-    /// share is too small for its size is coded smaller ([`SCALES`]). `None`: constant quality
+    /// share is too small for its size is coded smaller ([`SCALES`]). 0: no frame is taken until
+    /// it is more (the newest one waits, so the last picture always arrives). `None`: constant quality
     /// at device pixels (files).
     pub budget: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
@@ -194,6 +197,8 @@ struct Track {
     scaled: Vec<u8>,
     /// Live: frames are timed by capture time; the frame rate it produces.
     live: bool,
+    /// Live: its last rate (bits/s).
+    bps: u64,
     fps_est: f64,
 }
 
@@ -218,6 +223,7 @@ impl Track {
             scale: 1.0,
             scaled: Vec::new(),
             live: false,
+            bps: 0,
             fps_est: 0.0,
         }
     }
@@ -411,6 +417,10 @@ impl TileCapture {
             return cmds;
         }
         if self.last_processed_ms.is_some_and(|l| now_ms < l + gap) {
+            return cmds;
+        }
+        // The link takes no more for now: the newest frame waits here, uncoded.
+        if self.opts.budget.as_ref().is_some_and(|b| b.load(std::sync::atomic::Ordering::Relaxed) == 0) {
             return cmds;
         }
         let frame = self.queued.take().expect("checked");
@@ -625,7 +635,12 @@ impl TileCapture {
             }
             tr.last_hash = Some(hash);
             if let Some(budget) = &self.opts.budget {
-                let bps = budget.load(std::sync::atomic::Ordering::Relaxed) / active;
+                // (0 while a frame taken before the hold is being coded: the track keeps its rate.)
+                let bps = match budget.load(std::sync::atomic::Ordering::Relaxed) {
+                    0 => tr.bps,
+                    b => b / active,
+                };
+                tr.bps = bps;
                 tr.live = true;
                 live_rate(tr, bps, frame.now_ms);
                 if tr.enc.is_none() {
@@ -694,6 +709,10 @@ fn live_rate(tr: &mut Track, bps: u64, now_ms: u64) {
     let fit = ((bps as f64 / fps) / (LIVE_BITS_PER_PIXEL * f64::from(tr.w) * f64::from(tr.h))).sqrt();
     let down = SCALES.iter().copied().find(|s| *s <= fit).unwrap_or(SCALES[SCALES.len() - 1]);
     let up = SCALES.iter().copied().find(|s| *s * SCALE_UP_MARGIN <= fit).unwrap_or(SCALES[SCALES.len() - 1]);
+    // Past what a full-size picture needs (with the swing above), more bits show nothing: they
+    // only fill the link, until it drops some (a 0.5 Mpx video at 60/s was given 3 Mbit/s and
+    // growing: 250 KB in flight and a 2 s stall on a quiet link).
+    let bps = bps.min((LIVE_BITS_PER_PIXEL * SCALE_UP_MARGIN * SCALE_UP_MARGIN * f64::from(tr.w) * f64::from(tr.h) * fps.max(LIVE_MIN_FPS)) as u64);
     let next = if down < tr.scale { down } else if up > tr.scale { up } else { tr.scale };
     if next != tr.scale {
         tr.scale = next;

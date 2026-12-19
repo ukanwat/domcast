@@ -11,15 +11,17 @@ use domcast_cdp::engine::RecordingSession;
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// 48 kHz stereo, 20 ms Opus packets, three per run: a run every 60 ms.
 const SR: u32 = 48_000;
 const CH: u32 = 2;
 const PACKET_MS: u32 = 20;
 const PACKETS_PER_RUN: u32 = 3;
-/// Opus rate for music-grade stereo.
+/// Opus rate for music-grade stereo, and on a link that carries little: still clear, and the
+/// sound goes on where 96 kbit/s would not fit.
 const OPUS_BPS: i32 = 96_000;
+const OPUS_MIN_BPS: i32 = 32_000;
 /// What `parec` is asked to buffer (ms): the capture's own delay.
 const PAREC_LATENCY_MS: u64 = 10;
 
@@ -44,7 +46,10 @@ impl AudioSink {
     }
 
     /// Reads the sink's monitor and feeds `session` until the returned capture is dropped.
-    pub fn capture(&self, session: Arc<RecordingSession<WsTransport>>) -> Result<AudioCapture, String> {
+    ///
+    /// `budget`: the pictures' rate (bits/s, 0 while the link takes none); the sound's follows
+    /// it down to a quarter of it, within its bounds.
+    pub fn capture(&self, session: Arc<RecordingSession<WsTransport>>, budget: Arc<AtomicU64>) -> Result<AudioCapture, String> {
         let mut child = Command::new("parec")
             .args([
                 "-d",
@@ -83,6 +88,8 @@ impl AudioSink {
                 run.extend_from_slice(&out[..len]);
                 n += 1;
                 if n == PACKETS_PER_RUN {
+                    let bps = (budget.load(Ordering::Relaxed) / 4).min(OPUS_BPS as u64) as i32;
+                    let _ = enc.set_bitrate(opus::Bitrate::Bits(bps.max(OPUS_MIN_BPS)));
                     // The run's first sample left the browser this long ago: the run, plus
                     // what parec buffers.
                     let d = u64::from(PACKET_MS * PACKETS_PER_RUN);

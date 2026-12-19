@@ -297,7 +297,9 @@ pub async fn launch_chrome(opts: &ChromeLaunchOpts) -> Result<ChromeProcess, Chr
         .arg("--disable-default-apps")
         .arg("--disable-dev-shm-usage")
         .arg("--disable-extensions")
-        .arg("--disable-features=Translate,MediaRouter")
+        // A fresh profile fetches Chrome's own models (~45 MB) seconds after launch, whatever
+        // the two switches above say: on a home link they take it all for ten seconds.
+        .arg("--disable-features=Translate,MediaRouter,OptimizationGuideModelDownloading,OptimizationHintsFetching,OptimizationTargetPrediction,OptimizationHints")
         .arg("--disable-hang-monitor")
         .arg("--disable-popup-blocking")
         .arg("--disable-prompt-on-repost")

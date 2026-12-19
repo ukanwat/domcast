@@ -27,6 +27,11 @@ pub const END: u8 = 0x07;
 /// S->C: a piece of a large frame, `[u32 off LE][u32 total LE][bytes]` of that frame's full
 /// encoding; the viewer reassembles it by seq and handles the whole frame.
 pub const FRAME_PART: u8 = 0x09;
+/// S->C `[event]` (JSON, never gzipped): one real-time media event (a `tile` frame or an `aud`
+/// run), its asset right behind it. Not part of the state's sequence (its seq is the state
+/// frame published last, for information): it overtakes state frames, so a page's keyframe on
+/// its way never holds sound or pictures.
+pub const MEDIA: u8 = 0x0a;
 // Client -> server.
 pub const RESUME: u8 = 0x10;
 pub const HAVE: u8 = 0x11;

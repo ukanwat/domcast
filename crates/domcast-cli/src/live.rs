@@ -74,7 +74,7 @@ pub async fn run(args: LiveArgs) -> Result<(), CliError> {
     .map_err(crate::session::recorder_start_error)?;
     live.set_control(recorder.session());
     #[cfg(feature = "audio")]
-    let _capture = sink.as_ref().and_then(|s| s.capture(recorder.session()).inspect_err(|e| eprintln!("domcast live: no sound ({e})")).ok());
+    let _capture = sink.as_ref().and_then(|s| s.capture(recorder.session(), live.media_budget()).inspect_err(|e| eprintln!("domcast live: no sound ({e})")).ok());
     // Like a browser: a page that fails to load (DNS, TLS, an HTTP error) is a page, Chrome's
     // error page, streamed with its URL so the viewer can reload; it never ends the session.
     // Only the infrastructure failing (Chrome, a port) ends `live`.

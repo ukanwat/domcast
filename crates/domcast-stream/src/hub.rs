@@ -103,15 +103,30 @@ struct Lanes {
     /// assets fill in as they land (the viewer resolves `dcast://a/<hash>` on arrival).
     frames: VecDeque<Out>,
     frame_bytes: usize,
-    /// Real-time media (pixel tile frames, audio runs), chunked and paced, after the frames and
-    /// before every other asset: they are a continuous track, worthless once late. See
-    /// [`Lanes::queue_media`].
+    /// Real-time media, worthless once late (see [`Lanes::queue_media`]). Sound goes before
+    /// everything but control: a gap in it is heard, and a run is a few hundred bytes.
+    sound: VecDeque<MediaOut>,
+    /// Pictures (pixel tile frames), chunked and paced, before every asset and in turn with the
+    /// pieces of a large state frame.
     media: VecDeque<MediaOut>,
+    /// The front picture's event went out, and this much of its bytes.
+    media_started: bool,
     media_off: usize,
-    /// Media dropped (superseded or too old), and media bytes written, since the budget last
-    /// looked.
+    /// The front sound run's event went out; its bytes are next.
+    media_sound_started: bool,
+    /// The last paced piece was a state frame's: a waiting picture goes next.
+    media_turn: bool,
+    /// Tracks the viewer can decode a further delta frame of: their last key frame and all
+    /// since were queued.
+    decodable: HashSet<(u32, u32)>,
+    /// Pictures dropped (superseded or too old), media bytes written (of them sound), and the
+    /// longest a picture waited for the link (ms), since the budget last looked.
     media_dropped: u64,
     media_sent: u64,
+    sound_sent: u64,
+    media_waited: f64,
+    /// Sound bytes written in the last whole interval (a second).
+    sound_rate: f64,
     /// Assets to send, chunked, whenever no frame waits; `WANT` moves the viewer's visible
     /// ones to the front.
     assets: VecDeque<Asset>,
@@ -146,19 +161,63 @@ struct Lanes {
     stale: HashSet<String>,
 }
 
-/// A queued media asset and its track (`(epoch, id)` of a tile; `None` for audio).
+/// A media event (a whole `MEDIA` frame) and its asset. `track`: `(epoch, id)` of a tile frame;
+/// `None` for sound.
+#[derive(Clone)]
 struct MediaOut {
+    event: Bytes,
     a: Asset,
     track: Option<(u32, u32)>,
+    key: bool,
     at: Instant,
 }
 
-/// What the hub knows of a media asset from the event that names it.
-#[derive(Clone, Copy)]
-struct MediaInfo {
-    track: Option<(u32, u32)>,
-    key: bool,
+impl MediaOut {
+    fn waited_ms(&self) -> f64 {
+        self.at.elapsed().as_secs_f64() * 1000.0
+    }
 }
+
+/// The tile encoders' rate. `out` is what they read: `rate`, or 0 while no viewer's link takes
+/// more pictures ([`Client::backed_up`]): frames are then skipped before they are coded (the
+/// newest is coded once the lane has drained), so the frame rate falls to what the link
+/// carries and no coded frame has to be dropped.
+#[derive(Default)]
+struct MediaRate {
+    rate: AtomicU64,
+    out: Arc<AtomicU64>,
+}
+
+impl MediaRate {
+    fn set(&self, bps: u64) {
+        self.rate.store(bps, Ordering::Relaxed);
+        if self.out.load(Ordering::Relaxed) != 0 {
+            self.out.store(bps, Ordering::Relaxed);
+        }
+    }
+    fn hold(&self) {
+        self.out.store(0, Ordering::Relaxed);
+    }
+    fn release(&self) {
+        self.out.store(self.rate.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+}
+
+/// A tile track: `(epoch, id)`.
+type TrackId = (u32, u32);
+
+/// The real-time media an event carries (its asset, its track, is it a key frame), if any.
+fn media_of(ev: &DcastEvent) -> Option<(&str, Option<TrackId>, bool)> {
+    match &ev.payload {
+        EventPayload::Tile(t) => t.a.as_deref().map(|a| (a, Some((t.epoch, t.id)), t.key)),
+        EventPayload::Aud(a) => Some((&a.a, None, true)),
+        _ => None,
+    }
+}
+
+/// Sound that would be heard later than this is not played (the viewer's longest playout
+/// delay), so it is not sent into a queue that long, and dropped once it is this old.
+const SOUND_MAX_MS: f64 = 1000.0;
 
 /// Pixel tile frames and audio runs: real-time media (`Lanes::media`).
 pub fn is_media_mime(mime: &str) -> bool {
@@ -209,7 +268,7 @@ impl Lanes {
     fn state(&self) -> serde_json::Value {
         let (rate, rtt, cap, inflight) = self.pacer.state();
         let asset_bytes: usize = self.assets.iter().map(|a| a.bytes.len()).sum::<usize>() - self.asset_off.min(self.assets.front().map_or(0, |a| a.bytes.len()));
-        json!({ "frames": self.frames.len(), "frameBytes": self.frame_bytes, "assets": self.assets.len(), "assetBytes": asset_bytes, "media": self.media.len(),
+        json!({ "frames": self.frames.len(), "frameBytes": self.frame_bytes, "assets": self.assets.len(), "assetBytes": asset_bytes, "media": self.media.len(), "sound": self.sound.len(),
             "rate": rate.round(), "rtt": if rtt.is_finite() { rtt.round() } else { -1.0 }, "cap": cap, "inflight": inflight, "behind": self.behind, "startup": self.pacer.in_startup() })
     }
 
@@ -229,6 +288,16 @@ impl Lanes {
         if let Some(b) = self.urgent.pop_front() {
             return Some(b);
         }
+        if let Some(b) = self.next_sound() {
+            return Some(b);
+        }
+        // Pictures take turns with a large state frame's pieces; a new document's keyframe
+        // (the page's first paint) goes first.
+        if self.media_turn && self.frames.front().is_some_and(|f| !f.doc && (f.off > 0 || f.bytes.len() > SMALL_FRAME)) && self.pacer.bulk_open()
+            && let Some(b) = self.next_picture()
+        {
+            return Some(b);
+        }
         if let Some(f) = self.frames.front_mut() {
             if f.bytes.len() <= SMALL_FRAME && f.off == 0 {
                 let f = self.frames.pop_front().expect("front");
@@ -242,6 +311,7 @@ impl Lanes {
                 return None;
             }
             let piece = self.pacer.piece();
+            self.media_turn = true;
             let f = self.frames.front_mut().expect("front");
             let part = frame::frame_part(&f.bytes, f.off, piece);
             let first = f.off == 0;
@@ -260,18 +330,8 @@ impl Lanes {
         if !self.pacer.bulk_open() {
             return None;
         }
-        if let Some(m) = self.media.front() {
-            let piece = self.pacer.piece();
-            let a = &m.a;
-            let off = self.media_off;
-            let chunk = frame::asset_chunk_sized(0, &a.hash, &a.mime, a.enc, &a.bytes, off, piece);
-            self.media_off = (off + piece).min(a.bytes.len());
-            if self.media_off >= a.bytes.len() {
-                self.media.pop_front();
-                self.media_off = 0;
-            }
-            self.media_sent += chunk.len() as u64;
-            return Some(Bytes::from(chunk));
+        if let Some(b) = self.next_picture() {
+            return Some(b);
         }
         let a = self.assets.front().cloned()?;
         if self.asset_off == 0
@@ -295,33 +355,92 @@ impl Lanes {
 }
 
 impl Lanes {
-    /// Queues a media asset (sound before pictures). A track's key frame makes its queued, unstarted frames obsolete
-    /// (the key decodes without them), so they are dropped: a viewer behind the link skips to
-    /// the newest picture instead of replaying the past. Media waiting longer than `max_age`
-    /// is dropped whole (the viewer resumes at each track's next key frame).
-    fn queue_media(&mut self, a: &Asset, info: MediaInfo, max_age: Duration) {
-        let started = usize::from(self.media_off > 0);
-        let before = self.media.len();
-        if info.key && info.track.is_some() {
-            let mut i = 0;
-            self.media.retain(|m| {
-                i += 1;
-                i <= started || m.track != info.track
-            });
+    /// The next sound message: a run's event, then its bytes. Not paced (it is under 1% of what
+    /// the cap is for), but not written into a queue it would leave too late to be played.
+    fn next_sound(&mut self) -> Option<Bytes> {
+        while !self.media_sound_started && self.sound.front().is_some_and(|m| m.waited_ms() > SOUND_MAX_MS) {
+            self.sound.pop_front();
         }
-        if self.media.get(started).is_some_and(|m| m.at.elapsed() > max_age) {
-            self.media.truncate(started);
+        let m = self.sound.front()?;
+        if self.media_sound_started {
+            let chunk = frame::asset_chunk_sized(0, &m.a.hash, &m.a.mime, m.a.enc, &m.a.bytes, 0, m.a.bytes.len());
+            self.sound.pop_front();
+            self.media_sound_started = false;
+            self.sound_sent += chunk.len() as u64;
+            self.media_sent += chunk.len() as u64;
+            return Some(Bytes::from(chunk));
+        }
+        let rate = self.pacer.rate();
+        if rate > 0.0 && self.pacer.in_flight() as f64 / rate * 1000.0 > SOUND_MAX_MS {
+            return None;
+        }
+        self.media_sound_started = true;
+        self.sound_sent += m.event.len() as u64;
+        Some(m.event.clone())
+    }
+
+    /// The next piece of the picture lane: a frame's event, then its bytes. (The caller checked
+    /// the pacer.)
+    fn next_picture(&mut self) -> Option<Bytes> {
+        self.media_turn = false;
+        let m = self.media.front()?;
+        if !self.media_started {
+            self.media_started = true;
+            self.media_waited = self.media_waited.max(m.waited_ms());
+            self.media_sent += m.event.len() as u64;
+            self.media_turn = true;
+            return Some(m.event.clone());
+        }
+        let piece = self.pacer.piece();
+        let off = self.media_off;
+        let chunk = frame::asset_chunk_sized(0, &m.a.hash, &m.a.mime, m.a.enc, &m.a.bytes, off, piece);
+        self.media_off = (off + piece).min(m.a.bytes.len());
+        if self.media_off >= m.a.bytes.len() {
+            self.media.pop_front();
+            self.media_off = 0;
+            self.media_started = false;
+        }
+        self.media_sent += chunk.len() as u64;
+        Some(Bytes::from(chunk))
+    }
+
+    /// Queues a media event with its asset. A track's key frame makes its queued, unstarted
+    /// frames obsolete (the key decodes without them), so they are dropped: a viewer behind the
+    /// link skips to the newest picture instead of replaying the past. Pictures waiting longer
+    /// than `max_age` are dropped whole. A frame whose references were dropped is not queued:
+    /// each track resumes at its next key frame.
+    fn queue_media(&mut self, m: MediaOut, max_age: Duration) {
+        let Some(track) = m.track else {
+            self.sound.push_back(m);
+            return;
+        };
+        let started = usize::from(self.media_started);
+        let before = self.media.len();
+        if m.key {
+            let mut i = 0;
+            self.media.retain(|q| {
+                i += 1;
+                i <= started || q.track != m.track
+            });
+            self.decodable.insert(track);
+        }
+        if self.media.get(started).is_some_and(|q| q.at.elapsed() > max_age) {
+            for q in self.media.drain(started..) {
+                self.decodable.remove(&q.track.expect("a picture"));
+            }
+            if m.key {
+                self.decodable.insert(track);
+            }
         }
         self.media_dropped += (before - self.media.len()) as u64;
-        let m = MediaOut { a: a.clone(), track: info.track, at: Instant::now() };
-        if info.track.is_none() {
-            // Sound goes ahead of queued pictures: a gap in it is heard, a late frame is only
-            // skipped (and a run is a few hundred bytes).
-            let at = started + self.media.iter().skip(started).take_while(|q| q.track.is_none()).count();
-            self.media.insert(at, m);
-        } else {
+        if self.decodable.contains(&track) {
             self.media.push_back(m);
         }
+    }
+
+    /// The oldest picture the link has not taken yet has waited this long (ms).
+    fn picture_age(&self) -> f64 {
+        self.media.get(usize::from(self.media_started)).map_or(0.0, MediaOut::waited_ms)
     }
 }
 
@@ -336,10 +455,11 @@ pub struct Client {
     /// Inputs `(seq, reads begun when they settled)` not acked yet.
     settled: Mutex<Vec<(u64, u64)>>,
     notify: Notify,
+    media_rate: Arc<MediaRate>,
 }
 
 impl Client {
-    fn new(id: u64, can_control: bool) -> Self {
+    fn new(id: u64, can_control: bool, media_rate: Arc<MediaRate>) -> Self {
         Self {
             id,
             can_control,
@@ -348,6 +468,7 @@ impl Client {
             lanes: Mutex::new(Lanes::default()),
             settled: Mutex::new(Vec::new()),
             notify: Notify::new(),
+            media_rate,
         }
     }
 
@@ -373,7 +494,11 @@ impl Client {
             l.traced_at = now;
             crate::trace(json!({ "ev": "pace", "t": wall_ms(), "client": self.id, "q": l.state() }));
         }
+        l.pacer.at(now);
         let out = l.next_write();
+        if l.picture_age() <= MEDIA_MIN_QUEUE_MS {
+            self.media_rate.release();
+        }
         if let Some(b) = &out {
             l.pacer.on_write(b.len(), now);
             return Poll::Send(out.unwrap());
@@ -451,12 +576,13 @@ impl Client {
         if let Some(epoch) = dead {
             let old = std::mem::take(&mut l.doc);
             l.stale.extend(old);
-            let started = usize::from(l.media_off > 0);
+            let started = usize::from(l.media_started);
             let mut i = 0;
             l.media.retain(|m| {
                 i += 1;
                 i <= started || m.track.is_none_or(|(e, _)| e == epoch)
             });
+            l.decodable.retain(|t| t.0 == epoch);
         }
     }
 
@@ -529,14 +655,27 @@ impl Client {
         self.lanes.lock().unwrap().state()
     }
 
-    /// For the media budget: the link rate estimate (bytes/s), the round trip (ms), how long
-    /// the oldest queued media has waited (ms), and media dropped and bytes sent since the last
-    /// call.
-    fn media_signal(&self) -> (f64, f64, f64, u64, u64) {
+    /// For the media budget: what the link carries beside the sound (bytes/s, 0 before it is
+    /// measured), and whether pictures wait for it longer than a round trip, or were dropped.
+    /// `sent`: also the media bytes written since the last such call, which starts a new interval.
+    fn media_signal(&self, new_interval: bool) -> (f64, bool, u64) {
         let mut l = self.lanes.lock().unwrap();
         let (rate, rtt, _, _) = l.pacer.state();
-        let age = l.media.front().map_or(0.0, |m| m.at.elapsed().as_secs_f64() * 1000.0);
-        (rate, rtt, age, std::mem::take(&mut l.media_dropped), std::mem::take(&mut l.media_sent))
+        let limit = if rtt.is_finite() { rtt.max(MEDIA_MIN_QUEUE_MS) } else { MEDIA_MIN_QUEUE_MS };
+        let congested = l.media_dropped > 0 || l.media_waited.max(l.picture_age()) > limit;
+        let sent = l.media_sent;
+        // Sound is constant-rate: its bytes over the last interval are its rate.
+        let room = if rate > 0.0 { (rate - l.sound_rate).max(1.0) } else { 0.0 };
+        if new_interval {
+            l.sound_rate = l.sound_sent as f64;
+            (l.media_dropped, l.media_waited, l.media_sent, l.sound_sent) = (0, 0.0, 0, 0);
+        }
+        (room, congested, sent)
+    }
+
+    /// The link takes no more pictures for now: the oldest has waited over `MEDIA_MIN_QUEUE_MS`.
+    fn backed_up(&self) -> bool {
+        self.lanes.lock().unwrap().picture_age() > MEDIA_MIN_QUEUE_MS
     }
 
     /// Bytes waiting in the frame lane (for tests and stats).
@@ -602,10 +741,15 @@ pub struct Hub {
     /// Media assets (tile frames, audio runs) by when they were added: kept as long as the
     /// ring (a resume replays them), then dropped. Never a growing store of past video.
     media_assets: VecDeque<(Instant, String)>,
-    media_info: HashMap<String, MediaInfo>,
+    /// The tile frames of the last `ring`, for a viewer that resumes.
+    media_ring: VecDeque<MediaOut>,
     /// Bits/s the pixel tile encoders may produce (see [`Hub::update_media_budget`]).
-    media_budget: Arc<AtomicU64>,
+    media_rate: Arc<MediaRate>,
     media_budget_at: AtomicU64,
+    /// The budget before the last cuts: grown back to faster than past it.
+    media_good: AtomicU64,
+    /// When the last tile frame was published.
+    tile_at: Option<Instant>,
     /// The epoch of the last keyframe published: the document viewers are sent. (The state's
     /// epoch moves at a load's `nav`, before the new document's keyframe.)
     doc_epoch: Option<u32>,
@@ -618,6 +762,11 @@ const MEDIA_BUDGET_MIN: u64 = 100_000;
 const MEDIA_BUDGET_MAX: u64 = 20_000_000;
 /// Media waiting this long is a queue even on a link with a shorter round trip (a frame or two).
 const MEDIA_MIN_QUEUE_MS: f64 = 50.0;
+/// The budget may grow to this much of a link's measured rate: a quarter more, as the pacer's
+/// own cap, to find a faster link.
+const MEDIA_PROBE_GAIN: f64 = 1.25;
+/// No picture for this long: the next one starts the video again.
+const MEDIA_RESTART: Duration = Duration::from_secs(2);
 
 /// What an asset blocks: 0 stylesheet text, 1 font (both layout), 2 the rest.
 fn layout_class(mime: &str) -> u8 {
@@ -699,55 +848,103 @@ impl Hub {
             stats: HubStats::default(),
             sheet_texts: SheetTexts::default(),
             media_assets: VecDeque::new(),
-            media_info: HashMap::new(),
-            media_budget: Arc::new(AtomicU64::new(MEDIA_BUDGET_START)),
+            media_ring: VecDeque::new(),
+            media_rate: Arc::new(MediaRate { rate: AtomicU64::new(MEDIA_BUDGET_START), out: Arc::new(AtomicU64::new(MEDIA_BUDGET_START)) }),
             media_budget_at: AtomicU64::new(0),
+            media_good: AtomicU64::new(0),
+            tile_at: None,
             doc_epoch: None,
         }
     }
 
-    /// The tile encoders' rate budget (bits/s), shared with the recorder.
+    /// The tile encoders' rate budget (bits/s; 0: code nothing for now), shared with the recorder.
     pub fn media_budget(&self) -> Arc<AtomicU64> {
-        self.media_budget.clone()
+        self.media_rate.out.clone()
     }
 
-    /// Adjusts the media budget once a second, as WebRTC's congestion control (GCC) does: while
-    /// every joined viewer's media lane drains (its oldest media waited under a round trip, and
-    /// nothing was dropped) and the media used at least half the budget, it grows 8% a second; when one backs up, it drops to 85%
-    /// of what that viewer's link measurably delivers (the pacer's rate, exact while the link is
-    /// full). A link's rate can't be measured while the sender keeps under it, so growth is how
-    /// a faster link is found; the media lane's queue is how a slower one shows.
+    /// Adjusts the media budget, as WebRTC's congestion control (GCC) does. When a viewer's
+    /// pictures wait for the link (longer than a round trip, or some were dropped), it drops at
+    /// once to 85% of what that link measurably delivers beside the sound. Once a second without
+    /// that, and while the media used at least half the budget (less proves nothing about the
+    /// link), it grows: 50% up to what it was before the cut, 8% past it, and never past
+    /// `MEDIA_PROBE_GAIN` times what the slowest link has measurably delivered beside the sound
+    /// (delivering more raises that measure, so a faster link is still found step by step). A link's rate can't be
+    /// measured while the sender keeps under it, so growth is how a faster link is found; the
+    /// media lane's queue is how a slower one shows.
     pub fn update_media_budget(&self) {
         let now = wall_ms() as u64;
-        if now < self.media_budget_at.load(Ordering::Relaxed) + 1000 {
-            return;
+        let whole = now >= self.media_budget_at.load(Ordering::Relaxed) + 1000;
+        if whole {
+            self.media_budget_at.store(now, Ordering::Relaxed);
         }
-        self.media_budget_at.store(now, Ordering::Relaxed);
+        let b = self.media_rate.rate.load(Ordering::Relaxed) as f64;
         let mut congested: Option<f64> = None;
-        let mut any = false;
-        let mut used = true;
-        let b = self.media_budget.load(Ordering::Relaxed) as f64;
+        let (mut any, mut used) = (false, true);
+        // The slowest link's measured room (bytes/s), once one is measured.
+        let mut slowest = f64::INFINITY;
         for c in self.clients.values().filter(|c| c.is_joined()) {
             any = true;
-            let (rate, rtt, age, dropped, sent) = c.media_signal();
-            // Media that used under half its budget proved nothing about the link (no media, a
-            // still picture): the budget holds rather than grow untested.
+            let (room, backed_up, sent) = c.media_signal(whole);
             used &= sent as f64 * 8.0 >= 0.5 * b;
-            let rtt = if rtt.is_finite() { rtt } else { 0.0 };
-            if dropped > 0 || age > rtt.max(MEDIA_MIN_QUEUE_MS) {
-                congested = Some(congested.map_or(rate, |r: f64| r.min(rate)));
+            if room > 0.0 {
+                slowest = slowest.min(room);
+            }
+            if backed_up {
+                congested = Some(congested.map_or(room, |r: f64| r.min(room)));
             }
         }
         if !any {
             return;
         }
+        let good = self.media_good.load(Ordering::Relaxed) as f64;
         let next = match congested {
-            Some(rate) if rate > 0.0 => (rate * 8.0 * 0.85).min(b),
-            Some(_) => b * 0.85,
-            None if used => b * 1.08,
-            None => b,
+            Some(room) if room > 0.0 => (room * 8.0 * 0.85).min(b),
+            Some(_) if whole => b * 0.85,
+            None if whole && used => (b * if b < good { 1.5 } else { 1.08 }).min(MEDIA_PROBE_GAIN * slowest * 8.0).max(b),
+            _ => b,
         };
-        self.media_budget.store(next.clamp(MEDIA_BUDGET_MIN as f64, MEDIA_BUDGET_MAX as f64) as u64, Ordering::Relaxed);
+        if next < b {
+            self.media_good.store(good.max(b) as u64, Ordering::Relaxed);
+        } else if congested.is_none() && next >= good {
+            self.media_good.store(0, Ordering::Relaxed);
+        }
+        self.media_rate.set(next.clamp(MEDIA_BUDGET_MIN as f64, MEDIA_BUDGET_MAX as f64) as u64);
+    }
+
+    /// Sends a media event with its asset in every viewer's media lane (see [`Lanes`]), outside
+    /// the state's sequence.
+    fn emit_media(&mut self, ev: &DcastEvent) {
+        let Some((hash, track, key)) = media_of(ev) else { return };
+        let Some(a) = self.assets.get(hash).cloned() else { return };
+        self.apply(ev);
+        let json = serde_json::to_vec(std::slice::from_ref(ev)).unwrap_or_default();
+        let m = MediaOut { event: Bytes::from(frame::encode(frame::MEDIA, self.seq, &json)), a, track, key, at: Instant::now() };
+        self.stats.bytes_published += m.event.len() as u64;
+        self.expire_media();
+        let joined: Vec<Arc<Client>> = self.clients.values().filter(|c| c.is_joined()).cloned().collect();
+        if track.is_some() {
+            if self.tile_at.is_none_or(|t| t.elapsed() > MEDIA_RESTART) {
+                // Video starts (again): from at most half of what the slowest link last showed.
+                let slowest = joined.iter().map(|c| c.media_signal(false).0).filter(|r| *r > 0.0).fold(f64::INFINITY, f64::min);
+                let b = self.media_rate.rate.load(Ordering::Relaxed) as f64;
+                if slowest * 8.0 * 0.5 < b {
+                    self.media_good.fetch_max(b as u64, Ordering::Relaxed);
+                    self.media_rate.set(((slowest * 8.0 * 0.5) as u64).max(MEDIA_BUDGET_MIN));
+                }
+            }
+            self.tile_at = Some(m.at);
+            self.media_ring.push_back(m.clone());
+        }
+        for c in &joined {
+            c.lanes.lock().unwrap().queue_media(m.clone(), self.cfg.max_queue_age);
+            c.notify.notify_one();
+        }
+        if track.is_some() && !joined.is_empty() {
+            self.update_media_budget();
+            if joined.iter().all(|c| c.backed_up()) {
+                self.media_rate.hold();
+            }
+        }
     }
 
     /// Adds assets encoded by a [`WirePrep`].
@@ -774,8 +971,10 @@ impl Hub {
             let (_, h) = self.media_assets.pop_front().expect("front");
             if !self.media_assets.iter().any(|(_, x)| *x == h) {
                 self.assets.remove(&h);
-                self.media_info.remove(&h);
             }
+        }
+        while self.media_ring.front().is_some_and(|m| m.at.elapsed() > self.cfg.ring) {
+            self.media_ring.pop_front();
         }
     }
 
@@ -789,7 +988,7 @@ impl Hub {
     /// keyframe (of the current state), and the file keeps the engine's keyframes.
     pub fn publish(&mut self, events: &[DcastEvent]) {
         let mut run: Vec<DcastEvent> = Vec::new();
-        for ev in events {
+        for ev in events.iter().filter(|e| media_of(e).is_none()) {
             if let EventPayload::Kf(kf) = &ev.payload {
                 if let Some(evs) = self.state.as_ref().filter(|_| self.doc_epoch == Some(kf.epoch)).and_then(|vd| kf_as_diff(vd, ev.t, kf)) {
                     self.stats.kf_as_diff += 1;
@@ -808,6 +1007,9 @@ impl Hub {
             }
         }
         self.flush_run(&mut run);
+        for ev in events {
+            self.emit_media(ev);
+        }
     }
 
     /// Sends the result of state read `index` as one `EVENTS` frame (a keyframe of the document
@@ -830,7 +1032,7 @@ impl Hub {
         // The read's events as one frame (a keyframe in it is whole: see `publish`); a new
         // document's keyframe as its own `KF` frame.
         let mut frames: Vec<(u8, Vec<DcastEvent>)> = vec![(frame::EVENTS, Vec::new())];
-        for ev in events {
+        for ev in events.iter().filter(|e| media_of(e).is_none()) {
             if let EventPayload::Kf(kf) = &ev.payload {
                 if let Some(evs) = self.state.as_ref().filter(|_| self.doc_epoch == Some(kf.epoch)).and_then(|vd| kf_as_diff(vd, ev.t, kf)) {
                     self.stats.kf_as_diff += 1;
@@ -868,6 +1070,9 @@ impl Hub {
         for (ty, f) in &frames {
             self.emit(*ty, f);
         }
+        for ev in events {
+            self.emit_media(ev);
+        }
     }
 
     /// Input `s` from viewer `client` was dispatched and the page had a rendering opportunity
@@ -899,20 +1104,6 @@ impl Hub {
             serde_json::to_string(&wire)
         }
         .unwrap_or_default();
-        for ev in &wire {
-            match &ev.payload {
-                EventPayload::Tile(t) => {
-                    if let Some(a) = &t.a {
-                        self.media_info.insert(a.clone(), MediaInfo { track: Some((t.epoch, t.id)), key: t.key });
-                    }
-                }
-                EventPayload::Aud(a) => {
-                    self.media_info.insert(a.a.clone(), MediaInfo { track: None, key: true });
-                }
-                _ => {}
-            }
-        }
-        self.expire_media();
         let (needs, missing) = self.needs(&json, &wire);
         let bytes = Bytes::from(frame::encode_json_bytes(ty, self.seq, json.as_bytes()));
         if crate::trace_on() {
@@ -1089,11 +1280,6 @@ impl Hub {
     /// fonts here are the faces the page loaded: the recorder only has those bytes.)
     fn queue_assets(&self, l: &mut Lanes, needs: &[String]) {
         for h in needs {
-            if let Some(a) = self.assets.get(h).filter(|a| is_media_mime(&a.mime)) {
-                let info = self.media_info.get(h).copied().unwrap_or(MediaInfo { track: None, key: true });
-                l.queue_media(a, info, self.cfg.max_queue_age);
-                continue;
-            }
             if !l.sent.contains(h)
                 && !l.queued.contains(h)
                 && let Some(a) = self.assets.get(h)
@@ -1204,7 +1390,7 @@ impl Hub {
     pub fn connect(&mut self, can_control: bool) -> Arc<Client> {
         let id = self.next_client;
         self.next_client += 1;
-        let c = Arc::new(Client::new(id, can_control));
+        let c = Arc::new(Client::new(id, can_control, self.media_rate.clone()));
         c.push_urgent(frame::encode_json(frame::HELLO, self.seq, &self.hello(&c)));
         self.clients.insert(id, c.clone());
         self.stats.clients = self.clients.len();
@@ -1248,6 +1434,10 @@ impl Hub {
                         ack: None,
                         doc: false,
                     });
+                }
+                // Each track's pictures from its last key frame on (sound is not replayed).
+                for m in self.media_ring.iter().filter(|m| m.track.is_some_and(|(e, _)| Some(e) == self.doc_epoch)) {
+                    l.queue_media(MediaOut { at: Instant::now(), ..m.clone() }, self.cfg.max_queue_age);
                 }
             }
             _ => self.send_state(c),
@@ -1410,6 +1600,25 @@ fn kf_as_diff(vd: &VirtualDom, t: u64, kf: &KfEvent) -> Option<Vec<DcastEvent>> 
     let old = vd.to_frame_snapshot();
     // Both sides in the state's normal form (defaults filled in the same way).
     let new = VirtualDom::from_frame(epoch, &kf.frame).to_frame_snapshot();
+    if crate::trace_on() {
+        let differ: Vec<&str> = [
+            ("root", old.tree.id() != new.tree.id()),
+            ("url", old.url != new.url),
+            ("title", old.title != new.title),
+            ("vp", old.vp != new.vp),
+            ("scheme", old.color_scheme != new.color_scheme),
+            ("sheets", old.sheets != new.sheets),
+            ("adopted", old.adopted_sheets != new.adopted_sheets),
+            ("scrollbar", old.scrollbar != new.scrollbar),
+            ("scrollbars", old.scrollbars != new.scrollbars),
+            ("opaque", old.opaque != new.opaque),
+        ]
+        .iter()
+        .filter(|d| d.1)
+        .map(|d| d.0)
+        .collect();
+        crate::trace(json!({ "ev": "kfdiff", "t": wall_ms(), "differ": differ }));
+    }
     // Another document root is another document, whatever the epoch says: never a diff.
     if old.tree.id() != new.tree.id()
         || old.url != new.url
@@ -1543,6 +1752,117 @@ mod tests {
         let got = drain(&c);
         let assets: Vec<String> = got.iter().filter(|f| f.0 == frame::ASSET).map(|f| decode_asset(&f.2).unwrap().0.hash).collect();
         assert_eq!(assets, vec!["00000000000000c1", "00000000000000b3", "00000000000000aa"]);
+    }
+
+    /// A page keyframe on its way never holds sound, and pictures take turns with its pieces:
+    /// both are outside the state's sequence.
+    #[test]
+    fn sound_and_pictures_overtake_a_large_state_frame() {
+        let (mut hub, c) = joined_hub();
+        hub.publish(&[kf(0, mk_frame(page("x.png"), vec![], vec![]))]);
+        drain(&c);
+        hub.publish(&[mutation(5, 10, &noise(200 * 1024))]);
+        for (h, mime) in [("00000000000000b1", "video/x-dcast-tile"), ("00000000000000c1", "audio/x-dcast-opus")] {
+            hub.add_asset(h.into(), mime.into(), vec![3; 8]);
+        }
+        hub.publish(&[tile(10, 5, "00000000000000b1", true), aud(12, "00000000000000c1")]);
+        let got = drain(&c);
+        let at = |h: &str| got.iter().position(|f| f.0 == frame::ASSET && decode_asset(&f.2).unwrap().0.hash == h).unwrap();
+        let last_part = got.iter().rposition(|f| f.0 == frame::FRAME_PART).unwrap();
+        assert_eq!(types(&got[..2]), [frame::MEDIA, frame::ASSET], "sound first");
+        assert_eq!(at("00000000000000c1"), 1);
+        assert!(at("00000000000000b1") < 6 && last_part > 10, "the picture waits for a piece at most: {:?}", types(&got));
+        assert!(got.iter().filter(|f| f.0 == frame::MEDIA).all(|f| f.1 == hub.seq()), "no seq of their own");
+    }
+
+    /// Pictures that wait for the link stop the encoders before any is dropped (fewer frames,
+    /// not a broken track), and start them again once they have gone.
+    #[test]
+    fn a_backed_up_picture_lane_holds_the_encoders_until_it_drains() {
+        let (mut hub, c) = joined_hub();
+        hub.publish(&[kf(0, mk_frame(page("x.png"), vec![], vec![]))]);
+        drain(&c);
+        c.got(0); // paced from here: nothing more is acknowledged
+        hub.add_asset("00000000000000b0".into(), "video/x-dcast-tile".into(), vec![1; 64 * 1024]);
+        hub.publish(&[tile(10, 5, "00000000000000b0", true)]);
+        drain(&c);
+        let budget = hub.media_budget();
+        assert!(budget.load(Ordering::Relaxed) > 0);
+        for i in 1..=2u64 {
+            let h = format!("00000000000000b{i}");
+            hub.add_asset(h.clone(), "video/x-dcast-tile".into(), vec![1; 100]);
+            hub.publish(&[tile(10 + i, 5, &h, false)]);
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        hub.add_asset("00000000000000b3".into(), "video/x-dcast-tile".into(), vec![1; 100]);
+        hub.publish(&[tile(13, 5, "00000000000000b3", false)]);
+        assert_eq!(budget.load(Ordering::Relaxed), 0, "the lane is backed up");
+        let mut got = Vec::new();
+        for _ in 0..30 {
+            let written = c.lanes.lock().unwrap().pacer.written() as usize;
+            c.got(written);
+            got.extend(drain(&c));
+        }
+        assert_eq!(got.iter().filter(|f| f.0 == frame::MEDIA).count(), 4, "no frame was dropped");
+        assert!(budget.load(Ordering::Relaxed) > 0, "released");
+    }
+
+    /// The pictures' budget follows the measured link both ways: a slow link bounds its growth,
+    /// a fast one lets it grow, and a lane that backs up cuts it under what the link delivers.
+    #[test]
+    fn the_media_budget_follows_the_measured_link() {
+        for (kbs, grows) in [(60.0, false), (4000.0, true)] {
+            let (hub, c) = joined_hub();
+            // Two round trips of 100 ms at `kbs`.
+            {
+                let mut l = c.lanes.lock().unwrap();
+                let bytes = (kbs * 102.4) as usize;
+                l.pacer.on_got(0, 0.0);
+                for i in 0..4u64 {
+                    l.pacer.on_write(bytes, i as f64 * 100.0);
+                    let sent = l.pacer.written();
+                    l.pacer.on_got(sent, i as f64 * 100.0 + 100.0);
+                }
+            }
+            let rate = c.media_signal(true).0;
+            assert!(rate > 0.0);
+            hub.media_rate.set(500_000);
+            let mut last = 0;
+            for _ in 0..60 {
+                c.lanes.lock().unwrap().media_sent = 10_000_000; // it used all it may
+                hub.media_budget_at.store(0, Ordering::Relaxed);
+                hub.update_media_budget();
+                last = hub.media_budget().load(Ordering::Relaxed);
+            }
+            let most = (1.25 * rate * 8.0) as u64;
+            if grows {
+                assert!(last > 5_000_000 && last <= MEDIA_BUDGET_MAX.min(most.max(500_000)), "{kbs} KB/s: {last}");
+            } else {
+                assert!(last <= most.max(500_000) + 1, "{kbs} KB/s: {last} of {most}");
+            }
+            c.lanes.lock().unwrap().media_waited = 1000.0;
+            hub.update_media_budget();
+            let cut = hub.media_budget().load(Ordering::Relaxed) as f64;
+            assert!(cut <= rate * 8.0 * 0.85 + 1.0, "{kbs} KB/s: cut to {cut}, the link has {}", rate * 8.0);
+        }
+    }
+
+    /// A delta frame whose references were dropped is not sent: the track resumes at a key.
+    #[test]
+    fn after_a_drop_a_track_resumes_at_its_next_key_frame() {
+        let mut l = Lanes::default();
+        let m = |h: &str, key: bool| MediaOut { event: Bytes::new(), a: Asset::new(h.into(), "video/x-dcast-tile".into(), vec![1]), track: Some((1, 5)), key, at: Instant::now() };
+        let age = Duration::from_millis(20);
+        l.queue_media(m("a", false), age);
+        assert!(l.media.is_empty(), "no key yet");
+        l.queue_media(m("b", true), age);
+        std::thread::sleep(age * 2);
+        l.queue_media(m("c", false), age);
+        l.queue_media(m("d", false), age);
+        assert!(l.media.is_empty(), "b was too old: c and d need it");
+        l.queue_media(m("e", true), age);
+        l.queue_media(m("f", false), age);
+        assert_eq!(l.media.iter().map(|m| m.a.hash.as_str()).collect::<Vec<_>>(), ["e", "f"]);
     }
 
     /// A new document supersedes the old one's pixel tracks too: their queued frames never go

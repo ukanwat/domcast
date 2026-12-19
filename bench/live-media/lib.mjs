@@ -6,7 +6,7 @@ export const log = (...a) => console.log(new Date().toISOString().slice(11, 23),
 export async function viewer(url, { w = 1280, h = 860, args = [] } = {}) {
   const port = 9450 + Math.floor(Math.random() * 40);
   const prof = `/tmp/dc-media-${port}`;
-  const chrome = spawn("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", ["--headless=new", "--no-sandbox", `--remote-debugging-port=${port}`, `--user-data-dir=${prof}`, `--window-size=${w},${h}`, "--autoplay-policy=no-user-gesture-required", "--mute-audio", ...args, "about:blank"], { stdio: "ignore" });
+  const chrome = spawn("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", ["--headless=new", "--disable-features=OptimizationGuideModelDownloading,OptimizationHintsFetching,OptimizationTargetPrediction,OptimizationHints", "--no-sandbox", `--remote-debugging-port=${port}`, `--user-data-dir=${prof}`, `--window-size=${w},${h}`, "--autoplay-policy=no-user-gesture-required", "--mute-audio", ...args, "about:blank"], { stdio: "ignore" });
   let list; for (let i = 0; i < 50; i++) { try { list = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json(); if (list.length) break; } catch {} await sleep(200); }
   const ws = new WebSocket(list.find((t) => t.type === "page").webSocketDebuggerUrl); await new Promise((r) => ws.addEventListener("open", r));
   let id = 0; const pending = new Map(); const handlers = [];
