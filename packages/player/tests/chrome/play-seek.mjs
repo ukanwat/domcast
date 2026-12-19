@@ -10,7 +10,7 @@ import { expect, run } from "./harness.mjs";
 
 const here = path.dirname(new URL(import.meta.url).pathname);
 const rec = path.join(here, "../../../../site/public/rec");
-const files = ["hn", "danluu", "npr", "todo"].map((n) => path.join(rec, `${n}.dcast`));
+const files = process.env.ONLY ? [] : ["hn", "danluu", "npr", "todo"].map((n) => path.join(rec, `${n}.dcast`));
 if (process.env.DCAST_FILES) files.push(...process.env.DCAST_FILES.split(","));
 const SAMPLES = Number(process.env.SAMPLES || 8);
 

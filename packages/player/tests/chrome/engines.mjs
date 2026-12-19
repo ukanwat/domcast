@@ -1,0 +1,99 @@
+// Pixels in a replay are shown as images, the same in every engine: a tiles recording seeks to
+// the same frame in Chromium, Firefox and WebKit (Playwright's, when installed; others are
+// skipped), with no <video> in the replay document (so no engine's media controls can appear:
+// WebKit shows them on any video in a document that runs no script), each pixel element painted,
+// and the screenshots alike.
+import fs from "node:fs";
+import http from "node:http";
+import { createRequire } from "node:module";
+import path from "node:path";
+import { inflateSync } from "node:zlib";
+
+const here = path.dirname(new URL(import.meta.url).pathname);
+const dist = process.env.DIST || path.join(here, "../../dist");
+const file = path.join(here, "../../../../crates/domcast-format/tests/fixtures/canvas2d-tiles.dcast");
+const CHROME = process.env.CHROME || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+let pw;
+try {
+  pw = createRequire(path.join(here, "../../../playwright/package.json"))("playwright");
+} catch {
+  console.log("SKIP engines: playwright not installed");
+  process.exit(0);
+}
+
+const page = `<!doctype html><style>body{margin:0}</style><div id=m style="width:960px;height:600px"></div>
+<script src="/player.min.js"></script><script>window.ready=(async()=>{
+const p=await window.domcast.createPlayer(document.getElementById("m"),{src:"/f.dcast"});await p.seek(3400);
+const d=document.querySelector("#m iframe").contentDocument;
+return {videos:d.querySelectorAll("video").length,painted:[...d.querySelectorAll("canvas")].filter(c=>getComputedStyle(c).backgroundImage.startsWith("url(")).length}})();</script>`;
+const server = http.createServer((q, r) => {
+  if (q.url === "/") return r.writeHead(200, { "content-type": "text/html" }).end(page);
+  if (q.url === "/f.dcast") return r.end(fs.readFileSync(file));
+  const f = path.join(dist, path.basename(q.url));
+  if (q.url.endsWith(".js") && fs.existsSync(f)) return r.writeHead(200, { "content-type": "text/javascript" }).end(fs.readFileSync(f));
+  r.writeHead(404).end();
+});
+await new Promise((r) => server.listen(0, "127.0.0.1", r));
+
+/** Grey levels of a PNG screenshot (8-bit RGB/RGBA, non-interlaced), for a mean difference. */
+function grey(png) {
+  let off = 8, w = 0, h = 0, ch = 4;
+  const idat = [];
+  while (off < png.length) {
+    const len = png.readUInt32BE(off), type = png.toString("latin1", off + 4, off + 8);
+    if (type === "IHDR") { w = png.readUInt32BE(off + 8); h = png.readUInt32BE(off + 12); ch = png[off + 17] === 6 ? 4 : 3; }
+    if (type === "IDAT") idat.push(png.subarray(off + 8, off + 8 + len));
+    off += 12 + len;
+  }
+  const raw = inflateSync(Buffer.concat(idat)), stride = w * ch, out = new Float32Array(w * h);
+  const prev = Buffer.alloc(stride), cur = Buffer.alloc(stride);
+  for (let y = 0; y < h; y++) {
+    const ft = raw[y * (stride + 1)], row = raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1));
+    for (let x = 0; x < stride; x++) {
+      const a = x >= ch ? cur[x - ch] : 0, b = prev[x], c = x >= ch ? prev[x - ch] : 0;
+      const p = a + b - c, pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+      cur[x] = (row[x] + [0, a, b, (a + b) >> 1, pa <= pb && pa <= pc ? a : pb <= pc ? b : c][ft]) & 255;
+    }
+    for (let x = 0; x < w; x++) out[y * w + x] = 0.299 * cur[x * ch] + 0.587 * cur[x * ch + 1] + 0.114 * cur[x * ch + 2];
+    cur.copy(prev);
+  }
+  return out;
+}
+
+const env = { ...process.env, MOZ_DISABLE_CONTENT_SANDBOX: "1", MOZ_DISABLE_GMP_SANDBOX: "1", MOZ_DISABLE_RDD_SANDBOX: "1", MOZ_DISABLE_SOCKET_PROCESS_SANDBOX: "1" };
+const shots = {};
+let ok = true;
+for (const name of ["chromium", "firefox", "webkit"]) {
+  let b;
+  try {
+    b = name === "chromium"
+      ? await pw.chromium.launch({ executablePath: CHROME, args: process.env.CHROME_NO_SANDBOX ? ["--no-sandbox"] : [] })
+      : await pw[name].launch({ env });
+  } catch (e) {
+    console.log(`SKIP engines ${name}: ${String(e.message).split("\n")[0]}`);
+    continue;
+  }
+  try {
+    const p = await b.newPage({ viewport: { width: 960, height: 600 } });
+    await p.goto(`http://127.0.0.1:${server.address().port}/`);
+    const r = await p.evaluate("window.ready");
+    shots[name] = grey(await p.screenshot());
+    const pass = r.videos === 0 && r.painted === 1;
+    if (!pass) ok = false;
+    console.log(`${pass ? "PASS" : "FAIL"} engines ${name} ${b.version()}: ${JSON.stringify(r)} (want no video, the tile canvas painted)`);
+  } finally {
+    await b.close();
+  }
+}
+for (const name of Object.keys(shots).filter((n) => n !== "chromium" && shots.chromium)) {
+  const a = shots.chromium, b = shots[name];
+  let sum = 0;
+  for (let i = 0; i < a.length; i++) sum += Math.abs(a[i] - b[i]);
+  const mean = sum / a.length;
+  // Engines convert decoded YUV to RGB slightly differently; a missing or wrong frame is far more.
+  const pass = mean < 8;
+  if (!pass) ok = false;
+  console.log(`${pass ? "PASS" : "FAIL"} engines ${name} vs chromium: mean grey difference ${mean.toFixed(2)} (< 8)`);
+}
+server.close();
+if (!ok) process.exitCode = 1;
