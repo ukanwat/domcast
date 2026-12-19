@@ -384,7 +384,7 @@ impl CdpCommand {
 
 /// Cost, consistency and latency of state reads. Full reads are `getDocument` +
 /// `DOMSnapshot` + `getDocument`; subtree reads re-read only what DOM events marked dirty.
-#[derive(Debug, Clone, Default, serde::Serialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ReadStats {
     /// State reads begun, full and subtree (each read's index is this count when it began).
     pub started: u64,
@@ -5426,7 +5426,6 @@ impl<S: EventSink> RecorderEngine<S> {
         out
     }
 
-    /// A request (key `prefix` + its id) was redirected: the URL it left is one of its URLs.
     /// A request ended. One whose start was never reported was in flight when we attached: its
     /// response went unseen, so its renderer is asked for the resource.
     fn note_finished(&mut self, session: Option<&str>, request: &str, method: &str) {
@@ -5472,6 +5471,7 @@ impl<S: EventSink> RecorderEngine<S> {
         &self.lost
     }
 
+    /// A request (key `prefix` + its id) was redirected: the URL it left is one of its URLs.
     fn note_redirect(&mut self, prefix: String, p: &Value) {
         let from = str_at(p, "/redirectResponse/url");
         if is_http(&from) {

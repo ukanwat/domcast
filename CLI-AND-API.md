@@ -70,11 +70,14 @@ refused unless `--allow-any-scheme`, because its content would go into a shareab
 
 When a recording stops, domcast replays it against the browser's final DOM and reports the
 result as `self_check` (`expected_nodes`, `replayed_nodes`, `structure_match`, `text_match`).
+`rec` and `stop` save the file either way and exit 6 (`CAPTURE_NOT_FAITHFUL`) if it is not what the
+page showed: the self check failed, a state was read late or missed (`capture`), or a file is
+lacking (`lost_assets`).
 
 Attaching to a page that is already open (`rec --cdp`, `start --cdp`) records what recording it
 from its navigation would, fonts and media included. A file the page shows that the browser can't
 give again (e.g. a one-time URL marked `no-store`) is listed in `lost_assets` with the reason; the
-recording is saved, and `rec` and `stop` exit 6 (`CAPTURE_NOT_FAITHFUL`).
+recording is saved, and `rec` and `stop` exit 6.
 
 **Background sessions**, for callers that can't hold a process open:
 ```bash

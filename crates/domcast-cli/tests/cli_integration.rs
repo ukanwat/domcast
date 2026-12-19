@@ -1134,6 +1134,71 @@ async fn three_marks_are_three_markers() {
     assert_eq!(archive.doc.meta.markers, archive.doc.markers());
 }
 
+/// `stop` fails as `rec` does when the recording lacks a file the page shows: here a font the
+/// server gives once (`no-store`), to a page loaded before the session attached.
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_of_an_unfaithful_recording_exits_6() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if domcast_cdp::find_chrome_binary().is_err() {
+        return;
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let fonts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let given = fonts.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let given = given.clone();
+            tokio::spawn(async move {
+                let (mut req, mut chunk) = (Vec::new(), [0u8; 4096]);
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => req.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let (status, mime, body): (_, _, &[u8]) = if !req.starts_with(b"GET /f.woff2") {
+                    ("200 OK", "text/html", b"<!doctype html><title>once</title><style>@font-face{font-family:F;src:url(/f.woff2)}p{font-family:F}</style><p>one font")
+                } else if given.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    ("200 OK", "font/woff2", include_bytes!("fixtures/geist-latin.woff2"))
+                } else {
+                    ("410 Gone", "text/plain", b"")
+                };
+                let head = format!("HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", body.len());
+                let _ = s.write_all(head.as_bytes()).await;
+                let _ = s.write_all(body).await;
+            });
+        }
+    });
+    let chrome = ExternalChrome::launch(&[format!("{base}/once")]);
+    let page = loop {
+        if let Some(p) = chrome.pages().await.into_iter().find(|p| p.url.ends_with("/once")) {
+            break p;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    let cdp = domcast_cdp::CdpClient::connect(page.web_socket_debugger_url.as_ref().unwrap()).await.unwrap();
+    let ready = "(async () => { if (document.readyState !== 'complete') await new Promise(r => addEventListener('load', r)); await document.fonts.ready; return document.fonts.size === 1 && [...document.fonts][0].status })()";
+    assert_eq!(cdp.eval_json(None, ready, true, std::time::Duration::from_secs(20)).await.unwrap(), "loaded");
+    cdp.close();
+
+    let tmp = TempDir::new().unwrap();
+    let out_path = tmp.path().join("once.dcast");
+    let session = format!("once-{}", std::process::id());
+    let port = chrome.port.to_string();
+    let run_async = |args: Vec<String>| tokio::task::spawn_blocking(move || domcast_bin().args(&args).output().unwrap());
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let started = run_async(s(&["start", "--cdp", &port, "--target", &page.id, "--session", &session, "--json"])).await.unwrap();
+    assert_eq!(started.status.code(), Some(0), "{}", String::from_utf8_lossy(&started.stdout));
+    let stopped = run_async(s(&["stop", "--session", &session, "-o", out_path.to_str().unwrap(), "--json"])).await.unwrap();
+    let v: Value = serde_json::from_slice(&stopped.stdout).unwrap();
+    assert_eq!(stopped.status.code(), Some(6), "{v}");
+    assert_eq!((&v["ok"], &v["error"]["code"]), (&Value::Bool(false), &Value::from("CAPTURE_NOT_FAITHFUL")), "{v}");
+    assert_eq!(v["lost_assets"][0]["url"], format!("{base}/f.woff2"), "{v}");
+    assert!(v["self_check"]["ok"].is_boolean() && v["capture"]["reads"].is_number(), "{v}");
+    assert!(DcastArchive::read_file(&out_path).is_ok(), "saved either way");
+}
+
 /// M15: a recorder killed with SIGKILL takes its launched Chrome (and helpers) down with it.
 #[cfg(unix)]
 #[tokio::test]

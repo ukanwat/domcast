@@ -178,7 +178,7 @@ impl CdpTransport for WsTransport {
 }
 
 /// Stop-time verification and capture cost of a recording.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RecordReport {
     pub self_check: Option<crate::engine::SelfCheck>,
     pub reads: crate::engine::ReadStats,

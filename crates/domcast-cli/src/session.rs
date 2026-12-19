@@ -1,10 +1,11 @@
 use crate::error::CliError;
-use domcast_cdp::{CdpRecorder, RecordOpts};
+use domcast_cdp::engine::LostAsset;
+use domcast_cdp::{CdpRecorder, RecordOpts, RecordReport};
 use domcast_format::{ColorScheme, DcastArchive};
 use domcast_opt::{OptimizeOpts, optimize_no_bigger};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -229,9 +230,70 @@ pub async fn send_stop(
         "out": abs_out.to_string_lossy(),
         "opt": opt,
     });
-    let resp = http_json_request(session.control_port, "POST", "/stop", Some(body)).await?;
+    let mut resp = http_json_request(session.control_port, "POST", "/stop", Some(body)).await?;
     let _ = std::fs::remove_file(session_file_path(&session.id));
-    Ok(resp)
+    let report = serde_json::from_value(resp["report"].take()).map_err(|e| {
+        CliError::browser(
+            "SESSION_BAD_RESPONSE",
+            format!("saved {}, but the session daemon's report is not readable: {e}", out_path.display()),
+            "Check the file with `domcast verify`.",
+        )
+    })?;
+    resp.as_object_mut().map(|o| o.remove("report"));
+    saved(out_path, &report, resp)
+}
+
+/// Whether a recording is what the page showed: its replay ends in the page's final state, no
+/// state was read late, missed or unreadable, and no file the page showed is lacking.
+pub fn faithful(report: &RecordReport) -> bool {
+    let r = &report.reads;
+    report.self_check.as_ref().is_some_and(|c| c.ok) && r.late_reads == 0 && r.drift == 0 && r.unreadable_frames == 0 && report.lost.is_empty()
+}
+
+/// The result of a saved recording, for `rec` and `stop`: `info` plus what the recorder reports.
+/// The file is kept either way; one that is not [`faithful`] is a failure (exit 6), never ok.
+pub fn saved(out: &Path, report: &RecordReport, info: Value) -> Result<Value, CliError> {
+    let ok = faithful(report);
+    let mut result = info;
+    result["ok"] = json!(ok);
+    result["self_check"] = json!(report.self_check);
+    result["capture"] = json!(report.reads);
+    result["unresolved_refs"] = json!(report.unresolved.len());
+    result["lost_assets"] = json!(report.lost);
+    result["frames_loading_at_stop"] = json!(report.frames_loading_at_stop);
+    if ok {
+        return Ok(result);
+    }
+    let r = &report.reads;
+    Err(CliError::policy(
+        "CAPTURE_NOT_FAITHFUL",
+        format!(
+            "saved {}, but the recording is not faithful to the page (self_check ok={}, late_reads={} over {} ms, drift={}, unreadable_frames={}, lost_assets={}{})",
+            out.display(),
+            report.self_check.as_ref().is_some_and(|c| c.ok),
+            r.late_reads,
+            r.lag_bound_ms,
+            r.drift,
+            r.unreadable_frames,
+            report.lost.len(),
+            lost_list(&report.lost)
+        ),
+        if report.lost.is_empty() {
+            "The page changed faster than it could be read, or a change was missed; see `capture` and report the URL."
+        } else {
+            "The page shows files the browser could not give again (`lost_assets`): start the recorder before the page loads (pass the URL to `rec`/`start`), or reload the page while recording."
+        },
+    )
+    .with_result(result))
+}
+
+/// `: <url> (<reason>); ...` of the files a recording lacks (the first few).
+pub fn lost_list(lost: &[LostAsset]) -> String {
+    let mut out: Vec<String> = lost.iter().take(5).map(|l| format!("{} ({})", l.url, l.reason)).collect();
+    if lost.len() > 5 {
+        out.push(format!("{} more", lost.len() - 5));
+    }
+    if out.is_empty() { String::new() } else { format!(": {}", out.join("; ")) }
 }
 
 /// Maps a recorder start failure to the CLI contract: an unmatched `--target` is "not found"
@@ -428,7 +490,7 @@ async fn handle_control_conn(
                         }
                         match save_res {
                             Ok(mut info) => {
-                                info["lost_assets"] = json!(report.lost);
+                                info["report"] = json!(report);
                                 (200, info)
                             }
                             Err(e) => (500, json!({ "ok": false, "error": e })),
@@ -578,4 +640,48 @@ async fn http_json_request(
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use domcast_cdp::engine::{ReadStats, SelfCheck};
+
+    /// `rec` and `stop` judge by the same rule: each way to be unfaithful fails, and the report
+    /// survives the way from the session daemon to `stop`.
+    #[test]
+    fn every_unfaithful_recording_fails() {
+        let good = || RecordReport {
+            self_check: Some(SelfCheck { ok: true, ..Default::default() }),
+            reads: ReadStats::default(),
+            frames_loading_at_stop: 0,
+            unresolved: vec!["https://a.test/never-loaded.png".into()],
+            lost: Vec::new(),
+            tile_cpu_us: 0,
+            final_frame: None,
+        };
+        let judge = |r: &RecordReport| {
+            let sent: RecordReport = serde_json::from_str(&serde_json::to_string(r).unwrap()).unwrap();
+            saved(Path::new("a.dcast"), &sent, json!({ "ok": true, "bytes": 7 }))
+        };
+        let ok = judge(&good()).unwrap();
+        assert_eq!((&ok["ok"], &ok["bytes"], &ok["unresolved_refs"]), (&json!(true), &json!(7), &json!(1)));
+
+        let cases: [(&str, fn(&mut RecordReport)); 6] = [
+            ("self_check ok=false", |r| r.self_check = Some(SelfCheck::default())),
+            ("self_check ok=false", |r| r.self_check = None),
+            ("late_reads=2", |r| r.reads.late_reads = 2),
+            ("drift=1", |r| r.reads.drift = 1),
+            ("unreadable_frames=1", |r| r.reads.unreadable_frames = 1),
+            ("lost_assets=1: https://a.test/f.woff2 (gone)", |r| r.lost = vec![LostAsset { url: "https://a.test/f.woff2".into(), reason: "gone".into() }]),
+        ];
+        for (says, spoil) in cases {
+            let mut r = good();
+            spoil(&mut r);
+            let e = judge(&r).unwrap_err();
+            assert_eq!((e.exit_code, e.code), (6, "CAPTURE_NOT_FAITHFUL"), "{says}");
+            assert!(e.message.contains(says), "{}", e.message);
+            assert_eq!(e.result.unwrap()["ok"], false, "{says}");
+        }
+    }
 }

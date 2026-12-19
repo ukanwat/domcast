@@ -79,7 +79,7 @@ impl Tap for Vec<Box<dyn Tap>> {
 }
 
 /// Result of replaying a recording against the page's final state.
-#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SelfCheck {
     /// Replay matched the final state (before any correction).
     pub ok: bool,
