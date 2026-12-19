@@ -497,3 +497,46 @@ async fn image_set_urls_are_packed_or_removed() {
     assert!(!events.contains("never.png") && !events.contains("/set.svg"), "raw URLs left");
     assert!(events.contains(r#"image-set(\"dcast://a/"#), "rendered image-set image packed");
 }
+
+/// A change inside an out-of-process frame nested in another one (A > B cross-site > C back on
+/// A's site) reaches the replay through C's own events, and never counts as drift: C's owner
+/// element lives in B's document, so the page-level owner is B's iframe.
+#[tokio::test]
+async fn nested_oopif_changes_are_recorded_without_drift() {
+    if find_chrome_binary().is_err() {
+        return;
+    }
+    let c_page = "<!doctype html><body><p id=c>c0</p><script>let n=0;setInterval(()=>{document.getElementById('c').textContent='c'+(++n)},250)</script></body>";
+    let a_server = EphemeralServer::start(routes(&[("/c", "text/html; charset=utf-8", c_page)])).await.unwrap();
+    let b_page = format!("<!doctype html><body><p>b</p><iframe src=\"{}/c\" width=200 height=80></iframe></body>", a_server.base_url);
+    let b_server = EphemeralServer::start(routes(&[("/b", "text/html; charset=utf-8", &b_page)])).await.unwrap();
+    let b_url = format!("{}/b", b_server.base_url.replace("127.0.0.1", "localhost"));
+    let a_page = format!("<!doctype html><title>nested</title><body><p>a</p><iframe src=\"{b_url}\" width=400 height=200></iframe></body>");
+    let top = EphemeralServer::start(routes(&[("/", "text/html; charset=utf-8", &a_page)])).await.unwrap();
+    let recorder = CdpRecorder::start(RecordOpts {
+        url: Some(format!("{}/", top.base_url)),
+        viewport_w: 800,
+        viewport_h: 600,
+        canvas_fps: 0,
+        ..Default::default()
+    })
+    .await
+    .expect("start");
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    let (archive, report) = recorder.stop_with_report().await.expect("stop");
+    let mut seen = std::collections::BTreeSet::new();
+    for e in &archive.doc.events {
+        let j = serde_json::to_string(e).unwrap();
+        let mut rest = j.as_str();
+        while let Some(i) = rest.find("\"c") {
+            let tail = &rest[i + 2..];
+            let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() && tail[digits.len()..].starts_with('"') {
+                seen.insert(digits.parse::<u32>().unwrap());
+            }
+            rest = &rest[i + 2..];
+        }
+    }
+    assert_eq!(report.reads.drift, 0, "{:?}", report.reads);
+    assert!(seen.len() >= 6, "nested frame states recorded: {seen:?} reads {:?}", report.reads);
+}

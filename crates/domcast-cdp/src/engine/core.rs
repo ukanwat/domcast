@@ -953,10 +953,22 @@ impl<S: EventSink> RecorderEngine<S> {
     /// The element showing out-of-process frame `frame` (its `#f` is serialized from the
     /// child document).
     fn frame_owner(&self, frame: &str) -> Option<u32> {
-        self.mirror.nodes.iter().find_map(|(id, n)| match &n.kind {
-            Kind::Element { frame_id: Some(f), .. } if f == frame => Some(*id),
-            _ => None,
-        })
+        let owner_in = |m: &Mirror, frame: &str| {
+            m.nodes.iter().find_map(|(id, n)| match &n.kind {
+                Kind::Element { frame_id: Some(f), .. } if f == frame => Some(*id),
+                _ => None,
+            })
+        };
+        // A frame nested in another out-of-process frame is owned by an element of that frame's
+        // document: its page-level owner is that frame's owner (and so on up).
+        let mut frame = frame.to_string();
+        for _ in 0..16 {
+            if let Some(id) = owner_in(&self.mirror, &frame) {
+                return Some(id);
+            }
+            frame = self.child_frames.iter().find(|(_, m)| owner_in(m, &frame).is_some())?.0.clone();
+        }
+        None
     }
 
     /// Re-serializes (without reading) whatever shows sheet `owner`'s text.
