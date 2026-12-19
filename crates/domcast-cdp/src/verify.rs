@@ -112,11 +112,19 @@ const TILE_RECT_JS: &str = r#"async (id, t) => {
   const tile = el.matches('canvas') ? el.querySelector('video[data-dc-tile]') : null;
   // Only the element's own pixels: everything else is hidden (layout kept) for the screenshot,
   // so content lying over it in the page does not count. Undone by TILE_RESTORE_JS.
+  // The recorded pixels are the composited result, ancestor effects included (e.g. a stats
+  // panel inside an `opacity: 0.9` box); isolated over a hidden page those effects would apply
+  // to nothing behind the element, so they are neutralised too.
   const hide = doc.createElement('style');
   hide.textContent = '*{visibility:hidden!important}';
   doc.head.appendChild(hide);
-  for (const e of [el, tile]) if (e) e.style.setProperty('visibility', 'visible', 'important');
-  window.__dcTileCheck = () => { hide.remove(); for (const e of [el, tile]) if (e) e.style.removeProperty('visibility'); };
+  const saved = [];
+  const set = (e, k, v) => { saved.push([e, k, e.style.getPropertyValue(k), e.style.getPropertyPriority(k)]); e.style.setProperty(k, v, 'important'); };
+  for (const e of [el, tile]) if (e) set(e, 'visibility', 'visible');
+  for (let a = el; a && a.style; a = a.parentElement || (a.getRootNode && a.getRootNode().host)) {
+    set(a, 'opacity', '1'); set(a, 'filter', 'none'); set(a, 'mix-blend-mode', 'normal');
+  }
+  window.__dcTileCheck = () => { hide.remove(); for (const [e, k, v, p] of saved.reverse()) v ? e.style.setProperty(k, v, p) : e.style.removeProperty(k); };
   await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
   const box = (tile || el).getBoundingClientRect();
   const cs = doc.defaultView.getComputedStyle(tile || el);
