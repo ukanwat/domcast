@@ -474,6 +474,10 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     anim_keys: HashMap<String, (u32, String)>,
     /// Latest CSS transition per (element, property), values read from the engine.
     trans: BTreeMap<(u32, String), Transition>,
+    /// When the page last reported a scroll not yet read, and the reported time the read in flight
+    /// covers: scroll offsets are stamped when the scroll happened, not when they were read.
+    scroll_t: Option<u64>,
+    read_scroll_t: Option<u64>,
     win_scroll: (f64, f64),
     measured_vp: Option<Viewport>,
     /// Vertical scrollbar width in the page layout (0 = overlay/hidden).
@@ -657,6 +661,8 @@ impl<S: EventSink> RecorderEngine<S> {
             anims: BTreeMap::new(),
             anim_keys: HashMap::new(),
             trans: BTreeMap::new(),
+            scroll_t: None,
+            read_scroll_t: None,
             win_scroll: (0.0, 0.0),
             measured_vp: None,
             scrollbar_w: None,
@@ -864,8 +870,9 @@ impl<S: EventSink> RecorderEngine<S> {
 
     fn push(&mut self, t: u64, payload: EventPayload) {
         let ev = DcastEvent::new(t, payload);
-        if self.read.is_some() || self.subtree.is_some() {
-            // A read in flight is stamped at its start: its events go first.
+        if self.read.is_some() || self.subtree.is_some() || self.scroll_t.is_some() {
+            // A read in flight is stamped at its start: its events go first. So is a reported
+            // scroll the next read will stamp at its report time.
             self.held.push(ev);
         } else {
             self.emit(ev);
@@ -1755,14 +1762,19 @@ impl<S: EventSink> RecorderEngine<S> {
                 )]
             }
             // Values come from the engine: the reported node's live values are read next.
-            "s" | "i" => match handle("s") {
-                0 => {
-                    self.dirty.other = true;
-                    self.dirty.since.get_or_insert(now_ms);
-                    Vec::new()
+            k @ ("s" | "i") => {
+                if k == "s" {
+                    self.scroll_t = Some(self.scroll_t.map_or(t, |s| s.max(t)));
                 }
-                h => self.take(h, t, Purpose::Values),
-            },
+                match handle("s") {
+                    0 => {
+                        self.dirty.other = true;
+                        self.dirty.since.get_or_insert(now_ms);
+                        Vec::new()
+                    }
+                    h => self.take(h, t, Purpose::Values),
+                }
+            }
             "md" => {
                 let k = match v.get("r").and_then(|r| r.as_str()).unwrap_or("") {
                     "play" => MediaKind::Play,
@@ -1951,6 +1963,7 @@ impl<S: EventSink> RecorderEngine<S> {
         let heartbeat = self.dirty.is_empty();
         self.dirty = Dirty::default();
         self.ready_kick = false;
+        self.read_scroll_t = self.scroll_t.take();
         self.building = None;
         self.read = Some(ReadInFlight {
             doc_gen: self.doc_gen,
@@ -2046,6 +2059,9 @@ impl<S: EventSink> RecorderEngine<S> {
     }
 
     fn begin_subtree_with(&mut self, d: Dirty, now_ms: u64, heartbeat: bool) -> Vec<CdpCommand> {
+        // Only a read of scroll state covers a reported scroll (an element's values are marked
+        // once its node resolves, which may be a read later); a heartbeat chunk never does.
+        self.read_scroll_t = if !heartbeat && (d.other || !d.values.is_empty()) { self.scroll_t.take() } else { None };
         self.building = None;
         let mut roots: Vec<u32> = d.trees.iter().filter_map(|id| self.mirror.diff_root(*id)).collect();
         roots.sort_unstable();
@@ -2201,7 +2217,9 @@ impl<S: EventSink> RecorderEngine<S> {
         self.stats.max_ms = self.stats.max_ms.max(cost);
         self.stats.last_ms = cost;
         let t = read.started;
-        self.flush_held_until(t);
+        // Held events up to the read's start go first, or up to a reported scroll it reads,
+        // whose offsets are stamped at the report.
+        self.flush_held_until(t.min(self.read_scroll_t.unwrap_or(u64::MAX)));
         self.last_t = self.last_t.max(t);
         // Units serialized and diffed as a whole; other changed nodes are diffed alone.
         let mut units: Vec<u32> = read.roots.clone();
@@ -2899,8 +2917,10 @@ impl<S: EventSink> RecorderEngine<S> {
         for i in inputs {
             self.push(t, EventPayload::Inp(InpEvent { epoch, id: i.id, val: i.val, chk: i.chk, sel: i.sel }));
         }
+        // The offsets read are the state after the last scroll the page reported before this read.
+        let st = self.read_scroll_t.take().filter(|s| *s < t).unwrap_or(t);
         for (id, x, y) in scrolls {
-            self.push(t, EventPayload::Scr(ScrEvent { epoch, id, x, y }));
+            self.push(st, EventPayload::Scr(ScrEvent { epoch, id, x, y }));
         }
     }
 
@@ -2917,11 +2937,17 @@ impl<S: EventSink> RecorderEngine<S> {
             cmds.push(CdpCommand::new("Runtime.evaluate", p, Followup::Fonts));
         }
         if self.read.is_none() && self.subtree.is_none() {
-            self.flush_held();
             if self.awaiting_ready && now_ms >= self.doc_started + READY_TIMEOUT_MS {
                 self.ready_kick = true;
             }
-            if self.dirty.full || (!self.shown_current() && (self.ready_kick || now_ms >= self.last_full_end + HEARTBEAT_MS)) {
+            // Held events go out now, unless a reported scroll is about to be read: then they go
+            // out when this tick's read completes (every read emits what it held), after the
+            // scroll offsets stamped at the report. Nothing waits longer than the next read.
+            let full = self.dirty.full || (!self.shown_current() && (self.ready_kick || now_ms >= self.last_full_end + HEARTBEAT_MS));
+            if self.scroll_t.is_none() || !(full || self.shown_current()) {
+                self.flush_held();
+            }
+            if full {
                 cmds.extend(self.begin_read(now_ms));
             } else if self.shown_current() && !self.dirty.is_empty() {
                 cmds.extend(self.begin_subtree(now_ms));
@@ -2987,6 +3013,7 @@ impl<S: EventSink> RecorderEngine<S> {
         self.read = None;
         self.subtree = None;
         self.building = None;
+        self.scroll_t = None;
         self.flush_held();
         // The final read starts now (not at the last emitted event: on a quiet page that was the
         // first keyframe, which misdated the final state and its read cost).
@@ -3895,7 +3922,7 @@ impl<S: EventSink> RecorderEngine<S> {
             }
             self.child_frames.insert(frame, m);
         }
-        self.flush_held_until(read.started);
+        self.flush_held_until(read.started.min(self.read_scroll_t.unwrap_or(u64::MAX)));
         self.accepting_gen = read.doc_gen;
         let cmds = self.accept_state(mirror, read.values, child_values, read.started);
         self.flush_held();
@@ -4228,6 +4255,7 @@ impl<S: EventSink> RecorderEngine<S> {
         self.read = None;
         self.subtree = None;
         self.building = None;
+        self.scroll_t = None;
         self.flush_held();
         let now = self.stamp(now_ms);
         // A document never shown (e.g. stopped during load) is shown as it is now.
