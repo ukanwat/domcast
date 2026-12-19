@@ -434,6 +434,21 @@ impl Mirror {
         tags
     }
 
+    /// The source a media element's markup declares (its `src`, else its first `<source>`'s),
+    /// resolved against the document URL: what it will play while the browser has not selected
+    /// a resource yet (`currentSrc` stays empty until a moment after the element is inserted).
+    pub fn declared_media_src(&self, id: u32) -> Option<String> {
+        let n = self.nodes.get(&id)?;
+        let src = self.attr(id, "src").filter(|s| !s.trim().is_empty()).or_else(|| {
+            n.children
+                .iter()
+                .filter(|c| self.tag(**c).is_some_and(|t| t.eq_ignore_ascii_case("source")))
+                .find_map(|c| self.attr(*c, "src").filter(|s| !s.trim().is_empty()))
+        })?;
+        let base = url::Url::parse(&self.document_url()).ok()?;
+        base.join(src.trim()).ok().map(String::from)
+    }
+
     /// All element ids with the given tag, sorted.
     pub fn elements_by_tag(&self, tag: &str) -> Vec<u32> {
         let mut ids: Vec<u32> = self

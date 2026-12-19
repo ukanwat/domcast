@@ -68,6 +68,13 @@ pub struct FontState {
     pub css: Option<String>,
     /// A request came back before the host's files were ready: a later read asks again.
     pub waiting: bool,
+    /// Font snapshots (after a subtree read added elements): one in flight (started at that
+    /// time), one more due once it is allowed (elements were added since).
+    pub snap_started: Option<u64>,
+    pub snap_due: bool,
+    /// The next one may start then: snapshots take at most a tenth of the time (each is a
+    /// whole-page read; on a large page it costs as much as a full read).
+    pub snap_next: u64,
 }
 
 impl FontState {

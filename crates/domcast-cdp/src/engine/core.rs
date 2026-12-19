@@ -57,6 +57,9 @@ const PAUSE_LEASE_MS: u64 = 1000;
 /// After it, the heartbeat is a round-robin of bounded chunks: it catches what no event reports (values set by
 /// script, media sources) and checks the event-driven path (drift).
 const HEARTBEAT_MS: u64 = 1000;
+/// The computed styles a state read's `DOMSnapshot` asks for: content-visibility, then the four
+/// font properties of a text run's font request (read in this order by `FontState::on_snapshot`).
+const SNAPSHOT_STYLES: [&str; 5] = ["content-visibility", "font-family", "font-weight", "font-style", "font-stretch"];
 /// Dirty stylesheets re-read per tick (the rest wait for the next ticks).
 const SHEET_READS_PER_TICK: usize = 4;
 /// Largest heartbeat chunk (nodes): the most a subtree read can wait behind a heartbeat.
@@ -288,6 +291,9 @@ pub enum Followup {
     /// engine rendered its text with (`CSS.getPlatformFontsForNode`).
     FontNodes { doc_gen: u64, reqs: Vec<FontRequest> },
     FontsOf { doc_gen: u64, req: FontRequest },
+    /// The text runs' font requests after a subtree read added nodes (`DOMSnapshot`, font
+    /// properties only), so new text gets its faces without waiting for a full read.
+    FontSnapshot { doc_gen: u64 },
 }
 
 /// A CDP command the host must send through its transport, then feed the result back via
@@ -330,7 +336,11 @@ impl CdpCommand {
     pub fn is_asset_read(&self) -> bool {
         matches!(
             self.followup,
-            Followup::ResponseBody { .. } | Followup::ResourceContent { .. } | Followup::FontNodes { .. } | Followup::FontsOf { .. }
+            Followup::ResponseBody { .. }
+                | Followup::ResourceContent { .. }
+                | Followup::FontSnapshot { .. }
+                | Followup::FontNodes { .. }
+                | Followup::FontsOf { .. }
         )
     }
 
@@ -693,6 +703,8 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     tile_cmds: Vec<CdpCommand>,
     /// Platform fonts of the top document (SCHEMA.md §3.3).
     fonts: FontState,
+    /// The last subtree read added elements (see `font_snapshot_cmd`).
+    elements_added: bool,
 
     captured: HashSet<String>,
     /// The next full read must use `DOM.getDocument` (first read, new document, resync).
@@ -862,6 +874,7 @@ impl<S: EventSink> RecorderEngine<S> {
             tiles,
             tile_cmds: Vec::new(),
             fonts: FontState::default(),
+            elements_added: false,
             captured: HashSet::new(),
             unsuccessful: HashSet::new(),
             unreadable: HashSet::new(),
@@ -1334,7 +1347,7 @@ impl<S: EventSink> RecorderEngine<S> {
         targets.extend(
             m.elements_by_tag("video")
                 .into_iter()
-                .filter(|&id| live || !self.media_source(id).is_some_and(is_http))
+                .filter(|&id| live || !self.media_source(id).is_some_and(|s| is_http(&s)))
                 .filter_map(|id| target(id, true)),
         );
         let Some(tc) = self.tiles.as_mut() else { return };
@@ -1414,7 +1427,7 @@ impl<S: EventSink> RecorderEngine<S> {
             .chain(self.child_frames.values())
             .flat_map(|m| {
                 let mut v = m.elements_by_tag("canvas");
-                v.extend(m.elements_by_tag("video").into_iter().filter(|id| self.live() || !self.media_source(*id).is_some_and(is_http)));
+                v.extend(m.elements_by_tag("video").into_iter().filter(|id| self.live() || !self.media_source(*id).is_some_and(|s| is_http(&s))));
                 v
             })
             .collect();
@@ -2234,6 +2247,39 @@ impl<S: EventSink> RecorderEngine<S> {
         CdpCommand::new("Runtime.evaluate", sb, followup)
     }
 
+    /// Font requests not seen yet in a snapshot of document `doc_gen`: asks which faces
+    /// rendered them (the rules change once the answers are in).
+    fn font_requests(&mut self, r: &Value, doc_gen: u64) -> Vec<CdpCommand> {
+        let reqs = self.fonts.on_snapshot(r, doc_gen);
+        if self.fonts.rebuild() {
+            self.dirty.other = true;
+        }
+        if reqs.is_empty() {
+            return Vec::new();
+        }
+        let (reqs, backends): (Vec<FontRequest>, Vec<u64>) = reqs.into_iter().unzip();
+        vec![CdpCommand::new("DOM.pushNodesByBackendIdsToFrontend", json!({ "backendNodeIds": backends }), Followup::FontNodes { doc_gen, reqs })]
+    }
+
+    /// Elements were added: their text may use a font request no read has seen, whose face a
+    /// replay needs as soon as the text shows (not at the next full read). One font snapshot in
+    /// flight, and at most a tenth of the time spent in them; additions meanwhile make one more
+    /// due, which a tick starts once it is allowed.
+    fn font_snapshot_cmd(&mut self, now_ms: u64) -> Option<CdpCommand> {
+        self.fonts.files.as_ref()?;
+        if self.fonts.snap_started.is_some() || now_ms < self.fonts.snap_next {
+            self.fonts.snap_due = true;
+            return None;
+        }
+        self.fonts.snap_due = false;
+        self.fonts.snap_started = Some(now_ms);
+        Some(CdpCommand::new(
+            "DOMSnapshot.captureSnapshot",
+            json!({ "computedStyles": SNAPSHOT_STYLES }),
+            Followup::FontSnapshot { doc_gen: self.doc_gen },
+        ))
+    }
+
     /// One full state read: structure, values, metrics, structure again (consistency check).
     fn state_read_cmds(&self) -> Vec<CdpCommand> {
         vec![
@@ -2241,7 +2287,7 @@ impl<S: EventSink> RecorderEngine<S> {
             CdpCommand::new("Page.getLayoutMetrics", json!({}), Followup::Metrics),
             CdpCommand::new(
                 "DOMSnapshot.captureSnapshot",
-                json!({ "computedStyles": ["content-visibility", "font-family", "font-weight", "font-style", "font-stretch"], "includeDOMRects": true }),
+                json!({ "computedStyles": SNAPSHOT_STYLES, "includeDOMRects": true }),
                 Followup::Values,
             ),
             self.structure_cmd(),
@@ -2662,12 +2708,17 @@ impl<S: EventSink> RecorderEngine<S> {
             || t >= self.last_kf_t + self.opts.keyframe_interval_ms.max(500)
             || self.muts_since_kf >= 500
         {
+            // Whatever the read added is in the keyframe.
+            self.elements_added |= !read.roots.is_empty();
             self.emit_kf(KfReason::Refresh, t);
         } else {
             self.emit_subtree_diff(&units, &alone, t, read.heartbeat && !self.dirty.full);
         }
         self.flush_held();
         let mut cmds = self.read_unread_sheets();
+        if std::mem::take(&mut self.elements_added) {
+            cmds.extend(self.font_snapshot_cmd(now_ms));
+        }
         if self.top_dirty {
             self.top_dirty = false;
             cmds.push(CdpCommand::new("DOM.getTopLayerElements", json!({}), Followup::TopLayer));
@@ -2681,7 +2732,7 @@ impl<S: EventSink> RecorderEngine<S> {
     fn is_synced_media(&self, id: u32) -> bool {
         !self.live()
             && self.mirror.tag(id).is_some_and(|t| t.eq_ignore_ascii_case("video") || t.eq_ignore_ascii_case("audio"))
-            && self.media_source(id).is_some_and(is_http)
+            && self.media_source(id).is_some_and(|s| is_http(&s))
     }
 
     /// A live session (`RecordOpts::tile_budget`): every video is pixels, a real-time track,
@@ -2690,9 +2741,15 @@ impl<S: EventSink> RecorderEngine<S> {
         self.opts.tile_budget.is_some()
     }
 
-    /// `currentSrc` of a media element: from its own playback read, else from `DOMSnapshot`.
-    fn media_source(&self, id: u32) -> Option<&str> {
-        self.media_src_read.get(&id).or_else(|| self.values.media_src.get(&id)).map(|s| s.as_str())
+    /// What a media element plays: its `currentSrc` (from its own playback read, else from
+    /// `DOMSnapshot`), else, while the browser has not selected a resource yet, the source its
+    /// markup declares. So whether a video is a packed file or pixels is decided the same way
+    /// at every read, including one that lands before the selection.
+    fn media_source(&self, id: u32) -> Option<String> {
+        if let Some(src) = self.media_src_read.get(&id).or_else(|| self.values.media_src.get(&id)) {
+            return Some(src.clone());
+        }
+        std::iter::once(&self.mirror).chain(self.child_frames.values()).find_map(|m| m.declared_media_src(id))
     }
 
     /// A playback state read at `t` for `id` (reason `k`): emitted, and kept for keyframes.
@@ -3350,6 +3407,7 @@ impl<S: EventSink> RecorderEngine<S> {
         for a in &m.add {
             collect_ids(&a.n, &mut added);
         }
+        self.elements_added |= m.add.iter().any(|a| matches!(a.n, DomNode::Element { .. }));
         if !added.is_empty() {
             let fresh: HashSet<u32> = units.iter().copied().collect();
             for id in remove_stale(&mut shown.tree, &added, &fresh) {
@@ -3570,6 +3628,9 @@ impl<S: EventSink> RecorderEngine<S> {
         // one asks again for those that came back before.
         if self.fonts.take_ready_retry() {
             self.trigger(now_ms);
+        }
+        if self.fonts.snap_due && self.fonts.snap_started.is_none() && now_ms >= self.fonts.snap_next {
+            cmds.extend(self.font_snapshot_cmd(now_ms));
         }
         if self.read.is_none() && self.subtree.is_none() && !self.reads_paused(now_ms) && self.dialog.is_none() {
             // Held events go out now, unless a reported scroll is about to be read: then they go
@@ -3881,16 +3942,18 @@ impl<S: EventSink> RecorderEngine<S> {
                 if let (Some(read), Ok(r)) = (&mut self.read, result) {
                     read.values = Some(r.clone());
                     let doc_gen = read.doc_gen;
-                    let reqs = self.fonts.on_snapshot(r, doc_gen);
-                    if self.fonts.rebuild() {
-                        self.dirty.other = true;
-                    }
-                    if !reqs.is_empty() {
-                        let (reqs, backends): (Vec<FontRequest>, Vec<u64>) = reqs.into_iter().unzip();
-                        cmds.push(CdpCommand::new("DOM.pushNodesByBackendIdsToFrontend", json!({ "backendNodeIds": backends }), Followup::FontNodes { doc_gen, reqs }));
-                    }
+                    cmds.extend(self.font_requests(r, doc_gen));
                 }
                 cmds
+            }
+            Followup::FontSnapshot { doc_gen } => {
+                let cost = self.fonts.snap_started.take().map_or(0, |s| now_ms.saturating_sub(s));
+                self.fonts.snap_next = now_ms + 9 * cost;
+                match result {
+                    // A snapshot of an older document says nothing about this one.
+                    Ok(r) if doc_gen == self.doc_gen => self.font_requests(r, doc_gen),
+                    _ => Vec::new(),
+                }
             }
             Followup::FontNodes { doc_gen, reqs } => {
                 let nids: Vec<u64> = result
