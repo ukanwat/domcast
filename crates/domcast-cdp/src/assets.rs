@@ -1,7 +1,7 @@
 use base64::Engine;
 use domcast_format::{
     ASSET_URL_PREFIX, DcastArchive, DomNode, ElementIndex, EventPayload, FrameSnapshot, SrcsetCandidate,
-    UrlAttr, extract_css_urls, format_srcset, is_external_http_url, is_self_contained_url, parse_srcset,
+    UrlAttr, format_srcset, is_external_http_url, is_self_contained_url, parse_srcset,
     subresource_attr,
 };
 use regex::Regex;
@@ -9,37 +9,21 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 use url::Url;
 
-static CSS_URL_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?i)url\(\s*['"]?([^'")]+?)['"]?\s*\)"#).unwrap());
 static CSS_IMPORT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)@import\s+(?:url\(\s*['"]?([^'")]+?)['"]?\s*\)|['"]([^'"]+)['"])\s*([^;]*);"#)
         .unwrap()
 });
 
-/// Makes every `url(...)` and `@import` in `css` absolute against `base` (the stylesheet's own
-/// URL), so later rewriting does not depend on where the text ends up in the document.
+/// Makes every URL in `css` (see [`domcast_format::css_urls`]) absolute against `base` (the
+/// stylesheet's own URL), so later rewriting does not depend on where the text ends up.
 pub fn absolutize_css_urls(css: &str, base: &str) -> String {
     if Url::parse(base).is_err() {
         return css.to_string();
     }
-    let imports = CSS_IMPORT_RE.replace_all(css, |caps: &regex::Captures<'_>| {
-        let raw = caps.get(1).or_else(|| caps.get(2)).map(|m| m.as_str()).unwrap_or("");
-        let media = caps.get(3).map(|m| m.as_str().trim()).unwrap_or("");
-        match resolve_url(raw, base) {
-            Some(abs) if media.is_empty() => format!("@import url(\"{abs}\");"),
-            Some(abs) => format!("@import url(\"{abs}\") {media};"),
-            None => caps[0].to_string(),
-        }
-    });
-    CSS_URL_RE
-        .replace_all(&imports, |caps: &regex::Captures<'_>| {
-            let raw = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
-            match resolve_url(raw, base) {
-                Some(abs) if abs != raw => format!("url(\"{abs}\")"),
-                _ => caps[0].to_string(),
-            }
-        })
-        .into_owned()
+    domcast_format::map_css_urls(css, |raw| {
+        let raw = raw.trim();
+        Some(if is_self_contained_url(raw) { raw.to_string() } else { resolve_url(raw, base).unwrap_or_else(|| raw.to_string()) })
+    })
 }
 
 /// Resolves a potentially relative URL against a base URL.
@@ -267,21 +251,7 @@ fn collect_frame_urls(frame: &FrameSnapshot, base: &str, out: &mut HashSet<Strin
 }
 
 fn collect_css_urls(css: &str, base: &str, out: &mut HashSet<String>) {
-    for u in extract_css_urls(css) {
-        if let Some(abs) = resolve_url(&u, base) {
-            out.insert(abs);
-        }
-    }
-    for cap in CSS_IMPORT_RE.captures_iter(css) {
-        let raw = cap
-            .get(1)
-            .or_else(|| cap.get(2))
-            .map(|m| m.as_str())
-            .unwrap_or("");
-        if let Some(abs) = resolve_url(raw, base) {
-            out.insert(abs);
-        }
-    }
+    out.extend(domcast_format::css_urls(css).iter().filter_map(|u| resolve_url(u.url.trim(), base)));
 }
 
 fn collect_node_urls(node: &DomNode, base: &str, out: &mut HashSet<String>) {
@@ -601,29 +571,8 @@ pub fn rewrite_css(
         }
     });
 
-    // 2. Rewrite url(...) references to dcast://a/<hash>.
-    CSS_URL_RE
-        .replace_all(&inlined, |caps: &regex::Captures<'_>| {
-            let raw = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
-            if raw.is_empty()
-                || raw.starts_with('#')
-                || raw.starts_with("data:")
-                || raw.starts_with("blob:")
-                || raw.starts_with(ASSET_URL_PREFIX)
-            {
-                return caps[0].to_string();
-            }
-            if let Some(hash) = lookup_url_hash(raw, base, url_to_hash) {
-                return format!("url(\"{}\")", DcastArchive::asset_url(hash));
-            }
-            if let Some(abs) = resolve_url(raw, base)
-                && is_external_http_url(&abs)
-            {
-                return "url(\"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7\")".to_string();
-            }
-            caps[0].to_string()
-        })
-        .into_owned()
+    // 2. Every URL token: the packed asset, a self-contained URL, or nothing (the one rule).
+    domcast_format::map_css_urls(&inlined, |raw| packed_url(raw.trim(), base, url_to_hash))
 }
 
 fn lookup_url_hash<'a>(
@@ -690,7 +639,8 @@ mod tests {
             "@import 'base.css' screen; .a{background:url(img/a.png)} .b{background:url(data:image/png;base64,AA)}",
             "https://cdn.test/css/site.css",
         );
-        assert!(out.contains(r#"@import url("https://cdn.test/css/base.css") screen;"#), "{out}");
+        // The import string is absolutized in place (the inliner accepts both forms).
+        assert!(out.contains(r#"@import "https://cdn.test/css/base.css" screen;"#), "{out}");
         assert!(out.contains(r#"url("https://cdn.test/css/img/a.png")"#), "{out}");
         assert!(out.contains("url(data:image/png;base64,AA)"), "{out}");
     }

@@ -15,7 +15,8 @@ pub const OBJECT_GROUP: &str = "domcast";
 /// own target (`s`; coordinates only locate pointer clicks) and `kb:1` for clicks with no
 /// pointer (keyboard activation, `element.click()`), `{k:"s",s}` scroll (`s=0` = window),
 /// `{k:"i",s}` input/change, `{k:"f",s}` focus (`s=0` = blur), `{k:"sel",a,ao,f,fo}`
-/// selection, `{k:"v"}` resize. `s`/`a`/`f` are handles for `__dcI.take(handle)`.
+/// selection, `{k:"v"}` resize, `{k:"md",s,r}` a media element's play/pause/seeked/
+/// ratechange/volumechange/ended (`r` = event type). `s`/`a`/`f` are handles for `__dcI.take(handle)`.
 pub const INTERACTION_JS: &str = r#"(() => {
   if (globalThis.__dcI) return;
   const emit = globalThis.__dcIx;
@@ -65,6 +66,8 @@ pub const INTERACTION_JS: &str = r#"(() => {
   addEventListener('focusout', (e) => { if (!e.relatedTarget) send({ k: 'f', s: 0 }); }, o);
   document.addEventListener('selectionchange', () => { sel = true; later(); }, o);
   addEventListener('resize', () => send({ k: 'v' }), o);
+  const media = (e) => { const t = e.target; if (t && (t.localName === 'video' || t.localName === 'audio')) send({ k: 'md', s: keep(t), r: e.type }); };
+  for (const ty of ['play', 'pause', 'seeked', 'ratechange', 'volumechange', 'ended']) addEventListener(ty, media, o);
 })();"#;
 
 /// CSSOM serializer (JS) used only for sheets mutated through the CSSOM. Chrome's `cssText`
@@ -113,6 +116,16 @@ pub(crate) const READ_VALUE_FN: &str = "function(){const o={x:this.scrollLeft||0
  if(t==='input'){const ty=(this.type||'').toLowerCase();if(ty==='checkbox'||ty==='radio')o.c=!!this.checked;else o.v=String(this.value)}\
  else if(t==='textarea')o.v=String(this.value);else if(t==='select')o.s=this.selectedIndex;\
  else if(t==='img'||t==='video'||t==='audio')o.src=this.currentSrc||'';return o}";
+
+/// `callFunctionOn` body reading a media element's playback state `{ct, p, r, vol, muted, src}` with
+/// the isolated world's native getters. While paused, `ct` is the presented frame's media time
+/// (`requestVideoFrameCallback`, tracked in this world from the first read on): just after
+/// `pause()` the shown frame can be one frame ahead of `currentTime`. It is used only within a
+/// frame of `currentTime` (a seek's new frame may not be presented yet).
+pub(crate) const READ_MEDIA_FN: &str = "function(){if(!this.__dcRvfc&&this.requestVideoFrameCallback){this.__dcRvfc=1;\
+const f=(n,m)=>{this.__dcShown=m.mediaTime;this.requestVideoFrameCallback(f)};this.requestVideoFrameCallback(f)}\
+let ct=this.currentTime;if(this.paused&&typeof this.__dcShown==='number'&&Math.abs(this.__dcShown-ct)<0.1)ct=this.__dcShown;\
+return {ct:ct,p:this.paused,r:this.playbackRate,vol:this.volume,muted:this.muted,src:this.currentSrc||''}}";
 
 /// `callFunctionOn` body reading canvas pixels (fails for tainted canvases).
 pub(crate) const READ_CANVAS_FN: &str = "function(){try{if(!this.width||!this.height)return null;return {d:this.toDataURL('image/webp',0.85),w:this.width,h:this.height}}catch(e){return null}}";

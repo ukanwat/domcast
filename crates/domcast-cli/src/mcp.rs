@@ -2,9 +2,15 @@
 //!
 //! Every tool runs this same binary with the matching subcommand and `--json`, so a tool result
 //! is byte-for-byte the CLI's `--json` output (success envelope or self-correcting error).
+//!
+//! The caller is a model that the page it records can prompt-inject, so arguments are data,
+//! never flags: positionals follow `--`, positional and path values may not start with `-`, and
+//! file paths are confined to the workspace root (`DOMCAST_MCP_ROOT`, else the server's working
+//! directory): no `..`, nothing outside it, no symlink out of it.
 
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -171,10 +177,46 @@ fn scalar(v: &Value) -> Option<String> {
     }
 }
 
+/// Tool parameters that are file paths (confined to the workspace root).
+const PATH_PARAMS: &[&str] = &["file", "out", "wrapper"];
+
+/// The directory tool paths are confined to.
+fn workspace_root() -> Result<PathBuf, String> {
+    let root = match std::env::var_os("DOMCAST_MCP_ROOT") {
+        Some(r) => PathBuf::from(r),
+        None => std::env::current_dir().map_err(|e| e.to_string())?,
+    };
+    root.canonicalize().map_err(|e| format!("workspace root {}: {e}", root.display()))
+}
+
+/// `raw` as a path inside `root`, or why not.
+fn confine(name: &str, raw: &str, root: &Path) -> Result<String, String> {
+    let p = Path::new(raw);
+    if p.components().any(|c| c == Component::ParentDir) {
+        return Err(format!("argument '{name}' may not contain '..'"));
+    }
+    let full = if p.is_absolute() { p.to_path_buf() } else { root.join(p) };
+    // The longest existing ancestor, with symlinks resolved, must be inside the root.
+    let mut existing = full.as_path();
+    while !existing.exists() {
+        existing = existing.parent().ok_or_else(|| format!("argument '{name}' is not a usable path"))?;
+    }
+    let real = existing.canonicalize().map_err(|e| format!("argument '{name}': {e}"))?;
+    if !real.starts_with(root) {
+        return Err(format!("argument '{name}' must be inside the workspace {}", root.display()));
+    }
+    Ok(full.to_string_lossy().into_owned())
+}
+
 /// Builds the CLI argv for a tool call, or an argument error message.
 fn argv(tool: &Tool, args: &Value) -> Result<Vec<String>, String> {
+    argv_in(tool, args, &workspace_root()?)
+}
+
+fn argv_in(tool: &Tool, args: &Value, root: &Path) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = tool.subcommand.iter().map(|s| s.to_string()).collect();
     out.push("--json".into());
+    let mut positionals = Vec::new();
     for (name, _, _, arg, required) in tool.params {
         let Some(v) = args.get(*name).filter(|v| !v.is_null()) else {
             if *required {
@@ -183,11 +225,19 @@ fn argv(tool: &Tool, args: &Value) -> Result<Vec<String>, String> {
             continue;
         };
         let bad = || format!("argument '{name}' has the wrong type");
+        let value = |v: &Value| -> Result<String, String> {
+            let s = scalar(v).ok_or_else(bad)?;
+            let is_path = PATH_PARAMS.contains(name);
+            if (is_path || matches!(arg, Arg::Pos)) && s.trim_start().starts_with('-') {
+                return Err(format!("argument '{name}' may not start with '-'"));
+            }
+            if is_path { confine(name, &s, root) } else { Ok(s) }
+        };
         match arg {
-            Arg::Pos => out.push(scalar(v).ok_or_else(bad)?),
+            Arg::Pos => positionals.push(value(v)?),
             Arg::Opt(flag) => {
                 out.push((*flag).into());
-                out.push(scalar(v).ok_or_else(bad)?);
+                out.push(value(v)?);
             }
             Arg::Flag(flag) => {
                 if v.as_bool().ok_or_else(bad)? {
@@ -210,6 +260,11 @@ fn argv(tool: &Tool, args: &Value) -> Result<Vec<String>, String> {
             }
         }
     }
+    // Positionals are data: after `--` nothing is parsed as a flag.
+    if !positionals.is_empty() {
+        out.push("--".into());
+        out.extend(positionals);
+    }
     Ok(out)
 }
 
@@ -230,7 +285,9 @@ fn call_tool(params: &Value) -> Result<Value, (i64, String)> {
         }
     };
     let exe = std::env::current_exe().map_err(|e| (-32603, e.to_string()))?;
+    let root = workspace_root().map_err(|e| (-32603, e))?;
     let out = Command::new(exe)
+        .current_dir(&root)
         .args(&argv)
         .stdin(std::process::Stdio::null())
         .output()
@@ -303,14 +360,40 @@ pub fn serve() {
 mod tests {
     use super::*;
 
+    fn tool(name: &str) -> &'static Tool {
+        TOOLS.iter().find(|t| t.name == name).unwrap()
+    }
+
     #[test]
     fn maps_tool_arguments_to_cli_flags() {
-        let patch = TOOLS.iter().find(|t| t.name == "patch").unwrap();
-        let a = argv(patch, &json!({ "file": "a.dcast", "out": "b.dcast", "redact": [".email", "#key"], "dry_run": true, "force": false })).unwrap();
-        assert_eq!(a, ["patch", "--json", "a.dcast", "--out", "b.dcast", "--redact", ".email", "--redact", "#key", "--dry-run"]);
-        let mark = TOOLS.iter().find(|t| t.name == "record_mark").unwrap();
-        let a = argv(mark, &json!({ "name": "s1", "data": { "k": 1 } })).unwrap();
-        assert_eq!(a, ["mark", "--json", "s1", "--data", r#"{"k":1}"#]);
-        assert!(argv(mark, &json!({})).is_err());
+        let root = std::env::temp_dir().canonicalize().unwrap();
+        let p = |f: &str| root.join(f).to_string_lossy().into_owned();
+        let a = argv_in(tool("patch"), &json!({ "file": "a.dcast", "out": "b.dcast", "redact": [".email", "#key"], "dry_run": true, "force": false }), &root).unwrap();
+        assert_eq!(a, ["patch", "--json", "--out", &p("b.dcast"), "--redact", ".email", "--redact", "#key", "--dry-run", "--", &p("a.dcast")]);
+        let a = argv_in(tool("record_mark"), &json!({ "name": "s1", "data": { "k": 1 } }), &root).unwrap();
+        assert_eq!(a, ["mark", "--json", "--data", r#"{"k":1}"#, "--", "s1"]);
+        assert!(argv_in(tool("record_mark"), &json!({}), &root).is_err());
+    }
+
+    /// M16: tool arguments can never become flags or reach outside the workspace.
+    #[test]
+    fn tool_arguments_are_data_and_paths_stay_in_the_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let err = |t: &str, a: Value| argv_in(tool(t), &a, &root).unwrap_err();
+        assert!(err("inspect", json!({ "file": "--help" })).contains("may not start with '-'"));
+        assert!(err("record_start", json!({ "url": "--cdp=ws://attacker:9222" })).contains("may not start with '-'"));
+        assert!(err("record_mark", json!({ "name": "-x" })).contains("may not start with '-'"));
+        assert!(err("export", json!({ "file": "a.dcast", "out": "../escape.html" })).contains(".."));
+        assert!(err("export", json!({ "file": "a.dcast", "out": "/etc/passwd" })).contains("inside the workspace"));
+        assert!(err("export", json!({ "file": "a.dcast", "out": "x.mp4", "wrapper": "/etc/hosts" })).contains("inside the workspace"));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/tmp", root.join("link")).unwrap();
+            assert!(err("export", json!({ "file": "a.dcast", "out": "link/x.html" })).contains("inside the workspace"));
+        }
+        let ok = argv_in(tool("export"), &json!({ "file": "rec/a.dcast", "out": "out/a.html" }), &root).unwrap();
+        assert_eq!(ok.last().unwrap(), &root.join("rec/a.dcast").to_string_lossy().into_owned());
+        assert_eq!(ok[ok.len() - 2], "--");
     }
 }

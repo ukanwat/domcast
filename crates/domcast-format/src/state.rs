@@ -1,6 +1,6 @@
 use crate::codec::{DcastArchive, DcastError, Result};
 use crate::sanitize::{
-    css_has_forbidden_uri, extract_css_urls, has_forbidden_uri, is_external_http_url,
+    css_has_forbidden_uri, extract_css_urls, has_forbidden_uri,
     is_forbidden_attr, is_forbidden_meta, is_forbidden_tag, is_uri_attr,
 };
 use crate::schema::{
@@ -399,6 +399,8 @@ impl VirtualDom {
                 self.canvas_assets
                     .insert(can.id, (can.asset.clone(), can.w, can.h));
             }
+            // Media playback state does not change the DOM.
+            EventPayload::Media(_) => {}
             EventPayload::Nav(nav) => {
                 self.url = nav.url.clone();
                 self.title = nav.title.clone();
@@ -2009,10 +2011,10 @@ fn verify_css_invariants(
         ));
     }
     for url in extract_css_urls(css) {
-        if is_external_http_url(&url) {
+        if !crate::urls::is_self_contained_url(&url) {
             violations.push(InvariantViolation::new(
                 "EXTERNAL_CSS_URL",
-                format!("@{:.2}s CSS url() references external URL '{url}'", t_ms as f64 / 1000.0),
+                format!("@{:.2}s CSS references '{url}' (not a packed asset)", t_ms as f64 / 1000.0),
             ));
         } else if let Some(hash) = url.strip_prefix(ASSET_URL_PREFIX)
             && !doc.assets.contains_key(hash)

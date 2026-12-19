@@ -282,3 +282,39 @@ fn failing_child_session_reads_do_not_spin() {
     assert!(child_sends <= 12, "{child_sends} child sends in 1.5 s");
     assert_eq!(engine.read_stats().unreadable_frames, 1);
 }
+
+/// M13: a heartbeat re-reads every state class (sheets and top layer too), so a missed event
+/// cannot leave them stale.
+#[test]
+fn heartbeat_rereads_sheets_and_top_layer() {
+    let mut page = Page { body: vec![(10, "p", "a".into())], input_value: String::new() };
+    let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    let setup = engine.setup_commands();
+    answer(&mut engine, &mut page, setup, 0);
+    tick(&mut engine, &mut page, 10);
+    tick(&mut engine, &mut page, 60);
+    assert!(engine.has_keyframe());
+    let added = json!({ "header": { "styleSheetId": "S1", "origin": "regular", "ownerNode": 4, "sourceURL": "", "isConstructed": false, "disabled": false } });
+    let cmds = engine.handle_event("CSS.styleSheetAdded", &added, 100);
+    answer(&mut engine, &mut page, cmds, 100);
+
+    // Only commands, no events: what does the next heartbeat read?
+    let mut methods = Vec::new();
+    let mut q = engine.tick(2000);
+    while !q.is_empty() {
+        let cmd = q.remove(0);
+        methods.push(cmd.method.clone());
+        let more = match cmd.followup {
+            Followup::StructureA => engine.handle_response(cmd.followup, Ok(&page.document()), 2000),
+            Followup::Values => engine.handle_response(cmd.followup, Ok(&page.snapshot()), 2000),
+            f => engine.handle_response(f, Err(()), 2000),
+        };
+        for (i, c) in more.into_iter().enumerate() {
+            q.insert(i, c);
+        }
+    }
+    assert!(methods.iter().any(|m| m == "DOM.getDocument"), "{methods:?}");
+    assert!(methods.iter().any(|m| m == "CSS.getStyleSheetText"), "sheets re-read: {methods:?}");
+    assert!(methods.iter().any(|m| m == "DOM.getTopLayerElements"), "top layer re-read: {methods:?}");
+}

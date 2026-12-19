@@ -164,10 +164,20 @@ Every event is `[t_ms: number, code: string, payload: object]`:
 | `"sel"` | `{ epoch: number, aId: number, aOff: number, fId: number, fOff: number }` | Text selection range |
 | `"vp"` | `{ w: number, h: number, dpr: number }` | Viewport resize |
 | `"can"` | `{ epoch: number, id: number, asset: string, w: number, h: number }` | Canvas/video bitmap WebP snapshot |
+| `"media"` | `{ epoch: number, id: number, k: "play" \| "pause" \| "seeked" \| "rate" \| "vol" \| "ended" \| "time", ct: number, p: boolean, r?: number, vol?: number, muted?: boolean }` | Playback state of a `<video>`/`<audio>` whose bytes are packed (see §4.2) |
 | `"nav"` | `{ epoch: number, url: string, title: string, kind: "load" \| "spa" }` | Navigation event (`load` is followed immediately by a `"kf"` in the new `epoch`) |
 | `"log"` | `{ lvl: "log" \| "info" \| "warn" \| "error", text: string }` | Optional console message (`--trace`) |
 | `"net"` | `{ method: string, url: string, status: number, durMs: number, reqBytes?: number, resBytes?: number, reqBody?: string, resBody?: string }` | Optional redacted network entry (`--trace`) |
 | `"mark"` | `{ name: string, label?: string, id?: number, sel?: string, data?: unknown }` | Named chapter/step marker (zero visual opinion) |
+
+### 4.2 Synced media (`media`)
+
+A `<video>`/`<audio>` with a fetchable source keeps its `src` (packed as `dcast://a/<hash>`). Its playback is described by `media` events:
+
+- Every event carries the **full state**: `ct` = `currentTime` (s), `p` = `paused`, `r` = `playbackRate` (default 1), `vol`, `muted`. `k` is only the reason it was sampled (`time` = periodic/keyframe sample).
+- The state at timeline time `t'` is the latest event `(t, state)` with `t <= t'`. Position = `ct` when `p`, else `ct + (t' - t) / 1000 * r`.
+- Recorders emit a `k: "time"` sample per media element right after every `kf` (so seeks and stream joins need no earlier events) and on every play/pause/seeked/ratechange/volumechange/ended. While paused, `ct` should be the media time of the **presented** frame (`requestVideoFrameCallback` `mediaTime`): just after `pause()` the shown frame can be one frame ahead of `currentTime`.
+- Players set the element's position exactly when paused. While playing they let it run and correct only drift above ~0.3 s.
 
 ---
 

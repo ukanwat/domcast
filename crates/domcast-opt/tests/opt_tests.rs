@@ -727,3 +727,21 @@ fn compress_idle_opts_caps_target() {
     assert_eq!(compress_idle_opts(900), (900, 300));
     assert_eq!(compress_idle_opts(3000), (3000, 500));
 }
+
+/// Optimizing an optimized file changes nothing (no growth on a second pass).
+#[test]
+fn optimize_is_idempotent() {
+    let tree = DomNode::Element {
+        id: 1,
+        tag: "#doc".into(),
+        attrs: BTreeMap::new(),
+        children: vec![DomNode::Element { id: 2, tag: "html".into(), attrs: BTreeMap::new(), children: vec![], ns: None }],
+        ns: None,
+    };
+    let css = ".link, .link:active, .link:focus, .link:hover, .link:link { color: red } a:focus-visible { outline: 2px solid } @media (hover: hover) { .b:hover > .c:focus { x: y } }";
+    let sheets = vec![StyleSheetRecord { id: 1, css: css.into(), media: None, disabled: None, adopted: None }];
+    let once = optimize(&base_archive(tree, sheets), &OptimizeOpts::default()).unwrap().0;
+    let twice = optimize(&once, &OptimizeOpts::default()).unwrap().0;
+    assert_eq!(serde_json::to_string(&twice.doc).unwrap(), serde_json::to_string(&once.doc).unwrap());
+    assert!(twice.encode().unwrap().len() <= once.encode().unwrap().len());
+}

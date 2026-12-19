@@ -802,6 +802,7 @@ fn mcp_stdio_initialize_list_and_call_match_cli_json() {
 
     let mut child = domcast_bin()
         .arg("mcp")
+        .env("DOMCAST_MCP_ROOT", tmp.path())
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
@@ -848,6 +849,18 @@ fn mcp_stdio_initialize_list_and_call_match_cli_json() {
     assert_eq!(missing["result"]["isError"], true);
     assert_eq!(missing["result"]["structuredContent"]["ok"], false);
     assert!(missing["result"]["structuredContent"]["error"]["hint"].is_string());
+
+    // Arguments are data and paths stay in the workspace (M16).
+    for args in [
+        serde_json::json!({ "file": "--help" }),
+        serde_json::json!({ "file": "/etc/hosts" }),
+        serde_json::json!({ "file": "../outside.dcast" }),
+    ] {
+        let r = rpc(serde_json::json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": { "name": "inspect", "arguments": args } }))
+            .unwrap();
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        assert_eq!(r["result"]["structuredContent"]["error"]["code"], "BAD_TOOL_ARGUMENTS", "{r}");
+    }
 
     let unknown = rpc(serde_json::json!({ "jsonrpc": "2.0", "id": 6, "method": "nope" })).unwrap();
     assert_eq!(unknown["error"]["code"], -32601);
