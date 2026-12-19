@@ -11,7 +11,7 @@ const HELLO = 0x01;
 const KF = 0x02;
 const EVENTS = 0x03;
 const ASSET = 0x04;
-/** A font subset the next frame needs (see `addSubset`): like ASSET, in order with the frames. */
+/** What the subset of a font here lacks for the frames after this (`{hash, sub, lacks}`). */
 const FONT = 0x0a;
 const PING = 0x05;
 const PONG = 0x06;
@@ -314,6 +314,8 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   // A platform font comes first as a subset that draws the page's text as the whole file does,
   // then maybe as larger ones, then whole (Infinity): the version here, by hash.
   const subsets = new Map<string, number>();
+  /** The version that has what `assets.lacks` says is missing. */
+  const lacksUntil = new Map<string, number>();
   const addSubset = async (hash: string, blob: Blob, v: number): Promise<void> => {
     const old = assetUrls.get(hash);
     // (Older than the one here, or than the whole file.)
@@ -321,15 +323,18 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     const url = URL.createObjectURL(blob);
     subsets.set(hash, v);
     assetUrls.set(hash, url);
+    const done = (): void => {
+      if (v >= (lacksUntil.get(hash) ?? 0)) assets.lacks.delete(hash);
+      assets.arrived(hash);
+      landed();
+      if (gated()) gateSoon();
+    };
     if (old) {
       const renderer = player?.renderer;
       if (renderer) await assets.swapFont(new Set([renderer.onScreen.contentDocument, renderer.getDoc()].filter((d) => !!d) as Document[]), old, url);
       URL.revokeObjectURL(old);
-      return;
     }
-    assets.arrived(hash);
-    landed();
-    if (gated()) gateSoon();
+    done();
   };
   const addAsset = async (hash: string, blob: Blob, bytes?: Uint8Array): Promise<void> => {
     arrivedLog.push(`${hash}:${blob.type}:${assetUrls.has(hash) ? "dup" : "new"}`);
@@ -420,6 +425,9 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       // The frame's own font rules (its platform `fonts`, inline) and its sheets' ones.
       const lacking: string[] = [];
       faces(text, lacking);
+      // New text with a character a font's subset lacks: which font draws it is known only once
+      // it is applied, so the larger subsets of all of them come first.
+      for (const [h, chars] of assets.lacks) if ([...chars].some((c) => text.includes(c))) lacking.push(h);
       for (const h of sheets) {
         if (assets.isGone(h)) continue;
         const css = cssTexts.get(h);
@@ -706,7 +714,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     const seq = b[1] | (b[2] << 8) | (b[3] << 16) | (b[4] << 24);
     const p = b.subarray(5);
     traffic.push([wallNow(), b.length, 0]);
-    if (type === ASSET || type === FONT) {
+    if (type === ASSET) {
       const n = p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24);
       const h = JSON.parse(new TextDecoder().decode(p.subarray(4, 4 + n))) as { hash: string; mime: string; off: number; total: number; enc?: string; sub?: number };
       const data = p.subarray(4 + n);
@@ -784,6 +792,13 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         if (evs.some((e) => e[1] === "kf")) firstState();
         break;
       }
+      case FONT:
+        if ((subsets.get(v.hash) ?? Infinity) >= v.sub || !v.lacks) assets.lacks.delete(v.hash);
+        else {
+          assets.lacks.set(v.hash, v.lacks);
+          lacksUntil.set(v.hash, v.sub);
+        }
+        break;
       case PING:
         if (v.t0 != null) t0 = v.t0;
         send(enc(PONG, { serverTime: v.serverTime, clientTime: wallNow() }));

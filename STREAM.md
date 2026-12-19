@@ -35,7 +35,7 @@ Every frame is `[u8 type][u32 seq LE][payload]`. Payload is gzip JSON (events/me
 - `0x01 HELLO` (server→client): `{v:1, meta, serverTime, seqHead}`.
 - `0x02 KF`: a keyframe event (same JSON as in `.dcast`).
 - `0x03 EVENTS`: a batch `[[t, code, payload], ...]`, coalesced per frame (≤16–50 ms, adaptive).
-- `0x04 ASSET`: `{hash, mime}` + bytes (`sub`: a font subset standing in for `hash`; `0x0A FONT` is the same, in frame order). Always sent before the first event that references `dcast://a/<hash>`. Deduped per connection.
+- `0x04 ASSET`: `{hash, mime}` + bytes (`sub`: a font subset standing in for `hash`). Always sent before the first event that references `dcast://a/<hash>`. Deduped per connection.
 - `0x05 PING` / `0x06 PONG`: `{serverTime}` / `{serverTime, clientTime}`, for clock offset + RTT.
 - `0x07 END`: the recording stopped (`durationMs`).
 - `0x10 RESUME` (client→server): `{lastSeq}`.
@@ -310,10 +310,10 @@ Some of what a user sees is drawn by the browser, not the page: it is never in t
 - **The first paint waits once, not twice.** The gate used to look for the fonts of visible text only after the last stylesheet was in, so their request started a round trip later. It now looks on every pass and asks (`WANT`) while stylesheets are still coming. Under a partial stylesheet that is a guess, made again as each one lands; stylesheets still go first.
 - **Platform fonts go as subsets first.** The state (and the file) always references the whole font file, 300 KB to 2 MB. A viewer without it gets a subset in its place: `ASSET` with `sub: <version>` and the whole file's hash. Sandbox fonts, gzip: Liberation Sans 207 -> 32 KB, Inter 223 -> 70 KB.
   - *Same drawing.* The subset keeps every layout table, metric and glyph id (`domcast_opt::subset_font`), and every glyph the page's text can need: all characters of the state and its stylesheets (escapes in `content` too), their upper and lower case, their composed and decomposed forms, what counter styles, `text-transform` and right-to-left mirroring write, and a fixed set (ASCII, Latin-1, punctuation, list and disclosure markers).
-  - *New text.* One subset per font holds everything shown so far. When a frame brings a character the font has and the subset lacks, the hub sends a larger subset as `0x0A FONT` (payload as `ASSET`, whole) in the frame lane just before it, so it is in use before the frame is applied.
+  - *New text.* A subset grows with what documents need. When the document shown may draw characters a viewer's subset lacks, a notice (`0x0A FONT {hash, sub, lacks}`, about 100 bytes) goes ahead of the frame that brings them, and the larger subset follows with the fonts. No page waits behind font bytes on the link: the viewer waits for the larger subset only if text on screen in that font uses one of those characters (a new document's gate), or if a change of the page shown brings one. (Sending the larger subsets ahead of the frame held a 27 KB keyframe back by 4.5 s on Excalidraw.)
   - *The whole file* goes when nothing else waits. Only that is cached and announced (`HAVE`), so later pages and sessions need no font bytes.
   - *In the replica* the newer face is loaded beside the old one, then the old rule goes: no frame shows text in another font (`live-font-subset`: widths on every frame, and pixels against the whole file).
-  - *Not covered:* a character outside Latin-1 that the user types, that the page has not shown, before the whole file is here. The local echo of it may use a fallback font until the page's own frame, with the larger subset, arrives (about a round trip).
+  - *Not covered:* a character outside Latin-1 that the user types, that the page has not shown, before the whole file is here. The local echo of it may use a fallback font until the page's own frame and the larger subset arrive (about a round trip, plus the subset).
 - **Child frames are read side by side.** A read sends every child frame's commands at once (each answers in its own process) and handles the answers in order, so ids and the one atomic frame are as before; it costs its slowest frame, not the sum.
 
 ## Real-time media lane (live video and sound, 23 Dec)

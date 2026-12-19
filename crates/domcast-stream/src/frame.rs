@@ -27,8 +27,9 @@ pub const END: u8 = 0x07;
 /// S->C: a piece of a large frame, `[u32 off LE][u32 total LE][bytes]` of that frame's full
 /// encoding; the viewer reassembles it by seq and handles the whole frame.
 pub const FRAME_PART: u8 = 0x09;
-/// S->C: a font subset (payload as `ASSET`, whole), in order with the state frames: the larger
-/// one the frame after it needs.
+/// S->C, in order with the state frames: `{hash, sub, lacks}`: from the next frame on the page may
+/// draw the characters `lacks`, which the viewer's subset of font `hash` does not have; version
+/// `sub`, on its way, does.
 pub const FONT: u8 = 0x0A;
 // Client -> server.
 pub const RESUME: u8 = 0x10;

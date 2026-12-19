@@ -1,8 +1,10 @@
-// Real-Chrome check of platform fonts sent as subsets (domcast-stream's `subset`): the page comes
-// first with a subset, then text that needs a larger one (which arrives just before it), then the
-// whole file. On every animation frame each text has the width it has in the whole font (never
-// one of a fallback), and the pixels are those of a viewer that had the whole file from the start.
-// While a stylesheet is on the way the font is already asked for.
+// Real-Chrome check of platform fonts sent as subsets (domcast-stream's `subset`), against a viewer
+// that has the whole file from the start: on every animation frame each text has the width it has
+// in the whole font (never one of a fallback), and the final pixels are the same.
+//   1. The page comes with a subset; its font is asked for while the stylesheet is on the way.
+//   2. Text the subset lacks a character of is held until the larger subset is here.
+//   3. A new page whose missing character is off screen is shown without waiting for it.
+//   4. A new page whose missing character is on screen waits for it. Then the whole file lands.
 // Run: pnpm build && node tests/chrome/live-font-subset.mjs  (CHROME=path, CHROME_NO_SANDBOX=1 inside
 // sandboxes, SUBSET=the built `subset` example of domcast-opt; skipped without it)
 import fs from "node:fs"; import os from "node:os"; import path from "node:path"; import crypto from "node:crypto"; import { execFileSync, spawn } from "node:child_process";
@@ -17,48 +19,58 @@ const whole = fs.readFileSync(fontPath);
 const hash = crypto.createHash("sha256").update(whole).digest("hex").slice(0, 16);
 const ascii = Array.from({ length: 95 }, (_, i) => String.fromCharCode(32 + i)).join("");
 const sub = (chars, name) => { execFileSync(SUBSET, [fontPath, chars, path.join(tmp, name)]); return fs.readFileSync(path.join(tmp, name)); };
-const s1 = sub(ascii, "1.ttf"), s2 = sub(ascii + "ЖдТоШ", "2.ttf");
+const cyr = "ЖдТоШ";
+const s1 = sub(ascii, "1.ttf"), s2 = sub(ascii + cyr, "2.ttf"), s3 = sub(ascii + cyr + "Ω", "3.ttf"), s4 = sub(ascii + cyr + "Ωψ", "4.ttf");
 const css = "p{font:32px Plat,monospace;margin:8px;white-space:nowrap;display:table}";
 const cssHash = crypto.createHash("sha256").update(css).digest("hex").slice(0, 16);
-const kf = [0, "kf", { epoch: 0, frame: { url: "https://e.test/", title: "T", vp: { w: 700, h: 200, dpr: 1 }, colorScheme: "light", scroll: [0, 0], sheets: [], scrollbars: "hidden",
+const doc = (epoch, a, b, far = "far") => [epoch * 10, "kf", { epoch, frame: { url: `https://e.test/${epoch}`, title: "T", vp: { w: 700, h: 200, dpr: 1 }, colorScheme: "light", scroll: [0, 0], sheets: [], scrollbars: "hidden",
   fonts: `@font-face{font-family:"Plat";src:url("dcast://a/${hash}");font-weight:400;font-style:normal;font-stretch:100%}`,
-  tree: [0, "#doc", {}, [[1, "#d", "html"], [2, "html", {}, [[3, "head", {}, [[4, "style", {}, [[5, "#t", `dcast://a/${cssHash}`]]]]], [6, "body", {}, [[7, "p", { id: "a" }, [[8, "#t", "AVATAR To Ty office flow"]]], [9, "p", { id: "b" }, [[10, "#t", "Second line"]]]]]]]]] } }];
+  tree: [0, "#doc", {}, [[1, "#d", "html"], [2, "html", {}, [[3, "head", {}, [[4, "style", {}, [[5, "#t", `dcast://a/${cssHash}`]]]]], [6, "body", {}, [[7, "p", { id: "a" }, [[8, "#t", a]]], [9, "p", { id: "b" }, [[10, "#t", b]]], [11, "p", { style: "margin-top:3000px" }, [[12, "#t", far]]]]]]]]] } }];
 const mut = [5, "mut", { epoch: 0, txt: [[10, "AVA Жд То Ш office"]] }];
+const S = (x) => JSON.stringify(x);
 const page = (mode) => `<!doctype html><meta charset=utf-8><style>body{margin:0}</style><div id=stage style="width:700px;height:200px"></div>
 <script>
 const enc = (type, seq, body) => { const out = new Uint8Array(5 + body.length); out[0] = type; new DataView(out.buffer).setUint32(1, seq, true); out.set(body, 5); return out.buffer; };
 const json = (v) => new TextEncoder().encode(JSON.stringify(v));
 const raw = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-const F = { whole: "${whole.toString("base64")}", s1: "${s1.toString("base64")}", s2: "${s2.toString("base64")}" };
+const F = { whole: "${whole.toString("base64")}", s1: "${s1.toString("base64")}", s2: "${s2.toString("base64")}", s3: "${s3.toString("base64")}", s4: "${s4.toString("base64")}" };
 const asset = (type, head, bytes) => { const h = json({ off: 0, total: bytes.length, ...head }); const p = new Uint8Array(4 + h.length + bytes.length); new DataView(p.buffer).setUint32(0, h.length, true); p.set(h, 4); p.set(bytes, 4 + h.length); return enc(type, 0, p); };
 const font = (type, name, sub) => asset(type, { hash: "${hash}", mime: "font/ttf", sub }, raw(F[name]));
 window.__wants = [];
 window.WebSocket = class { constructor() { this.readyState = 0; setTimeout(() => { this.readyState = 1; this.onopen && this.onopen();
-    this.push(enc(1, 0, json({ v: 1, serverTime: Date.now(), seqHead: 0, t0: Date.now(), clientId: 1, canControl: false, meta: null }))); this.push(enc(2, 1, json(${JSON.stringify(kf)})));
+    this.push(enc(1, 0, json({ v: 1, serverTime: Date.now(), seqHead: 0, t0: Date.now(), clientId: 1, canControl: false, meta: null }))); this.push(enc(2, 1, json(${S(doc(0, "AVATAR To Ty office flow", "Second line"))})));
     const sheet = () => { window.__cssAt = performance.now(); this.push(asset(4, { hash: "${cssHash}", mime: "text/css" }, new TextEncoder().encode(${JSON.stringify(css)}))); };
     setTimeout(sheet, 400);
     const live = ${mode === "subset"};
-    setTimeout(() => this.push(live ? font(4, "s1", 1) : font(4, "whole")), 500);
-    setTimeout(() => { if (live) this.push(font(10, "s2", 2)); this.push(enc(3, 2, json([${JSON.stringify(mut)}]))); window.__mutAt = performance.now(); }, 1200);
-    if (live) setTimeout(() => this.push(font(4, "whole")), 1900);
-    setTimeout(() => (window.__done = true), 2600); }, 0); }
+    const at = (ms, f) => setTimeout(() => { f(); }, ms);
+    const lacks = (seq, sub, chars) => live && this.push(enc(10, seq, json({ hash: "${hash}", sub, lacks: chars })));
+    const bytes = (name, v) => { if (live) { window["__" + name] = performance.now(); this.push(font(4, name, v)); } };
+    at(500, () => this.push(live ? font(4, "s1", 1) : font(4, "whole")));
+    at(1000, () => { lacks(1, 2, "ЖдТоШ"); this.push(enc(3, 2, json([${S(mut)}]))); });
+    at(1300, () => bytes("s2", 2));
+    at(1800, () => { lacks(2, 3, "Ω"); this.push(enc(2, 3, json(${S(doc(1, "Page three AVA", "Жд", "Ω far below"))}))); });
+    at(2700, () => bytes("s3", 3));
+    at(3100, () => { lacks(3, 4, "ψ"); this.push(enc(2, 4, json(${S(doc(2, "Page four ψΩ", "Жд office"))}))); });
+    at(3600, () => bytes("s4", 4));
+    at(4100, () => live && this.push(font(4, "whole")));
+    at(4600, () => (window.__done = true)); }, 0); }
   send(b) { const u = new Uint8Array(b); if (u[0] === 0x12) window.__wants.push([performance.now(), JSON.parse(new TextDecoder().decode(u.subarray(5))).want]); } close() {} push(d) { this.onmessage && this.onmessage({ data: d }); } };
 </script>
 <script>${fs.readFileSync(P, "utf8").replace(/<\/script/g, "<\\/script")}</script>
 <script>
 (async () => {
   await window.domcast.createLivePlayer(document.getElementById("stage"), { src: "ws://stub", cache: false, fit: "none" });
-  const seen = {}; let frames = 0;
+  const seen = {}, first = {}; let frames = 0;
   const tick = () => {
     const fr = [...document.querySelectorAll("#stage iframe")].find((x) => x.style.visibility !== "hidden");
     const d = fr?.contentDocument;
     if (d?.getElementById("a") && document.getElementById("stage").style.visibility !== "hidden") {
       frames++;
-      for (const id of ["a", "b"]) { const t = d.getElementById(id); const k = t.textContent; (seen[k] ??= []).includes(t.getBoundingClientRect().width) || seen[k].push(t.getBoundingClientRect().width); }
+      for (const id of ["a", "b"]) { const t = d.getElementById(id); const k = t.textContent; first[k] ??= performance.now(); (seen[k] ??= []).includes(t.getBoundingClientRect().width) || seen[k].push(t.getBoundingClientRect().width); }
     }
     if (!window.__done) return requestAnimationFrame(tick);
     const loaded = [...d.fonts].length; const srcs = [...d.styleSheets].flatMap((s) => [...s.cssRules]).filter((r) => r.constructor.name === "CSSFontFaceRule").length;
-    document.title = "RESULT " + JSON.stringify({ seen, frames, faces: srcs, loaded, cssAt: window.__cssAt, wantAt: window.__wants.find((w) => w[1].includes("${hash}"))?.[0] ?? null });
+    document.title = "RESULT " + JSON.stringify({ seen, first, s2: window.__s2, s3: window.__s3, s4: window.__s4, frames, faces: srcs, loaded, cssAt: window.__cssAt, wantAt: window.__wants.find((w) => w[1].includes("${hash}"))?.[0] ?? null });
   };
   requestAnimationFrame(tick);
 })().catch((e) => document.title = "ERR " + e);
@@ -89,9 +101,12 @@ const run = async (mode, port) => {
 const port = 9200 + Math.floor(Math.random() * 200);
 const [s, w] = await Promise.all([run("subset", port), run("whole", port + 200)]);
 const checks = {
-  "each text has one width from its first frame to its last": Object.values(s.seen).every((v) => v.length === 1) && Object.keys(s.seen).length === 3,
+  "each text has one width from its first frame to its last": Object.values(s.seen).every((v) => v.length === 1) && Object.keys(s.seen).length === 7,
   "the widths are the whole font's": JSON.stringify(s.seen) === JSON.stringify(w.seen),
   "the pixels are the whole font's": s.png === w.png,
+  "new text waits for the subset that has its characters": s.first["AVA Жд То Ш office"] >= s.s2,
+  "a new page is not held for a character off screen": s.first["Page three AVA"] < s.s3 - 400,
+  "a new page waits for a character on screen, and no longer": s.first["Page four ψΩ"] >= s.s4 && s.first["Page four ψΩ"] < s.s4 + 400,
   "the replaced faces are gone": s.faces === 1 && s.loaded === 1,
   "the font is asked for while the stylesheet is on the way": s.wantAt !== null && s.wantAt < s.cssAt,
 };

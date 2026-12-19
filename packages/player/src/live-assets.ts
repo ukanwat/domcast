@@ -16,7 +16,7 @@ function visibleFonts(doc: Document): Map<string, string> {
       seen.add(el);
       if (![...el.childNodes].some((n) => n.nodeType === 3 && n.nodeValue!.trim())) continue;
       const cs = doc.defaultView!.getComputedStyle(el);
-      const text = el.textContent!.slice(0, 200);
+      const text = el.textContent!.slice(0, 2000);
       for (const f of cs.fontFamily.split(",")) {
         const k = `${unquote(f)}|${cs.fontStyle === "normal" ? "normal" : "italic"}|${parseInt(cs.fontWeight) || 400}`;
         out.set(k, (out.get(k) ?? "") + text);
@@ -271,10 +271,35 @@ export class LateAssets implements AssetTracker {
     // stylesheets are on the way the layout is not yet the page's, so these are a best guess,
     // made again as each one lands: asked for now, the fonts follow the last stylesheet on the
     // link instead of starting a round trip after it.
-    const shown = faces.length ? faces.filter(shownBy(visibleFonts(doc))) : [];
+    const used = faces.length || this.lacks.size ? visibleFonts(doc) : new Map<string, string>();
+    const shown = faces.filter(shownBy(used));
     this.first.clear();
+    // Subsets here that lack a character of the text on screen.
+    for (const [h, chars] of this.lacks) if (this.showsLacking(doc, used, this.assetUrls.get(h), chars)) this.first.add(h);
+    const short = this.first.size > 0;
     for (const r of shown) for (const m of r.style.getPropertyValue("src").matchAll(REF)) if (!this.gone.has(m[0].slice(10))) this.first.add(m[0].slice(10));
-    return texts || shown.length > 0;
+    return texts || short || shown.length > 0;
+  }
+
+  /** Fonts here as subsets that lack characters the page may draw (`lacks`), until a larger one
+   *  is here. */
+  readonly lacks = new Map<string, string>();
+
+  private showsLacking(doc: Document, used: Map<string, string>, url: string | undefined, chars: string): boolean {
+    if (!url) return false;
+    const fams = new Set<string>();
+    for (const sh of doc.styleSheets) {
+      let rules: CSSRuleList;
+      try {
+        rules = sh.cssRules;
+      } catch {
+        continue;
+      }
+      for (const r of rules) if (r.constructor.name === "CSSFontFaceRule" && r.cssText.includes(url)) fams.add(unquote((r as CSSFontFaceRule).style.getPropertyValue("font-family")));
+    }
+    const lacking = new Set(chars);
+    for (const [u, text] of used) if (fams.has(u.split("|")[0]) && [...text].some((c) => lacking.has(c))) return true;
+    return false;
   }
 
   /** Fonts the gate waits for (see `holds`): asked for right after the stylesheet texts. */

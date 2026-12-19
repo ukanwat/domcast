@@ -143,9 +143,10 @@ struct Lanes {
     /// a viewer that has received less has it still on the way.
     ends: HashMap<String, u64>,
     queued: HashSet<String>,
-    /// Fonts the viewer has, or gets next, as a subset: its version (0: an older one than it
-    /// needs).
+    /// Fonts the viewer has as a subset: the version last written whole.
     subs: HashMap<String, u32>,
+    /// What it was last told its subsets lack (`Hub::font_notices`), by font.
+    noticed: HashMap<String, String>,
     /// The whole files of those fonts, sent when nothing else waits.
     later: VecDeque<Asset>,
     /// Fell behind: new frames are dropped until the queue drains, then it gets the state.
@@ -313,7 +314,9 @@ impl Lanes {
             self.asset_off = 0;
             self.queued.remove(&a.hash);
             self.ends.insert(a.hash.clone(), self.pacer.written() + chunk.len() as u64);
-            if a.sub.is_none() {
+            if let Some(v) = a.sub {
+                self.subs.insert(a.hash, v);
+            } else {
                 self.subs.remove(&a.hash);
                 self.sent.insert(a.hash);
             }
@@ -475,11 +478,10 @@ impl Client {
     fn abandon_document(&self, dead: Option<u32>) {
         let mut l = self.lanes.lock().unwrap();
         l.set_aside();
-        for a in std::mem::take(&mut l.assets).iter().filter(|a| a.sub.is_some()) {
-            l.subs.remove(&a.hash);
-        }
+        l.assets.clear();
         l.queued.clear();
         l.later.clear();
+        l.noticed.clear();
         if let Some(epoch) = dead {
             let old = std::mem::take(&mut l.doc);
             l.stale.extend(old);
@@ -529,8 +531,7 @@ impl Client {
                 front.extend(l.assets.remove(i).map(|a| Asset { late: false, ..a }));
             } else if let Some(a) = hub.subsets.get(h).or_else(|| hub.assets.get(h)) {
                 l.queued.insert(h.clone());
-                if let Some(v) = a.sub {
-                    l.subs.insert(h.clone(), v);
+                if a.sub.is_some() {
                     hub.queue_later(&mut l, h);
                 }
                 front.push(a.clone());
@@ -628,6 +629,8 @@ pub struct Hub {
     assets: HashMap<String, Asset>,
     /// Current subsets of platform fonts, by their font's hash (see `subset`).
     subsets: HashMap<String, Asset>,
+    /// By font, what each older version of its subset lacks for the document shown.
+    lacks: HashMap<String, Vec<String>>,
     clients: HashMap<u64, Arc<Client>>,
     next_client: u64,
     t0: Option<f64>,
@@ -673,7 +676,7 @@ fn layout_class(mime: &str) -> u8 {
 /// to leave it inline.
 /// Assets made ready (encoded) away from the hub's lock: [`Hub::insert`] adds them.
 #[derive(Default)]
-pub struct Prepared(Vec<Asset>);
+pub struct Prepared(Vec<Asset>, Vec<(String, Vec<String>)>);
 
 /// The producer's side of [`on_the_wire`]: stylesheet texts become refs, and their assets (and
 /// the recorder's) are encoded before the hub's lock is taken, so a large stylesheet never
@@ -688,7 +691,7 @@ pub struct WirePrep {
 
 impl WirePrep {
     pub fn events(&mut self, events: &[DcastEvent]) -> (Vec<DcastEvent>, Prepared) {
-        let mut ready = Vec::new();
+        let (mut ready, mut lacks) = (Vec::new(), Vec::new());
         let (seen, subsets) = (&mut self.seen, &mut self.subsets);
         let wire = on_the_wire(events, &mut self.texts, |text| {
             let hash = DcastArchive::asset_hash(text.as_bytes());
@@ -699,9 +702,12 @@ impl WirePrep {
             Some(hash)
         });
         for s in self.subsets.events(&wire, || serde_json::to_string(&wire).unwrap_or_default()) {
-            ready.push(Asset { sub: Some(s.version), ..Asset::encoded(s.hash, s.mime, s.bytes) });
+            if let Some((mime, bytes)) = s.bytes {
+                ready.push(Asset { sub: Some(s.version), ..Asset::encoded(s.hash.clone(), mime, bytes) });
+            }
+            lacks.push((s.hash, s.lacks));
         }
-        (wire, Prepared(ready))
+        (wire, Prepared(ready, lacks))
     }
 
     pub fn asset(&mut self, hash: String, mime: String, bytes: Vec<u8>) -> Prepared {
@@ -709,7 +715,7 @@ impl WirePrep {
         if mime == CSS_MIME {
             self.subsets.css(&String::from_utf8_lossy(&bytes));
         }
-        Prepared(vec![Asset::new(hash, mime, bytes)])
+        Prepared(vec![Asset::new(hash, mime, bytes)], Vec::new())
     }
 }
 
@@ -738,6 +744,7 @@ impl Hub {
             last_t: 0,
             assets: HashMap::new(),
             subsets: HashMap::new(),
+            lacks: HashMap::new(),
             clients: HashMap::new(),
             next_client: 1,
             t0: None,
@@ -800,6 +807,7 @@ impl Hub {
 
     /// Adds assets encoded by a [`WirePrep`].
     pub fn insert(&mut self, ready: Prepared) {
+        self.lacks.extend(ready.1);
         for a in ready.0 {
             if a.sub.is_some() {
                 self.subsets.insert(a.hash.clone(), a);
@@ -1093,7 +1101,7 @@ impl Hub {
             l.supersede();
         }
         l.uses(&out.needs);
-        self.fonts_first(&mut l, if out.doc { Some(&out.needs) } else { None });
+        self.font_notices(&mut l, if out.doc { Some(&out.needs) } else { None });
         self.queue_assets(&mut l, &out.needs);
         l.frame_bytes += out.bytes.len();
         l.frames.push_back(out);
@@ -1109,13 +1117,8 @@ impl Hub {
             // whose link carries less than a keyframe per `max_queue_age` (a slow spell, the old
             // page's bulk still in flight) would get a fresh keyframe cut off again and again,
             // never one whole (stripe.com: 12 s with no frame).
-            // (A font subset dropped is sent anew, ahead of the state.)
-            let Lanes { frames, subs, .. } = &mut *l;
-            for f in frames.iter().filter(|f| f.off == 0 && f.bytes[0] == frame::FONT) {
-                if let Ok((h, _)) = frame::decode_asset(&f.bytes[frame::HEADER_LEN..]) {
-                    subs.insert(h.hash, 0);
-                }
-            }
+            // (With any notice among them: the state brings its own.)
+            l.noticed.clear();
             l.frames.retain(|f| f.off > 0);
             l.frame_bytes = l.frames.iter().map(|f| f.bytes.len()).sum();
             l.behind = true;
@@ -1156,6 +1159,7 @@ impl Hub {
             }
             let subset = self.subsets.get(h);
             if subset.is_some() && l.subs.contains_key(h) {
+                // (A larger one it needs: `font_notices`.)
                 self.queue_later(l, h);
                 continue;
             }
@@ -1163,20 +1167,23 @@ impl Hub {
                 && !l.queued.contains(h)
                 && let Some(a) = subset.or_else(|| self.assets.get(h))
             {
-                if let Some(v) = a.sub {
-                    l.subs.insert(h.clone(), v);
+                if a.sub.is_some() {
                     self.queue_later(l, h);
                 }
                 l.queued.insert(h.clone());
-                // (Images go in order behind a part-sent one, ahead of a font file for later.)
-                let class = a.class();
-                if l.assets.front().is_some_and(|f| f.class() > class) {
-                    l.set_aside();
-                }
-                let at = l.assets.iter().take_while(|q| q.class() <= class).count();
-                l.assets.insert(at, a.clone());
+                self.queue_bulk(l, a);
             }
         }
+    }
+
+    /// Queues `a` behind its class; a part-sent asset of a later class is set aside.
+    fn queue_bulk(&self, l: &mut Lanes, a: &Asset) {
+        let class = a.class();
+        if l.assets.front().is_some_and(|f| f.class() > class) {
+            l.set_aside();
+        }
+        let at = l.assets.iter().take_while(|q| q.class() <= class).count();
+        l.assets.insert(at, a.clone());
     }
 
     /// The whole file of a font the viewer has a subset of, once nothing else waits: later pages
@@ -1191,30 +1198,36 @@ impl Hub {
         }
     }
 
-    /// Before a frame: the larger subsets of fonts it can draw with (the document's, or for a new
-    /// document `needs`) that the viewer has too small a subset of. In the frame lane, so they
-    /// are in use before the frame is applied. One not all sent yet is only exchanged: the
-    /// frame's text waits for the font anyway.
-    fn fonts_first(&self, l: &mut Lanes, needs: Option<&[String]>) {
-        let due: Vec<&Asset> = self
-            .subsets
-            .values()
-            .filter(|a| l.subs.get(&a.hash).is_some_and(|v| Some(*v) < a.sub))
-            .filter(|a| needs.map_or(l.doc.contains(&a.hash), |n| n.contains(&a.hash)))
-            .collect();
-        for a in due {
-            l.subs.insert(a.hash.clone(), a.sub.expect("a subset"));
-            if let Some(i) = l.assets.iter().position(|q| q.hash == a.hash && q.sub.is_some()) {
+    /// Before a frame: for each font it can draw with (the document's, or for a new document
+    /// `needs`), whether the subset the viewer has lacks a character the page may now draw. Then a
+    /// notice of those characters goes ahead of the frame, and the larger subset with the
+    /// fonts. The frame does not wait for it here: the viewer knows whether the text it shows
+    /// uses one of them.
+    fn font_notices(&self, l: &mut Lanes, needs: Option<&[String]>) {
+        for (h, a) in &self.subsets {
+            if l.sent.contains(h) || !needs.map_or(l.doc.contains(h), |n| n.contains(h)) {
+                continue;
+            }
+            // One still queued is exchanged for the newest.
+            if let Some(i) = l.assets.iter().position(|q| q.hash == *h && q.sub.is_some_and(|v| Some(v) < a.sub)) {
                 l.assets[i] = a.clone();
                 if i == 0 {
                     l.asset_off = 0;
                 }
+            }
+            let Some(v) = l.subs.get(h).copied() else { continue };
+            let lacks = self.lacks.get(h).and_then(|x| x.get(v as usize - 1)).map_or("", String::as_str);
+            if l.noticed.get(h).map_or("", String::as_str) == lacks {
                 continue;
             }
-            let mut bytes = frame::asset_chunk_sized(self.seq, &a.hash, &a.mime, a.enc, a.sub, &a.bytes, 0, a.bytes.len());
-            bytes[0] = frame::FONT;
+            l.noticed.insert(h.clone(), lacks.to_string());
+            if !lacks.is_empty() && !l.assets.iter().any(|q| q.hash == *h && q.sub.is_some()) {
+                l.queued.insert(h.clone());
+                self.queue_bulk(l, a);
+            }
+            let bytes = Bytes::from(frame::encode_json(frame::FONT, self.seq, &json!({ "hash": h, "sub": a.sub, "lacks": lacks })));
             l.frame_bytes += bytes.len();
-            l.frames.push_back(Out { bytes: Bytes::from(bytes), off: 0, needs: Vec::new(), at: Instant::now(), ack: None, doc: false });
+            l.frames.push_back(Out { bytes, off: 0, needs: Vec::new(), at: Instant::now(), ack: None, doc: false });
         }
     }
 
@@ -1283,7 +1296,7 @@ impl Hub {
             let json = serde_json::to_string(&part[0]).unwrap_or_default();
             let (needs, missing) = self.needs(&json, &part);
             l.uses(&needs);
-            self.fonts_first(&mut l, Some(&needs));
+            self.font_notices(&mut l, Some(&needs));
             self.queue_assets(&mut l, &needs);
             let bytes = Bytes::from(frame::encode_json_bytes(frame::KF, self.seq, json.as_bytes()));
             l.frame_bytes += bytes.len();
@@ -2390,22 +2403,18 @@ mod tests {
 
     const FONTS: [&str; 3] = ["/System/Library/Fonts/Supplemental/Arial.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"];
 
-    /// What a viewer gets, in order: `kf`, `ev`, `font#v` (the whole file: `font`), `FONT#v`
-    /// (one ahead of a frame), `img`; pieces of one asset once.
+    /// What a viewer gets, in order: `kf`, `ev`, `font#v` (the whole file: `font`), `lacks
+    /// ..` (a notice), `img`; pieces of one asset once.
     fn order(c: &Client, font: &str) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-        for (mut ty, _, mut p) in drain(c) {
-            // The first piece of a large frame names it.
-            if ty == frame::FRAME_PART && p[..4] == [0; 4] {
-                ty = p[8];
-                p.drain(..8 + frame::HEADER_LEN);
-            }
+        for (ty, _, p) in drain(c) {
             let name = match ty {
                 frame::KF => "kf".to_string(),
                 frame::EVENTS => "ev".to_string(),
-                frame::ASSET | frame::FONT => {
+                frame::FONT => format!("lacks {}", decode_json::<serde_json::Value>(&p).unwrap()["lacks"].as_str().unwrap()),
+                frame::ASSET => {
                     let h = decode_asset(&p).unwrap().0;
-                    let n = if h.hash != font { "img" } else if ty == frame::FONT { "FONT" } else { "font" };
+                    let n = if h.hash != font { "img" } else { "font" };
                     h.sub.map_or(n.to_string(), |v| format!("{n}#{v}"))
                 }
                 _ => continue,
@@ -2425,11 +2434,11 @@ mod tests {
     }
 
     /// A platform font goes as its subset, ahead of images, and whole when nothing else waits.
-    /// Text with a character the subset lacks follows the larger subset, never leads it; a new
-    /// document that needs nothing more gets no font bytes before its images; a viewer that has
-    /// the whole file gets no subset.
+    /// A character the subset lacks is announced ahead of the frame that brings it, and the larger
+    /// subset follows the frame at once, never ahead of it; a document that needs nothing more
+    /// gets no font bytes before its images; a viewer that has the whole file gets no subset.
     #[test]
-    fn a_platform_font_goes_as_its_subset_first_and_a_larger_one_ahead_of_the_text_that_needs_it() {
+    fn a_platform_font_goes_as_its_subset_first_and_what_it_lacks_is_said_ahead_of_the_text() {
         let Some(bytes) = FONTS.iter().find_map(|p| std::fs::read(p).ok()) else {
             return; // a host without fonts
         };
@@ -2459,7 +2468,7 @@ mod tests {
             let Poll::Send(_) = slow.poll_next() else { panic!("the subset is not sent") };
         }
         send(&mut hub, &mut prep, mutation(3, 20, "\u{416}"));
-        assert_eq!(order(&slow, &font), ["FONT#2", "ev", "img", "font"]);
+        assert_eq!(order(&slow, &font), ["lacks \u{416}\u{436}", "ev", "font#2", "img", "font"]);
         assert_eq!(order(&c, &font), ["ev"], "a viewer with the whole file needs no subset");
 
         // A new document: its text needs nothing more.
