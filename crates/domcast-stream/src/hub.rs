@@ -375,6 +375,17 @@ pub struct Hub {
     sheet_texts: SheetTexts,
 }
 
+/// What an asset blocks: 0 stylesheet text, 1 font (both layout), 2 the rest.
+fn layout_class(mime: &str) -> u8 {
+    if mime == CSS_MIME {
+        0
+    } else if mime.starts_with("font/") || mime.contains("font-woff") || mime == "application/vnd.ms-fontobject" {
+        1
+    } else {
+        2
+    }
+}
+
 /// The events as sent: stylesheet text as `text/css` assets (SCHEMA.md §3.1), the same
 /// references a file of the session has. `put` stores a text and returns its hash, or `None`
 /// to leave it inline.
@@ -666,9 +677,10 @@ impl Hub {
         }
     }
 
-    /// Queues the assets a frame uses. Stylesheet texts go first among bulk bytes (after
-    /// earlier stylesheets; a part-sent image or font is set aside and resumes where it was):
-    /// they block the page's first paint, as in a browser; images and fonts follow.
+    /// Queues the assets a frame uses, by what they block: stylesheet texts first, then fonts
+    /// (both are layout: the page's first paint waits for them, as in a browser), then the
+    /// rest. A part-sent asset of a later class is set aside and resumes where it was. (The
+    /// fonts here are the faces the page loaded: the recorder only has those bytes.)
     fn queue_assets(&self, l: &mut Lanes, needs: &[String]) {
         for h in needs {
             if !l.sent.contains(h)
@@ -676,13 +688,14 @@ impl Hub {
                 && let Some(a) = self.assets.get(h)
             {
                 l.queued.insert(h.clone());
-                if a.mime == CSS_MIME {
-                    if l.asset_off > 0 && l.assets.front().is_some_and(|f| f.mime != CSS_MIME) {
+                let class = layout_class(&a.mime);
+                if class < 2 {
+                    if l.asset_off > 0 && l.assets.front().is_some_and(|f| layout_class(&f.mime) > class) {
                         let (hash, off) = (l.assets[0].hash.clone(), l.asset_off);
                         l.paused.insert(hash, off);
                         l.asset_off = 0;
                     }
-                    let at = l.assets.iter().take_while(|q| q.mime == CSS_MIME).count();
+                    let at = l.assets.iter().take_while(|q| layout_class(&q.mime) <= class).count();
                     l.assets.insert(at, a.clone());
                 } else {
                     l.assets.push_back(a.clone());

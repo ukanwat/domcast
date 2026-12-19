@@ -32,7 +32,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "size": "node scripts/build.mjs --check-size",
-    "test:chrome": "node tests/chrome/cssom-realm.mjs && node tests/chrome/doc-mode.mjs && node tests/chrome/scrollbars.mjs"
+    "test:chrome": "node tests/chrome/cssom-realm.mjs && node tests/chrome/doc-mode.mjs && node tests/chrome/scrollbars.mjs && node tests/chrome/live-fonts.mjs"
   },
   "devDependencies": {
     "esbuild": "^0.25.0",

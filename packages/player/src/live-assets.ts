@@ -158,6 +158,11 @@ export class LateAssets implements AssetTracker {
     return [...this.texts, ...[...this.waiting.keys()].filter((h) => !this.texts.has(h))];
   }
 
+  /** The server cannot supply it (`MISSING`). */
+  isGone(hash: string): boolean {
+    return this.gone.has(hash);
+  }
+
   /** Stylesheet texts the shown state uses that are not here. */
   pendingTexts(): number {
     return this.texts.size;
