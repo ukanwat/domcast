@@ -14,16 +14,22 @@ pub trait PageControl: Send + Sync + 'static {
     fn set_viewport(&self, w: u32, h: u32) -> BoxFuture<'_, ()>;
     /// Adds a marker to the recording (controller changes are part of the timeline).
     fn mark(&self, name: String, label: Option<String>, data: Option<Value>) -> BoxFuture<'_, ()>;
-    /// Waits for the page's next rendering opportunity (so synchronous reactions to input,
-    /// e.g. a framework re-render, have run), then returns the number of state reads begun.
-    /// A read with a higher index reflects everything dispatched before this call.
-    fn settle(&self) -> BoxFuture<'_, u64>;
-    /// Asks the recorder to read the page's state soon.
-    fn request_read(&self) -> BoxFuture<'_, ()>;
+    /// Pauses state reads (none starts; changes are read on resume) and waits until none is
+    /// in flight, so what happens next is wholly between two reads.
+    fn pause_reads(&self) -> BoxFuture<'_, ()>;
+    /// Resumes state reads; the next one starts as soon as the pacing allows.
+    fn resume_reads(&self) -> BoxFuture<'_, ()>;
+    /// Waits for the page to react to input: its next frame, the tasks it queued (frameworks
+    /// schedule re-renders as tasks), then the frame that paints them.
+    fn settle(&self) -> BoxFuture<'_, ()>;
+    /// State reads begun so far; the next read's index is one more.
+    fn reads_started(&self) -> BoxFuture<'_, u64>;
 }
 
-/// One animation frame of the page.
-const NEXT_FRAME: &str = "new Promise((r) => requestAnimationFrame(() => r(0)))";
+/// The page's next frame, then the tasks it queued in reaction (frameworks schedule their
+/// re-render as a task), then the frame that paints them.
+const NEXT_FRAME: &str =
+    "new Promise((r) => requestAnimationFrame(() => setTimeout(() => requestAnimationFrame(() => r(0)), 0)))";
 
 impl<T, S> PageControl for RecordingSession<T, S>
 where
@@ -44,16 +50,28 @@ where
         })
     }
 
-    fn settle(&self) -> BoxFuture<'_, u64> {
+    fn pause_reads(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            let p = json!({ "expression": NEXT_FRAME, "awaitPromise": true, "returnByValue": true });
-            let _ = self.transport().send(None, "Runtime.evaluate", p).await;
-            self.read_stats().await.started
+            self.set_reads_paused(true).await;
+            while self.read_in_flight().await {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
         })
     }
 
-    fn request_read(&self) -> BoxFuture<'_, ()> {
-        Box::pin(RecordingSession::request_read(self))
+    fn resume_reads(&self) -> BoxFuture<'_, ()> {
+        Box::pin(self.set_reads_paused(false))
+    }
+
+    fn settle(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let p = json!({ "expression": NEXT_FRAME, "awaitPromise": true, "returnByValue": true });
+            let _ = self.transport().send(None, "Runtime.evaluate", p).await;
+        })
+    }
+
+    fn reads_started(&self) -> BoxFuture<'_, u64> {
+        Box::pin(async move { self.read_stats().await.started })
     }
 }
 

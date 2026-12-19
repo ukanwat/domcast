@@ -1,6 +1,6 @@
 # domcast-stream
 
-Live streaming for `domcast`: the recording's events go out over a WebSocket as they are produced. A stream is the file's event sequence, so a tee'd `.dcast` is the same events.
+Live streaming for `domcast`, built on top of the core: the recording's events go out over a WebSocket as they are produced, so a tee'd `.dcast` holds the same events. The core crates don't depend on it; the CLI includes it through its `stream` cargo feature (on by default; `cargo build -p domcast-cli --no-default-features` builds without `--stream` and `domcast live`).
 
 ```sh
 domcast rec https://example.com --stream                      # ws://127.0.0.1:4174/ (loopback, no token)
@@ -38,29 +38,36 @@ Every frame is `[u8 type][u32 seq LE][payload]`. A JSON payload is gzipped when 
 | `0x07 END` | S→C | `{durationMs}`, then the socket closes |
 | `0x10 RESUME` | C→S | `{lastSeq, have: [hash…]}`, the client's first frame (the server waits up to 1 s for it) |
 | `0x11 HAVE` | C→S | `{have}` |
-| `0x20 INPUT` | C→S | `[{k:"mouse"\|"wheel"\|"key"\|"text", …}]`, sent only by the controller |
+| `0x12 WANT` | C→S | `{want: [hash…]}`: missing assets, most urgent first (fonts, then the viewport's, top to bottom); they move to the front of this viewer's asset lane |
+| `0x13 GOT` | C→S | `{n}`: asset bytes received so far; a viewer that sends it gets assets paced to 384 KB in flight |
+| `0x20 INPUT` | C→S | `{s, in: [{k:"mouse"\|"wheel"\|"key"\|"text", …}]}` (`s` = per-connection input seq; a bare array is accepted too), sent only by the controller |
 | `0x21 CONTROL_REQUEST` / `0x23 CONTROL_RELEASE` | C→S | `{}` |
 | `0x22 CONTROL_GRANT` | S→C | `{holder, you}`, sent to every viewer whenever control changes |
 | `0x24 NAV` | C→S | `{op: navigate\|back\|forward\|reload, url?}`, controller only; http(s) only; recorded as a `control` mark |
 | `0x25 VIEWPORT` | C→S | `{w, h}`, controller only; the engine resizes the page and records a `vp` event |
+| `0x26 INPUT_TIMING` | S→C | `{s, recv, disp}`: when input `s` arrived and was dispatched (server wall ms; measurement) |
+| `0x27 ACK` | S→C | `{s, seq}`: the state as of frame `seq` (`null` = now) reflects every input up to `s`, including the page's reaction; it is sent just before that frame |
 
 ## Join, resume, backpressure
 
 - **Join or resume.** If the ring still holds `lastSeq + 1`, the viewer gets the missing frames. Otherwise it gets a keyframe of the current state at the head seq, plus `scr`/`can`/`ptr` events for state a keyframe can't hold, then the tail. Assets in `have` aren't sent.
-- **Ordering of assets.** An asset is sent before the first frame on that connection that needs it. Assets go in a second lane, chunked and interleaved with frames that don't wait on them.
+- **Frames never wait for assets.** A page appears as soon as its frame arrives; its assets follow in a second lane, in chunks of 64 KB or less that alternate with frames, in the order the viewer asks for (`WANT`) and paced by `GOT`. The viewer points `dcast://a/<hash>` references at the bytes when they land (no wire events). Assets still queued for a document the viewer has left are dropped.
+- **One frame per state read.** The engine brackets each read's events (`on_read_result`), and the stream sends them as one `EVENTS` frame. A refresh keyframe of the document connected viewers already show is sent as the events that reproduce it exactly (checked), so the replica is updated in place; joining viewers and the file still get keyframes.
 - **Slow viewers.** If a viewer's queued frames exceed 4 MB, or its oldest sendable frame is more than 2 s old, its backlog is dropped and new frames are skipped. Once its socket drains, it gets the then-current state as one keyframe. The queue stays bounded and the viewer never replays stale history.
 
 ## Takeover
+
+Live control is local-first: the viewer's pointer, hover, selection, typing echo and wheel scroll show at once in the replica, and the page's acked state reconciles them (STREAM.md, "Local-first replica: rules and invariants"). Input is dispatched with state reads paused, so each read is wholly before or after it, and `ACK` names the first read after the page reacted. `domcast live` and `rec --stream --control-token` record with `ReadPacing::INTERACTIVE` and smooth scrolling off.
 
 The `--control-token` scope allows one controller at a time. Only `Input.dispatchMouseEvent`, `Input.dispatchKeyEvent` and `Input.insertText` with validated fields reach CDP. Grants and releases are recorded as `mark` events named `control`, and also printed to stderr.
 
 ## Tests
 
-- **Unit tests** (`cargo test -p domcast-stream --lib`): framing, gzip sniffing, chunking, redaction across events, sensitive-input masking, late-asset fix-ups, late join with `HAVE`, ring resume and its fallback, backpressure bounds with exact catch-up state, the single controller, and token scopes.
+- **Unit tests** (`cargo test -p domcast-stream --lib`): framing, gzip sniffing, chunking, redaction across events (including selectors that match only through ancestors, nodes added later, and elements that start matching), sensitive-input masking, late-asset fix-ups, late join with `HAVE`, ring resume and its fallback, backpressure bounds with exact catch-up state, frames passing assets, asset pacing, refresh keyframes as diffs, the single controller, and token scopes.
 - **`tests/live_e2e.rs`** runs in headless Chrome and writes artifacts to `target/stream-e2e/`. It checks:
   - the viewer's DOM matches the stream state at the same seq, mid-run;
   - the viewer, the hub head and the live page all match at the end;
-  - the tee'd file matches the stream event for event;
+  - the tee'd file and the stream end in the same state, and every file event is streamed in order (refresh keyframes travel as their diff);
   - a takeover can type into the page;
   - passwords, card numbers and redacted text never reach the wire or the file;
   - a late `<domcast-player>` joins correctly.

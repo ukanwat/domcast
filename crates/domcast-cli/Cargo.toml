@@ -8,11 +8,16 @@ license.workspace = true
 name = "domcast"
 path = "src/main.rs"
 
+[features]
+default = ["stream"]
+# `rec --stream` and `domcast live`: the same events streamed live (crate domcast-stream).
+stream = ["dep:domcast-stream"]
+
 [dependencies]
 domcast-format = { path = "../domcast-format" }
 domcast-opt = { path = "../domcast-opt" }
 domcast-cdp = { path = "../domcast-cdp" }
-domcast-stream = { path = "../domcast-stream" }
+domcast-stream = { path = "../domcast-stream", optional = true }
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

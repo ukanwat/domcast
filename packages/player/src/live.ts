@@ -19,6 +19,7 @@ const VIEWPORT = 0x25;
 const INPUT_TIMING = 0x26;
 const ACK = 0x27;
 const WANT = 0x12;
+const GOT = 0x13;
 
 /** One input for the recorded page, in its CSS pixels (see `domcast_stream::Input`). */
 export type LiveInput =
@@ -59,10 +60,14 @@ export interface LiveTrace {
   inputs: Array<{ s: number; sent: number; recv: number; disp: number }>;
   /** State frames: engine emit (read done), arrived here, applied to the replica, painted. */
   frames: Array<{ seq: number; emit: number; arrived: number; applied: number; painted: number; bytes: number }>;
+  /** Assets: first and last chunk arrival. */
+  assets: Array<{ hash: string; bytes: number; first: number; done: number }>;
 }
 
 export interface PredictionStats {
   edits: { made: number; checked: number; corrected: number };
+  /** The latest corrections: what this viewer showed, and the page's acked value. */
+  recent: Array<{ shown: string; page: string | undefined }>;
   scrolls: { made: number; checked: number; corrected: number };
   pending: number;
 }
@@ -180,7 +185,9 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   let hasControl = false;
   let retry = 0;
   const latencies: number[] = [];
-  const trace: LiveTrace = { inputs: [], frames: [] };
+  const trace: LiveTrace = { inputs: [], frames: [], assets: [] };
+  const assetFirst = new Map<string, number>();
+  let assetBytes = 0;
   const sentAtRef: { m: Map<number, number> | null } = { m: null };
   const traffic: Array<[number, number, number]> = []; // [wall ms, bytes, events]
   const partial = new Map<string, { mime: string; buf: Uint8Array; got: number }>();
@@ -319,7 +326,10 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   // properties are set from the page's own values, then the ops the page has not acked yet
   // are re-applied in seq order. Ops never build on earlier predictions, only on remote state,
   // so once input stops the replica equals the page.
-  type EditOp = { k: "edit"; s: number; id: number; at: number; del: number; ins: string; caret: number; base: string };
+  /** `pv`: the value this viewer showed right after the op (what the page should ack). */
+  /** An edit is anchored to the text after it (`tail` chars), so typing at the end stays at
+   *  the end whatever the page's value is when it is re-applied. */
+  type EditOp = { k: "edit"; s: number; id: number; tail: number; del: number; ins: string; base: string; pv: string };
   type ScrollOp = { k: "scroll"; s: number; id: number; dx: number; dy: number; base: [number, number] };
   type Op = EditOp | ScrollOp;
   const UNSENT = Number.POSITIVE_INFINITY;
@@ -331,7 +341,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   let remoteFocus: number | null = null;
   let composingId: number | null = null;
   let ackNext: { s: number; seq: number } | null = null;
-  const pstats: PredictionStats = { edits: { made: 0, checked: 0, corrected: 0 }, scrolls: { made: 0, checked: 0, corrected: 0 }, pending: 0 };
+  const pstats: PredictionStats = { recent: [], edits: { made: 0, checked: 0, corrected: 0 }, scrolls: { made: 0, checked: 0, corrected: 0 }, pending: 0 };
 
   const track = (e: DcastEvent): void => {
     if (e[1] === "kf") {
@@ -341,6 +351,8 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         epoch = e[2].epoch;
         ops = [];
         predicted.clear();
+        remoteFocus = null;
+        followedFocus = null;
       }
       remoteVal.clear();
       remoteScroll.clear();
@@ -362,26 +374,48 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     const acked = ops.filter((o) => o.s <= s);
     ops = ops.filter((o) => o.s > s);
     // Corrections: the page's acked value differs from what this viewer predicted.
+    // Edits: at each ack, the value predicted after the last acked op vs the page's value.
+    const lastEdit = new Map<number, EditOp>();
+    for (const o of acked) if (o.k === "edit") lastEdit.set(o.id, o);
+    for (const [id, o] of lastEdit) {
+      pstats.edits.checked++;
+      if (remoteVal.get(id) !== o.pv) {
+        pstats.edits.corrected++;
+        pstats.recent.push({ shown: o.pv, page: remoteVal.get(id) });
+        if (pstats.recent.length > 20) pstats.recent.shift();
+      }
+    }
+    // Scrolls: once a scroller has nothing pending, its predicted offset vs the page's.
     const seen = new Set<string>();
     for (const o of acked) {
       const key = `${o.k}:${o.id}`;
-      if (seen.has(key) || ops.some((x) => x.k === o.k && x.id === o.id)) continue;
+      if (o.k !== "scroll" || seen.has(key) || ops.some((x) => x.k === o.k && x.id === o.id)) continue;
       seen.add(key);
-      const st = o.k === "edit" ? pstats.edits : pstats.scrolls;
       const want = predicted.get(key);
       if (want === undefined) continue;
-      st.checked++;
-      const got = o.k === "edit" ? remoteVal.get(o.id) : JSON.stringify((remoteScroll.get(o.id) ?? [0, 0]).map(Math.round));
-      if (got !== want) st.corrected++;
+      pstats.scrolls.checked++;
+      if (JSON.stringify((remoteScroll.get(o.id) ?? [0, 0]).map(Math.round)) !== want) pstats.scrolls.corrected++;
       predicted.delete(key);
     }
-    // Focus follows the page once nothing is pending.
-    if (!ops.length && remoteFocus !== null && composingId === null) {
-      const rd = mountEl.querySelector("iframe")?.contentDocument;
-      const active = rd?.activeElement;
-      const want = rnode(remoteFocus) as HTMLElement | null;
-      if (rd && active && active !== rd.body && want && active !== want && predictable(want)) want.focus({ preventScroll: true });
-    }
+    followFocus();
+  };
+
+  // Editing focus is page state: once nothing is pending, the replica's editing focus is the
+  // page's focused element if typing there is predicted, otherwise the offscreen keyboard.
+  let followedFocus: number | null = null;
+  let keyboard: HTMLElement | null = null;
+  const followFocus = (): void => {
+    if (ops.length || composingId !== null || remoteFocus === followedFocus || !hasControl) return;
+    const rd = mountEl.querySelector("iframe")?.contentDocument;
+    if (!rd) return;
+    const want = remoteFocus === null ? null : (rnode(remoteFocus) as HTMLElement | null);
+    // The focused element may land in a later frame than the focus change: retry until then.
+    if (remoteFocus !== null && !want) return;
+    followedFocus = remoteFocus;
+    const active = rd.activeElement;
+    if (want && predictable(want)) {
+      if (active !== want) want.focus({ preventScroll: true });
+    } else if (predictable(active)) keyboard?.focus({ preventScroll: true });
   };
 
   /** Sets every predicted property to the page's value plus the ops not acked yet. */
@@ -398,12 +432,13 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         let v = remoteVal.get(id) ?? (mine[0] as EditOp | undefined)?.base ?? el.value;
         let caret = -1;
         for (const o of mine as EditOp[]) {
-          const at = Math.min(o.at, v.length);
-          v = v.slice(0, at) + o.ins + v.slice(at + o.del);
-          caret = o.caret;
+          const at = Math.max(0, v.length - o.tail - o.del);
+          v = v.slice(0, at) + o.ins + v.slice(Math.min(v.length, at + o.del));
+          caret = at + o.ins.length;
         }
         if (el.value !== v) {
-          const focused = el.ownerDocument.activeElement === el;
+          const root = el.getRootNode() as Document | ShadowRoot;
+          const focused = root.activeElement === el;
           const [a, b] = [el.selectionStart ?? v.length, el.selectionEnd ?? v.length];
           el.value = v;
           if (focused) {
@@ -465,6 +500,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       ackNext = null;
     }
     if (touched.size || ops.length) reconcile(touched);
+    followFocus();
   };
 
   const onFrame = async (data: ArrayBuffer, arrived: number): Promise<void> => {
@@ -478,12 +514,18 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       const n = p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24);
       const h = JSON.parse(new TextDecoder().decode(p.subarray(4, 4 + n))) as { hash: string; mime: string; off: number; total: number };
       const data = p.subarray(4 + n);
+      if (!assetFirst.has(h.hash)) assetFirst.set(h.hash, arrived);
+      // Pacing: tell the server what arrived, so it keeps only a window of bytes in flight.
+      assetBytes += data.length;
+      send(enc(GOT, { n: assetBytes }));
       let a = partial.get(h.hash);
       if (!a) partial.set(h.hash, (a = { mime: h.mime, buf: new Uint8Array(h.total), got: 0 }));
       a.buf.set(data, h.off);
       a.got += data.length;
       if (a.got >= h.total) {
         partial.delete(h.hash);
+        trace.assets.push({ hash: h.hash, bytes: h.total, first: assetFirst.get(h.hash) ?? arrived, done: arrived });
+        if (trace.assets.length > 300) trace.assets.shift();
         const blob = new Blob([a.buf as BlobPart], { type: a.mime });
         addAsset(h.hash, blob);
         if (db && !cached.has(h.hash)) {
@@ -584,6 +626,8 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       // Opening frame: what we have, so the server sends only what is missing.
       const have = [...new Set([...cached, ...assetUrls.keys()])].slice(-4096);
       s.send(enc(RESUME, { lastSeq: lastSeq >= 0 ? lastSeq : null, have }));
+      assetBytes = 0;
+      send(enc(GOT, { n: 0 }));
       send(enc(PING, { clientTime: wallNow() }));
     };
     s.onmessage = (m) => {
@@ -657,6 +701,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     kb.spellcheck = false;
     Object.assign(kb.style, { position: "absolute", left: "0", top: "0", width: "1px", height: "1px", opacity: "0", border: "0", padding: "0", resize: "none", pointerEvents: "none" });
     mountEl.appendChild(kb);
+    keyboard = kb;
 
     // Replica events are in the replica's CSS px, which are the page's (same viewport).
     let move: { x: number; y: number; buttons: number; mods: number } | null = null;
@@ -823,7 +868,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         while (p < from.length && p < to.length && from[p] === to[p]) p++;
         let q = 0;
         while (q < from.length - p && q < to.length - p && from[from.length - 1 - q] === to[to.length - 1 - q]) q++;
-        ops.push({ k: "edit", s, id, at: p, del: from.length - p - q, ins: to.slice(p, to.length - q), caret: el.selectionStart ?? p, base: remoteVal.get(id) ?? from });
+        ops.push({ k: "edit", s, id, tail: q, del: from.length - p - q, ins: to.slice(p, to.length - q), base: remoteVal.get(id) ?? from, pv: to });
         pstats.edits.made++;
         reconcile();
       };
@@ -923,7 +968,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       live = false;
       base.pause();
     },
-    trace: () => ({ inputs: [...trace.inputs], frames: [...trace.frames] }),
+    trace: () => ({ inputs: [...trace.inputs], frames: [...trace.frames], assets: [...trace.assets] }),
     predictionStats: () => JSON.parse(JSON.stringify(pstats)),
     liveStats: (): LiveStats => {
       const now = wallNow();

@@ -5,6 +5,7 @@ mod export;
 mod mcp;
 mod play;
 mod stream;
+#[cfg(feature = "stream")]
 mod live;
 mod session;
 
@@ -90,6 +91,7 @@ enum Commands {
     /// Start local preview server with live-reload SSE
     Play(PlayArgs),
     /// Drive a headless browser from a normal tab: live stream + viewer page with a URL bar
+    #[cfg(feature = "stream")]
     Live(LiveCmdArgs),
     /// Verify structural invariants, sanitization, and optional live headless Chrome replay
     Verify(VerifyArgs),
@@ -451,6 +453,7 @@ struct ExportArgs {
     crop_pad: u32,
 }
 
+#[cfg(feature = "stream")]
 #[derive(Args)]
 struct LiveCmdArgs {
     /// Start URL (default https://example.com)
@@ -610,6 +613,7 @@ async fn run(cli: Cli, cfg: CliConfig, json_mode: bool) -> Result<(), CliError> 
         Commands::Inspect(args) => cmd_inspect(args, json_mode),
         Commands::Export(args) => cmd_export(args, force, quiet, json_mode).await,
         Commands::Play(args) => cmd_play(args).await,
+        #[cfg(feature = "stream")]
         Commands::Live(a) => {
             live::run(live::LiveArgs {
                 url: a.url,
@@ -846,6 +850,8 @@ async fn cmd_rec(
         headless: !args.headed,
         // A viewer can drive the page (takeover): read changes as soon as possible.
         read_pacing: if args.control_token.is_some() { domcast_cdp::ReadPacing::INTERACTIVE } else { domcast_cdp::ReadPacing::RELAXED },
+        // The controller predicts each wheel input's final offset: land there at once.
+        smooth_scroll: args.control_token.is_none(),
         ..Default::default()
     }, tap)
     .await

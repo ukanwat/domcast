@@ -190,25 +190,50 @@ async fn handle(tcp: TcpStream, opts: Arc<ServerOpts>, hub: Arc<Mutex<Hub>>, con
         }
     });
 
-    // Acks: after the latest dispatched input the page gets one rendering opportunity, then
-    // the next state read acks it. Only the newest pending seq is settled (older ones are
-    // covered by it), so a burst of input never builds a backlog here.
-    let (settle_tx, mut settle_rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
-    let settle_hub = hub.clone();
-    let settle_control = control.clone();
-    let settle_id = client.id;
-    let settler = tokio::spawn(async move {
-        while let Some(mut s) = settle_rx.recv().await {
-            while let Ok(next) = settle_rx.try_recv() {
-                s = next;
+    // Input dispatch. Everything queued is dispatched together (never a backlog), with state
+    // reads paused, so each read is wholly before or after it. After input whose effect is
+    // predicted the page gets to react (frame, tasks, frame) before reads resume; the first
+    // read after that acks the batch's last seq, and its frame shows that input's effect.
+    let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel::<(Option<u64>, Vec<Input>, f64)>();
+    let disp_hub = hub.clone();
+    let disp_control = control.clone();
+    let disp_client = client.clone();
+    let dispatcher = tokio::spawn(async move {
+        while let Some(first) = input_rx.recv().await {
+            let mut batch = vec![first];
+            while let Ok(more) = input_rx.try_recv() {
+                batch.push(more);
             }
-            let Some(ctl) = settle_control.get() else { continue };
-            let begun = match tokio::time::timeout(Duration::from_millis(500), ctl.settle()).await {
-                Ok(b) => b,
-                Err(_) => continue,
-            };
-            settle_hub.lock().unwrap().settled(settle_id, s, begun);
-            ctl.request_read().await;
+            let Some(ctl) = disp_control.get() else { continue };
+            ctl.pause_reads().await;
+            let mut react = false;
+            let mut last = None;
+            for (seq, inputs, recv) in batch {
+                for input in inputs {
+                    // Inputs whose effect a viewer predicts (keys that type or delete, text,
+                    // wheel) wait for the page's reaction; moves, clicks and key-ups do not.
+                    react |= match &input {
+                        Input::Key { t, .. } => t != "keyUp",
+                        Input::Text { .. } | Input::Wheel { .. } => true,
+                        Input::Mouse { .. } => false,
+                    };
+                    if let Ok((method, params)) = input.to_cdp() {
+                        let _ = ctl.cdp(method, params).await;
+                    }
+                }
+                if let Some(s) = seq {
+                    disp_client.push_urgent(frame::encode_json(frame::INPUT_TIMING, 0, &json!({ "s": s, "recv": recv, "disp": wall_ms() })));
+                    last = Some(s);
+                }
+            }
+            if react {
+                let _ = tokio::time::timeout(Duration::from_millis(150), ctl.settle()).await;
+            }
+            if let Some(s) = last {
+                let begun = ctl.reads_started().await;
+                disp_hub.lock().unwrap().settled(disp_client.id, s, begun);
+            }
+            ctl.resume_reads().await;
         }
     });
 
@@ -255,6 +280,10 @@ async fn handle(tcp: TcpStream, opts: Arc<ServerOpts>, hub: Arc<Mutex<Hub>>, con
                 let h: Have = frame::decode_json(p).unwrap_or_default();
                 client.have(h.have);
             }
+            frame::GOT => {
+                let v: Value = frame::decode_json(p).unwrap_or(json!({}));
+                client.got(v["n"].as_u64().unwrap_or(0) as usize);
+            }
             frame::WANT => {
                 let v: Value = frame::decode_json(p).unwrap_or(json!({}));
                 let want: Vec<String> = v["want"].as_array().map(|a| a.iter().filter_map(|h| h.as_str().map(String::from)).collect()).unwrap_or_default();
@@ -294,40 +323,34 @@ async fn handle(tcp: TcpStream, opts: Arc<ServerOpts>, hub: Arc<Mutex<Hub>>, con
             }
             frame::INPUT => {
                 let recv = wall_ms();
-                let numbered = |p: &[u8]| frame::decode_json::<Value>(p).ok().and_then(|v| v.get("s").and_then(Value::as_u64));
-                if hub.lock().unwrap().controller() != Some(client.id) {
-                    // Not applied, but acked: a viewer that lost control drops its predictions.
-                    if let Some(s) = numbered(p) {
-                        hub.lock().unwrap().settled(client.id, s, 0);
-                    }
-                    continue;
-                }
-                let Some(ctl) = control.get() else { continue };
                 // `{s, in: [...]}` (numbered) or a bare input / array of inputs.
                 let (seq, raw) = match frame::decode_json::<Value>(p) {
                     Ok(Value::Object(mut o)) if o.contains_key("in") => (o.get("s").and_then(Value::as_u64), o.remove("in").unwrap_or(Value::Null)),
                     Ok(v) => (None, v),
                     Err(_) => (None, Value::Null),
                 };
+                if hub.lock().unwrap().controller() != Some(client.id) {
+                    // Not applied, but acked: a viewer that lost control drops its predictions.
+                    if let Some(s) = seq {
+                        hub.lock().unwrap().settled(client.id, s, 0);
+                    }
+                    continue;
+                }
                 let inputs: Vec<Input> = match raw {
                     Value::Array(a) => a.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect(),
                     Value::Null => Vec::new(),
                     v => serde_json::from_value(v).ok().into_iter().collect(),
                 };
-                for input in inputs {
-                    if let Ok((method, params)) = input.to_cdp() {
-                        let _ = ctl.cdp(method, params).await;
-                    }
-                }
-                if let Some(s) = seq {
-                    client.push_urgent(frame::encode_json(frame::INPUT_TIMING, 0, &json!({ "s": s, "recv": recv, "disp": wall_ms() })));
-                    let _ = settle_tx.send(s);
-                }
+                let _ = input_tx.send((seq, inputs, recv));
             }
             _ => {}
         }
     }
-    settler.abort();
+    dispatcher.abort();
+    // The dispatcher may have stopped with reads paused.
+    if let Some(ctl) = control.get() {
+        ctl.resume_reads().await;
+    }
     close(&hub, &client.id, &control, writer, pinger).await;
 }
 

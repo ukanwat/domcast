@@ -66,6 +66,9 @@ struct Lanes {
     assets: VecDeque<Asset>,
     /// The last write was a frame: a waiting asset chunk goes next.
     last_frame: bool,
+    /// Asset bytes written, and acknowledged by the viewer (`GOT`; `None` = not paced).
+    asset_sent: usize,
+    asset_got: Option<usize>,
     asset_off: usize,
     /// Hashes the viewer has (sent on this connection, or announced with HAVE).
     sent: HashSet<String>,
@@ -130,11 +133,13 @@ impl Client {
             l.last_frame = true;
             return Poll::Send(f.bytes);
         }
-        if let Some(a) = l.assets.front().cloned() {
+        let window_open = l.asset_got.is_none_or(|got| l.asset_sent.saturating_sub(got) < frame::ASSET_WINDOW);
+        if window_open && let Some(a) = l.assets.front().cloned() {
             l.last_frame = false;
             let off = l.asset_off;
             let chunk = frame::asset_chunk(0, &a.hash, &a.mime, &a.bytes, off);
             l.asset_off = (off + frame::CHUNK).min(a.bytes.len());
+            l.asset_sent += l.asset_off - off;
             if l.asset_off >= a.bytes.len() {
                 l.assets.pop_front();
                 l.asset_off = 0;
@@ -178,6 +183,12 @@ impl Client {
 
     pub fn is_joined(&self) -> bool {
         self.joined.load(Ordering::Acquire)
+    }
+
+    /// The viewer has received `n` asset bytes: more may be sent.
+    pub fn got(&self, n: usize) {
+        self.lanes.lock().unwrap().asset_got = Some(n);
+        self.notify.notify_one();
     }
 
     /// Forgets queued assets, except the one being chunked.
@@ -976,6 +987,30 @@ mod tests {
             total += data.len();
         }
         assert_eq!(total, big.len());
+    }
+
+    #[test]
+    fn paced_viewers_keep_a_window_of_asset_bytes_in_flight_and_frames_pass() {
+        let (mut hub, c) = joined_hub();
+        drain(&c);
+        c.got(0);
+        hub.publish(&[kf(0, mk_frame(page(""), vec![], vec![]))]);
+        drain(&c);
+        let big = vec![1u8; frame::ASSET_WINDOW * 2];
+        hub.add_asset("00000000000000cc".into(), "video/mp4".into(), big);
+        hub.publish(&[DcastEvent::new(
+            1,
+            EventPayload::Mut(MutEvent { epoch: 1, attr: vec![(3, "src".into(), Some("dcast://a/00000000000000cc".into()))], ..Default::default() }),
+        )]);
+        let got = drain(&c);
+        let sent: usize = got.iter().filter(|f| f.0 == frame::ASSET).map(|f| decode_asset(&f.2).unwrap().1.len()).sum();
+        assert_eq!(sent, frame::ASSET_WINDOW, "stops at the window");
+        assert!(got.iter().any(|f| f.0 == frame::EVENTS), "frames are not held by the window");
+        hub.publish(&[mutation(2, 50, "x")]);
+        assert_eq!(types(&drain(&c)), vec![frame::EVENTS], "a new frame goes while assets wait");
+        c.got(sent);
+        let rest: usize = drain(&c).iter().filter(|f| f.0 == frame::ASSET).map(|f| decode_asset(&f.2).unwrap().1.len()).sum();
+        assert_eq!(rest, frame::ASSET_WINDOW, "acknowledged bytes open the window again");
     }
 
     #[test]

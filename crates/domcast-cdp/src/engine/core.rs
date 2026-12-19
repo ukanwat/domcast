@@ -383,6 +383,7 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     synth: SynthIds,
     shown: Option<Shown>,
     read: Option<ReadInFlight>,
+    reads_paused: bool,
     dirty_since: Option<u64>,
     last_read_end: u64,
     stats: ReadStats,
@@ -496,6 +497,7 @@ impl<S: EventSink> RecorderEngine<S> {
             synth: SynthIds::default(),
             shown: None,
             read: None,
+            reads_paused: false,
             dirty_since: Some(0),
             last_read_end: 0,
             stats: ReadStats::default(),
@@ -1354,7 +1356,7 @@ impl<S: EventSink> RecorderEngine<S> {
     /// Starts a state read if one is due: a trigger has waited out the pacing, or the
     /// heartbeat is due.
     fn due_read(&mut self, now_ms: u64) -> Vec<CdpCommand> {
-        if self.read.is_some() {
+        if self.read.is_some() || self.reads_paused {
             return Vec::new();
         }
         let pace = self.opts.read_pacing;
@@ -1553,6 +1555,18 @@ impl<S: EventSink> RecorderEngine<S> {
         for (id, x, y) in scrolls {
             self.push(t, EventPayload::Scr(ScrEvent { epoch, id, x, y }));
         }
+    }
+
+    /// While paused no state read starts (changes are still noted and read on resume). A host
+    /// that acts on the page (e.g. dispatches input) can pause, wait until
+    /// [`read_in_flight`](Self::read_in_flight) is false, act, and resume: every read is then
+    /// wholly before or wholly after its action.
+    pub fn set_reads_paused(&mut self, paused: bool) {
+        self.reads_paused = paused;
+    }
+
+    pub fn read_in_flight(&self) -> bool {
+        self.read.is_some()
     }
 
     /// The host knows the page may have changed (e.g. it dispatched input): read soon, under

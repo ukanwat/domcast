@@ -66,9 +66,9 @@ Every frame is `[u8 type][u32 seq LE][payload]`. Payload is gzip JSON (events/me
 
 ## Local-first replica: rules and invariants (22 Dec)
 
-The viewer holds a real DOM replica of the page. The remote page is the only source of truth for page state. The replica may show two things the remote has not confirmed yet: effects that change no page state (Tier A, built), and predictions of state under one reconciliation rule (Tier B, designed here and not built until approved).
+The viewer holds a real DOM replica of the page. The remote page is the only source of truth for page state. The replica may show two things the remote has not confirmed yet: effects that change no page state (Tier A), and predictions of state under one reconciliation rule (Tier B). Both are built.
 
-### Tier A: local effects that change no page state (built)
+### Tier A: local effects that change no page state
 These need no reconciliation, because the remote page never has to agree with them:
 - **The OS cursor.** In live mode the replica takes the viewer's real pointer (renderer option `localPointer`, which only the live module sets; files replay the recorded hover/active states as before). The cursor is the viewer's own, always visible. Its shape comes from the replica's computed `cursor` style, because the browser engine applies the page's CSS natively.
 - **`:hover` and `:active`.** These come natively from the local pointer. In `localPointer` mode the renderer doesn't apply the recorded hover/active sets. Live streams never rewrite pseudo-classes. `:focus` stays the remote's: page JS moves focus, so focus is page state.
@@ -86,7 +86,7 @@ These need no reconciliation, because the remote page never has to agree with th
 
 **Refresh keyframes arrive as diffs.** The engine's periodic keyframe of the document viewers already show reaches them as the events that turn the current state into it. The hub checks that those events reproduce the keyframe exactly; if they don't, it sends the keyframe. So the replica is updated in place, and local hover, selection and scroll survive. Joining viewers still get a keyframe, and the file keeps the engine's keyframes.
 
-### Tier B: local prediction of state (design; awaiting OK)
+### Tier B: local prediction of state
 
 **1. What is predicted, and why each is safe.** Only what the browser engine decides on its own, without page JS, plus typing, which is predicted but always reconciled:
 | Interaction | Predicted effect | Why it is safe |
@@ -99,10 +99,21 @@ Tier A's local effects stay as they are.
 
 **2. The reconciliation rule (mosh/SSP).**
 - *Seq.* Every input frame carries a monotonic seq per connection (already on the wire in Tier A: `INPUT {s, in}`).
-- *Ack.* The server stamps every state frame with `ack`: the highest seq whose processing finished before the state read that produced the frame **started**. "Processed" means dispatched to the page, or rejected (for example, sent by someone who isn't the controller). The server learns read starts through a general engine seam: a read counter in `ReadStats` that it samples when it dispatches.
+- *Ack.* Every state read sits wholly before or wholly after each input:
+  - The server dispatches input with reads paused (`set_reads_paused`, after any in-flight read finishes). Everything queued is dispatched as one batch.
+  - For input whose effect is predicted (keys that type or delete, text, wheel), the server then waits for the page to react: its next frame, the tasks it queued (frameworks schedule re-renders as tasks), and the frame that paints them. That's about 33 ms, capped at 150 ms.
+  - Then it resumes reads. The batch's last seq is acked by the first read that begins afterwards (`ReadStats::started` names reads, and `on_read_result` brackets each read's events).
+  - That read's events go out as one `EVENTS` frame, preceded by `ACK {s, seq}` naming it, so the viewer applies the state and the ack together. A read that changed nothing gets `ACK {s, seq: null}`, applied at once.
+  - Inputs that are rejected (from a viewer that doesn't hold control) are acked too.
 - *Ops.* A prediction is `(seq, op)`, where `op` is a pure, total function on page state. It names its target by `(epoch, node id)` and is a no-op when the target is missing or isn't editable or scrollable.
+  - An edit is the splice between the value before and after the replica's own native edit. It is anchored by the number of characters after it, so typing at the end stays at the end whatever the base value is.
+  - A scroll is a delta on the scroller the engine would pick.
 - *Rule.* On every state frame F with ack A, the pending list drops every prediction with seq ≤ A, and the replica is set to `F.state ⊕ op_{s1} ⊕ op_{s2} ⊕ …` for the remaining seqs in order. Predicted properties are always recomputed from the remote value, never from the previous replica. The live module keeps the last remote value of every predicted property (input value and selection, scroll offsets) from the events it applies, so "set to remote, then re-apply" touches only those properties.
 - *Convergence.* When input stops at seq N, the server processes N within one dispatch. The next read starts after that and carries ack ≥ N, and a read happens at least once per heartbeat (1 s), even on a static page. Then the pending list is empty and replica = F.state exactly. Between inputs the replica is always "remote state plus my unconfirmed inputs". There's no accumulated drift, because predictions never compound on earlier predictions, only on remote state. Each property is either the remote value or a pure function of it.
+
+**Why reads pause.** Without the pause, a read can run between an input's dispatch and its ack. That read already shows the typed character while the op is still pending, so re-applying the op shows it twice. We measured exactly this on Wikipedia and on the test page ("aa1b", "loccal") before the pause existed. With the pause, the remote base for any pending op never already contains that op's effect.
+
+**Editing focus follows the page.** Focus is page state. Once nothing is pending and the page's focused element changed, the replica focuses the same element if typing there is predicted; otherwise it moves focus to the offscreen keyboard. If that element hasn't arrived yet in the replica, it retries on the next frame. This covers pages that swap in a new input on focus (Wikipedia's search, GitHub's search dialog).
 
 **3. Edge cases, all covered by the same rule:**
 - **Page JS cancels a key or rewrites typed text** (masks, maxlength in JS, uppercase). The prediction shows the default effect until its ack. The acked frame carries the page's value, and since the op is dropped, the replica shows the remote value. The cost is at most one RTT of a wrong character, never a permanent one.
@@ -128,3 +139,44 @@ Tier A's local effects stay as they are.
 - *IME.* Composition doesn't change the replica's value; the committed text is predicted once.
 - *Selection.* Selected nodes are removed by a remote diff, with no exception and a native selection fallback.
 - *Hover.* An element under the stationary pointer is moved away remotely, and `:hover` is cleared in the replica.
+
+### Measured on the real link (Daytona eu-central-fra-1 → headless Chrome on a Mac in India, RTT ≈ 155 ms, 22 Dec)
+
+Harness: a headless Chrome on the Mac drives the viewer tab with CDP `Input.*` (no synthetic OS input). The time is from the input to the effect being visible in the replica, checked every animation frame.
+- **Before** = feat/stream merged with feat/rust-cdp-cli.
+- **A** = Tier A only.
+- **A+B** = final build.
+
+Hover, menu, typing, backspace and scroll use 15 reps; navigation uses 8, with 12 fresh 145 KB images per page.
+
+| ms, p50 / p95 | before | A | A+B |
+|---|---|---|---|
+| CSS `:hover` | never shown (15/15 fail) | 9.8 / 15 | 0.3 / 15.9 |
+| JS menu (mouseenter) | 231 / 250 | 169 / 196 | 181 / 797 |
+| typing echo | 217 / 249 | 164 / 169 | 0.5 / 13.9 |
+| Backspace in a search box | 216 / 248 | 166 / 367 | 0.6 / 15.9 |
+| wheel scroll (document) | 237 / 294 | 187 / 486 | 3.0 / 34 |
+| wheel scroll (nested scroller) | – | – | 2.6 / 15 |
+| click → new page, first paint | 1579 / 2575 | 1714 / 4156 | 391 / 1259 |
+| click → new page, all visible images | 1579 / 2575 | 7785 / 16189 | 3145 / 14197 |
+
+**Stages for the A+B build** (p50, ms):
+- *JS menu:* input up 77, CDP dispatch 2.3, read 7.6, frame down 80, apply 0.1, paint 8.
+- *Typing:* the remote confirmation arrives in about 2×one-way + 36 ms (read stage 36 ms, including the 33 ms reaction wait). The echo itself is local.
+
+**How Tier A got to "RTT + read":**
+- *Engine read cadence.* The read stage was 55–240 ms on a debug build and about 80 ms on a release build with `RELAXED` pacing (30 ms coalesce, 50 ms minimum gap, 50 ms host tick). It's 7–10 ms with `INTERACTIVE`. A state read of the test page costs 5–15 ms, so a gap of 1× the last read's cost keeps reads under half the page's time.
+
+**Prediction corrections** (an ack whose page value differs from what the viewer showed; every final value equals the page's):
+| page | edits | checked | corrected | why |
+|---|---|---|---|---|
+| Wikipedia search (Main Page) | 20 | 8 | 0 | – |
+| GitHub search | 12 | 12 | 6 | the page dropped the keys typed while its search dialog was opening; the prediction was rolled back to the page's value |
+| React controlled input with a phone formatter | 10 | 10 | 6 | every digit that reformats |
+| uppercase mask (`input` handler) | 11 | 11 | 11 | every lowercase key, visible for about one RTT |
+| digit veto (`keydown` preventDefault) | 6 | 6 | 5 | the vetoed digits and the keys typed on top of them before their ack |
+| wheel scroll (test page) | 30 | 30 | 0 | – |
+
+**Open:**
+- Visible images after navigation have a long tail: the first reps took 5–12 s, the later ones 1.4–2.9 s. Asset bursts themselves arrive at about 1.2 MB/s, with 384 KB in flight. The tail isn't root-caused yet.
+- The menu's p95 (797 ms) comes from sporadic frame delays on the link ("down" p95 708).

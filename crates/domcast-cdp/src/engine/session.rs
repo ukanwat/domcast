@@ -97,6 +97,18 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
         let _ = self.execute(cmds).await;
     }
 
+    /// See [`RecorderEngine::set_reads_paused`]. Resuming also asks for a read.
+    pub async fn set_reads_paused(&self, paused: bool) {
+        self.engine.lock().await.set_reads_paused(paused);
+        if !paused {
+            self.request_read().await;
+        }
+    }
+
+    pub async fn read_in_flight(&self) -> bool {
+        self.engine.lock().await.read_in_flight()
+    }
+
     /// Asks for a state read soon (see [`RecorderEngine::request_read`]).
     pub async fn request_read(&self) {
         let now = self.now_ms();

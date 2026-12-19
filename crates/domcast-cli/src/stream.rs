@@ -3,6 +3,7 @@
 
 use crate::error::CliError;
 use domcast_opt::PatchSpec;
+#[cfg(feature = "stream")]
 use domcast_stream::{LiveStream, StreamOpts, StreamTap};
 use std::net::SocketAddr;
 use std::path::Path;
@@ -42,6 +43,7 @@ pub fn read_rules(path: &Path) -> Result<PatchSpec, CliError> {
     })
 }
 
+#[cfg(feature = "stream")]
 pub async fn start(args: Args<'_>) -> Result<(LiveStream, StreamTap), CliError> {
     let addr = parse_addr(args.addr, args.token.is_some())?;
     if args.token.is_none() && !addr.ip().is_loopback() {
@@ -58,6 +60,51 @@ pub async fn start(args: Args<'_>) -> Result<(LiveStream, StreamTap), CliError> 
     LiveStream::new(opts)
         .await
         .map_err(|e| CliError::bad_args("STREAM_START_FAILED", e.to_string(), "Pick another --stream port."))
+}
+
+/// Built without the `stream` feature: `--stream` reports that instead of streaming.
+#[cfg(not(feature = "stream"))]
+pub async fn start(args: Args<'_>) -> Result<(NoStream, NoStream), CliError> {
+    parse_addr(args.addr, args.token.is_some())?;
+    let _ = (args.control_token, args.redact);
+    Err(CliError::bad_args(
+        "STREAM_UNAVAILABLE",
+        "this domcast was built without the `stream` feature",
+        "Rebuild with `--features stream` (on by default).",
+    ))
+}
+
+/// Stands in for the stream types when the feature is off; it has no values.
+#[cfg(not(feature = "stream"))]
+pub enum NoStream {}
+
+#[cfg(not(feature = "stream"))]
+impl NoStream {
+    pub fn set_control<T>(&self, _: T) {
+        match *self {}
+    }
+    pub fn viewer_url(&self) -> String {
+        match *self {}
+    }
+    pub async fn drain(&self, _: std::time::Duration) {
+        match *self {}
+    }
+    pub fn stats(&self) -> serde_json::Value {
+        match *self {}
+    }
+}
+
+#[cfg(not(feature = "stream"))]
+impl domcast_cdp::engine::Tap for NoStream {
+    fn on_event(&mut self, _: domcast_format::DcastEvent) -> Vec<domcast_format::DcastEvent> {
+        match *self {}
+    }
+    fn on_asset(&mut self, _: &str, _: &str, _: &[u8]) -> Vec<domcast_format::DcastEvent> {
+        match *self {}
+    }
+    fn on_end(&mut self, _: &mut domcast_format::DcastMeta, _: &mut Option<(u32, domcast_format::FrameSnapshot)>) {
+        match *self {}
+    }
 }
 
 #[cfg(test)]

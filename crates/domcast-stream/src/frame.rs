@@ -29,6 +29,13 @@ pub const RESUME: u8 = 0x10;
 pub const HAVE: u8 = 0x11;
 /// C->S `{want: [hash…]}`: assets the viewer needs now, most urgent first (visible ones).
 pub const WANT: u8 = 0x12;
+/// C->S `{n}`: asset bytes received so far on this connection. A viewer that sends it gets
+/// assets paced to [`ASSET_WINDOW`] bytes in flight, so frames never queue behind asset bytes
+/// buffered in sockets and proxies.
+pub const GOT: u8 = 0x13;
+/// Asset bytes in flight per paced viewer: about one bandwidth-delay product of a long link
+/// (2.4 MB/s at 160 ms RTT), so assets use the link while a frame waits at most this much.
+pub const ASSET_WINDOW: usize = 384 * 1024;
 pub const INPUT: u8 = 0x20;
 pub const CONTROL_REQUEST: u8 = 0x21;
 /// Server -> client: who holds control now (`{holder, you}`), sent to every viewer on change.
