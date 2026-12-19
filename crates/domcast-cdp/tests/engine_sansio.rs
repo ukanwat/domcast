@@ -1192,3 +1192,21 @@ fn a_read_racing_a_navigation_never_adds_to_the_old_epoch() {
     let kfs: Vec<u32> = sink.events.iter().filter_map(|e| match &e.payload { EventPayload::Kf(k) => Some(k.epoch), _ => None }).collect();
     assert!(kfs.len() >= 2 && kfs.last() != Some(&old_epoch), "the new document has its own keyframe: {kfs:?}");
 }
+
+/// A redirected resource is the page's under the URL it asked for: `<img src="/raw/logo.svg">`
+/// answered by a redirect to another host keeps its bytes under both URLs (the element's
+/// attribute is the first one). They were kept under the last URL only, so the image was dropped.
+#[test]
+fn a_redirected_response_is_kept_under_every_url_of_its_chain() {
+    let mut page = Page { body: vec![(10, "p", "hello".into())], input_value: String::new() };
+    let mut engine = shown_engine(&mut page);
+    let (from, to) = ("https://github.com/o/r/raw/master/logo.svg", "https://raw.githubusercontent.com/o/r/master/logo.svg");
+    engine.handle_event("Network.requestWillBeSent", &json!({ "requestId": "9", "request": { "url": from } }), 200);
+    engine.handle_event("Network.requestWillBeSent", &json!({ "requestId": "9", "request": { "url": to }, "redirectResponse": { "url": from, "status": 302 } }), 210);
+    engine.handle_event("Network.responseReceived", &json!({ "requestId": "9", "type": "Image", "response": { "url": to, "status": 200, "mimeType": "image/svg+xml" } }), 220);
+    let cmds = engine.handle_event("Network.loadingFinished", &json!({ "requestId": "9" }), 230);
+    answer(&mut engine, &mut page, cmds, 230);
+    let keys: Vec<&str> = engine.sink().assets.iter().map(|a| a.0.as_str()).collect();
+    assert!(keys.contains(&to), "{keys:?}");
+    assert!(keys.contains(&from), "the URL the page asked for has the bytes: {keys:?}");
+}

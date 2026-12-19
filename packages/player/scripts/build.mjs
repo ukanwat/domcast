@@ -24,7 +24,7 @@ const PRIVATE = "jumpMatch runSearch syncAttributes teardown toggleSearch".split
 // build): `this.`, `renderer.` or `opts.` accesses only.
 const RENDERER = (
   "getDoc getViewport getCursor getCurrentMs syncPlaybackState idOf settle reindex gate gated iframe " +
-  "onViewportChange onEmitEvent onLink pointer"
+  "onViewportChange onEmitEvent onLink pointer shown viewTo"
 ).split(" ");
 {
   const srcDir = path.join(root, "src");

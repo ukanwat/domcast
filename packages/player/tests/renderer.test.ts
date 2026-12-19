@@ -92,8 +92,13 @@ describe("DcastRenderer & deterministic seek()", () => {
     });
 
     const player = await createPlayer(mount, { src: doc });
-    const iframe = mount.querySelector("iframe")!;
-    const idoc = iframe.contentDocument!;
+    // Each rebuild from a keyframe is a new document in a new iframe (shown when its gate opens).
+    let iframe = mount.querySelector("iframe")!;
+    let idoc = iframe.contentDocument!;
+    const again = (): void => {
+      iframe = mount.querySelector("iframe:last-of-type")!;
+      idoc = iframe.contentDocument!;
+    };
 
     // t=0 initial keyframe
     expect(idoc.getElementById("title")?.textContent).toBe("Hello World");
@@ -119,16 +124,19 @@ describe("DcastRenderer & deterministic seek()", () => {
 
     // Cross keyframe forward -> epoch 1
     await player.seek(6500);
+    again();
     expect(idoc.getElementById("title")?.textContent).toBe("Page Two Updated");
     expect(iframe.style.colorScheme).toBe("light");
 
     // Backward seek across keyframe boundary -> rebuilds epoch 0 + replays up to 2200ms
     await player.seek(2200);
+    again();
     expect(idoc.getElementById("title")?.textContent).toBe("Step One");
     expect(idoc.getElementById("note")?.textContent).toBe("Added");
 
     // Backward seek within same keyframe -> rebuilds epoch 0 to t=500ms
     await player.seek(500);
+    again();
     expect(idoc.getElementById("title")?.textContent).toBe("Hello World");
     expect(idoc.getElementById("note")).toBeNull();
     expect(idoc.getElementById("cta")?.getAttribute("data-step")).toBeNull();
@@ -352,6 +360,11 @@ describe("DcastRenderer & deterministic seek()", () => {
     await player.seek(2000);
     expect(mockAnim.currentTime).toBe(2000);
 
+    // A backward seek rebuilds from the keyframe into a new document (a new iframe): the same
+    // animation there is timed the same way.
+    await player.seek(1450);
+    (mount.querySelector("iframe:last-of-type")!.contentDocument as Document & { getAnimations: () => Animation[] }).getAnimations = () => [mockAnim];
+    mockAnim.currentTime = 0;
     await player.seek(1450);
     expect(mockAnim.currentTime).toBe(1450);
 

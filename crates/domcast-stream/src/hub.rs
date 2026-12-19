@@ -130,6 +130,16 @@ struct Lanes {
 const SMALL_FRAME: usize = 16 * 1024;
 
 impl Lanes {
+    /// The part-sent asset at the front leaves it, keeping where it was.
+    fn set_aside(&mut self) {
+        if self.asset_off > 0
+            && let Some(a) = self.assets.front()
+        {
+            self.paused.insert(a.hash.clone(), self.asset_off);
+            self.asset_off = 0;
+        }
+    }
+
     fn now_ms(&mut self) -> f64 {
         self.t0.get_or_insert_with(Instant::now).elapsed().as_secs_f64() * 1000.0
     }
@@ -296,13 +306,13 @@ impl Client {
         self.joined.load(Ordering::Acquire)
     }
 
-    /// Forgets queued assets, except the one being chunked.
+    /// Forgets queued assets; the one being chunked is set aside (it resumes where it was if
+    /// it is queued again).
     fn drop_queued_assets(&self) {
         let mut l = self.lanes.lock().unwrap();
-        let keep = usize::from(l.asset_off > 0);
-        l.assets.truncate(keep);
-        let Lanes { assets, queued, .. } = &mut *l;
-        queued.retain(|h| assets.iter().any(|a| &a.hash == h));
+        l.set_aside();
+        l.assets.clear();
+        l.queued.clear();
     }
 
     /// The viewer needs these assets now, most urgent first: they go to the front of its asset
@@ -314,6 +324,12 @@ impl Client {
     pub fn want(&self, hub: &Mutex<Hub>, hashes: &[String], received: Option<u64>) {
         let hub = hub.lock().unwrap();
         let mut l = self.lanes.lock().unwrap();
+        // What the viewer needs first (its stylesheets, fonts) goes ahead of a part-sent asset
+        // of a later class, as in `queue_assets`.
+        let first = hashes.first().and_then(|h| hub.assets.get(h)).map(|a| layout_class(&a.mime));
+        if first.is_some_and(|c| l.assets.front().is_some_and(|f| layout_class(&f.mime) > c)) {
+            l.set_aside();
+        }
         let keep = usize::from(l.asset_off > 0);
         let mut front = Vec::new();
         let mut missing = Vec::new();
@@ -539,12 +555,9 @@ impl Hub {
                     self.stats.kf_kept += 1;
                 }
                 self.flush_run(&mut run);
-                // Split (visible first) only for a new document: viewers already show this one,
-                // and a part of it would be a state the page never had.
-                let parts = if same_doc { vec![vec![ev.clone()]] } else { crate::split::split_keyframe(ev) };
-                for (i, part) in parts.iter().enumerate() {
-                    self.emit(if i == 0 { frame::KF } else { frame::EVENTS }, part);
-                }
+                // One frame, never split: a part of a keyframe is a state the page never had
+                // (a large one goes in paced pieces, applied once whole).
+                self.emit(frame::KF, std::slice::from_ref(ev));
             } else {
                 run.push(ev.clone());
             }
@@ -565,8 +578,7 @@ impl Hub {
                 acks.insert(c.id, s);
             }
         }
-        // The read's events as frames: one frame, unless a new document's keyframe is split
-        // (visible first: a small keyframe, then its remaining content as adds).
+        // The read's events as one frame (a keyframe in it is whole: see `publish`).
         let mut frames: Vec<Vec<DcastEvent>> = vec![Vec::new()];
         for ev in events {
             if let EventPayload::Kf(kf) = &ev.payload {
@@ -575,18 +587,8 @@ impl Hub {
                     frames.last_mut().expect("one").extend(evs);
                     continue;
                 }
-                let same_doc = self.state.as_ref().is_some_and(|vd| vd.epoch == kf.epoch);
-                if same_doc {
+                if self.state.as_ref().is_some_and(|vd| vd.epoch == kf.epoch) {
                     self.stats.kf_kept += 1;
-                }
-                let parts = if same_doc { vec![vec![ev.clone()]] } else { crate::split::split_keyframe(ev) };
-                if parts.len() > 1 {
-                    if frames.last().is_some_and(|f| f.is_empty()) {
-                        frames.pop();
-                    }
-                    frames.extend(parts);
-                    frames.push(Vec::new());
-                    continue;
                 }
             }
             frames.last_mut().expect("one").push(ev.clone());
@@ -799,10 +801,8 @@ impl Hub {
                 l.queued.insert(h.clone());
                 let class = layout_class(&a.mime);
                 if class < 2 {
-                    if l.asset_off > 0 && l.assets.front().is_some_and(|f| layout_class(&f.mime) > class) {
-                        let (hash, off) = (l.assets[0].hash.clone(), l.asset_off);
-                        l.paused.insert(hash, off);
-                        l.asset_off = 0;
+                    if l.assets.front().is_some_and(|f| layout_class(&f.mime) > class) {
+                        l.set_aside();
                     }
                     let at = l.assets.iter().take_while(|q| layout_class(&q.mime) <= class).count();
                     l.assets.insert(at, a.clone());
@@ -868,19 +868,17 @@ impl Hub {
         }
         let now = Instant::now();
         let mut l = c.lanes.lock().unwrap();
-        // Visible first, as for a new document: a small keyframe, then the rest as adds. All
-        // at the head seq (they are one state).
+        // One keyframe at the head seq, whole (see `publish`).
         // Its stylesheet texts were all published before: their assets are in the store.
         let mut texts = SheetTexts::default();
-        for (i, part) in crate::split::split_keyframe(&kf).iter().enumerate() {
-            let part = on_the_wire(part, &mut texts, |text| {
+        {
+            let part = on_the_wire(std::slice::from_ref(&kf), &mut texts, |text| {
                 Some(DcastArchive::asset_hash(text.as_bytes())).filter(|h| self.assets.contains_key(h))
             });
-            let json = if i == 0 { serde_json::to_string(&part[0]) } else { serde_json::to_string(&part) }.unwrap_or_default();
+            let json = serde_json::to_string(&part[0]).unwrap_or_default();
             let (needs, missing) = self.needs(&json, &part);
             self.queue_assets(&mut l, &needs);
-            let ty = if i == 0 { frame::KF } else { frame::EVENTS };
-            let bytes = Bytes::from(frame::encode_json_bytes(ty, self.seq, json.as_bytes()));
+            let bytes = Bytes::from(frame::encode_json_bytes(frame::KF, self.seq, json.as_bytes()));
             l.frame_bytes += bytes.len();
             l.frames.push_back(Out { bytes, off: 0, needs, at: now, ack: None });
             if !missing.is_empty() {
@@ -1263,8 +1261,10 @@ mod tests {
     }
 
     #[test]
-    fn a_large_keyframe_is_split_for_a_new_document_but_not_for_the_one_shown() {
-        // 400 paragraphs of 300 bytes: well over the first frame's budget.
+    fn a_large_keyframe_is_one_frame_never_a_partial_state() {
+        // 400 paragraphs of 300 bytes (120 KB): sent in paced pieces, applied once whole. Its first
+        // part alone (e.g. a page's header, its body still to come) is a state the page never
+        // painted: on GitHub the replica showed ~100 characters of a 10,000 character page.
         let big = |epoch_text: &str| {
             let kids = (0..400u32).map(|i| el(10 + 2 * i, "p", &[], vec![DomNode::text(11 + 2 * i, epoch_text.repeat(300))])).collect();
             el(1, "html", &[], vec![el(2, "body", &[], kids)])
@@ -1272,7 +1272,8 @@ mod tests {
         let (mut hub, c) = joined_hub();
         hub.publish(&[kf(0, mk_frame(big("a"), vec![], vec![]))]);
         let first = types(&drain(&c));
-        assert!(first.len() > 2 && first[1] == frame::KF && first[2] == frame::EVENTS, "a new document: visible first, {first:?}");
+        assert_eq!(first.iter().filter(|t| **t == frame::KF).count(), 1, "{first:?}");
+        assert!(!first.contains(&frame::EVENTS), "no part of the page after it: {first:?}");
         // Same document, a change no diff can say (the title): one whole keyframe.
         let mut f = mk_frame(big("a"), vec![], vec![]);
         f.title = "other".into();
@@ -1597,6 +1598,43 @@ mod tests {
         });
         let css_hash = DcastArchive::asset_hash(css.as_bytes());
         assert_eq!(order, vec![css_hash, font.to_string(), img.to_string()], "stylesheet, its font, then the image");
+    }
+
+    /// What the viewer's first paint waits for goes ahead of bulk already on its way: a WANT for
+    /// a stylesheet sets aside a part-sent video (it resumes where it was), and a new document
+    /// sets aside the old one's (as a browser abandons the old page's loads).
+    #[test]
+    fn a_part_sent_video_waits_behind_a_wanted_stylesheet_and_a_new_document() {
+        let (mut hub, c) = joined_hub();
+        drain(&c);
+        c.got(0);
+        hub.publish(&[kf(0, mk_frame(page(""), vec![], vec![]))]);
+        let mut seen: usize = drain(&c).iter().map(|f| f.2.len() + 5).sum();
+        c.got(seen);
+        let video = "00000000000000cd";
+        hub.add_asset(video.into(), "video/mp4".into(), vec![1u8; 1024 * 1024]);
+        hub.publish(&[DcastEvent::new(1, EventPayload::Mut(MutEvent { epoch: 1, attr: vec![(3, "src".into(), Some(format!("dcast://a/{video}")))], ..Default::default() }))]);
+        let first = drain(&c);
+        seen += first.iter().map(|f| f.2.len() + 5).sum::<usize>();
+        assert!(first.iter().any(|f| f.0 == frame::ASSET && decode_asset(&f.2).unwrap().0.hash == video), "the video started");
+        let css = "00000000000000c3";
+        hub.add_asset(css.into(), CSS_MIME.into(), vec![b'p'; 4000]);
+        let hub = Mutex::new(hub);
+        c.want(&hub, &[css.into(), video.into()], Some(seen as u64));
+        c.got(seen);
+        let got = drain(&c);
+        seen += got.iter().map(|f| f.2.len() + 5).sum::<usize>();
+        let order: Vec<String> = got.iter().filter(|f| f.0 == frame::ASSET).map(|f| decode_asset(&f.2).unwrap().0.hash).collect();
+        assert_eq!(order.first().map(String::as_str), Some(css), "the stylesheet first: {order:?}");
+        // A new document: the old page's video is set aside.
+        let next = DcastEvent::new(1, EventPayload::Kf(domcast_format::KfEvent { epoch: 2, frame: mk_frame(page(""), vec![], vec![]), extra: Default::default() }));
+        hub.lock().unwrap().publish(&[next]);
+        for _ in 0..4 {
+            c.got(seen);
+            let got = drain(&c);
+            seen += got.iter().map(|f| f.2.len() + 5).sum::<usize>();
+            assert!(!got.iter().any(|f| f.0 == frame::ASSET && decode_asset(&f.2).unwrap().0.hash == video), "no more of the old page's video");
+        }
     }
 
     /// A WANT is authoritative: an asset the hub already sent is sent again (the viewer lost

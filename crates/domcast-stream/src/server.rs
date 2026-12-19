@@ -271,7 +271,7 @@ async fn handle(tcp: TcpStream, opts: Arc<ServerOpts>, hub: Arc<Mutex<Hub>>, con
             let predicted = |input: &Input| match input {
                 Input::Key { t, .. } => t != "keyUp",
                 Input::Text { .. } | Input::Wheel { .. } => true,
-                Input::Mouse { .. } | Input::Choice { .. } | Input::Dialog { .. } => false,
+                Input::Mouse { .. } | Input::Choice { .. } | Input::Value { .. } | Input::Dialog { .. } => false,
             };
             let react = batch.iter().any(|(_, inputs, _)| inputs.iter().any(predicted));
             if react {
@@ -285,6 +285,10 @@ async fn handle(tcp: TcpStream, opts: Arc<ServerOpts>, hub: Arc<Mutex<Hub>>, con
                         crate::control::choose(ctl.as_ref(), *id, *i, v, label).await;
                         continue;
                     }
+                    if let Input::Value { id, v } = &input {
+                        crate::control::set_value(ctl.as_ref(), *id, v).await;
+                        continue;
+                    }
                     if let Ok((method, mut params)) = input.to_cdp() {
                         // Aimed at the node the viewer saw (layout may differ while loading).
                         if let Some(((nx, ny), (dx, dy))) = crate::control::aim(ctl.as_ref(), &input).await {
@@ -296,6 +300,10 @@ async fn handle(tcp: TcpStream, opts: Arc<ServerOpts>, hub: Arc<Mutex<Hub>>, con
                         // Bounded: a page that stops answering must not hold later input.
                         if tokio::time::timeout(Duration::from_secs(2), ctl.cdp(method, params)).await.is_err() {
                             crate::trace(json!({ "ev": "dispatch_timeout", "t": wall_ms(), "method": method }));
+                        }
+                        // A press may have opened a picker the viewer draws itself.
+                        if matches!(&input, Input::Mouse { t, .. } if t != "mouseMoved") {
+                            let _ = tokio::time::timeout(Duration::from_secs(1), crate::control::close_picker(ctl.as_ref())).await;
                         }
                     }
                 }
@@ -451,7 +459,7 @@ async fn handle(tcp: TcpStream, opts: Arc<ServerOpts>, hub: Arc<Mutex<Hub>>, con
                     v => serde_json::from_value(v).ok().into_iter().collect(),
                 };
                 crate::trace(json!({ "ev": "in", "t": recv, "client": client.id, "s": seq,
-                    "k": inputs.iter().map(|i| match i { Input::Mouse { t, .. } | Input::Key { t, .. } => t.as_str(), Input::Wheel { .. } => "wheel", Input::Text { .. } => "text", Input::Choice { .. } => "choice", Input::Dialog { .. } => "dialog" }).collect::<Vec<_>>(),
+                    "k": inputs.iter().map(|i| match i { Input::Mouse { t, .. } | Input::Key { t, .. } => t.as_str(), Input::Wheel { .. } => "wheel", Input::Text { .. } => "text", Input::Choice { .. } => "choice", Input::Value { .. } => "value", Input::Dialog { .. } => "dialog" }).collect::<Vec<_>>(),
                     "q": client.queue_state() }));
                 // A dialog answer goes at once, never behind the dispatch queue: the input that
                 // opened the dialog does not return until the dialog is answered.

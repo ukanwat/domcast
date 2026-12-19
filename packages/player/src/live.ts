@@ -40,6 +40,7 @@ export type LiveInput =
   | { k: "key"; t: "keyDown" | "keyUp" | "rawKeyDown" | "char"; key?: string; code?: string; text?: string; vk?: number; mods?: number; location?: number; commands?: string[] }
   | { k: "text"; text: string }
   | { k: "choice"; id: number; i: number; v: string; label: string }
+  | { k: "value"; id: number; v: string }
   | { k: "dialog"; accept: boolean; text?: string };
 
 export interface LiveOptions extends Omit<PlayerOptions, "src"> {
@@ -294,6 +295,10 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   // A new document is shown once its layout is the page's (stylesheets, fonts in use): the
   // renderer's gate, the same as for files. It is checked again as assets land.
   const gated = (): boolean => !!player?.renderer.gated;
+  // A new document is built out of sight and replaces the one shown when its gate opens: the
+  // input goes to the document shown, the page's state to the newest.
+  const swapping = (): boolean => !!player && player.renderer.iframe !== player.renderer.shown;
+  const shownDoc = (): Document | null | undefined => player?.renderer.shown.contentDocument;
   const styleGate = (): void => {
     player?.renderer.gate();
     // Whatever the gate waits on is asked for (the server may not have sent it with the frame).
@@ -417,7 +422,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   const rnode = (id: number): Node | null => (player ? (player as unknown as { node(i: number): Node | null }).node(id) : null);
   const rid = (n: Node): number | null => (player ? (player as unknown as { nodeId(x: Node): number | null }).nodeId(n) : null);
   const scrollerOf = (id: number): Element | null => {
-    if (id === 0) return (mountEl.querySelector("iframe")?.contentDocument?.scrollingElement as Element | null) ?? null;
+    if (id === 0) return (player?.renderer.getDoc()?.scrollingElement as Element | null) ?? null;
     return rnode(id) as Element | null;
   };
 
@@ -457,7 +462,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   let keyboard: HTMLElement | null = null;
   const followFocus = (): void => {
     if (ops.length || composingId !== null || remoteFocus === followedFocus || !hasControl) return;
-    const rd = mountEl.querySelector("iframe")?.contentDocument;
+    const rd = player?.renderer.getDoc();
     if (!rd) return;
     const want = remoteFocus === null ? null : (rnode(remoteFocus) as HTMLElement | null);
     // The focused element may land in a later frame than the focus change: retry until then.
@@ -656,7 +661,10 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         const evs: DcastEvent[] = type === KF ? [v] : v;
         await ensureAssets(text, evs);
         const superseded = (): boolean => seq < latestKf;
-        await closure(text, superseded);
+        // A new document (and what follows it until it is shown) waits at the renderer's gate,
+        // out of sight: the page shown is not held. Frames of the document shown wait for their
+        // stylesheets and fonts here.
+        if (!(type === KF ? (evs[0][2] as { epoch: number }).epoch !== epoch : swapping())) await closure(text, superseded);
         if (superseded()) break;
         if (t0 === null && type === KF) t0 = wallNow() + offset - evs[0][0];
         append(evs, seq, b.length, type === EVENTS && seq > joinSeq);
@@ -906,6 +914,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   };
   let resizeTimer = 0;
   let resizeObs: ResizeObserver | null = null;
+  let swapObs: MutationObserver | null = null;
   let bindReplica = (): void => {};
   let unbindReplica = (): void => {};
   if (opts.captureInput !== false) {
@@ -952,6 +961,12 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       const el = t as HTMLSelectElement | null;
       return !!el && el.nodeType === 1 && el.tagName === "SELECT" && !el.multiple && el.size <= 1 && !el.disabled;
     };
+    // Inputs whose picker is browser UI (a colour or calendar popup): drawn here, by the
+    // replica's own input; the value chosen goes to the page as input (`value`).
+    const chooser = (t: EventTarget | null): t is HTMLInputElement => {
+      const el = t as HTMLInputElement | null;
+      return !!el && el.nodeType === 1 && el.tagName === "INPUT" && /^(color|date|time|datetime-local|month|week)$/.test(el.type) && !el.disabled && !el.readOnly;
+    };
     const editable = (t: EventTarget | null): boolean => {
       const el = t as HTMLElement | null;
       if (!el || el.nodeType !== 1) return false;
@@ -962,7 +977,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     let pt: { x: number; y: number; down: boolean } | null = null;
     // The page changed under a still pointer: what is under it now is hovered, as in a browser.
     const hoverAt = (): void => {
-      const rd = mountEl.querySelector("iframe")?.contentDocument;
+      const rd = shownDoc();
       if (!pt || !rd) return;
       let el = rd.elementFromPoint?.(pt.x, pt.y) ?? null;
       for (let inner; el?.shadowRoot && (inner = el.shadowRoot.elementFromPoint(pt.x, pt.y)) && inner !== el; ) el = inner;
@@ -976,7 +991,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       while (el && (id = rid(el)) === null) el = el.parentElement ?? ((el.getRootNode() as ShadowRoot).host || null);
       const b = el?.getBoundingClientRect();
       const at = b && b.width > 0 && b.height > 0 && id !== null ? { id, fx: (e.clientX - b.left) / b.width, fy: (e.clientY - b.top) / b.height } : {};
-      now({ k: "mouse", t, x: e.clientX, y: e.clientY, button: buttons[e.button] || "left", buttons: e.buttons, clicks: e.detail || 1, mods: mods(e), ...at });
+      now({ k: "mouse", t, x: e.clientX, y: e.clientY, button: buttons[e.button] || "left", buttons: t === "mouseReleased" ? e.buttons & ~([1, 4, 2][e.button] ?? 0) : e.buttons, clicks: e.detail || 1, mods: mods(e), ...at });
     };
     const key = (t: "keyDown" | "keyUp", keepDefault = false) => (e: KeyboardEvent) => {
       if (!hasControl || e.isComposing || e.keyCode === 229) return;
@@ -1026,7 +1041,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       bound = null;
     };
     bindReplica = (): void => {
-      const rd = mountEl.querySelector("iframe")?.contentDocument;
+      const rd = shownDoc();
       const root = rd?.documentElement ?? null;
       if (!rd || !root || root === bound) return;
       unbindReplica();
@@ -1048,9 +1063,17 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         (e: MouseEvent) => {
           pt = { x: e.clientX, y: e.clientY, down: true };
           player?.renderer.pointer(origin(e), true);
-          // A <select>'s picker is browser UI, never in the page's DOM: the replica's own
-          // select opens the viewer's native picker, and the choice goes to the page.
-          if (!hasControl || picker(origin(e))) return;
+          if (!hasControl) return;
+          // A <select>'s (or a colour or date input's) picker is browser UI, never in the
+          // page's DOM: the replica's own element opens the viewer's native picker, and the
+          // choice goes to the page. The press goes to the page too, at once with its release
+          // (the viewer's picker may swallow the release): focus follows it as in a browser,
+          // so the keyboard reaches that element. The page's own picker is closed (server).
+          if (picker(origin(e)) || chooser(origin(e))) {
+            press("mousePressed", e);
+            press("mouseReleased", e);
+            return;
+          }
           down = true;
           // Native selection and :active stay local. Editing focus only where typing is
           // predicted (text inputs, textareas); other widgets are the page's alone.
@@ -1073,6 +1096,11 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       );
       r("change", (e: Event) => {
         const el = origin(e);
+        if (hasControl && chooser(el)) {
+          const id = rid(el);
+          if (id !== null) now({ k: "value", id, v: el.value });
+          return;
+        }
         if (!hasControl || !picker(el)) return;
         const id = rid(el);
         const o = el.options[el.selectedIndex];
@@ -1161,6 +1189,14 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         if (!hasControl || !predictable(t) || (e as InputEvent).isComposing || composingId !== null) return;
         const b = before.get(t);
         before.delete(t);
+        // A suggestion chosen in the viewer's own list (<datalist>, autofill) replaces the
+        // text: no key typed it, so the page gets it as a select-all and the text.
+        if ((e as InputEvent).inputType === "insertReplacementText") {
+          now({ k: "key", t: "rawKeyDown", key: "a", code: "KeyA", vk: 65, mods: 2, commands: ["selectAll"] });
+          now({ k: "key", t: "keyUp", key: "a", code: "KeyA", vk: 65, mods: 2 });
+          now({ k: "text", text: t.value });
+          editSeq = inputSeq;
+        }
         if (b) record(t, editSeq, b.v);
       });
       let compFrom = "";
@@ -1210,6 +1246,8 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     // Size the remote viewport to this viewer while it holds control.
     if (typeof ResizeObserver !== "undefined") {
       resizeObs = new ResizeObserver(() => {
+        const r = mountEl.getBoundingClientRect();
+        if (hasControl && r.width > 0 && r.height > 0) player?.renderer.viewTo(r.width, r.height);
         clearTimeout(resizeTimer);
         resizeTimer = window.setTimeout(sizeToViewer, 200);
       });
@@ -1218,6 +1256,13 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     controlFns.add(({ you }) => {
       if (you) sizeToViewer();
     });
+    // The shown document changes when the next one's gate opens (its fonts may load later than
+    // any frame): the input follows it.
+    swapObs = new MutationObserver(() => {
+      bindReplica();
+      hoverAt();
+    });
+    swapObs.observe(mountEl, { childList: true, subtree: true });
     bindReplica();
     afterApply = () => {
       bindReplica();
@@ -1318,7 +1363,8 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       if (pendingNav && wallNow() - pendingNav.at > 60_000) pendingNav = null;
       return pendingNav?.url ?? pageUrl;
     },
-    loading: () => !!pendingNav,
+    // Until the new document replaces the old one on screen, as a browser's spinner.
+    loading: () => !!pendingNav || swapping(),
     debugNav: () => ({ pendingNav, epoch }),
     debugAssets: () => ({ missing: assets.missing().map((h) => `${h}:${assetUrls.has(h) ? "have" : "no"}:${assets.isWaited(h) ? "waited" : "unwaited"}`), pendingTexts: assets.pendingTexts(), have: assetUrls.size, gated: gated(), arrivedLog: arrivedLog.slice(-12) }),
     stop: () => nav("stop"),
@@ -1333,6 +1379,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       for (const [t, type, fn] of listeners) t.removeEventListener(type, fn);
       unbindReplica();
       resizeObs?.disconnect();
+      swapObs?.disconnect();
       clearTimeout(resizeTimer);
       ws?.close();
       base.destroy();

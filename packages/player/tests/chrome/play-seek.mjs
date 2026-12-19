@@ -57,7 +57,8 @@ const div = document.createElement("div");
 div.style.cssText = "width:800px;height:500px";
 document.body.appendChild(div);
 const q = await window.domcast.createPlayer(div, { src: b });
-const g = div.querySelector("iframe");
+// The current replay iframe (a rebuild from a keyframe is a new document in a new iframe).
+const g = () => [...div.querySelectorAll("iframe")].pop();
 const dur = p.meta().durationMs;
 r.diffs = [];
 for (let i = 1; i <= ${SAMPLES}; i++) {
@@ -65,7 +66,7 @@ for (let i = 1; i <= ${SAMPLES}; i++) {
   await p.playUntil(t);
   await q.seek(dur);
   await q.seek(t);
-  const a = snap(f.contentDocument), c = snap(g.contentDocument);
+  const a = snap(f.contentDocument), c = snap(g().contentDocument);
   let k = 0;
   while (k < a.length && a[k] === c[k]) k++;
   if (k < a.length || a.length !== c.length) r.diffs.push({ t, play: (a[k] || "").slice(0, 300), seek: (c[k] || "").slice(0, 300) });

@@ -213,7 +213,12 @@ function setElementAttr(
 export class DcastRenderer {
   #rootGutter: number | undefined;
   #bars = "";
-  readonly iframe: HTMLIFrameElement;
+  /** The newest document's iframe (events apply to it), and the one shown. A new document is
+   *  built in its own iframe, out of sight, and replaces the shown one when its gate opens, as a
+   *  browser keeps the old page on screen until the new one can paint (paint holding). */
+  iframe: HTMLIFrameElement;
+  shown: HTMLIFrameElement;
+  readonly #stage: HTMLElement;
   readonly #dcast: DcastDocument;
   readonly #assetUrls: Map<string, string>;
   readonly #resolveUrl: (u: string) => string;
@@ -320,7 +325,8 @@ export class DcastRenderer {
     s.pointerEvents = this.#copyMode || this.#localPointer ? "auto" : "none";
 
     stageEl.appendChild(iframe);
-    this.iframe = iframe;
+    this.#stage = stageEl;
+    this.iframe = this.shown = iframe;
   }
 
   /** Index keyframes appended to `doc.events` since the last call (live streams). */
@@ -352,7 +358,9 @@ export class DcastRenderer {
   }
 
   idOf(node: Node): number | null {
-    return this.#nodeToId.get(node) ?? null;
+    // (A node of the document still shown while the next one is built is no longer the page's.)
+    const id = this.#nodeToId.get(node);
+    return id !== undefined && this.#nodeMap.get(id) === node ? id : null;
   }
 
   query(selector: string): Element | null {
@@ -476,6 +484,8 @@ export class DcastRenderer {
       }
       if (doc.fonts) waits.push(doc.fonts.ready);
     }
+    // The frame is on screen once its document's gate opened (a file's opens once its fonts load).
+    if (this.#gateLoad) waits.push(this.#gateLoad);
     await Promise.all(waits);
     // Fonts and images change layout: offsets a shorter layout clamped now fit.
     this.#applyState();
@@ -513,6 +523,7 @@ export class DcastRenderer {
     this.#injectedStyleEls.clear();
     this.#injectedCss.clear();
     this.iframe.remove();
+    this.shown.remove();
   }
 
   #ensureSafeHead(doc: Document): HTMLHeadElement {
@@ -568,9 +579,14 @@ export class DcastRenderer {
   }
 
   #applyKeyframe(frame: FrameSnapshot): void {
+    if (this.iframe === this.shown) {
+      // (A copy of the shown iframe's element: its sandbox, size, transform; not its document.)
+      const f = this.iframe.cloneNode() as HTMLIFrameElement;
+      f.style.visibility = "hidden";
+      this.#stage.appendChild((this.iframe = f));
+    }
     const doc = this.getDoc();
-    if (!doc) return;
-    this.#renderFrameIntoDocument(doc, frame, true);
+    if (doc) this.#renderFrameIntoDocument(doc, frame, true);
     // A new document: its first paint waits at the gate.
     this.#gateFor = this.#gateLoad = undefined;
     this.gate();
@@ -1467,6 +1483,12 @@ export class DcastRenderer {
     }
   };
 
+  /** The viewer's own window is the page's new viewport (live control): the replica takes it at
+   *  once and reflows, as a browser does; the page's own layout follows. */
+  viewTo(w: number, h: number): void {
+    this.#setViewport({ ...this.#viewport, w, h });
+  }
+
   #setViewport(vp: DcastViewport): void {
     this.#viewport = { ...vp };
     this.iframe.style.width = `${vp.w}px`;
@@ -1579,7 +1601,10 @@ export class DcastRenderer {
       }));
     }
     this.gated = hold;
-    this.iframe.style.visibility = hold ? "hidden" : "";
+    if (!hold && this.shown !== this.iframe) {
+      this.shown.remove();
+      (this.shown = this.iframe).style.visibility = "";
+    }
   }
 
   /** The scrollbar rules reach into shadow trees too (a document's rules do not). */

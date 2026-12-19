@@ -49,9 +49,12 @@ const assetChunk = (hash: string, mime: string, total: number, off: number, data
 };
 const tick = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
+/** The replica iframe on screen (a new document is built in a hidden one until its gate opens). */
+let mount: HTMLElement;
+const visible = (): HTMLIFrameElement | undefined => [...mount.querySelectorAll("iframe")].find((f) => f.style.visibility !== "hidden");
+
 describe("live: stylesheets are render-blocking", () => {
   let blobMock: ReturnType<typeof installBlobUrlMocks>;
-  let mount: HTMLElement;
   beforeEach(() => {
     blobMock = installBlobUrlMocks();
     vi.stubGlobal("WebSocket", FakeSocket);
@@ -86,9 +89,8 @@ describe("live: stylesheets are render-blocking", () => {
     ws.push(frame(0x02, 1, json(kf)));
     const player = await opening;
 
-    const iframe = mount.querySelector("iframe")!;
-    const shown = (): boolean => mount.style.visibility !== "hidden" && iframe.style.visibility !== "hidden";
-    const styleText = (): string => iframe.contentDocument!.querySelector("style:not([data-dc-base])")?.textContent ?? "";
+    const shown = (): boolean => mount.style.visibility !== "hidden" && !!visible();
+    const styleText = (): string => visible()?.contentDocument!.querySelector("style:not([data-dc-base])")?.textContent ?? "";
     // Every animation frame while the stylesheet trickles in: shown means styled.
     let frames = 0;
     let unstyled = 0;
@@ -96,11 +98,13 @@ describe("live: stylesheets are render-blocking", () => {
     const watch = (): void => {
       if (!watching) return;
       frames++;
-      if (shown() && iframe.contentDocument?.getElementById("title") && !styleText().includes("h1{color")) unstyled++;
+      if (shown() && hasPage() && !styleText().includes("h1{color")) unstyled++;
       requestAnimationFrame(watch);
     };
     requestAnimationFrame(watch);
-    const hasPage = (): boolean => !!iframe.contentDocument?.getElementById("title");
+    function hasPage(): boolean {
+      return !!visible()?.contentDocument?.getElementById("title");
+    }
     expect(shown() && hasPage()).toBe(false);
     // WANT asks for the stylesheet first.
     await tick(40);
@@ -147,14 +151,13 @@ describe("live: stylesheets are render-blocking", () => {
     // A navigation: the new document's keyframe, with nothing to wait for.
     ws.push(frame(0x02, 2, json(page(1, "New", []))));
     const player = await opening;
-    const iframe = mount.querySelector("iframe")!;
     await tick(60);
-    expect(iframe.contentDocument!.getElementById("title")?.textContent).toBe("New");
-    expect(mount.style.visibility !== "hidden" && iframe.style.visibility !== "hidden").toBe(true);
+    expect(visible()!.contentDocument!.getElementById("title")?.textContent).toBe("New");
+    expect(mount.style.visibility !== "hidden").toBe(true);
     // The old page's stylesheet landing later changes nothing.
     ws.push(assetChunk(hash, "text/css", 9, 0, new TextEncoder().encode("h1{a:b}  ")));
     await tick(40);
-    expect(iframe.contentDocument!.getElementById("title")?.textContent).toBe("New");
+    expect(visible()!.contentDocument!.getElementById("title")?.textContent).toBe("New");
     player.destroy();
   });
 
@@ -179,10 +182,9 @@ describe("live: stylesheets are render-blocking", () => {
     await tick(100);
     ws.push(frame(0x14, 1, json({ missing: [hash] })));
     const player = await opening;
-    const iframe = mount.querySelector("iframe")!;
-    const shown = (): boolean => mount.style.visibility !== "hidden" && iframe.style.visibility !== "hidden";
     await tick(40);
-    expect(shown()).toBe(true);
+    expect(mount.style.visibility !== "hidden").toBe(true);
+    const iframe = visible()!;
     expect(iframe.contentDocument!.getElementById("title")?.textContent).toBe("Shown");
     expect(iframe.contentDocument!.querySelector("style:not([data-dc-base])")?.textContent ?? "").toBe("");
     player.destroy();
