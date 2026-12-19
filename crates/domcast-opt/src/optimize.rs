@@ -24,6 +24,8 @@ pub struct OptimizeOpts {
     pub rewrite_pseudo_states: bool,
     /// Transcode raster PNG/JPEG assets to WebP when smaller.
     pub transcode_webp: bool,
+    /// Pack `data:` URLs as assets (files written before the recorder did).
+    pub migrate_data_urls: bool,
 }
 
 impl Default for OptimizeOpts {
@@ -35,6 +37,7 @@ impl Default for OptimizeOpts {
             prune_font_faces: true,
             rewrite_pseudo_states: true,
             transcode_webp: true,
+            migrate_data_urls: true,
         }
     }
 }
@@ -53,6 +56,7 @@ pub struct OptimizeStats {
     pub font_bytes_saved: i64,
     pub font_faces_pruned: usize,
     pub keyframes_inserted: usize,
+    pub data_urls_migrated: usize,
 }
 
 /// Optimizes a `.dcast` archive:
@@ -70,6 +74,11 @@ pub fn optimize(archive: &DcastArchive, opts: &OptimizeOpts) -> Result<(DcastArc
         asset_bytes_before: out.total_asset_bytes(),
         ..Default::default()
     };
+
+    // 0. `data:` URLs become assets (SCHEMA.md §2), as the recorder writes them now.
+    if opts.migrate_data_urls {
+        stats.data_urls_migrated = crate::lean::migrate_data_urls(&mut out);
+    }
 
     // 1. Prune unused @font-face rules.
     if opts.prune_font_faces {
@@ -550,7 +559,12 @@ pub fn rebalance_keyframes(doc: &mut DcastDocument, every_ms: u64) -> Result<usi
         ) {
             has_dom_change_since_kf = true;
         }
-        if has_dom_change_since_kf && ev.t.saturating_sub(last_kf_t) >= every_ms {
+        // A keyframe the recorder already wrote at this time resets the run: never a duplicate.
+        let kf_at_same_t = doc.events[idx + 1..]
+            .iter()
+            .take_while(|e| e.t == ev.t)
+            .any(|e| matches!(e.payload, EventPayload::Kf(_)));
+        if has_dom_change_since_kf && !kf_at_same_t && ev.t.saturating_sub(last_kf_t) >= every_ms {
             let dom = reconstruct_at(doc, ev.t)?;
             let kf_ev = DcastEvent::new(
                 ev.t,

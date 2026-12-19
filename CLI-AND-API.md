@@ -75,6 +75,9 @@ Immutable by default (`-o out.dcast`, or `--in-place`; all support `--dry-run --
 ```bash
 # Optimize: SHA-256 asset dedup, WebP transcode, unused CSS/font pruning, native Rust font subsetting
 domcast opt raw.dcast -o demo.dcast [--webp-quality 82] [--keyframe-every 5s] [--no-subset-fonts]
+# opt never makes a file bigger: a size-only transform (keyframes, packing data: URLs) is kept only
+# when the file is smaller with it; if nothing helps, the input is written byte for byte ("kept_input").
+# Fonts are subset only when no table that affects rendering (GSUB/GPOS/kern, variations) would be lost.
 
 # One general, non-opinionated DOM rewrite primitive (permanently modifies every keyframe, mutation, input, & trace)
 domcast patch raw.dcast -o clean.dcast \
