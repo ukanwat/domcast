@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>domcast Studio</title>
+  <link rel="stylesheet" href="studio.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="topbar-left">
+        <svg viewBox="0 0 128 128" width="22" height="22" aria-hidden="true">
+          <rect width="128" height="128" rx="28" fill="#181c26"/>
+          <path d="M40 36h26c17.673 0 30 11.64 30 28s-12.327 28-30 28H40V36z" fill="none" stroke="#f3f5f8" stroke-width="11" stroke-linejoin="round"/>
+          <circle cx="64" cy="64" r="11" fill="#ef4444"/>
+        </svg>
+        <div class="rec-meta">
+          <h1 id="rec-title" class="rec-title">domcast Studio</h1>
+          <div id="rec-subtitle" class="rec-subtitle">Loading recording…</div>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <span id="status-toast" class="toast" hidden role="status" aria-live="polite"></span>
+        <button id="btn-export-dcast" type="button" class="btn btn-secondary" disabled>
+          Export .dcast
+        </button>
+        <button id="btn-export-html" type="button" class="btn btn-primary" disabled>
+          Export .html
+        </button>
+      </div>
+    </header>
+
+    <div id="empty-state" class="empty-state" hidden>
+      <div class="empty-card">
+        <h2>Recordings</h2>
+        <p id="empty-msg" class="muted">Select a local recording stored in IndexedDB to review, trim, redact, and export.</p>
+        <div id="recording-list" class="recording-list"></div>
+      </div>
+    </div>
+
+    <div id="workspace" class="workspace" hidden>
+      <main class="stage-column">
+        <div class="stage-wrap">
+          <div id="player-stage" class="player-stage"></div>
+          <div id="picker-overlay" class="picker-overlay" hidden></div>
+          <div id="redact-popover" class="redact-popover" hidden role="dialog" aria-label="Redact selected element">
+            <div id="popover-selector" class="popover-selector"></div>
+            <div class="popover-actions">
+              <button id="act-redact" type="button" class="pop-btn pop-redact">Redact text</button>
+              <button id="act-blur" type="button" class="pop-btn pop-blur">Blur</button>
+              <button id="act-remove" type="button" class="pop-btn pop-remove">Remove</button>
+              <button id="act-cancel" type="button" class="pop-btn">Cancel</button>
+            </div>
+          </div>
+        </div>
+
+        <footer class="transport">
+          <button id="btn-play" type="button" class="icon-btn" aria-label="Play" disabled>
+            <svg id="icon-play" viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true">
+              <path d="M4 2.5l9 5.5-9 5.5z"/>
+            </svg>
+          </button>
+
+          <span id="time-readout" class="time-readout">0:00.0 / 0:00.0</span>
+
+          <div class="scrubber-wrap">
+            <div class="scrubber-track">
+              <div id="trim-highlight" class="trim-highlight"></div>
+              <div id="tick-layer" class="tick-layer"></div>
+            </div>
+            <input id="scrubber" type="range" class="scrubber" min="0" max="0" step="10" value="0" aria-label="Timeline scrubber">
+          </div>
+
+          <button id="btn-speed" type="button" class="ctrl-btn" aria-label="Playback speed">1×</button>
+          <button id="btn-copy-mode" type="button" class="ctrl-btn" aria-pressed="false">Copy Mode</button>
+        </footer>
+      </main>
+
+      <aside class="inspector">
+        <section class="panel">
+          <div class="panel-head">
+            <h2>Redaction</h2>
+            <span id="rule-count" class="pill">0</span>
+          </div>
+
+          <button id="btn-redact-mode" type="button" class="btn btn-block btn-secondary" aria-pressed="false">
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+              <path d="M2 8s2.5-4.5 6-4.5S14 8 14 8s-2.5 4.5-6 4.5S2 8 2 8z"/>
+              <path d="M2.5 2.5l11 11"/>
+            </svg>
+            Pick Element to Redact
+          </button>
+
+          <div class="pii-box">
+            <button id="btn-scan-pii" type="button" class="btn btn-block btn-ghost">
+              Auto-Scan PII
+            </button>
+            <div id="pii-summary" class="pii-summary" hidden></div>
+            <button id="btn-redact-pii" type="button" class="btn btn-block btn-danger-outline" hidden>
+              Redact All Detected PII
+            </button>
+          </div>
+
+          <div id="rules-list" class="rules-list"></div>
+          <button id="btn-clear-rules" type="button" class="link-btn" hidden>Clear all rules</button>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <h2>Trim</h2>
+            <button id="btn-reset-trim" type="button" class="link-btn">Reset</button>
+          </div>
+          <div class="trim-grid">
+            <label class="field">
+              <span>Start (ms)</span>
+              <input id="trim-start" type="number" min="0" step="100" value="0">
+            </label>
+            <label class="field">
+              <span>End (ms)</span>
+              <input id="trim-end" type="number" min="0" step="100" value="0">
+            </label>
+          </div>
+          <div class="trim-btns">
+            <button id="btn-set-in" type="button" class="btn btn-ghost">Set In</button>
+            <button id="btn-set-out" type="button" class="btn btn-ghost">Set Out</button>
+          </div>
+        </section>
+
+        <section class="panel panel-grow">
+          <div class="panel-head">
+            <h2>Pages &amp; Markers</h2>
+          </div>
+          <div id="markers-list" class="markers-list"></div>
+        </section>
+      </aside>
+    </div>
+  </div>
+  <script type="module" src="studio.js"></script>
+</body>
+</html>
