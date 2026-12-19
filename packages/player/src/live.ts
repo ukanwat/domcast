@@ -302,7 +302,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     const r = player?.renderer;
     if (mediaLoad || !r) return;
     mediaLoad = loadMedia(opts.mediaModule).then((m) => {
-      if (m && !destroyed) r.media = m.create({ doc, assetUrls, byId: (id) => r.byId(id), anims: () => r.animations(), live: mediaTrack });
+      if (m && !destroyed) r.media = m.create({ doc, assetUrls, byId: (id) => r.byId(id), leaving: () => r.leaving, anims: () => r.animations(), live: mediaTrack });
       else if (!m) console.error("domcast: media.min.js not loaded: no video, canvas or sound");
       if (live && player) void player.seek(head());
     });

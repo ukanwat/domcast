@@ -29,6 +29,8 @@ export interface LiveMediaHost {
   track: DcastEvent[];
   assetUrls: Map<string, string>;
   byId(id: number): Node | null;
+  /** The nodes of the document still on screen while the next one is built out of sight. */
+  leaving?(): Map<number, Node> | undefined;
   /** Shows `url` as `el`'s pixels (media.ts `paint`). */
   paint(el: Element, url: string): void;
 }
@@ -80,20 +82,13 @@ function bmp(w: number, h: number, rgba: Uint8ClampedArray): Blob {
 
 /** The asset of `items[0]`: its bytes, `null` when it was dropped (a later one is here), or
  *  `undefined` while it is still on the way. Assets are by content, so one can serve several
- *  items (silence, a still picture): `refs` counts the items still to use each, and the bytes
- *  leave the asset map with the last. */
-async function take(host: LiveMediaHost, refs: Map<string, number>, items: Array<{ a?: string }>): Promise<ArrayBuffer | null | undefined> {
+ *  items (silence, a still picture): `drop` says this one is done with it. */
+async function take(host: LiveMediaHost, drop: (a?: string) => void, items: Array<{ a?: string }>): Promise<ArrayBuffer | null | undefined> {
   const a = items[0].a;
   const url = a && host.assetUrls.get(a);
-  const done = (): void => {
-    const n = (refs.get(a!) || 1) - 1;
-    if (n > 0) return void refs.set(a!, n);
-    refs.delete(a!);
-    if (url) host.assetUrls.delete(a!), URL.revokeObjectURL(url);
-  };
   if (!url) {
     if (a && !items.some((x) => x.a && x.a !== a && host.assetUrls.has(x.a))) return undefined;
-    if (a) done();
+    drop(a);
     return null;
   }
   try {
@@ -101,9 +96,12 @@ async function take(host: LiveMediaHost, refs: Map<string, number>, items: Array
   } catch {
     return null; // revoked under us: as if dropped
   } finally {
-    done();
+    drop(a);
   }
 }
+
+/** Closes a decoder (one that failed is closed already, and closing it again throws). */
+const shut = (dec: VideoDecoder | AudioDecoder | null): void => void (dec && dec.state !== "closed" && dec.close());
 
 type TileItem = TilePayload & { t: number };
 
@@ -119,9 +117,12 @@ class Track {
   snd = false;
   painting = false;
   url = "";
+  closed = false;
   constructor(readonly epoch: number, readonly id: number) {}
+  /** (Whatever awaited a frame's bytes or image meanwhile finds it closed.) */
   close(): void {
-    this.dec?.close();
+    this.closed = true;
+    shut(this.dec);
     for (const r of this.ready) r.vf.close();
     this.ready = [];
     if (this.url) URL.revokeObjectURL(this.url);
@@ -133,8 +134,20 @@ export function createLiveMedia(host: LiveMediaHost) {
   const runs: Array<AudPayload & { t: number }> = [];
   const refs = new Map<string, number>();
   const ref = (a?: string): void => void (a && refs.set(a, (refs.get(a) || 0) + 1));
+  /** An item is done with asset `a`: its bytes leave the asset map with the last to use them. */
+  const drop = (a?: string): void => {
+    if (!a) return;
+    const n = (refs.get(a) || 1) - 1;
+    if (n > 0) return void refs.set(a, n);
+    refs.delete(a);
+    const url = host.assetUrls.get(a);
+    if (url) host.assetUrls.delete(a), URL.revokeObjectURL(url);
+  };
   const stats: LiveMediaStats = { decoded: 0, shown: 0, skipped: 0, runs: 0, underruns: 0, late: 0, delayMs: 0, outputMs: 0 };
   let epoch = -1;
+  /** The epoch of the document on screen (before `epoch` while that one is built). */
+  let shownEpoch = -1;
+  let destroyed = false;
   let indexed = 0;
   let indexedMedia = 0;
   let ctx: AudioContext | null = null;
@@ -192,8 +205,20 @@ export function createLiveMedia(host: LiveMediaHost) {
         ref(p.a);
       } else if (code === "aud") runs.push({ ...p, t }), ref(p.a);
     }
-    // Tracks of documents no longer shown.
-    for (const [k, tr] of tracks) if (tr.epoch < epoch) (tr.close(), tracks.delete(k));
+    if (!host.leaving?.()) shownEpoch = epoch;
+    // Tracks of documents no longer shown (with the frames they had still to decode).
+    for (const [k, tr] of tracks) if (tr.epoch < shownEpoch) {
+      tr.close();
+      tracks.delete(k);
+      // (One being read drops its own.)
+      for (const f of tr.q.slice(tr.feeding ? 1 : 0)) drop(f.a);
+    }
+  };
+
+  /** The elements a track's pictures show in: its document's, on screen or being built. */
+  const paint = (tr: Track, url: string): void => {
+    const old = host.leaving?.();
+    for (const n of [tr.epoch === epoch && host.byId(tr.id), tr.epoch === shownEpoch && old?.get(tr.id)]) if (n && n.nodeType === 1) host.paint(n as Element, url);
   };
 
   const feed = async (tr: Track): Promise<void> => {
@@ -201,8 +226,9 @@ export function createLiveMedia(host: LiveMediaHost) {
     tr.feeding = true;
     try {
       while (tr.q.length) {
-        const b = await take(host, refs, tr.q);
-        if (b === undefined) break;
+        const b = await take(host, drop, tr.q);
+        // (Closed meanwhile: its page was left.)
+        if (b === undefined || tr.closed) break;
         const f = tr.q.shift()!;
         if (b === null || (tr.needKey && !f.key)) {
           if (b === null) tr.needKey = true;
@@ -210,7 +236,7 @@ export function createLiveMedia(host: LiveMediaHost) {
           continue;
         }
         if (f.key && (f.codec !== tr.codec || !tr.dec || tr.dec.state === "closed")) {
-          tr.dec?.close();
+          shut(tr.dec);
           tr.dec = new VideoDecoder({
             output: (vf) => {
               stats.decoded++;
@@ -248,8 +274,8 @@ export function createLiveMedia(host: LiveMediaHost) {
     feedingAudio = true;
     try {
       while (runs.length) {
-        const b = await take(host, refs, runs);
-        if (b === undefined) break;
+        const b = await take(host, drop, runs);
+        if (b === undefined || destroyed) break;
         const r = runs.shift()!;
         if (!b) continue;
         tap()?.("r", r.t, wallNow());
@@ -261,7 +287,7 @@ export function createLiveMedia(host: LiveMediaHost) {
         }
         const conf = `${r.codec}/${r.sr}/${r.ch}`;
         if (!adec || adec.state === "closed" || conf !== aconf) {
-          adec?.close();
+          shut(adec);
           aconf = conf;
           sent.length = 0;
           adec = new AudioDecoder({ output: play, error: (e) => console.error(`domcast: live audio failed to decode: ${e.message}`) });
@@ -382,8 +408,8 @@ export function createLiveMedia(host: LiveMediaHost) {
       const im = new Image();
       im.src = url;
       await im.decode().catch(() => {});
-      const el = tr.epoch === epoch ? host.byId(tr.id) : null;
-      if (el && el.nodeType === 1) host.paint(el as Element, url);
+      if (tr.closed) return URL.revokeObjectURL(url);
+      paint(tr, url);
       if (tr.url) URL.revokeObjectURL(tr.url);
       tr.url = url;
       stats.shown++;
@@ -402,18 +428,16 @@ export function createLiveMedia(host: LiveMediaHost) {
       void feedAudio();
       if (gain) gain.gain.value = muted ? 0 : 1;
       // Re-apply a shown frame (a state change may have rebuilt the element).
-      for (const tr of tracks.values()) {
-        const el = tr.url && tr.epoch === epoch ? host.byId(tr.id) : null;
-        if (el && el.nodeType === 1) host.paint(el as Element, tr.url);
-      }
+      for (const tr of tracks.values()) if (tr.url) paint(tr, tr.url);
     },
     stats: (): LiveMediaStats => ({ ...stats, outputMs: ctx ? ((ctx.outputLatency || 0) + (ctx.baseLatency || 0)) * 1000 : 0 }),
     destroy(): void {
+      destroyed = true;
       clearTimeout(timer);
       for (const ev of ["pointerdown", "keydown"]) removeEventListener(ev, resume, true);
       for (const tr of tracks.values()) tr.close();
       tracks.clear();
-      adec?.close();
+      shut(adec);
       void ctx?.close();
     },
   };

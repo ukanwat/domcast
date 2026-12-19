@@ -272,6 +272,9 @@ export class DcastRenderer {
   /** The viewer's own window is the page's new viewport (live control): the replica takes it at
    *  once and reflows, as a browser does; the page's own layout follows. */
   declare viewTo: (w: number, h: number) => void;
+  /** Live: the nodes of the document on screen while the next one is built out of sight (its
+   *  pictures go on until it is replaced). */
+  declare leaving?: Map<number, Node>;
   /** Recorded box size of each `content-visibility: auto` element (its skipped size is engine state). */
   #sizeState = new Map<number, number[] | null>();
   #docUrl = new WeakMap<Document, string>();
@@ -605,6 +608,10 @@ export class DcastRenderer {
       const f = this.iframe.cloneNode() as HTMLIFrameElement;
       f.style.visibility = "hidden";
       this.#stage.appendChild((this.iframe = f));
+      if (__LIVE__) {
+        this.leaving = this.#nodeMap;
+        this.#nodeMap = new Map();
+      }
     }
     const doc = this.getDoc();
     if (doc) this.#renderFrameIntoDocument(doc, frame, true);
@@ -1489,6 +1496,7 @@ export class DcastRenderer {
     if (!hold && this.onScreen !== this.iframe) {
       this.onScreen.remove();
       (this.onScreen = this.iframe).style.visibility = "";
+      if (__LIVE__) this.leaving = undefined;
     }
   }
 

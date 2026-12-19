@@ -34,6 +34,8 @@ export interface MediaHost {
   /** A live stream: its media track (tile frames, sound, in capture order), played as
    *  real-time tracks (`live-media.ts`). */
   live?: DcastEvent[];
+  /** Live: the nodes of the document still on screen while the next one is built. */
+  leaving?(): Map<number, Node> | undefined;
 }
 
 export interface MediaExt {
