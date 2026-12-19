@@ -559,7 +559,8 @@ export async function createPlayer(
     return hits;
   };
 
-  if (doc.events.some((e) => e[1] === "tile" || e[1] === "can" || e[1] === "media")) {
+  // media.min.js: pixels, synced media, recorded transitions.
+  if (doc.events.some((e) => e[1] === "tile" || e[1] === "can" || e[1] === "media" || (e[1] === "kf" ? e[2].frame.trans : e[1] === "mut" && e[2].tr))) {
     const m = await loadMedia(opts.mediaModule);
     if (m && !destroyed) renderer.media = m.create({ doc, assetUrls, byId: (id) => renderer.byId(id) });
     // Never drop pixels silently: without the module canvases and videos replay empty.

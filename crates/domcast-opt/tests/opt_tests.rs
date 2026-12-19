@@ -44,6 +44,7 @@ fn base_archive(tree: DomNode, sheets: Vec<StyleSheetRecord>) -> DcastArchive {
                 frame: FrameSnapshot {
                     sizes: Vec::new(),
                     anims: Vec::new(),
+                    trans: Vec::new(),
                     url: "https://app.example.com".into(),
                     title: "Opt Test".into(),
                     vp: Viewport {

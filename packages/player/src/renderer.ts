@@ -1187,7 +1187,9 @@ export class DcastRenderer {
     }
 
     for (const [id, wh] of m.size || []) this.sizeState.set(id, wh);
-    for (const [id, n, tr] of m.anim || []) this.animState.set(id + " " + n, tr);
+    // An animation the engine stopped: whatever the page made of it next was not started (else
+    // it would be recorded), so it stands at its start, paused, as a new one would.
+    for (const [id, n, tr] of m.anim || []) this.animState.set(id + " " + n, tr || [0, 0]);
   }
 
   private applyCss(c: CssPayload): void {

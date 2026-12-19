@@ -647,6 +647,36 @@ pub struct FrameSnapshot {
     /// time (ms). A replay times each one from this, never from when it happened to start there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub anims: Vec<(u32, String, f64, f64)>,
+    /// CSS transitions running in this document's tree (see [`Transition`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trans: Vec<Transition>,
+}
+
+/// A CSS transition as the engine ran it: it starts from the style before a change, which a
+/// replay that seeks never had, so its values and timing are recorded and the replay runs it as a
+/// Web Animation positioned at `t`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Transition {
+    /// Element.
+    pub id: u32,
+    /// Property, as Web Animations keyframes name it (e.g. `backgroundColor`).
+    pub p: String,
+    /// Start, recording ms.
+    pub t: f64,
+    /// Duration and delay, ms.
+    pub d: f64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub delay: f64,
+    /// Timing function.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub e: String,
+    /// From and to values (computed).
+    pub from: String,
+    pub to: String,
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
 }
 
 /// A single timeline event serialized as `[t_ms, code, payload]`.
@@ -907,6 +937,9 @@ pub struct MutEvent {
     /// `[id, name, null]` once it no longer runs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub anim: Vec<AnimChange>,
+    /// Transitions that started (see [`Transition`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tr: Vec<Transition>,
 }
 
 impl MutEvent {
@@ -918,6 +951,7 @@ impl MutEvent {
             && self.top.is_none()
             && self.size.is_empty()
             && self.anim.is_empty()
+            && self.tr.is_empty()
     }
 }
 

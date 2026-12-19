@@ -129,6 +129,8 @@ pub struct VirtualDom {
     pub sizes: BTreeMap<u32, (f64, f64)>,
     /// Running CSS animations by (element, name): (start, rate) (`FrameSnapshot::anims`).
     pub anims: BTreeMap<(u32, String), (f64, f64)>,
+    /// Latest transition per (element, property) (`FrameSnapshot::trans`).
+    pub trans: BTreeMap<(u32, String), crate::Transition>,
     pub sheets: BTreeMap<u32, StyleSheetRecord>,
     pub adopted_sheets: Vec<u32>,
     pub root_id: u32,
@@ -168,6 +170,7 @@ impl VirtualDom {
             scroll_map,
             sizes: frame.sizes.iter().map(|(id, w, h)| (*id, (*w, *h))).collect(),
             anims: frame.anims.iter().map(|(id, n, t, r)| ((*id, n.clone()), (*t, *r))).collect(),
+            trans: frame.trans.iter().map(|tr| ((tr.id, tr.p.clone()), tr.clone())).collect(),
             sheets,
             adopted_sheets: frame.adopted_sheets.clone(),
             root_id,
@@ -256,6 +259,9 @@ impl VirtualDom {
                 }
                 if let Some(top) = &m.top {
                     self.top_layer = top.clone();
+                }
+                for tr in &m.tr {
+                    self.trans.insert((tr.id, tr.p.clone()), tr.clone());
                 }
                 for (id, name, a) in &m.anim {
                     match a {
@@ -468,6 +474,7 @@ impl VirtualDom {
         self.inputs.remove(&node_id);
         self.sizes.remove(&node_id);
         self.anims.retain(|(id, _), _| *id != node_id);
+        self.trans.retain(|(id, _), _| *id != node_id);
     }
 
     /// Exports the current virtual DOM state back into a full `FrameSnapshot` (used for keyframe rebalancing).
@@ -498,6 +505,7 @@ impl VirtualDom {
             opaque: Vec::new(),
             sizes: self.sizes.iter().filter(|(id, _)| self.nodes.contains_key(id)).map(|(id, (w, h))| (*id, *w, *h)).collect(),
             anims: self.anims.iter().filter(|((id, _), _)| self.nodes.contains_key(id)).map(|((id, n), (t, r))| (*id, n.clone(), *t, *r)).collect(),
+            trans: self.trans.iter().filter(|((id, _), _)| self.nodes.contains_key(id)).map(|(_, tr)| tr.clone()).collect(),
         }
     }
 

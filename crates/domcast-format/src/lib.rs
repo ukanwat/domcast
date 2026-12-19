@@ -33,7 +33,7 @@ pub use schema::{
     FLAG_SANITIZED, FORMAT_VERSION, FrameSnapshot, InpEvent, InputState, KfEvent, Locator, LogEvent,
     LogLevel, MAGIC, MarkEvent, MarkerEntry, MediaEvent, MediaKind, MutAdd, MutEvent, Namespace, NavEvent, NavKind,
     NetEvent, PageEntry, PtrEvent, PtrKind, ScrEvent, SelEvent, ShadowMode, StyleSheetRecord,
-    TileEvent, TopLayerKind, TopLayerState, Viewport, VpEvent,
+    TileEvent, TopLayerKind, TopLayerState, Transition, Viewport, VpEvent,
 };
 pub use semdiff::{
     AssetDiff, AssetRef, ChangeOp, DiffSide, DiffSummary, DomChange, SemanticDiff, SheetRef,

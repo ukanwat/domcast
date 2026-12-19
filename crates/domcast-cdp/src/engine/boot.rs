@@ -128,4 +128,7 @@ let ct=this.currentTime;if(this.paused&&typeof this.__dcShown==='number'&&Math.a
 return {ct:ct,p:this.paused,r:this.playbackRate,vol:this.volume,muted:this.muted,src:this.currentSrc||''}}";
 
 /// `callFunctionOn` body reading canvas pixels (fails for tainted canvases).
+/// In the isolated world: a CSS transition of `this` on property `name`, as the engine computed
+/// it: the property's Web Animations name, the from and to values, and the timing function.
+pub(crate) const READ_TRANSITION_FN: &str = "function(name){try{const a=this.getAnimations().filter(x=>x.transitionProperty===name).pop();if(!a)return null;const k=a.effect.getKeyframes(),f=k[0],l=k[k.length-1];const p=Object.keys(f).find(x=>!['offset','easing','composite','computedOffset'].includes(x));return p?{p,from:String(f[p]),to:String(l[p]),e:f.easing!=='linear'?f.easing:a.effect.getTiming().easing}:null}catch(e){return null}}";
 pub(crate) const READ_CANVAS_FN: &str = "function(){try{if(!this.width||!this.height)return null;return {d:this.toDataURL('image/webp',0.85),w:this.width,h:this.height}}catch(e){return null}}";

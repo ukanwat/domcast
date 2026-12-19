@@ -103,6 +103,8 @@ export interface FrameSnapshot {
   sizes?: [number, number, number][];
   /** CSS animations/transitions `[id, name, start, rate]` (rate 0: paused, `start` = its current time). */
   anims?: [number, string, number, number][];
+  /** CSS transitions running (see `Transition`). */
+  trans?: Transition[];
 }
 
 export interface KfPayload {
@@ -127,6 +129,8 @@ export interface MutPayload {
   size?: [number, [number, number] | null][];
   /** Changed `anims`: `[id, name, [start, rate]]`, or `[id, name, null]` once it no longer runs. */
   anim?: [number, string, [number, number] | null][];
+  /** Transitions that started. */
+  tr?: Transition[];
 }
 
 export interface CssPayload {
@@ -476,4 +480,17 @@ export interface DomcastPlayer {
   /** The decoded (and transformed) document being played. Treat as read-only. */
   doc(): DcastDocument;
   destroy(): void;
+}
+
+/** A CSS transition as the engine ran it: element, Web Animations property name, start (recording
+ *  ms), duration, delay, timing function, and the computed from/to values. */
+export interface Transition {
+  id: number;
+  p: string;
+  t: number;
+  d: number;
+  delay?: number;
+  e?: string;
+  from: string;
+  to: string;
 }

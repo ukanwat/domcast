@@ -280,6 +280,7 @@ mod tests {
         FrameSnapshot {
             sizes: Vec::new(),
             anims: Vec::new(),
+            trans: Vec::new(),
             url: "https://x.test/".into(),
             title: String::new(),
             vp: Viewport { w: 800, h: 600, dpr: 1.0 },

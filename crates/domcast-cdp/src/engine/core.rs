@@ -1,6 +1,6 @@
 use super::boot::{
     INTERACTION_BINDING, INTERACTION_JS, ISOLATED_WORLD, OBJECT_GROUP, READ_CANVAS_FN,
-    READ_MEDIA_FN, READ_SHEET_FN, READ_VALUE_FN, VERIFY_SHEET_FN,
+    READ_MEDIA_FN, READ_SHEET_FN, READ_TRANSITION_FN, READ_VALUE_FN, VERIFY_SHEET_FN,
 };
 use super::diff::{diff_attrs, diff_subtree_into, diff_trees, find, find_mut};
 use super::mirror::{Kind, Mirror, SerializeCtx, SynthIds, walk_pushed};
@@ -11,7 +11,7 @@ use domcast_format::{
     ColorScheme, CssEvent, CssOp, DcastEvent, DcastMeta, DomNode, EventPayload, FrameSnapshot,
     InpEvent, InputState, KfEvent, Locator, LogEvent, MediaEvent, MediaKind, LogLevel, MarkEvent, MarkerEntry, MutEvent, Namespace, NavEvent,
     NavKind, NetEvent, PageEntry, PtrEvent, PtrKind, ScrEvent, SelEvent, StyleSheetRecord,
-    TileEvent, TopLayerKind, TopLayerState, Viewport, VpEvent,
+    TileEvent, TopLayerKind, TopLayerState, Transition, Viewport, VpEvent,
 };
 use domcast_tiles::{Target, TileCapture, TileCmd, TileFollowup};
 use serde_json::{Value, json};
@@ -197,6 +197,9 @@ pub enum Followup {
     /// Subtree read: the box of a `content-visibility: auto` element (`DOM.getBoxModel`); its
     /// size changes with what renders (a scroll or a change elsewhere), not only with its subtree.
     BoxSize { id: u32 },
+    /// A CSS transition's element in the isolated world, then its values (keyframes) and timing.
+    TransObject { tr: Box<Transition>, name: String },
+    TransRead { tr: Box<Transition> },
     /// Subtree read, end of the structure phase (`Page.getLayoutMetrics`).
     SubtreeStructureDone,
     /// Live values of one node (`DOM.resolveNode` in the isolated world, then a property read).
@@ -374,6 +377,7 @@ struct Shown {
     el_scroll: BTreeMap<u32, (f64, f64)>,
     sizes: BTreeMap<u32, (f64, f64)>,
     anims: BTreeMap<(u32, String), (f64, f64)>,
+    trans: BTreeMap<(u32, String), Transition>,
     win_scroll: (f64, f64),
     top_layer: Vec<TopLayerState>,
     vp: Viewport,
@@ -468,6 +472,8 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     /// the engine's Animation domain; rate 0 = paused at `start` ms. Keys by animation id.
     anims: BTreeMap<(u32, String), (f64, f64)>,
     anim_keys: HashMap<String, (u32, String)>,
+    /// Latest CSS transition per (element, property), values read from the engine.
+    trans: BTreeMap<(u32, String), Transition>,
     win_scroll: (f64, f64),
     measured_vp: Option<Viewport>,
     /// Vertical scrollbar width in the page layout (0 = overlay/hidden).
@@ -650,6 +656,7 @@ impl<S: EventSink> RecorderEngine<S> {
             values: Values::default(),
             anims: BTreeMap::new(),
             anim_keys: HashMap::new(),
+            trans: BTreeMap::new(),
             win_scroll: (0.0, 0.0),
             measured_vp: None,
             scrollbar_w: None,
@@ -879,6 +886,35 @@ impl<S: EventSink> RecorderEngine<S> {
         }
     }
 
+    /// Start times inside a payload (animations, transitions) on the timeline clock too. A paused
+    /// animation's value is its current time, not a time on any clock.
+    fn to_timeline(payload: &mut EventPayload, origin: u64) {
+        let o = origin as f64;
+        match payload {
+            EventPayload::Kf(kf) => {
+                for a in kf.frame.anims.iter_mut().filter(|a| a.3 != 0.0) {
+                    a.2 -= o;
+                }
+                for tr in &mut kf.frame.trans {
+                    tr.t -= o;
+                }
+            }
+            EventPayload::Mut(m) => {
+                for (_, _, a) in &mut m.anim {
+                    if let Some((t, r)) = a.as_mut()
+                        && *r != 0.0
+                    {
+                        *t -= o;
+                    }
+                }
+                for tr in &mut m.tr {
+                    tr.t -= o;
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Hands an event to the sink on the timeline clock (t=0 at the first keyframe,
     /// non-decreasing). Before the first keyframe only marks and traces are kept.
     fn emit(&mut self, mut ev: DcastEvent) {
@@ -886,6 +922,7 @@ impl<S: EventSink> RecorderEngine<S> {
             Some(o) => o,
             None if matches!(ev.payload, EventPayload::Kf(_)) => {
                 self.origin_t = Some(ev.t);
+                Self::to_timeline(&mut ev.payload, ev.t);
                 ev.t = 0;
                 self.sink.on_event(ev);
                 for mut early in std::mem::take(&mut self.pre_kf) {
@@ -903,6 +940,7 @@ impl<S: EventSink> RecorderEngine<S> {
         };
         ev.t = ev.t.saturating_sub(origin).max(self.last_emit_t);
         self.last_emit_t = ev.t;
+        Self::to_timeline(&mut ev.payload, origin);
         self.sink.on_event(ev);
     }
 
@@ -1201,6 +1239,12 @@ impl<S: EventSink> RecorderEngine<S> {
                 .filter(|((id, _), _)| self.mirror.nodes.contains_key(id))
                 .map(|((id, n), (t, r))| (*id, n.clone(), *t, *r))
                 .collect(),
+            trans: self
+                .trans
+                .values()
+                .filter(|tr| self.mirror.nodes.contains_key(&tr.id) && tr.t + tr.delay + tr.d > self.last_t as f64)
+                .cloned()
+                .collect(),
             url: self.mirror.document_url(),
             title: self.mirror.title(),
             vp: self.vp(),
@@ -1247,10 +1291,7 @@ impl<S: EventSink> RecorderEngine<S> {
                 Vec::new()
             }
             m if m.starts_with("DOM.") => self.on_dom_event(m, p, now_ms),
-            "Animation.animationStarted" | "Animation.animationUpdated" => {
-                self.on_animation(p.get("animation").unwrap_or(&Value::Null), now_ms);
-                Vec::new()
-            }
+            "Animation.animationStarted" | "Animation.animationUpdated" => self.on_animation(p.get("animation").unwrap_or(&Value::Null), now_ms),
             "Animation.animationCanceled" => {
                 if let Some(key) = p.get("id").and_then(|i| i.as_str()).and_then(|i| self.anim_keys.remove(i)) {
                     self.anims.remove(&key);
@@ -2359,15 +2400,16 @@ impl<S: EventSink> RecorderEngine<S> {
     /// A CSS animation the engine started or changed (`Animation.Animation`): its timing as state,
     /// keyed by its element and name. Script-made animations (`WebAnimation`) have no counterpart
     /// in a replay, which runs no script.
-    fn on_animation(&mut self, a: &Value, now_ms: u64) {
+    fn on_animation(&mut self, a: &Value, now_ms: u64) -> Vec<CdpCommand> {
         let kind = a.get("type").and_then(|t| t.as_str()).unwrap_or("");
         let (Some(aid), Some(node)) = (a.get("id").and_then(|i| i.as_str()), a.pointer("/source/backendNodeId").and_then(|n| n.as_u64())) else {
-            return;
+            return Vec::new();
         };
-        // Transitions are not replayed (they start from the style before a change, history a seek
-        // never has: the replay shows each change's end state), so only CSS animations are state.
+        if kind == "CSSTransition" {
+            return self.on_transition(a, node as u32, now_ms);
+        }
         if kind != "CSSAnimation" {
-            return;
+            return Vec::new();
         }
         let name = a.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
         let ct = a.get("currentTime").and_then(|c| c.as_f64());
@@ -2387,6 +2429,31 @@ impl<S: EventSink> RecorderEngine<S> {
             self.dirty.other = true;
             self.dirty.since.get_or_insert(now_ms);
         }
+        Vec::new()
+    }
+
+    /// A CSS transition started: its timing from the engine's report, its values (the from and to
+    /// keyframes the engine computed) read next in the isolated world, with native getters.
+    fn on_transition(&mut self, a: &Value, node: u32, now_ms: u64) -> Vec<CdpCommand> {
+        let name = a.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+        let rate = a.get("playbackRate").and_then(|r| r.as_f64()).filter(|r| *r > 0.0).unwrap_or(1.0);
+        let ct = a.get("currentTime").and_then(|c| c.as_f64()).unwrap_or(0.0);
+        let num = |k: &str| a.pointer(&format!("/source/{k}")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let tr = Transition {
+            id: node,
+            p: String::new(),
+            t: ((now_ms as f64 - ct / rate) * 10.0).round() / 10.0,
+            d: num("duration"),
+            delay: num("delay"),
+            e: String::new(),
+            from: String::new(),
+            to: String::new(),
+        };
+        let mut params = json!({ "backendNodeId": node, "objectGroup": OBJECT_GROUP });
+        if let Some(ctx) = self.iso_ctx {
+            params["executionContextId"] = json!(ctx);
+        }
+        vec![CdpCommand::new("DOM.resolveNode", params, Followup::TransObject { tr: Box::new(tr), name })]
     }
 
     fn forget_values(&mut self, id: u32) {
@@ -2396,6 +2463,7 @@ impl<S: EventSink> RecorderEngine<S> {
         self.values.el_scroll.remove(&id);
         self.values.sizes.remove(&id);
         self.anims.retain(|(n, _), _| *n != id);
+        self.trans.retain(|(n, _), _| *n != id);
         self.canvas_hash.remove(&id);
         self.canvas_latest.remove(&id);
         self.media.remove(&id);
@@ -2572,6 +2640,7 @@ impl<S: EventSink> RecorderEngine<S> {
             el_scroll: self.values.el_scroll.clone(),
             sizes: self.values.sizes.clone(),
             anims: self.anims.clone(),
+            trans: self.trans.clone(),
             win_scroll: self.win_scroll,
             top_layer: self.top_layer.clone(),
             vp: frame.vp,
@@ -2789,6 +2858,12 @@ impl<S: EventSink> RecorderEngine<S> {
             }
         }
         shown.anims = self.anims.iter().filter(|((id, _), _)| self.mirror.nodes.contains_key(id)).map(|(k, v)| (k.clone(), *v)).collect();
+        for (key, tr) in &self.trans {
+            if shown.trans.get(key) != Some(tr) && self.mirror.nodes.contains_key(&tr.id) {
+                m.tr.push(tr.clone());
+                shown.trans.insert(key.clone(), tr.clone());
+            }
+        }
         let mut scrolls: Vec<(u32, f64, f64)> = self
             .values
             .el_scroll
@@ -2995,6 +3070,24 @@ impl<S: EventSink> RecorderEngine<S> {
             Followup::NodeContent { id } => {
                 if let (Some(read), Some(node)) = (self.subtree.as_mut(), result.ok().and_then(|r| r.get("node"))) {
                     read.nodes.push((id, node.clone()));
+                }
+                Vec::new()
+            }
+            Followup::TransObject { tr, name } => match result.ok().and_then(|r| r.pointer("/object/objectId")).and_then(|o| o.as_str()) {
+                Some(oid) => vec![Self::call_on(oid, READ_TRANSITION_FN, vec![json!(name)], Followup::TransRead { tr })],
+                None => Vec::new(),
+            },
+            Followup::TransRead { mut tr } => {
+                let v = result.ok().and_then(|r| r.pointer("/result/value"));
+                let s = |k: &str| v.and_then(|v| v.get(k)).and_then(|x| x.as_str()).map(str::to_string);
+                if let (Some(p), Some(from), Some(to)) = (s("p"), s("from"), s("to")) {
+                    tr.p = p;
+                    tr.from = from;
+                    tr.to = to;
+                    tr.e = s("e").filter(|e| e != "linear").unwrap_or_default();
+                    self.trans.insert((tr.id, tr.p.clone()), *tr);
+                    self.dirty.other = true;
+                    self.dirty.since.get_or_insert(now_ms);
                 }
                 Vec::new()
             }

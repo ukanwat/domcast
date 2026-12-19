@@ -1,8 +1,10 @@
-// CSS animations are timed from the recording (the engine's start time and rate, `anims`), so
-// playback, a seek that rebuilds, and live agree at any t; transitions show their end state on
-// every path (they start from the style before a change: history a seek never has):
+// CSS animations and transitions are timed from the recording (the engine's start time and rate,
+// `anims`; a transition's values and timing, `tr`), so playback, a seek that rebuilds, and live
+// agree at any t. The replay starts no transition of its own (one starts from the style before a
+// change: history a seek never has):
 // - #fade runs `fade` (opacity 0 -> 1 over 1000 ms) from t=0: at t=800 its opacity is 0.8;
-// - #tr and #own get a class at t=500 that transitions opacity 0 -> 1: end state, 1;
+// - #tr gets a class at t=500 whose recorded transition runs opacity 0 -> 1 over 1000 ms: 0.3;
+// - #own gets the same class with no transition recorded (live, none ran): end state, 1;
 // - #paused runs `fade`, recorded paused at 250 ms: 0.25;
 // - #self has `fade` paused by the page itself and no recording of it: it stays at its start, 0.
 import { dcast, expect, makeDoc, run } from "./harness.mjs";
@@ -20,7 +22,7 @@ const tree = [0, "#doc", {}, [[1, "#d", "html"], [2, "html", {}, [[3, "head", {}
   [14, "div", { id: "self" }, []],
 ]]]]]];
 const doc = makeDoc({ tree, anims: [[10, "fade", 0, 1], [13, "fade", 250, 0]] }, [
-  [500, "mut", { epoch: 0, attr: [[11, "class", "on"], [12, "class", "on"]] }],
+  [500, "mut", { epoch: 0, attr: [[11, "class", "on"], [12, "class", "on"]], tr: [{ id: 11, p: "opacity", t: 500, d: 1000, from: "0", to: "1" }] }],
 ], 2000);
 const { result } = await run({
   file: dcast(doc),
@@ -30,7 +32,7 @@ await p.seek(2000);await p.seek(800);r.seek=op();
 await p.seek(300);await p.seek(800);r.forward=op();`,
 });
 expect("animations", result, {
-  play: [0.8, 1, 1, 0.25, 0],
-  seek: [0.8, 1, 1, 0.25, 0],
-  forward: [0.8, 1, 1, 0.25, 0],
+  play: [0.8, 0.3, 1, 0.25, 0],
+  seek: [0.8, 0.3, 1, 0.25, 0],
+  forward: [0.8, 0.3, 1, 0.25, 0],
 });

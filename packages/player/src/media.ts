@@ -13,8 +13,11 @@
  *   next frames are decoded ahead.
  * - `media`: a `<video>`/`<audio>` whose bytes are packed plays them; its state at time t is
  *   the latest recorded state, advanced by the elapsed time while playing.
+ * - CSS transitions: the replay starts none of its own (a transition starts from the style before
+ *   a change, which a seek never had). Each recorded one (values and timing from the engine) runs
+ *   as a Web Animation on its element, at `t - start` for every t in it: playback and seek alike.
  */
-import type { DcastDocument, MediaPayload } from "./types";
+import type { DcastDocument, MediaPayload, Transition } from "./types";
 
 export interface MediaHost {
   doc: DcastDocument;
@@ -288,13 +291,24 @@ export function create(host: MediaHost): MediaExt {
   const codec = () => (port ??= codecPort((m) => byId.get(m.id)?.result(m)));
   const media = new Map<string, State[]>();
   const kfs: Array<{ t: number; epoch: number }> = [];
+  /** Recorded transitions by epoch, and the Web Animations running them (by element/property/start). */
+  const trans = new Map<number, Map<string, Transition>>();
+  const running = new Map<string, Animation>();
+  const addTrans = (epoch: number, list: Transition[] | undefined): void => {
+    let m = trans.get(epoch);
+    if (!m) trans.set(epoch, (m = new Map()));
+    for (const tr of list || []) m.set(`${tr.id} ${tr.p} ${tr.t}`, tr);
+  };
   let indexed = 0;
 
   const index = (): void => {
     const events = host.doc.events;
     for (; indexed < events.length; indexed++) {
       const [t, code, p] = events[indexed];
-      if (code === "kf") kfs.push({ t, epoch: p.epoch });
+      if (code === "kf") {
+        kfs.push({ t, epoch: p.epoch });
+        addTrans(p.epoch, p.frame.trans);
+      } else if (code === "mut") addTrans(p.epoch, p.tr);
       else if (code === "tile" || code === "can") {
         const key = `${p.epoch}:${p.id}`;
         let tr = tiles.get(key);
@@ -352,6 +366,25 @@ export function create(host: MediaHost): MediaExt {
         const idx = lastAt(tr.frames, ms);
         if (el && el.nodeType === 1 && (idx >= 0 || tr.frames[0].tile)) tr.show(el as Element, Math.max(0, idx), playing);
       }
+      for (const [key, tr] of trans.get(epoch) || []) {
+        const el = host.byId(tr.id) as Element | null;
+        let a = running.get(key);
+        if (!el || ms < tr.t || ms > tr.t + (tr.delay || 0) + tr.d) {
+          a?.cancel();
+          running.delete(key);
+          continue;
+        }
+        if (!a || (a.effect as KeyframeEffect).target !== el) {
+          a?.cancel();
+          a = el.animate([{ [tr.p]: tr.from, easing: tr.e || "linear" }, { [tr.p]: tr.to }], { duration: tr.d, delay: tr.delay, fill: "backwards" });
+          running.set(key, a);
+        }
+        if (playing) {
+          a.playbackRate = rate;
+          if (a.playState !== "running") a.play();
+        } else a.pause();
+        a.currentTime = ms - tr.t;
+      }
       for (const [key, list] of media) {
         const [e, id] = key.split(":").map(Number);
         const el = e === epoch ? (host.byId(id) as HTMLMediaElement | null) : null;
@@ -371,6 +404,7 @@ export function create(host: MediaHost): MediaExt {
       });
     },
     destroy() {
+      for (const a of running.values()) a.cancel();
       for (const tr of tiles.values()) tr.destroy();
       tiles.clear();
     },

@@ -549,6 +549,7 @@ impl Mirror {
                             frame: Box::new(FrameSnapshot {
                                 sizes: Vec::new(),
                                 anims: Vec::new(),
+                                trans: Vec::new(),
                                 url,
                                 title: String::new(),
                                 vp: ctx.frame_vp(),
@@ -574,6 +575,7 @@ impl Mirror {
                         frame: Box::new(FrameSnapshot {
                             sizes: Vec::new(),
                             anims: Vec::new(),
+                            trans: Vec::new(),
                             url: child.document_url(),
                             title: String::new(),
                             vp: ctx.frame_vp(),
