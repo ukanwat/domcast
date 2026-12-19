@@ -85,11 +85,12 @@ describe.skipIf(!CHROME)("editor (real Chrome)", () => {
     await p.goto(`http://127.0.0.1:${site.port}/index.html`);
     await p.setInputFiles("#file", tiles);
     await p.waitForSelector("#work:not([hidden])");
-    // The canvas shows its tile: a playing <video data-dc-tile> child with a decoded frame.
+    // The canvas shows its tile as an image (its decoded frame as the canvas's background), with
+    // no <video> anywhere: the same in every engine.
     await p.waitForFunction(() => {
       const doc = document.querySelector("iframe")?.contentDocument;
-      const v = doc?.querySelector("canvas > video[data-dc-tile]") as HTMLVideoElement | null;
-      return !!v && v.videoWidth > 0;
+      const c = doc?.querySelector("canvas");
+      return !!c && getComputedStyle(c).backgroundImage.startsWith("url(") && doc!.querySelectorAll("video").length === 0;
     }, undefined, { timeout: 15_000 });
     expect(media).toEqual([200]);
     expect(errors).toEqual([]);

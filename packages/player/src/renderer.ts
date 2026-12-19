@@ -86,7 +86,9 @@ function baseCss(select: string, gutter: number | undefined): string {
     // stacking context (so no paint/content-visibility containment). Its pixels are its background
     // (media.min.js). A replayed video without `controls` gets no native controls.
     "canvas{display:inline-block;contain:size;contain-intrinsic-size:attr(width px,300px) attr(height px,150px);aspect-ratio:attr(width type(<number>),300)/attr(height type(<number>),150);width:fit-content;min-width:0;min-height:0;overflow:hidden;white-space:nowrap;text-indent:-99in}canvas>*{display:none!important}video:not([controls])::-webkit-media-controls{display:none!important}" +
-    (gutter === undefined ? "" : gutter ? ":root{scrollbar-gutter:stable}" : "html{scrollbar-width:none}::-webkit-scrollbar{display:none}")
+    // The recorded gutter is the document scroller's only: inner scrollers keep their own (a
+    // global ::-webkit-scrollbar rule also removed theirs, e.g. a `scrollbar-gutter: stable` box).
+    (gutter === undefined ? "" : gutter ? ":root{scrollbar-gutter:stable}" : "html{scrollbar-width:none}")
   );
 }
 
