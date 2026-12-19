@@ -236,6 +236,15 @@ impl CdpCommand {
     pub fn is_asset_read(&self) -> bool {
         matches!(self.followup, Followup::ResponseBody { .. } | Followup::ResourceContent { .. })
     }
+
+    /// Reads a stylesheet's text or rules (no tree state): may run off the event loop and the
+    /// tick. Its result marks what shows the sheet for the next state read.
+    pub fn is_sheet_read(&self) -> bool {
+        matches!(
+            self.followup,
+            Followup::SheetSource { .. } | Followup::SheetObject { .. } | Followup::SheetVerify { .. } | Followup::SheetRules { .. }
+        )
+    }
 }
 
 /// Cost, consistency and latency of state reads. Full reads are `getDocument` +
@@ -1299,8 +1308,14 @@ impl<S: EventSink> RecorderEngine<S> {
                     self.loaded = false;
                     self.fonts_ok = false;
                     self.doc_started = now_ms;
+                    self.trigger(now_ms);
+                } else if let Some(owner) = self.frame_owner(&str_at(p, "/frame/id")) {
+                    // A child frame's commit changes only what its owner shows: read that
+                    // subtree, not the whole page. An owner not read yet is read with the
+                    // insertion that brought it.
+                    self.dirty.trees.insert(owner);
+                    self.dirty.since.get_or_insert(now_ms);
                 }
-                self.trigger(now_ms);
                 Vec::new()
             }
             "Page.frameStartedLoading" => {

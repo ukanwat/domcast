@@ -44,6 +44,10 @@ impl Page {
                     el["children"] = json!([]);
                     el["attributes"] = json!(["type", "text"]);
                 }
+                if *tag == "iframe" {
+                    el["children"] = json!([]);
+                    el["frameId"] = json!(format!("F{id}"));
+                }
                 el
             })
             .collect();
@@ -645,4 +649,33 @@ fn a_readiness_signal_during_the_first_read_does_not_force_another_full_read() {
     let stats = engine.read_stats();
     assert_eq!(stats.full_reads, full, "no second full read: {stats:?}");
     assert_eq!(stats.mutations, 1, "the change is read (as a subtree): {stats:?}");
+}
+
+/// A child frame's navigation changes only what its owner element shows: it is read as that
+/// subtree, never as a full read of the page (on a large page that full read held the
+/// changes behind it past the lag bound).
+#[test]
+fn a_child_frame_navigation_reads_its_owner_not_the_page() {
+    let mut page = Page { body: vec![(10, "p", "a".into()), (20, "iframe", String::new())], input_value: String::new() };
+    let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    let setup = engine.setup_commands();
+    answer(&mut engine, &mut page, setup, 0);
+    tick(&mut engine, &mut page, 10);
+    assert!(engine.has_keyframe());
+    let full = engine.read_stats().full_reads;
+    let subtree = engine.read_stats().subtree_reads;
+
+    engine.handle_event("Page.frameNavigated", &json!({ "frame": { "id": "F20", "parentId": "main", "url": "https://app.test/frame" } }), 100);
+    let cmds = engine.tick(110);
+    let reads: Vec<(String, Option<u64>)> = cmds
+        .iter()
+        .filter(|c| c.method == "DOM.describeNode" || c.method == "DOM.getDocument")
+        .map(|c| (c.method.clone(), c.params["backendNodeId"].as_u64()))
+        .collect();
+    assert_eq!(reads, vec![("DOM.describeNode".to_string(), Some(20))], "the owner's subtree only");
+    answer(&mut engine, &mut page, cmds, 110);
+    let stats = engine.read_stats();
+    assert_eq!(stats.full_reads, full, "no full read: {stats:?}");
+    assert_eq!(stats.subtree_reads, subtree + 1, "{stats:?}");
 }

@@ -23,8 +23,10 @@ pub struct RecordingSession<T: CdpTransport, S: EventSink = ArchiveSink> {
     transport: T,
     engine: Mutex<RecorderEngine<S>>,
     clock: Box<dyn Clock>,
-    /// Asset byte reads (response bodies, resource contents): they change no page state, so
-    /// they run off the event loop ([`Self::pump`]) and never delay it.
+    /// Sheet text reads, then asset byte reads (response bodies, resource contents): they read
+    /// no tree state, so they run off the event loop and the tick ([`Self::pump`]) and never
+    /// delay a state read. Sheets go first: readiness waits on them, never on asset bytes.
+    sheets: Mutex<std::collections::VecDeque<CdpCommand>>,
     background: Mutex<std::collections::VecDeque<CdpCommand>>,
 }
 
@@ -50,6 +52,7 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
             transport,
             engine: Mutex::new(RecorderEngine::with_sink(opts, created_at, sink)),
             clock: Box::new(clock),
+            sheets: Mutex::new(std::collections::VecDeque::new()),
             background: Mutex::new(std::collections::VecDeque::new()),
         }
     }
@@ -97,31 +100,48 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
     pub async fn handle_event(&self, ev: TransportEvent) {
         let now = self.now_ms();
         let cmds = self.engine().handle_event_from(ev.session.as_deref(), &ev.method, &ev.params, now);
-        let (bytes, cmds): (Vec<CdpCommand>, Vec<CdpCommand>) = cmds.into_iter().partition(|c| c.is_asset_read());
-        self.background.lock().unwrap_or_else(|e| e.into_inner()).extend(bytes);
-        let _ = self.execute(cmds).await;
+        let _ = self.run_cmds(cmds, false, true).await;
     }
 
-    /// Runs queued asset byte reads; returns how many ran. Call it from its own loop (natively
-    /// a task), so the event loop stays as current as the wire.
+    /// Runs queued sheet and asset byte reads; returns how many ran. Call it from its own loop
+    /// (natively a task), so the event loop stays as current as the wire and the tick only
+    /// waits on state reads.
     pub async fn pump(&self) -> usize {
         let mut n = 0;
-        // A command leaves the queue only once handled: one interrupted (e.g. the host stops
-        // this loop) is run again by `end`, so no asset read is lost.
+        // A command leaves its queue only once handled: one interrupted (e.g. the host stops
+        // this loop) is run again by `end`, so no read is lost. Queues only grow at the back.
         loop {
-            let next = self.background.lock().unwrap_or_else(|e| e.into_inner()).front().cloned();
+            let (queue, next) = {
+                let sheets = self.sheets.lock().unwrap_or_else(|e| e.into_inner());
+                match sheets.front() {
+                    Some(c) => (&self.sheets, Some(c.clone())),
+                    None => (&self.background, self.background.lock().unwrap_or_else(|e| e.into_inner()).front().cloned()),
+                }
+            };
             let Some(cmd) = next else { break };
             let _ = self.execute(vec![cmd]).await;
-            self.background.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+            queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
             n += 1;
         }
         n
     }
 
+    /// Queues `cmd` for [`Self::pump`] if it reads no tree state; otherwise hands it back.
+    fn defer(&self, cmd: CdpCommand) -> Option<CdpCommand> {
+        if cmd.is_sheet_read() {
+            self.sheets.lock().unwrap_or_else(|e| e.into_inner()).push_back(cmd);
+        } else if cmd.is_asset_read() {
+            self.background.lock().unwrap_or_else(|e| e.into_inner()).push_back(cmd);
+        } else {
+            return Some(cmd);
+        }
+        None
+    }
+
     pub async fn tick(&self) {
         let now = self.now_ms();
         let cmds = self.engine().tick(now);
-        let _ = self.execute_with(cmds, true).await;
+        let _ = self.run_cmds(cmds, true, true).await;
     }
 
     pub async fn read_stats(&self) -> super::core::ReadStats {
@@ -165,13 +185,19 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
 
     /// Sends commands depth-first, feeding each result back and queueing follow-ups.
     async fn execute(&self, cmds: Vec<CdpCommand>) -> Result<(), SessionError> {
-        self.execute_with(cmds, false).await
+        self.run_cmds(cmds, false, false).await
+    }
+
+    async fn execute_with(&self, cmds: Vec<CdpCommand>, ordered: bool) -> Result<(), SessionError> {
+        self.run_cmds(cmds, ordered, false).await
     }
 
     /// `ordered`: results are fed back only after every event that preceded them on the wire
     /// was handled (state reads then see the changes reported before them). Only for callers
-    /// other than the event loop itself, while it runs.
-    async fn execute_with(&self, cmds: Vec<CdpCommand>, ordered: bool) -> Result<(), SessionError> {
+    /// other than the event loop itself, while it runs. `defer`: sheet and asset byte reads
+    /// (and such follow-ups) go to [`Self::pump`] (the event loop and the tick).
+    async fn run_cmds(&self, cmds: Vec<CdpCommand>, ordered: bool, defer: bool) -> Result<(), SessionError> {
+        let cmds = if defer { cmds.into_iter().filter_map(|c| self.defer(c)).collect() } else { cmds };
         let mut queue: std::collections::VecDeque<CdpCommand> = cmds.into();
         while let Some(cmd) = queue.pop_front() {
             let res = if ordered {
@@ -189,6 +215,7 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
             }
             let now = self.now_ms();
             let more = self.engine().handle_response(cmd.followup, res.as_ref().map_err(|_| ()), now);
+            let more: Vec<CdpCommand> = if defer { more.into_iter().filter_map(|c| self.defer(c)).collect() } else { more };
             for c in more.into_iter().rev() {
                 queue.push_front(c);
             }
