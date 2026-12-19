@@ -1,0 +1,775 @@
+use domcast_format::*;
+use std::collections::BTreeMap;
+
+fn make_base_doc(tree: DomNode, sheets: Vec<StyleSheetRecord>) -> DcastDocument {
+    DcastDocument {
+        v: 1,
+        meta: DcastMeta {
+            created_at: "2026-12-21T00:00:00Z".into(),
+            generator: "domcast/1.0.0".into(),
+            title: "Demo App".into(),
+            url: "https://app.example.com/login".into(),
+            viewport: Viewport {
+                w: 1280,
+                h: 800,
+                dpr: 2.0,
+            },
+            color_scheme: ColorScheme::Dark,
+            duration_ms: 5000,
+            pages: vec![PageEntry {
+                t: 0,
+                url: "https://app.example.com/login".into(),
+                title: "Demo App".into(),
+                epoch: 0,
+            }],
+            markers: vec![],
+        },
+        assets: BTreeMap::new(),
+        audio: vec![],
+        events: vec![DcastEvent::new(
+            0,
+            EventPayload::Kf(KfEvent {
+                epoch: 0,
+                frame: FrameSnapshot {
+                    url: "https://app.example.com/login".into(),
+                    title: "Demo App".into(),
+                    vp: Viewport {
+                        w: 1280,
+                        h: 800,
+                        dpr: 2.0,
+                    },
+                    color_scheme: Some(ColorScheme::Dark),
+                    scroll: [0.0, 0.0],
+                    sheets,
+                    adopted_sheets: vec![],
+                    tree,
+                    inputs: vec![],
+                    top_layer: vec![],
+                },
+            }),
+        )],
+    }
+}
+
+fn simple_tree() -> DomNode {
+    let mut email_attrs = BTreeMap::new();
+    email_attrs.insert("id".into(), "email".into());
+    email_attrs.insert("type".into(), "email".into());
+    email_attrs.insert("name".into(), "email".into());
+    email_attrs.insert("placeholder".into(), "Email address".into());
+
+    let mut btn_attrs = BTreeMap::new();
+    btn_attrs.insert("id".into(), "save-btn".into());
+    btn_attrs.insert("class".into(), "btn primary".into());
+
+    let mut svg_attrs = BTreeMap::new();
+    svg_attrs.insert("viewBox".into(), "0 0 24 24".into());
+
+    let mut link_attrs = BTreeMap::new();
+    link_attrs.insert("href".into(), "https://docs.example.com".into());
+
+    DomNode::Element {
+        id: 0,
+        tag: "#doc".into(),
+        attrs: BTreeMap::new(),
+        children: vec![
+            DomNode::Doctype {
+                id: 1,
+                name: "html".into(),
+            },
+            DomNode::Element {
+                id: 2,
+                tag: "html".into(),
+                attrs: BTreeMap::new(),
+                children: vec![DomNode::Element {
+                    id: 3,
+                    tag: "body".into(),
+                    attrs: BTreeMap::new(),
+                    children: vec![
+                        DomNode::Element {
+                            id: 4,
+                            tag: "h1".into(),
+                            attrs: BTreeMap::new(),
+                            children: vec![DomNode::Text {
+                                id: 5,
+                                text: "Welcome to Acme".into(),
+                            }],
+                            ns: None,
+                        },
+                        DomNode::Element {
+                            id: 6,
+                            tag: "form".into(),
+                            attrs: BTreeMap::new(),
+                            children: vec![
+                                DomNode::Element {
+                                    id: 7,
+                                    tag: "input".into(),
+                                    attrs: email_attrs,
+                                    children: vec![],
+                                    ns: None,
+                                },
+                                DomNode::Element {
+                                    id: 8,
+                                    tag: "button".into(),
+                                    attrs: btn_attrs,
+                                    children: vec![DomNode::Text {
+                                        id: 9,
+                                        text: "Save".into(),
+                                    }],
+                                    ns: None,
+                                },
+                            ],
+                            ns: None,
+                        },
+                        DomNode::Element {
+                            id: 10,
+                            tag: "svg".into(),
+                            attrs: svg_attrs,
+                            children: vec![DomNode::Element {
+                                id: 11,
+                                tag: "path".into(),
+                                attrs: BTreeMap::from([("d".into(), "M0 0h24v24H0z".into())]),
+                                children: vec![],
+                                ns: Some(Namespace::Svg),
+                            }],
+                            ns: Some(Namespace::Svg),
+                        },
+                        DomNode::Element {
+                            id: 12,
+                            tag: "a".into(),
+                            attrs: link_attrs,
+                            children: vec![DomNode::Text {
+                                id: 13,
+                                text: "Docs".into(),
+                            }],
+                            ns: None,
+                        },
+                        DomNode::ShadowRoot {
+                            id: 14,
+                            mode: ShadowMode::Open,
+                            sheets: vec![1],
+                            children: vec![DomNode::Element {
+                                id: 15,
+                                tag: "p".into(),
+                                attrs: BTreeMap::new(),
+                                children: vec![DomNode::Text {
+                                    id: 16,
+                                    text: "Inside shadow".into(),
+                                }],
+                                ns: None,
+                            }],
+                        },
+                    ],
+                    ns: None,
+                }],
+                ns: None,
+            },
+        ],
+        ns: None,
+    }
+}
+
+#[test]
+fn binary_roundtrip_and_asset_offsets() {
+    let mut doc = make_base_doc(
+        simple_tree(),
+        vec![StyleSheetRecord {
+            id: 1,
+            css: "body { color: #111; }".into(),
+            media: None,
+            disabled: None,
+            adopted: Some(true),
+        }],
+    );
+
+    let mut archive = DcastArchive::new(doc.clone());
+    let img_a = vec![1u8, 2, 3, 4, 5, 6];
+    let img_b = vec![9u8, 8, 7, 6];
+    let h_a1 = archive.add_asset(img_a.clone(), "image/webp", Some("https://cdn/a.webp".into()));
+    let h_a2 = archive.add_asset(img_a.clone(), "image/webp", None);
+    let h_b = archive.add_asset(img_b.clone(), "image/png", None);
+    assert_eq!(h_a1, h_a2, "identical asset bytes must deduplicate");
+    assert_eq!(h_a1.len(), 16);
+    assert_ne!(h_a1, h_b);
+
+    // Reference asset from CSS & add an audio track + trace event to verify header flags.
+    if let EventPayload::Kf(ref mut kf) = archive.doc.events[0].payload {
+        kf.frame.sheets[0].css = format!("body {{ background: url(dcast://a/{h_a1}); }}");
+    }
+    archive.doc.audio.push(AudioTrack {
+        id: "t1".into(),
+        asset: h_b.clone(),
+        start_ms: 0,
+        offset_ms: None,
+        gain: Some(1.0),
+        kind: AudioKind::Narration,
+    });
+    archive.doc.events.push(DcastEvent::new(
+        100,
+        EventPayload::Log(LogEvent {
+            lvl: LogLevel::Info,
+            text: "booted".into(),
+        }),
+    ));
+    archive.sanitize();
+
+    // Also include all 13 event variants to verify tuple serialization/deserialization.
+    let all_extra = vec![
+        DcastEvent::new(
+            200,
+            EventPayload::Mut(MutEvent {
+                epoch: 0,
+                add: vec![MutAdd {
+                    p: 3,
+                    prev: Some(12),
+                    n: DomNode::Text {
+                        id: 20,
+                        text: "added".into(),
+                    },
+                }],
+                rem: vec![],
+                txt: vec![(5, "Updated Welcome".into())],
+                attr: vec![(8, "disabled".into(), Some("true".into()))],
+                top: Some(vec![TopLayerState {
+                    id: 99,
+                    kind: TopLayerKind::DialogModal,
+                }]),
+            }),
+        ),
+        DcastEvent::new(
+            300,
+            EventPayload::Css(CssEvent {
+                epoch: 0,
+                op: CssOp::Insert,
+                sheet_id: Some(1),
+                css: None,
+                idx: Some(1),
+                rule: Some(".btn { font-weight: 600; }".into()),
+                owner_id: None,
+                sheet_ids: None,
+            }),
+        ),
+        DcastEvent::new(
+            400,
+            EventPayload::Inp(InpEvent {
+                epoch: 0,
+                id: 7,
+                val: Some("alice@example.com".into()),
+                chk: None,
+                sel: None,
+            }),
+        ),
+        DcastEvent::new(
+            500,
+            EventPayload::Scr(ScrEvent {
+                epoch: 0,
+                id: 0,
+                x: 0.0,
+                y: 250.5,
+            }),
+        ),
+        DcastEvent::new(
+            600,
+            EventPayload::Ptr(PtrEvent {
+                epoch: 0,
+                k: PtrKind::Click,
+                x: 120.0,
+                y: 44.0,
+                id: Some(8),
+                sel: Some("#save-btn".into()),
+                label: Some("Save".into()),
+                hover: Some(vec![8]),
+                focus: Some(8),
+            }),
+        ),
+        DcastEvent::new(
+            700,
+            EventPayload::Sel(SelEvent {
+                epoch: 0,
+                a_id: 5,
+                a_off: 0,
+                f_id: 5,
+                f_off: 7,
+            }),
+        ),
+        DcastEvent::new(
+            800,
+            EventPayload::Vp(VpEvent {
+                w: 1024,
+                h: 768,
+                dpr: 1.0,
+            }),
+        ),
+        DcastEvent::new(
+            900,
+            EventPayload::Can(CanEvent {
+                epoch: 0,
+                id: 30,
+                asset: h_a1.clone(),
+                w: 300,
+                h: 150,
+            }),
+        ),
+        DcastEvent::new(
+            1000,
+            EventPayload::Nav(NavEvent {
+                epoch: 0,
+                url: "https://app.example.com/dashboard".into(),
+                title: "Dashboard".into(),
+                kind: NavKind::Spa,
+            }),
+        ),
+        DcastEvent::new(
+            1100,
+            EventPayload::Net(NetEvent {
+                method: "POST".into(),
+                url: "https://app.example.com/api/save".into(),
+                status: 500,
+                dur_ms: 142,
+                req_bytes: Some(42),
+                res_bytes: Some(128),
+                req_body: None,
+                res_body: Some("Internal Error".into()),
+            }),
+        ),
+        DcastEvent::new(
+            1200,
+            EventPayload::Mark(MarkEvent {
+                name: "saved".into(),
+                label: Some("Form saved".into()),
+                id: Some(8),
+                sel: Some("#save-btn".into()),
+                data: Some(serde_json::json!({ "ok": false })),
+            }),
+        ),
+    ];
+    archive.doc.events.extend(all_extra);
+    archive.rebuild_asset_offsets().unwrap();
+    let _ = &mut doc;
+
+    let bytes = archive.encode().expect("encode");
+    assert_eq!(&bytes[0..8], MAGIC);
+    let meta_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let flags = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+    assert_eq!(flags & FLAG_HAS_AUDIO, FLAG_HAS_AUDIO);
+    assert_eq!(flags & FLAG_HAS_TRACE, FLAG_HAS_TRACE);
+    assert_eq!(flags & FLAG_SANITIZED, FLAG_SANITIZED);
+    // RFC 1952 gzip header magic bytes.
+    assert_eq!(&bytes[16..18], &[0x1f, 0x8b]);
+    assert_eq!(bytes.len(), 16 + meta_len + img_a.len() + img_b.len());
+
+    let decoded = DcastArchive::decode(&bytes).expect("decode");
+    assert_eq!(decoded.doc.events.len(), archive.doc.events.len());
+    assert_eq!(decoded.assets.get(&h_a1).unwrap(), &img_a);
+    assert_eq!(decoded.assets.get(&h_b).unwrap(), &img_b);
+    assert!(decoded.is_sanitized());
+
+    // Zero-copy raw slice check against asset pack.
+    let asset_pack = &bytes[16 + meta_len..];
+    let e_a = &decoded.doc.assets[&h_a1];
+    assert_eq!(
+        &asset_pack[e_a.off as usize..(e_a.off + e_a.len) as usize],
+        img_a.as_slice()
+    );
+    let e_b = &decoded.doc.assets[&h_b];
+    assert_eq!(
+        &asset_pack[e_b.off as usize..(e_b.off + e_b.len) as usize],
+        img_b.as_slice()
+    );
+
+    // Check invariants pass (external <a href="https://docs.example.com"> is explicitly allowed).
+    let violations = verify_invariants(&decoded);
+    assert!(
+        violations.is_empty(),
+        "expected 0 invariant violations, got: {violations:?}"
+    );
+}
+
+#[test]
+fn xss_torture_test_sanitizer_and_verifier() {
+    let poisoned = DomNode::Element {
+        id: 0,
+        tag: "#doc".into(),
+        attrs: BTreeMap::new(),
+        children: vec![DomNode::Element {
+            id: 1,
+            tag: "html".into(),
+            attrs: BTreeMap::new(),
+            children: vec![
+                DomNode::Element {
+                    id: 2,
+                    tag: "head".into(),
+                    attrs: BTreeMap::new(),
+                    children: vec![
+                        DomNode::Element {
+                            id: 3,
+                            tag: "meta".into(),
+                            attrs: BTreeMap::from([
+                                ("http-equiv".into(), "Refresh".into()),
+                                ("content".into(), "0;url=https://evil.example".into()),
+                            ]),
+                            children: vec![],
+                            ns: None,
+                        },
+                        DomNode::Element {
+                            id: 4,
+                            tag: "meta".into(),
+                            attrs: BTreeMap::from([
+                                ("http-equiv".into(), "Content-Security-Policy".into()),
+                                ("content".into(), "default-src *".into()),
+                            ]),
+                            children: vec![],
+                            ns: None,
+                        },
+                        DomNode::Element {
+                            id: 5,
+                            tag: "base".into(),
+                            attrs: BTreeMap::from([("href".into(), "https://evil.example/".into())]),
+                            children: vec![],
+                            ns: None,
+                        },
+                    ],
+                    ns: None,
+                },
+                DomNode::Element {
+                    id: 6,
+                    tag: "body".into(),
+                    attrs: BTreeMap::from([("onload".into(), "alert(1)".into())]),
+                    children: vec![
+                        DomNode::Element {
+                            id: 7,
+                            tag: "script".into(),
+                            attrs: BTreeMap::new(),
+                            children: vec![DomNode::Text {
+                                id: 8,
+                                text: "alert('xss')".into(),
+                            }],
+                            ns: None,
+                        },
+                        DomNode::Element {
+                            id: 9,
+                            tag: "img".into(),
+                            attrs: BTreeMap::from([
+                                ("src".into(), "data:text/html,<script>alert(1)</script>".into()),
+                                ("onerror".into(), "alert(2)".into()),
+                            ]),
+                            children: vec![],
+                            ns: None,
+                        },
+                        DomNode::Element {
+                            id: 10,
+                            tag: "a".into(),
+                            attrs: BTreeMap::from([(
+                                "href".into(),
+                                "  JaVa\tScRiPt:alert(3)".into(),
+                            )]),
+                            children: vec![DomNode::Text {
+                                id: 11,
+                                text: "click".into(),
+                            }],
+                            ns: None,
+                        },
+                        DomNode::Element {
+                            id: 12,
+                            tag: "svg".into(),
+                            attrs: BTreeMap::from([("onload".into(), "alert(4)".into())]),
+                            children: vec![DomNode::Element {
+                                id: 13,
+                                tag: "use".into(),
+                                attrs: BTreeMap::from([(
+                                    "xlink:href".into(),
+                                    "vbscript:msgbox(1)".into(),
+                                )]),
+                                children: vec![],
+                                ns: Some(Namespace::Svg),
+                            }],
+                            ns: Some(Namespace::Svg),
+                        },
+                        DomNode::Element {
+                            id: 14,
+                            tag: "iframe".into(),
+                            attrs: BTreeMap::from([
+                                ("srcdoc".into(), "<script>alert(5)</script>".into()),
+                                (
+                                    "style".into(),
+                                    "background: url(javascript:alert(6))".into(),
+                                ),
+                            ]),
+                            children: vec![],
+                            ns: None,
+                        },
+                        DomNode::Element {
+                            id: 15,
+                            tag: "object".into(),
+                            attrs: BTreeMap::from([("data".into(), "evil.swf".into())]),
+                            children: vec![],
+                            ns: None,
+                        },
+                        DomNode::Element {
+                            id: 16,
+                            tag: "embed".into(),
+                            attrs: BTreeMap::new(),
+                            children: vec![],
+                            ns: None,
+                        },
+                    ],
+                    ns: None,
+                },
+            ],
+            ns: None,
+        }],
+        ns: None,
+    };
+
+    let doc = make_base_doc(
+        poisoned,
+        vec![StyleSheetRecord {
+            id: 1,
+            css: "body { background-image: url('javascript:alert(7)'); }".into(),
+            media: None,
+            disabled: None,
+            adopted: None,
+        }],
+    );
+
+    let mut archive = DcastArchive::new(doc);
+    let before = verify_invariants(&archive);
+    assert!(
+        before.len() >= 8,
+        "verifier should catch all poisoned vectors, got: {before:?}"
+    );
+
+    let stats = archive.sanitize();
+    assert!(stats.dropped_elements >= 5);
+    assert!(stats.stripped_attrs >= 4);
+    assert!(stats.neutralized_uris >= 3);
+    assert!(stats.neutralized_css_urls >= 2);
+    assert!(archive.is_sanitized());
+
+    let after = verify_invariants(&archive);
+    assert!(
+        after.is_empty(),
+        "expected 0 violations after sanitize, got: {after:?}"
+    );
+}
+
+#[test]
+fn virtual_dom_reconstruct_diff_search_playwright() {
+    let mut doc = make_base_doc(simple_tree(), vec![]);
+    doc.events.push(DcastEvent::new(
+        500,
+        EventPayload::Inp(InpEvent {
+            epoch: 0,
+            id: 7,
+            val: Some("a".into()),
+            chk: None,
+            sel: None,
+        }),
+    ));
+    doc.events.push(DcastEvent::new(
+        600,
+        EventPayload::Inp(InpEvent {
+            epoch: 0,
+            id: 7,
+            val: Some("alice@acme.dev".into()),
+            chk: None,
+            sel: None,
+        }),
+    ));
+    doc.events.push(DcastEvent::new(
+        1000,
+        EventPayload::Ptr(PtrEvent {
+            epoch: 0,
+            k: PtrKind::Click,
+            x: 100.0,
+            y: 200.0,
+            id: Some(8),
+            sel: Some("#save-btn".into()),
+            label: Some("Save".into()),
+            hover: None,
+            focus: Some(8),
+        }),
+    ));
+    doc.events.push(DcastEvent::new(
+        1200,
+        EventPayload::Net(NetEvent {
+            method: "POST".into(),
+            url: "/api/save".into(),
+            status: 500,
+            dur_ms: 88,
+            req_bytes: None,
+            res_bytes: None,
+            req_body: None,
+            res_body: None,
+        }),
+    ));
+    doc.events.push(DcastEvent::new(
+        1300,
+        EventPayload::Log(LogEvent {
+            lvl: LogLevel::Error,
+            text: "Boom!".into(),
+        }),
+    ));
+    doc.events.push(DcastEvent::new(
+        1500,
+        EventPayload::Mut(MutEvent {
+            epoch: 0,
+            add: vec![MutAdd {
+                p: 3,
+                prev: Some(12),
+                n: DomNode::Element {
+                    id: 50,
+                    tag: "p".into(),
+                    attrs: BTreeMap::from([("role".into(), "alert".into())]),
+                    children: vec![DomNode::Text {
+                        id: 51,
+                        text: "500 Internal Server Error".into(),
+                    }],
+                    ns: None,
+                },
+            }],
+            rem: vec![],
+            txt: vec![(5, "Acme Error".into())],
+            attr: vec![],
+            top: None,
+        }),
+    ));
+    doc.events.push(DcastEvent::new(
+        1600,
+        EventPayload::Nav(NavEvent {
+            epoch: 0,
+            url: "https://app.example.com/error".into(),
+            title: "Error".into(),
+            kind: NavKind::Spa,
+        }),
+    ));
+
+    // Summary
+    let summary = inspect_summary(&doc);
+    assert_eq!(summary.clicks.len(), 1);
+    assert_eq!(summary.console_errors.len(), 1);
+    assert_eq!(summary.failed_network.len(), 1);
+    assert!(format_summary(&summary).contains("500"));
+
+    // Inspect at t=100 (initial) vs t=1700 (after error mutation)
+    let early = inspect_at(&doc, 100, &InspectAtOpts::default()).unwrap();
+    assert!(early.content.contains("Welcome to Acme"));
+    assert!(early.content.contains("button \"Save\" [node=n8]"));
+
+    let late = inspect_at(
+        &doc,
+        1700,
+        &InspectAtOpts {
+            selector: Some("[role=alert]".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(late.content.contains("Internal Server Error"));
+
+    // Raw HTML + around
+    let raw = inspect_at(
+        &doc,
+        1700,
+        &InspectAtOpts {
+            around: Some(8),
+            raw_html: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(raw.content.contains("<button"));
+
+    // Diff
+    let diff = inspect_diff(&doc, 100, 1700).unwrap();
+    assert_eq!(diff.url_after, "https://app.example.com/error");
+    assert!(!diff.dom_added.is_empty());
+    assert_eq!(diff.input_changes.len(), 1);
+    assert_eq!(diff.network_calls.len(), 1);
+
+    // Search
+    let hits = search_timeline(&doc, "internal server");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].t_ms, 1500);
+    assert_eq!(hits[0].node_id, 51);
+
+    // Playwright test gen coalesces the two input fills into one
+    let pw = generate_playwright_test(&doc);
+    assert!(pw.contains("page.goto('https://app.example.com/login')"));
+    assert!(pw.contains("fill('alice@acme.dev')"));
+    assert!(!pw.contains("fill('a')"));
+    assert!(pw.contains("locator('#save-btn').click()"));
+    assert!(pw.contains("toHaveURL('https://app.example.com/error')"));
+}
+
+#[test]
+fn verifier_catches_external_subresources_and_non_monotonic_events() {
+    let tree = DomNode::Element {
+        id: 0,
+        tag: "#doc".into(),
+        attrs: BTreeMap::new(),
+        children: vec![DomNode::Element {
+            id: 1,
+            tag: "img".into(),
+            attrs: BTreeMap::from([("src".into(), "https://cdn.example.com/photo.png".into())]),
+            children: vec![],
+            ns: None,
+        }],
+        ns: None,
+    };
+    let mut doc = make_base_doc(
+        tree,
+        vec![StyleSheetRecord {
+            id: 1,
+            css: "@font-face { src: url(https://fonts.example.com/f.woff2); }".into(),
+            media: None,
+            disabled: None,
+            adopted: None,
+        }],
+    );
+    doc.events.push(DcastEvent::new(
+        500,
+        EventPayload::Mark(MarkEvent {
+            name: "late".into(),
+            label: None,
+            id: None,
+            sel: None,
+            data: None,
+        }),
+    ));
+    doc.events.push(DcastEvent::new(
+        200,
+        EventPayload::Mark(MarkEvent {
+            name: "out-of-order".into(),
+            label: None,
+            id: None,
+            sel: None,
+            data: None,
+        }),
+    ));
+    let archive = DcastArchive::new(doc);
+    let violations = verify_invariants(&archive);
+    let codes: Vec<&str> = violations.iter().map(|v| v.code.as_str()).collect();
+    assert!(codes.contains(&"EXTERNAL_SUBRESOURCE_URL"));
+    assert!(codes.contains(&"EXTERNAL_CSS_URL"));
+    assert!(codes.contains(&"NON_MONOTONIC_TIMESTAMP"));
+}
+
+#[test]
+fn selector_matching_edge_cases() {
+    let mut doc = make_base_doc(simple_tree(), vec![]);
+    let dom = reconstruct_at(&doc, 0).unwrap();
+    assert_eq!(dom.query_selector_all("form input#email").unwrap(), vec![7]);
+    assert_eq!(dom.query_selector_all("form > button.btn.primary").unwrap(), vec![8]);
+    assert_eq!(dom.query_selector_all("[placeholder^='Email'], #save-btn").unwrap(), vec![7, 8]);
+    assert_eq!(dom.query_selector_all("[class*='prim']").unwrap(), vec![8]);
+    assert!(dom.query_selector_all("[").is_err());
+
+    // Roundtrip to FrameSnapshot preserves structure cleanly.
+    let snap = dom.to_frame_snapshot();
+    assert_eq!(snap.url, "https://app.example.com/login");
+    if let EventPayload::Kf(kf) = &doc.events[0].payload {
+        assert_eq!(snap.tree, kf.frame.tree);
+    }
+    let _ = &mut doc;
+}
