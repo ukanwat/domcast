@@ -70,19 +70,20 @@ function sheetCtor(doc: Document): typeof CSSStyleSheet | undefined {
   return C && typeof C.prototype.replaceSync === "function" ? C : undefined;
 }
 
-/** Player base style: recorded color scheme, copy-mode selection and, when the recorded
- *  layout had no scrollbar gutter (overlay/hidden scrollbars), no replay scrollbars either so
- *  the layout width matches. */
-function baseCss(scheme: string, select: string, hideScrollbars: boolean): string {
+/** Player base style of one replayed document: copy-mode selection, canvas layout, and that
+ *  document's recorded scrollbar gutter (`gutter` px; 0 = the recording had none, so no replay
+ *  scrollbars either; undefined = not recorded, so the browser default). The recorded color
+ *  scheme is not set here: it is the page's preference, applied once on the replay <iframe>
+ *  element, from which every document and nested frame inherits it exactly as live. */
+function baseCss(select: string, gutter: number | undefined): string {
   return (
-    `:root{color-scheme:${scheme};scrollbar-gutter:stable;}` +
     `html,body{user-select:${select};-webkit-user-select:${select};}` +
     // Without scripts a <canvas> renders as its fallback content (an empty inline box). Lay it out
     // like the live replaced canvas: natural size and ratio from its width/height attributes
     // (author CSS still wins), baseline at its bottom, fallback content invisible, and no new
     // stacking context (so no paint/content-visibility containment). Its pixels are its background.
     "canvas{display:inline-block;contain:size;contain-intrinsic-size:attr(width px,300px) attr(height px,150px);aspect-ratio:attr(width type(<number>),300)/attr(height type(<number>),150);width:fit-content;min-width:0;min-height:0;overflow:hidden;white-space:nowrap;text-indent:-99in}canvas>*{display:none!important}" +
-    (hideScrollbars ? `html{scrollbar-width:none;}::-webkit-scrollbar{display:none;}` : "")
+    (gutter === undefined ? "" : gutter ? ":root{scrollbar-gutter:stable}" : "html{scrollbar-width:none}::-webkit-scrollbar{display:none}")
   );
 }
 
@@ -163,7 +164,7 @@ function setElementAttr(
 }
 
 export class DcastRenderer {
-  private hideScrollbars = false;
+  private rootGutter: number | undefined;
   readonly iframe: HTMLIFrameElement;
   private readonly dcast: DcastDocument;
   private readonly assetUrls: Map<string, string>;
@@ -468,7 +469,7 @@ export class DcastRenderer {
   private updateBaseStyle(): void {
     if (!this.baseStyleEl) return;
     const select = this.copyMode ? "text" : "none";
-    this.baseStyleEl.textContent = baseCss(this.colorScheme, select, this.hideScrollbars);
+    this.baseStyleEl.textContent = baseCss(select, this.rootGutter);
   }
 
   private mountInjectedStyle(id: number, css: string): void {
@@ -564,13 +565,14 @@ export class DcastRenderer {
     csp.setAttribute("content", CSP_POLICY);
     head.appendChild(csp);
 
-    // Base style locks color-scheme, scrollbar gutter, and copy-mode user-select
+    // Base style: this document's own recorded gutter (the top document predates the field in
+    // older files: keep a stable gutter there) and copy-mode user-select
     const baseStyle = doc.createElement("style");
     baseStyle.setAttribute("data-dc-base", "");
-    const scheme = frame.colorScheme || this.colorScheme;
     const select = isRoot && this.copyMode ? "text" : "none";
-    if (isRoot) this.hideScrollbars = frame.scrollbar === 0;
-    baseStyle.textContent = baseCss(scheme, select, frame.scrollbar === 0);
+    const gutter = isRoot ? frame.scrollbar ?? 1 : frame.scrollbar;
+    if (isRoot) this.rootGutter = gutter;
+    baseStyle.textContent = baseCss(select, gutter);
     head.appendChild(baseStyle);
     if (isRoot) this.baseStyleEl = baseStyle;
 
@@ -622,17 +624,6 @@ export class DcastRenderer {
       const built = this.buildNode(doc, rootTree, undefined, isRoot, pendingFrames, adoptedMap);
       if (built) body.appendChild(built);
     }
-
-    // The recorded color scheme, ahead of the page's own color-scheme meta (the first wins);
-    // the CSP meta stays the head's first child.
-    const docHead = doc.head || head;
-    docHead.querySelector("meta[data-dc-scheme]")?.remove();
-    const schemeMeta = doc.createElement("meta");
-    schemeMeta.setAttribute("name", "color-scheme");
-    schemeMeta.setAttribute("content", frame.colorScheme || this.colorScheme);
-    schemeMeta.setAttribute("data-dc-scheme", "");
-    const cspMeta = docHead.querySelector('meta[http-equiv="Content-Security-Policy"]');
-    docHead.insertBefore(schemeMeta, cspMeta ? cspMeta.nextSibling : docHead.firstChild);
 
     // Apply document-level adoptedStyleSheets in exact order
     // Absent = the document adopts nothing (shadow roots list their own adopted sheets).

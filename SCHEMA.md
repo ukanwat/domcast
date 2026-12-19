@@ -134,14 +134,15 @@ export interface FrameSnapshot {
   url: string;
   title: string;
   vp: { w: number; h: number; dpr: number };
-  colorScheme?: "light" | "dark";
+  colorScheme?: "light" | "dark";  // the page's preference (prefers-color-scheme), not a used scheme: players apply it once to the replay frame's
+                               // owner (every document and nested frame inherits it, as live) and never force it into a document
   scroll: [number, number];    // [scrollX, scrollY]
   sheets: StyleSheetRecord[];
   adoptedSheets?: number[];    // ordered sheet IDs for document.adoptedStyleSheets
   tree: DomNode;               // root document container: [0, "#doc", {}, [doctype, html]]
   inputs?: InputState[];
   topLayer?: TopLayerState[];
-  scrollbar?: number;          // vertical scrollbar gutter (CSS px) the recorded layout reserved; 0 = none (overlay/hidden)
+  scrollbar?: number;          // vertical scrollbar gutter (CSS px) this document's recorded layout reserved; 0 = none (overlay/hidden); absent in a nested #f = browser default
   opaque?: number[];           // node ids whose content is pixels, not DOM (canvas, video without a fetchable src)
 }
 ```

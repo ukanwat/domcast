@@ -59,88 +59,33 @@ export class DomcastPlayerElement extends HTMLElement {
   constructor() {
     super();
     const root = this.attachShadow({ mode: "open" });
-    const style = document.createElement("style");
-    style.textContent = STYLES;
-    root.appendChild(style);
-
-    this._stage = document.createElement("div");
-    this._stage.className = "stage";
-    root.appendChild(this._stage);
-
-    this._sbar = document.createElement("div");
-    this._sbar.className = "sbar";
-    this._sbar.hidden = true;
-    this._sinput = document.createElement("input");
-    this._sinput.type = "search";
-    this._sinput.className = "sinput";
-    this._sinput.placeholder = "Search recording…";
-    this._sinput.setAttribute("aria-label", "Search recording timeline");
-    this._scount = document.createElement("span");
-    this._scount.className = "scount";
-    this._scount.textContent = "0/0";
-    const prevBtn = document.createElement("button");
-    prevBtn.type = "button";
-    prevBtn.textContent = "↑";
-    prevBtn.setAttribute("aria-label", "Previous match");
-    const nextBtn = document.createElement("button");
-    nextBtn.type = "button";
-    nextBtn.textContent = "↓";
-    nextBtn.setAttribute("aria-label", "Next match");
-    const closeBtn = document.createElement("button");
-    closeBtn.type = "button";
-    closeBtn.textContent = "×";
-    closeBtn.setAttribute("aria-label", "Close search");
-    this._sbar.append(this._sinput, this._scount, prevBtn, nextBtn, closeBtn);
-    root.appendChild(this._sbar);
-
-    this._bar = document.createElement("div");
-    this._bar.className = "bar";
-    this._bar.hidden = true;
-
-    this._playBtn = document.createElement("button");
-    this._playBtn.type = "button";
-    this._playBtn.innerHTML = ICON_PLAY;
-    this._playBtn.setAttribute("aria-label", "Play");
-
-    this._scrub = document.createElement("input");
-    this._scrub.type = "range";
-    this._scrub.className = "scrub";
-    this._scrub.min = "0";
-    this._scrub.max = "0";
-    this._scrub.value = "0";
-    this._scrub.step = "10";
-    this._scrub.setAttribute("aria-label", "Seek timeline");
-
-    this._timeEl = document.createElement("span");
-    this._timeEl.className = "time";
-    this._timeEl.textContent = "0:00 / 0:00";
-
-    this._speedBtn = document.createElement("button");
-    this._speedBtn.type = "button";
-    this._speedBtn.textContent = "1×";
-    this._speedBtn.setAttribute("aria-label", "Playback speed");
-
-    this._copyBtn = document.createElement("button");
-    this._copyBtn.type = "button";
-    this._copyBtn.innerHTML = ICON_COPY;
-    this._copyBtn.setAttribute("aria-label", "Toggle text copy mode");
-    this._copyBtn.setAttribute("aria-pressed", "false");
-
-    this._searchBtn = document.createElement("button");
-    this._searchBtn.type = "button";
-    this._searchBtn.innerHTML = ICON_SEARCH;
-    this._searchBtn.setAttribute("aria-label", "Search timeline");
-    this._searchBtn.setAttribute("aria-expanded", "false");
-
-    this._bar.append(
-      this._playBtn,
-      this._scrub,
-      this._timeEl,
-      this._speedBtn,
-      this._copyBtn,
-      this._searchBtn,
-    );
-    root.appendChild(this._bar);
+    // Static player chrome (no recorded data): one template, then look the parts up.
+    root.innerHTML =
+      `<style>${STYLES}</style><div class="stage"></div>` +
+      `<div class="sbar" hidden><input type="search" class="sinput" placeholder="Search recording…" aria-label="Search recording timeline">` +
+      `<span class="scount">0/0</span><button type="button" aria-label="Previous match">↑</button>` +
+      `<button type="button" aria-label="Next match">↓</button><button type="button" aria-label="Close search">×</button></div>` +
+      `<div class="bar" hidden><button type="button" aria-label="Play">${ICON_PLAY}</button>` +
+      `<input type="range" class="scrub" min="0" max="0" value="0" step="10" aria-label="Seek timeline">` +
+      `<span class="time">0:00 / 0:00</span><button type="button" aria-label="Playback speed">1×</button>` +
+      `<button type="button" aria-label="Toggle text copy mode" aria-pressed="false">${ICON_COPY}</button>` +
+      `<button type="button" aria-label="Search timeline" aria-expanded="false">${ICON_SEARCH}</button></div>`;
+    const q = <T extends Element>(sel: string) => root.querySelector(sel) as T;
+    const btn = (label: string) => q<HTMLButtonElement>(`button[aria-label="${label}"]`);
+    this._stage = q(".stage");
+    this._sbar = q(".sbar");
+    this._sinput = q(".sinput");
+    this._scount = q(".scount");
+    const prevBtn = btn("Previous match");
+    const nextBtn = btn("Next match");
+    const closeBtn = btn("Close search");
+    this._bar = q(".bar");
+    this._playBtn = btn("Play");
+    this._scrub = q(".scrub");
+    this._timeEl = q(".time");
+    this._speedBtn = btn("Playback speed");
+    this._copyBtn = btn("Toggle text copy mode");
+    this._searchBtn = btn("Search timeline");
 
     this._playBtn.addEventListener("click", () => {
       if (!this._player) return;
