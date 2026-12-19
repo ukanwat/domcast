@@ -25,3 +25,16 @@ Run (personal Daytona key from the keychain; a researcher-test sandbox with a re
 `start` writes the signed preview URLs to `~/.domcast-lab-urls` (mode 600; they are credentials).
 The real run loads the same site from the same sandbox through the same preview proxy (the same
 network path) at the replica's exact viewport. Timing runs wait until the Mac's load is under 20.
+
+## All on one Mac, free: `local.sh`
+
+    tools/live-lab/local.sh up            # one container: 3 CPUs, 3 GB; RTT ~160 ms, 1.5 MB/s both ways
+    tools/live-lab/local.sh run <rev>     # builds that revision for Linux (cached), live + real, scorecard
+    tools/live-lab/local.sh spell 75 5    # a slow spell: 75 KB/s for 5 s
+    tools/live-lab/local.sh down all      # container, build volume and images
+
+The remote side (hub, Chromium, PulseAudio, site, probe) is the container; the viewer is one muted
+Chrome on the Mac. `local/net.sh` shapes the lab's ports only (netem, half the round trip each way),
+so the remote browser loads real sites at full speed. To compare revisions, alternate them (`live
+<rev> <out>`) and score every live run against the same two or more `real` runs: a reference run's
+flicker count alone varies by a third. The container uses the Mac's `/etc/hosts`.
