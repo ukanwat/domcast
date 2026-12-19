@@ -505,3 +505,14 @@ html, body { overflow-x: clip; }
 .rp-cap > span:first-child { min-width: 0; }
 .cmd, .rp-foot { max-width: 100%; }
 .rp-foot .cmdline { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+
+/* diff marks drawn on the replay: strong enough to read at a glance, tagged by kind */
+.dbox { outline-width: 2px; outline-offset: 1px; }
+.dbox.added { background: color-mix(in srgb, var(--add) 16%, transparent); }
+.dbox.removed { background: color-mix(in srgb, var(--del) 16%, transparent); }
+.dbox.text { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.dbox::before { content: attr(data-tag); position: absolute; left: -2px; top: -20px; padding: 3px 6px; border-radius: 2px; font: 500 10.5px/1 var(--mono); color: #fff; white-space: nowrap; }
+.dbox.added::before { background: var(--add); }
+.dbox.removed::before { background: var(--del); }
+.dbox.text::before { background: var(--accent); }
+.dbox.text + .dbox.text::before { display: none; }

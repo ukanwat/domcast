@@ -75,6 +75,7 @@ export function mountReplay(fig: HTMLElement, url: (p: string) => string) {
       if (!r || r.width < 2 || r.height < 2 || r.bottom < 0 || r.top > stage.clientHeight / scale) continue;
       const o = document.createElement("div");
       o.className = `dbox ${c.op}`;
+      o.dataset.tag = { added: "added", removed: "removed", text: "reworded" }[c.op] || c.op;
       Object.assign(o.style, { left: `${r.left * scale}px`, top: `${r.top * scale}px`, width: `${r.width * scale}px`, height: `${r.height * scale}px` });
       stage.append(o);
     }
