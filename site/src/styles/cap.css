@@ -368,7 +368,7 @@ em { font-family: var(--sans); font-style: normal; font-weight: 600; color: var(
 
 /* ==== Final identity: serious and clean (supersedes the blocks above) ====
    Geist + Geist Mono at normal tracking, a neutral near-black/white base, and one cool accent
-   (deep blue, 6.7:1 on white) used only for the headline tail, links and the demo hotspot. */
+   (red #dc2626, 4.8:1 on white) used only for the headline tail, links and the demo hotspot. */
 :root {
   --bg: #fafafa;
   --paper: #ffffff;
@@ -376,8 +376,8 @@ em { font-family: var(--sans); font-style: normal; font-weight: 600; color: var(
   --ink-2: #404040;
   --mute: #6b6b6b;
   --line: #e5e5e5;
-  --accent: #1d4ed8;
-  --accent-wash: #eef2ff;
+  --accent: #dc2626;
+  --accent-wash: #fef2f2;
   --rec: var(--accent); --rec-wash: var(--accent-wash);
   --blue: var(--accent); --blue-wash: var(--accent-wash);
   --tint-1: #f4f4f5; --tint-2: #f4f4f5; --tint-3: #f4f4f5; --tint-4: #f4f4f5; --tint-5: #f4f4f5;
@@ -416,7 +416,7 @@ em { color: var(--accent); font-weight: 600; font-style: normal; }
 .avail a, .faq-l a { color: var(--accent); }
 .card-cap { color: var(--ink-2); }
 .card-cap b { color: var(--ink); }
-.term-pane .h { color: #93b4ff; }
+.term-pane .h { color: #fca5a5; }
 .faq summary { font: 500 16px/1.4 var(--sans); }
 .faq details p { font: 400 15.5px/1.6 var(--sans); color: var(--ink-2); }
 .foot-brand p, .credits { color: var(--mute); }
@@ -424,12 +424,12 @@ em { color: var(--accent); font-weight: 600; font-style: normal; }
 .demo-spot { background: var(--accent); }
 .demo-spot i { border-color: var(--accent); }
 .demo-hole { box-shadow: 0 0 0 9999px rgb(10 10 10 / .38), 0 0 0 2px var(--accent); }
-.demo-count { color: #a9c1ff; }
+.demo-count { color: #fca5a5; }
 .demo-nav button.next { background: var(--accent); }
 .demo-progress i.on { background: var(--accent); }
 .dbox.added { outline-color: #15803d; } .dbox.added::before { background: #15803d; }
-.dbox.text { outline-color: var(--accent); background: rgb(29 78 216 / .08); } .dbox.text::before { background: var(--accent); }
-.hitbox { outline-color: var(--accent); background: rgb(29 78 216 / .1); }
+.dbox.text { outline-color: var(--accent); background: rgb(220 38 38 / .08); } .dbox.text::before { background: var(--accent); }
+.hitbox { outline-color: var(--accent); background: rgb(220 38 38 / .1); }
 /* where it plays: three recognisable contexts, each with a live player */
 .hosts { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 20px; max-width: 1120px; margin: 44px auto 0; text-align: left; align-items: start; }
 .host-col { display: flex; flex-direction: column; gap: 20px; }
@@ -458,3 +458,16 @@ em { color: var(--accent); font-weight: 600; font-style: normal; }
   h1 { font-size: 38px; } h2 { font-size: 30px; } .final h2 { font-size: 34px; }
   .hosts { grid-template-columns: minmax(0, 1fr); } .host-docs-body { grid-template-columns: minmax(0, 1fr); } .host-docs-body nav { display: none; }
 }
+
+/* A hint of the early mono voice: bracketed mono nav, mono kickers, labels and captions, the
+   dom|cast caret in the accent. Geist stays for headings and body; corners stay rounded. */
+.nav-link.mono { font: 400 14px/1 var(--mono); color: var(--ink-2); gap: 0; }
+.nav-link.mono:hover { color: var(--accent); }
+.wordmark { font-family: var(--mono); font-weight: 600; letter-spacing: -0.03em; }
+.wordmark i { background: var(--accent) !important; }
+.mode-pill { font: 400 12.5px/1 var(--mono) !important; letter-spacing: 0; gap: 8px; }
+.mode-pill .rec { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+.avail, .card-cap, .host figcaption code, .hero-under .caption .tc, .hero-under .dl { font-family: var(--mono) !important; }
+.avail { font-size: 12.5px !important; }
+.card-cap { font-size: 13.5px; line-height: 1.6; }
+.card-cap b { font-family: var(--sans); }

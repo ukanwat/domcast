@@ -12,7 +12,7 @@ const canonical = new URL(base, Astro.site).href;
 const docs = `${base}docs/`;
 const spec = `${docs}format/`;
 const repo = "https://github.com/ukanwat/domcast";
-const title = "domcast: a new open format for recording the web, written in Rust";
+const title = "domcast: an open format for recording the web, written in Rust";
 const description =
   "A .dcast file records a browser session as the page itself: DOM, styles, assets and timing. Play it, search it and change it in any browser. Open spec, MIT, written in Rust.";
 const install = "cargo install --git https://github.com/ukanwat/domcast domcast-cli";
@@ -80,8 +80,8 @@ const faq = [
       <div class="nav-in">
         <a class="wordmark" href={base} aria-label="domcast home">dom<i aria-hidden="true"></i>cast</a>
         <nav class="nav-r" aria-label="Main">
-          <a class="nav-link" href={docs}>Docs</a>
-          <a class="nav-link" href={repo}><Fragment set:html={ghIcon} />GitHub</a>
+          <a class="nav-link mono" href={docs}>[ docs ]</a>
+          <a class="nav-link mono" href={repo}>[ github ]</a>
         </nav>
       </div>
     </header>
@@ -89,8 +89,8 @@ const faq = [
     <main>
       <section class="hero">
         <div class="hero-panel">
-          <span class="mode-pill">Introducing .dcast · a new open format, written in Rust</span>
-          <h1>Record the web as <em>the page itself.</em></h1>
+          <span class="mode-pill"><i class="rec" aria-hidden="true"></i>introducing .dcast · a new open format, written in Rust</span>
+          <h1>An open format for <em>recording the web.</em></h1>
           <p class="serif-sub">A .dcast file holds a browser session's DOM, styles, assets and timing. Built in Rust, so it records, seeks and edits in milliseconds, and plays in any browser.</p>
           <div class="hero-ctas">
             <div class="install" data-copy={install}><span class="pr">$</span><code>{install}</code><button type="button" class="copy" aria-label="Copy install command" set:html={copyIcon} /></div>
@@ -119,7 +119,7 @@ const faq = [
       </section>
 
       <section class="feature" id="demos">
-        <span class="mode-pill">Product demos</span>
+        <span class="mode-pill">product demos</span>
         <h2>Click through a demo, <em>one step at a time.</em></h2>
         <p class="serif-sub">Record a flow once and mark each step. The player turns it into a guided demo.</p>
         <div class="card">
@@ -147,7 +147,7 @@ $ domcast stop --session demo -o demo.dcast`}</pre>
       </section>
 
       <section class="feature" id="agents">
-        <span class="mode-pill">For agents</span>
+        <span class="mode-pill">for agents</span>
         <h2>Give your agent <em>a recorder.</em></h2>
         <p class="serif-sub">The agent records its own browser, marks each step, and can answer questions about the run from the file.</p>
         <div class="card" data-card>
@@ -163,7 +163,7 @@ $ domcast stop --session demo -o demo.dcast`}</pre>
       </section>
 
       <section class="feature" id="edit">
-        <span class="mode-pill">Edit</span>
+        <span class="mode-pill">edit</span>
         <h2>Change a recording <em>after it's made.</em></h2>
         <p class="serif-sub">domcast patch rewrites every frame of the file: a version number, a banner, or what someone typed.</p>
         <div class="card" data-card>
@@ -180,7 +180,7 @@ $ domcast stop --session demo -o demo.dcast`}</pre>
       </section>
 
       <section class="feature" id="hosts">
-        <span class="mode-pill">Anywhere</span>
+        <span class="mode-pill">anywhere</span>
         <h2>Plays wherever <em>you host it.</em></h2>
         <p class="serif-sub">The player is one small script with no dependencies. The recording is one file next to it.</p>
         <div class="hosts">
