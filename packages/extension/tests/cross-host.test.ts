@@ -4,9 +4,9 @@
 // documented normalisation:
 //   - every event's `t`, `meta.durationMs`, `meta.createdAt` and the page/marker times are set to
 //     0 (wall-clock timing differs between runs; the order of events does not);
-//   - `meta.generator` is set to "" (it names the host);
-//   - node ids are renumbered in document order (they are Chrome's backend node ids, which
-//     Chrome hands out in the order a client first asks for nodes, so they differ by host).
+//   - `meta.generator` is set to "" (it names the host).
+// Node ids are compared as written: the engine hands them out itself, in the order it first sees
+// each node, so they never depend on which DevTools client asked Chrome first.
 // Everything else (every event and its payload, every asset's bytes, the asset table, the
 // header flags) must be identical. Each host records in its own fresh Chrome, launched the same
 // way, on a fresh tab of the fixture, for the same time, with no input.
@@ -41,34 +41,7 @@ export function normalise(bytes: Uint8Array): { json: string; flags: number; ass
   for (const p of doc.meta.pages ?? []) p.t = 0;
   for (const m of doc.meta.markers ?? []) m.t = 0;
   for (const ev of doc.events) ev[0] = 0;
-  renumberNodeIds(doc);
   return { json: JSON.stringify(doc, null, 1), flags: b.readUInt32LE(12), assets: b.subarray(16 + metaLen) };
-}
-
-/** Renumbers node ids 1, 2, ... in the order nodes first appear (keyframe trees, depth first),
- *  in the tree tuples and the per-node frame lists. A field that holds a node id and is not
- *  listed here keeps its raw id, so the comparison fails rather than hides a difference. */
-function renumberNodeIds(doc: any): void {
-  const ids = new Map<number, number>();
-  const map = (id: number) => {
-    if (!ids.has(id)) ids.set(id, ids.size + 1);
-    return ids.get(id)!;
-  };
-  const walk = (n: any): void => {
-    if (!Array.isArray(n) || typeof n[0] !== "number" || typeof n[1] !== "string") return;
-    n[0] = map(n[0]);
-    if (n[1] === "#f") return frame(n[2]);
-    for (const x of n) if (Array.isArray(x)) for (const c of x) walk(c);
-  };
-  const frame = (f: any): void => {
-    walk(f.tree);
-    for (const i of f.inputs ?? []) i.id = map(i.id);
-    for (const t of f.topLayer ?? []) t.id = map(t.id);
-    for (const k of ["sizes", "anims", "vstyle"]) for (const e of f[k] ?? []) e[0] = map(e[0]);
-    for (const t of f.trans ?? []) t.id = map(t.id);
-    if (f.opaque) f.opaque = f.opaque.map(map);
-  };
-  for (const ev of doc.events) if (ev[1] === "kf") frame(ev[2].frame);
 }
 
 type Host = "cli" | "playwright" | "extension";

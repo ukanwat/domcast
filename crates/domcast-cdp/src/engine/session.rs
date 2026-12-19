@@ -202,6 +202,15 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
         self.engine().tile_cpu_us()
     }
 
+    /// The page's `backendNodeId` of a `.dcast` node id (`None` if the node is unknown or lives
+    /// in an out-of-process frame), for addressing a recorded node over CDP.
+    pub fn page_backend(&self, id: u32) -> Option<u64> {
+        match self.engine().node_backend(id)? {
+            (None, b) => Some(b),
+            (Some(_), _) => None,
+        }
+    }
+
     pub async fn has_keyframe(&self) -> bool {
         self.engine().has_keyframe()
     }

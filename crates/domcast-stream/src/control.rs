@@ -26,6 +26,8 @@ pub trait PageControl: Send + Sync + 'static {
     fn reads_started(&self) -> BoxFuture<'_, u64>;
     /// The engine's read state, for the trace log.
     fn engine_state(&self) -> BoxFuture<'_, Value>;
+    /// The page's `backendNodeId` of a recorded node id (`.dcast` ids are the engine's own).
+    fn page_backend(&self, id: u32) -> Option<u64>;
 }
 
 /// Longest an input waits for the read in flight before it is dispatched anyway.
@@ -90,6 +92,10 @@ where
 
     fn engine_state(&self) -> BoxFuture<'_, Value> {
         Box::pin(self.read_debug())
+    }
+
+    fn page_backend(&self, id: u32) -> Option<u64> {
+        RecordingSession::page_backend(self, id)
     }
 }
 
@@ -351,17 +357,18 @@ pub async fn aim(ctl: &dyn PageControl, input: &Input) -> Option<((f64, f64), (f
     if t == "mouseMoved" {
         return None;
     }
+    let id = &ctl.page_backend(*id)?;
     let lands_on = |px: f64, py: f64| async move {
         let hit = ctl
             .cdp("DOM.getNodeForLocation", json!({ "x": px.round() as i64, "y": py.round() as i64, "includeUserAgentShadowDOM": false, "ignorePointerEventsNone": true }))
             .await
             .ok()?
             .get("backendNodeId")?
-            .as_u64()? as u32;
+            .as_u64()?;
         if hit == *id {
             return Some(true);
         }
-        let obj = |b: u32| async move {
+        let obj = |b: u64| async move {
             ctl.cdp("DOM.resolveNode", json!({ "backendNodeId": b, "objectGroup": "domcast" })).await.ok()?.pointer("/object/objectId")?.as_str().map(String::from)
         };
         let (target, hit) = (obj(*id).await?, obj(hit).await?);
@@ -461,10 +468,14 @@ mod aim_tests {
         fn engine_state(&self) -> BoxFuture<'_, Value> {
             Box::pin(async { Value::Null })
         }
+        /// The viewer's node 1 is the page's backend node 7 (the engine owns the id space).
+        fn page_backend(&self, id: u32) -> Option<u64> {
+            Some(u64::from(id) + 6)
+        }
     }
 
     fn press(x: f64, y: f64) -> Input {
-        Input::Mouse { t: "mousePressed".into(), x, y, button: Some("left".into()), buttons: Some(1), clicks: Some(1), mods: None, id: Some(7), fx: Some(0.25), fy: Some(0.5) }
+        Input::Mouse { t: "mousePressed".into(), x, y, button: Some("left".into()), buttons: Some(1), clicks: Some(1), mods: None, id: Some(1), fx: Some(0.25), fy: Some(0.5) }
     }
 
     #[tokio::test]

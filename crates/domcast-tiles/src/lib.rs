@@ -123,14 +123,17 @@ pub struct TileFrame {
     pub drm: bool,
 }
 
-/// A target of the current state: node id and whether it is a `<video>`.
+/// A target of the current state: its `.dcast` node id, its `backendNodeId` in the page (how
+/// CDP addresses it) and whether it is a `<video>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Target {
     pub id: u32,
+    pub backend: u64,
     pub video: bool,
 }
 
 struct Track {
+    backend: u64,
     video: bool,
     /// Coded size (even), RGB8 content-box pixels; `None` until first seen.
     w: u32,
@@ -150,8 +153,9 @@ struct Track {
 }
 
 impl Track {
-    fn new(video: bool) -> Self {
+    fn new(backend: u64, video: bool) -> Self {
         Self {
+            backend,
             video,
             w: 0,
             h: 0,
@@ -247,7 +251,7 @@ impl TileCapture {
         self.scrollbar = scrollbar.max(0.0);
         self.tracks.retain(|id, _| targets.iter().any(|t| t.id == *id));
         for t in targets {
-            self.tracks.entry(t.id).or_insert_with(|| Track::new(t.video));
+            self.tracks.entry(t.id).or_insert_with(|| Track::new(t.backend, t.video));
         }
         let mut cmds = self.drm_checks(now_ms);
         if !self.tracks.is_empty() && !self.casting {
@@ -343,10 +347,10 @@ impl TileCapture {
         let frame = self.queued.take().expect("checked");
         self.seq += 1;
         let seq = self.seq;
-        for &id in self.tracks.keys() {
+        for (&id, tr) in &self.tracks {
             cmds.push(TileCmd {
                 method: "DOM.getBoxModel",
-                params: json!({ "backendNodeId": id }),
+                params: json!({ "backendNodeId": tr.backend }),
                 followup: TileFollowup::Box { seq, id },
             });
         }
@@ -464,7 +468,7 @@ impl TileCapture {
             tr.drm_checked_ms = Some(now_ms);
             cmds.push(TileCmd {
                 method: "DOM.resolveNode",
-                params: json!({ "backendNodeId": id, "executionContextId": ctx, "objectGroup": "domcast-tiles" }),
+                params: json!({ "backendNodeId": tr.backend, "executionContextId": ctx, "objectGroup": "domcast-tiles" }),
                 followup: TileFollowup::DrmNode { id },
             });
         }
@@ -785,7 +789,7 @@ mod tests {
     #[test]
     fn crops_content_box_in_device_px_and_skips_unchanged() {
         let mut tc = TileCapture::new(TileOpts { fps: 1000, ..Default::default() }, Box::new(RawFactory));
-        let cmds = tc.set_targets(&[Target { id: 7, video: false }], None, 1.0, 0.0, 0);
+        let cmds = tc.set_targets(&[Target { id: 7, backend: 7, video: false }], None, 1.0, 0.0, 0);
         assert_eq!(cmds[0].method, "Page.startScreencast");
         // 200x100 image for a 100-CSS-px-wide device: DPR 2. Element at CSS (10,20) 30x10.
         let img = png_frame(200, 100, |x, y| if (20..80).contains(&x) && (40..60).contains(&y) { [255, 0, 0] } else { [0, 0, 255] });
@@ -801,7 +805,7 @@ mod tests {
     #[test]
     fn scroll_between_frame_and_read_is_compensated() {
         let mut tc = TileCapture::new(TileOpts { fps: 1000, ..Default::default() }, Box::new(RawFactory));
-        tc.set_targets(&[Target { id: 1, video: false }], None, 1.0, 0.0, 0);
+        tc.set_targets(&[Target { id: 1, backend: 1, video: false }], None, 1.0, 0.0, 0);
         let img = png_frame(100, 100, |x, y| if (10..20).contains(&x) && (30..40).contains(&y) { [0, 255, 0] } else { [0, 0, 0] });
         // Frame composited at scrollY 0 with the element at y=30; read after scrolling 5px.
         feed(&mut tc, img, 0.0, 5.0, (10.0, 25.0, 10.0, 10.0), 10);
@@ -812,7 +816,7 @@ mod tests {
     #[test]
     fn hidpi_pixels_come_from_a_device_pixel_screenshot() {
         let mut tc = TileCapture::new(TileOpts { fps: 1000, ..Default::default() }, Box::new(RawFactory));
-        tc.set_targets(&[Target { id: 3, video: false }], None, 2.0, 0.0, 0);
+        tc.set_targets(&[Target { id: 3, backend: 3, video: false }], None, 2.0, 0.0, 0);
         // DIP-sized screencast frame (100 px for 100 CSS px) of a DPR-2 page.
         let img = png_frame(100, 100, |_, _| [0, 0, 0]);
         feed(&mut tc, img, 0.0, 0.0, (10.0, 20.0, 30.0, 10.0), 10);
@@ -828,7 +832,7 @@ mod tests {
     #[test]
     fn a_screenshot_at_another_scale_is_taken_again_without_a_new_frame() {
         let mut tc = TileCapture::new(TileOpts { fps: 1000, ..Default::default() }, Box::new(RawFactory));
-        tc.set_targets(&[Target { id: 3, video: false }], None, 2.0, 0.0, 0);
+        tc.set_targets(&[Target { id: 3, backend: 3, video: false }], None, 2.0, 0.0, 0);
         let p = json!({ "data": png_frame(100, 100, |_, _| [0, 0, 0]), "sessionId": 1,
             "metadata": { "deviceWidth": 100.0, "deviceHeight": 100.0, "scrollOffsetX": 0.0, "scrollOffsetY": 0.0, "offsetTop": 0.0 } });
         let answer = |tc: &mut TileCapture, cmds: Vec<TileCmd>, dpr_shot: u32, now: u64| {
@@ -904,7 +908,7 @@ mod tests {
     #[test]
     fn keyframes_and_stop() {
         let mut tc = TileCapture::new(TileOpts { fps: 1000, ..Default::default() }, Box::new(RawFactory));
-        tc.set_targets(&[Target { id: 1, video: false }], None, 1.0, 0.0, 0);
+        tc.set_targets(&[Target { id: 1, backend: 1, video: false }], None, 1.0, 0.0, 0);
         feed(&mut tc, png_frame(100, 100, |_, _| [9, 9, 9]), 0.0, 0.0, (0.0, 0.0, 10.0, 10.0), 10);
         tc.take_frames();
         tc.on_keyframe(50);

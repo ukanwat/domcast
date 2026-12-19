@@ -206,6 +206,15 @@ export interface Transition {  // a CSS transition as the engine ran it
 }
 ```
 
+### 3.0 Node ids
+
+Node ids are the writer's own: positive integers, unique and stable for a node's life in the
+recording, and unrelated to any browser's internal ids. The recorder hands them out 1, 2, 3, … in
+the order its structure reads first see each node (document order for a document read whole; a
+report about a node no read has seen yet waits for the read), so the same page recorded by any
+host gives the same ids. `0` is never a node (`scr` uses it for the window, `ptr.focus` for
+"nothing focused").
+
 ### 3.1 Stylesheet text is a `text/css` asset
 
 Every stylesheet text value is stored as an asset with mime `text/css` (its UTF-8 bytes, keyed by hash like any asset), and the value is exactly `dcast://a/<hash>`. One rule, no size threshold, in files and streams alike. The values are:
