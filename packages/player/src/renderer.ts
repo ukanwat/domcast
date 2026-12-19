@@ -11,7 +11,6 @@ import {
 } from "./sanitize";
 import type {
   AudioTrack,
-  CanPayload,
   CssPayload,
   DcastDocument,
   DcastEvent,
@@ -85,9 +84,8 @@ function baseCss(select: string, gutter: number | undefined): string {
     // like the live replaced canvas: natural size and ratio from its width/height attributes
     // (author CSS still wins), baseline at its bottom, fallback content invisible, and no new
     // stacking context (so no paint/content-visibility containment). Its pixels are its background
-    // (`can`) or its tile `<video data-dc-tile>` child. A replayed video without `controls` gets
-    // no native controls.
-    "canvas{display:inline-block;contain:size;contain-intrinsic-size:attr(width px,300px) attr(height px,150px);aspect-ratio:attr(width type(<number>),300)/attr(height type(<number>),150);width:fit-content;min-width:0;min-height:0;overflow:hidden;white-space:nowrap;text-indent:-99in}canvas>:not([data-dc-tile]){display:none!important}video:not([controls])::-webkit-media-controls{display:none!important}" +
+    // (media.min.js). A replayed video without `controls` gets no native controls.
+    "canvas{display:inline-block;contain:size;contain-intrinsic-size:attr(width px,300px) attr(height px,150px);aspect-ratio:attr(width type(<number>),300)/attr(height type(<number>),150);width:fit-content;min-width:0;min-height:0;overflow:hidden;white-space:nowrap;text-indent:-99in}canvas>*{display:none!important}video:not([controls])::-webkit-media-controls{display:none!important}" +
     (gutter === undefined ? "" : gutter ? ":root{scrollbar-gutter:stable}" : "html{scrollbar-width:none}::-webkit-scrollbar{display:none}")
   );
 }
@@ -175,8 +173,8 @@ export class DcastRenderer {
   private readonly assetUrls: Map<string, string>;
   private readonly resolveUrl: (u: string) => string;
   private readonly kfIndices: number[] = [];
-  private readonly onViewportChange?: (vp: DcastViewport) => void;
-  private readonly onEmitEvent?: (ev: DcastEvent) => void;
+  private readonly vpChanged?: (vp: DcastViewport) => void;
+  private readonly emitEvent?: (ev: DcastEvent) => void;
 
   private copyMode: boolean;
   private syncAnimations: boolean;
@@ -190,21 +188,15 @@ export class DcastRenderer {
   private sheetMap = new Map<number, CSSStyleSheet | HTMLStyleElement>();
   private sheetCssText = new Map<number, string>();
   private topLayerIds = new Set<number>();
-  private canvasOverlays = new Map<number, HTMLImageElement>();
 
   /** Elements currently carrying each recorded-state class (`dc-hover`, `dc-focus`, ...). */
   private stateEls = new Map<string, Element[]>();
-  /** Latest `can` frame per canvas not yet painted, and work seek() must wait for. */
-  private canvasDue = new Map<number, CanPayload>();
-  private canvasLatest = new Map<number, CanPayload>();
-  private canvasRules = new Map<number, string>();
   /** Recorded scroll offset of each scroller (0 = the top document) at the current time. */
   private scrollState = new Map<number, [number, number]>();
   /** Recorded box size of each `content-visibility: auto` element (its skipped size is engine state). */
   private sizeState = new Map<number, number[] | null>();
-  private pending: Promise<unknown>[] = [];
   private docUrl = new WeakMap<Document, string>();
-  private readonly onLink?: RendererOptions["onLink"];
+  private readonly linkClicked?: RendererOptions["onLink"];
 
   private injectedSeq = 0;
   private injectedCss = new Map<number, string>();
@@ -236,9 +228,9 @@ export class DcastRenderer {
     this.copyMode = opts.copyMode;
     this.syncAnimations = opts.syncAnimations;
     this.muted = opts.muted ?? false;
-    this.onViewportChange = opts.onViewportChange;
-    this.onEmitEvent = opts.onEmitEvent;
-    this.onLink = opts.onLink;
+    this.vpChanged = opts.onViewportChange;
+    this.emitEvent = opts.onEmitEvent;
+    this.linkClicked = opts.onLink;
     this.resolveUrl = (u: string) => resolveAssetUrl(u, this.assetUrls);
 
     this.viewport = { ...opts.doc.meta.viewport };
@@ -363,7 +355,6 @@ export class DcastRenderer {
     const ms = Math.max(0, Math.min(targetMs, duration > 0 ? duration : targetMs));
     const events = this.dcast.events;
     const kfIdx = findKeyframeIndex(this.kfIndices, events, ms);
-    this.pending = [];
 
     if (kfIdx === -1) {
       // No keyframe at or before ms — ensure empty sandboxed CSP document exists
@@ -399,8 +390,6 @@ export class DcastRenderer {
       this.applyEvent(ev, emit);
     }
     this.applyState();
-    for (const c of this.canvasDue.values()) this.pending.push(this.paintCanvas(c));
-    this.canvasDue.clear();
 
     this.currentMs = ms;
 
@@ -411,13 +400,13 @@ export class DcastRenderer {
   }
 
   /**
-   * Resolves once the frame of the last seek() is complete: canvas frames drawn, images decoded
+   * Resolves once the frame of the last seek() is complete: images decoded
    * and fonts loaded, so the next paint (any screenshot) shows exactly that frame. It does not wait
    * for requestAnimationFrame, which never fires in hidden or frameless (headless --dump-dom) views.
    */
   async settle(): Promise<void> {
     const doc = this.getDoc();
-    const waits = this.pending;
+    const waits: Promise<unknown>[] = [];
     if (doc) {
       void doc.body?.offsetWidth; // style + layout, so the fonts the frame uses start loading
       for (const n of this.nodeMap.values()) {
@@ -461,7 +450,6 @@ export class DcastRenderer {
     this.sheetCssText.clear();
     this.injectedStyleEls.clear();
     this.injectedCss.clear();
-    this.canvasOverlays.clear();
     this.iframe.remove();
   }
 
@@ -511,11 +499,7 @@ export class DcastRenderer {
     this.sheetMap.clear();
     this.sheetCssText.clear();
     this.topLayerIds.clear();
-    this.canvasOverlays.clear();
     this.stateEls.clear();
-    this.canvasDue.clear();
-    this.canvasLatest.clear();
-    this.canvasRules.clear();
     this.scrollState.clear();
     this.sizeState.clear();
     this.injectedStyleEls.clear();
@@ -1037,14 +1021,12 @@ export class DcastRenderer {
       case "vp":
         this.setViewport(payload as DcastViewport);
         break;
-      case "can":
-        this.canvasDue.set(payload.id, payload as CanPayload);
-        break;
+      // `can` and `tile` frames: media.min.js shows them (sync).
       case "nav":
       case "log":
       case "net":
       case "mark":
-        if (emit && this.onEmitEvent) this.onEmitEvent(ev);
+        if (emit && this.emitEvent) this.emitEvent(ev);
         break;
       case "kf":
         // Keyframes handled by seek() rebuild path
@@ -1334,18 +1316,19 @@ export class DcastRenderer {
    * recording). Playback and seek reach the same offsets at the same t.
    */
   private applyState(): void {
-    // A skipped `content-visibility: auto` element is laid out at its recorded box (its live size
-    // came from what it last rendered, which a replay that seeks never did). Content box: the
-    // recorded size minus the element's own padding and border.
+    // A `content-visibility: auto` element has its recorded box (border box, from the engine).
+    // Live, its size depends on whether it was rendered, and on what it last rendered at: state
+    // the replay neither shares (a seek never rendered it) nor should depend on (whether the
+    // replay is on screen decides what renders). So the box is set, not left to rendering.
     for (const [id, wh] of this.sizeState) {
       const el = this.nodeMap.get(id) as HTMLElement | undefined;
       const cs = el?.style && el.ownerDocument.defaultView?.getComputedStyle(el);
       if (!cs) continue;
       for (const [i, d, a, b] of [[0, "width", "left", "right"], [1, "height", "top", "bottom"]] as const) {
-        const edge = [`padding-${a}`, `padding-${b}`, `border-${a}-width`, `border-${b}-width`];
+        const edge = cs.boxSizing[0] === "b" ? [] : [`padding-${a}`, `padding-${b}`, `border-${a}-width`, `border-${b}-width`];
         const v = wh ? `${Math.max(0, edge.reduce((n, p) => n - parseFloat(cs.getPropertyValue(p)), wh[i]))}px` : "";
         // Setting "" removes it (the element is no longer recorded as content-visibility: auto).
-        if (el.style.getPropertyValue(`contain-intrinsic-${d}`) !== v) el.style.setProperty(`contain-intrinsic-${d}`, v, "important");
+        if (el.style.getPropertyValue(d) !== v) el.style.setProperty(d, v, "important");
       }
     }
     for (const [id, [x, y]] of this.scrollState) {
@@ -1373,8 +1356,8 @@ export class DcastRenderer {
       this.setActive(null);
     } else if (p.k === "c") {
       this.cursorState.clicking = true;
-      if (emit && this.onEmitEvent) {
-        this.onEmitEvent([_ms, "ptr", p]);
+      if (emit && this.emitEvent) {
+        this.emitEvent([_ms, "ptr", p]);
       }
     } else {
       this.cursorState.clicking = false;
@@ -1436,58 +1419,6 @@ export class DcastRenderer {
     }
   }
 
-  /** Paints the latest frame of a canvas once its bitmap is decoded (an older frame never wins). */
-  private async paintCanvas(c: CanPayload): Promise<void> {
-    const node = this.nodeMap.get(c.id);
-    const doc = this.getDoc();
-    if (!node || node.nodeType !== 1 || !doc) return;
-    const blobUrl = this.assetUrls.get(c.asset) || this.resolveUrl(c.asset);
-    if (!blobUrl) return;
-    this.canvasLatest.set(c.id, c);
-
-    const el = node as Element;
-    if (el.localName === "canvas") {
-      // A rule in the canvas's document, not its style attribute (which recorded mutations own).
-      const img = new Image();
-      img.src = blobUrl;
-      try {
-        await img.decode();
-      } catch {
-        return;
-      }
-      if (this.canvasLatest.get(c.id) !== c || this.nodeMap.get(c.id) !== el) return;
-      el.setAttribute("data-dc-canvas", String(c.id));
-      this.canvasRules.set(c.id, `[data-dc-canvas="${c.id}"]{background:url("${blobUrl}") 0 0/100% 100% no-repeat!important}`);
-      const d = el.ownerDocument;
-      let st = d.querySelector("style[data-dc-canvas]");
-      if (!st) {
-        st = d.createElement("style");
-        st.setAttribute("data-dc-canvas", "");
-        d.head.appendChild(st);
-      }
-      st.textContent = [...this.canvasRules.values()].join("");
-      return;
-    }
-
-    // Fallback: sized <img> overlay preserving layout (e.g. <video> or headless canvas)
-    let overlay = this.canvasOverlays.get(c.id);
-    if (!overlay) {
-      overlay = doc.createElement("img");
-      overlay.setAttribute("data-dc-canvas-overlay", String(c.id));
-      overlay.setAttribute("alt", "");
-      overlay.style.display = "block";
-      overlay.style.width = c.w > 0 ? `${c.w}px` : "100%";
-      overlay.style.height = c.h > 0 ? `${c.h}px` : "100%";
-      overlay.style.objectFit = "contain";
-      const parent = el.parentNode;
-      if (parent) {
-        parent.insertBefore(overlay, el.nextSibling);
-      }
-      this.canvasOverlays.set(c.id, overlay);
-    }
-    overlay.src = blobUrl;
-  }
-
   /** Capture-phase guard on every replay document (see renderFrameIntoDocument). */
   private onClick = (e: Event): void => {
     e.preventDefault();
@@ -1502,7 +1433,7 @@ export class DcastRenderer {
         } catch {
           // Keep the recorded value
         }
-        this.onLink?.(href, this.nodeToId.get(a), this.getCurrentMs());
+        this.linkClicked?.(href, this.nodeToId.get(a), this.getCurrentMs());
         return;
       }
     }
@@ -1512,7 +1443,7 @@ export class DcastRenderer {
     this.viewport = { ...vp };
     this.iframe.style.width = `${vp.w}px`;
     this.iframe.style.height = `${vp.h}px`;
-    this.onViewportChange?.(this.viewport);
+    this.vpChanged?.(this.viewport);
   }
 
   private scrubAnimations(ms: number): void {
@@ -1624,7 +1555,6 @@ export class DcastRenderer {
     if (id !== undefined) {
       this.nodeMap.delete(id);
       this.topLayerIds.delete(id);
-      this.canvasOverlays.delete(id);
     }
     if (node.nodeType === 1) {
       const sr = (node as HTMLElement).shadowRoot;

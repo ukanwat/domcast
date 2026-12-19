@@ -1,17 +1,20 @@
 /**
- * Pixel tiles and synced real media for the replay, loaded lazily (`media.min.js`) only for
- * recordings that contain `tile` or `media` events.
+ * Pixels and synced real media for the replay, loaded lazily (`media.min.js`) only for
+ * recordings that contain `can`, `tile` or `media` events.
  *
- * - `tile`: each pixel-only element (canvas, MSE/blob video) has a video track (VP9). It is decoded
- *   with WebCodecs from the last key frame at or before the playhead onto a surface canvas
- *   whose `captureStream()` plays in the element's own box: a replayed `<video>` plays it
- *   directly, a `<canvas>` gets a child `<video>` (the replay document runs no script, so a
- *   canvas there shows its children, never a bitmap). CSS (size, transforms, clipping,
- *   z-order) applies as on the live page.
+ * - Pixels in a replay are shown as images: every pixel-only element (canvas, MSE/blob video)
+ *   gets its frame as its own background (content box, `!important`), so CSS (size, transforms,
+ *   clipping, z-order) applies as on the live page and no media UI can appear in any engine (the
+ *   replay document runs no script, and WebKit exposes media controls on any <video> there).
+ *   `can` frames are PNG assets. `tile` frames are a VP9 track, decoded with WebCodecs from the
+ *   last key frame at or before the playhead and encoded losslessly (PNG) off the main thread, in
+ *   a Worker (in-thread if the page forbids blob workers). A new frame replaces the old one only
+ *   once its image is decoded, so there is never a blank frame in between; while playing, the
+ *   next frames are decoded ahead.
  * - `media`: a `<video>`/`<audio>` whose bytes are packed plays them; its state at time t is
  *   the latest recorded state, advanced by the elapsed time while playing.
  */
-import type { DcastDocument, MediaPayload, TilePayload } from "./types";
+import type { DcastDocument, MediaPayload } from "./types";
 
 export interface MediaHost {
   doc: DcastDocument;
@@ -21,12 +24,24 @@ export interface MediaHost {
 
 export interface MediaExt {
   sync(ms: number, playing: boolean, rate: number, muted: boolean): void;
-  /** Resolves when every visible tile shows the frame for the last synced time. */
+  /** Resolves when every visible pixel element shows its frame for the last synced time. */
   settled(): Promise<void>;
   destroy(): void;
 }
 
-type Frame = TilePayload & { t: number };
+/** One frame of an element's pixels: a PNG asset (`can`) or a coded VP9 frame (`tile`). */
+interface Frame {
+  t: number;
+  /** Asset hash. */
+  a?: string;
+  /** `tile` only. */
+  tile?: boolean;
+  key?: boolean;
+  codec?: string;
+  drm?: boolean;
+  w: number;
+  h: number;
+}
 type State = MediaPayload & { t: number };
 
 /** Index of the last item with `t <= ms` (-1 if none). */
@@ -44,227 +59,233 @@ function lastAt<T extends { t: number }>(list: T[], ms: number): number {
   return ans;
 }
 
-const HAS_WEBCODECS = typeof VideoDecoder !== "undefined";
+const HAS_CODEC = typeof VideoDecoder !== "undefined" && typeof OffscreenCanvas !== "undefined";
+/** Frames decoded ahead of the playhead while playing. */
+const AHEAD = 3;
+
+type CodecIn = { id: number; frames?: Array<{ key?: boolean; codec?: string; data?: ArrayBuffer }>; idx?: number };
+type CodecOut = { id: number; idx?: number; blob?: Blob; err?: string };
 
 /**
- * Decoder config for a codec string. Software decoding is preferred: it gives the same pixels
- * on every machine, and hardware decoders reject some streams (e.g. Chrome's macOS VP9 path
- * fails on small frames such as a 120x40 tile). Falls back to the default where the browser
- * has no software decoder for the codec.
+ * Decodes tile tracks and encodes the requested frames as PNG. Self-contained (it runs as a
+ * Worker's whole source): `post` sends results, the returned function takes requests.
+ * Software decoding is preferred: it gives the same pixels on every machine, and hardware
+ * decoders reject some streams (e.g. Chrome's macOS VP9 path fails on a 120x40 tile).
  */
-const configs = new Map<string, Promise<VideoDecoderConfig>>();
-function decoderConfig(codec: string): Promise<VideoDecoderConfig> {
-  let c = configs.get(codec);
-  if (!c) {
-    const sw: VideoDecoderConfig = { codec, optimizeForLatency: true, hardwareAcceleration: "prefer-software" };
-    c = VideoDecoder.isConfigSupported(sw).then(
-      (r) => (r.supported ? sw : { codec, optimizeForLatency: true }),
-      () => ({ codec, optimizeForLatency: true }),
-    );
-    configs.set(codec, c);
-  }
-  return c;
+function tileCodec(post: (m: CodecOut) => void): (m: CodecIn) => void {
+  type Track = { frames: NonNullable<CodecIn["frames"]>; dec?: VideoDecoder; codec: string; at: number; out: VideoFrame[]; wake?: () => void; q: number[]; busy?: boolean };
+  const tracks = new Map<number, Track>();
+  const frameOf = async (tr: Track, idx: number): Promise<VideoFrame | undefined> => {
+    for (;;) {
+      const vf = tr.out.shift();
+      if (vf) {
+        if (vf.timestamp === idx) return vf;
+        vf.close();
+        continue;
+      }
+      // Some decoders hold the last frame until more input: flush (the next chunk must then be a key frame).
+      if (!(await new Promise<boolean>((r) => { tr.wake = () => r(true); setTimeout(() => r(false), 300); }))) {
+        await tr.dec!.flush();
+        tr.at = -2;
+        if (!tr.out.length) return;
+      }
+    }
+  };
+  const run = async (id: number, tr: Track): Promise<void> => {
+    tr.busy = true;
+    while (tr.q.length) {
+      const idx = tr.q.shift()!;
+      try {
+        let k = idx;
+        while (k > 0 && !tr.frames[k].key) k--;
+        if (!tr.dec || tr.dec.state === "closed" || tr.at < k - 1 || tr.at >= idx) {
+          tr.dec?.close();
+          tr.dec = new VideoDecoder({ output: (vf) => (tr.out.push(vf), tr.wake?.()), error: () => {} });
+          tr.codec = "";
+          tr.at = k - 1;
+        }
+        for (let i = tr.at + 1; i <= idx; i++) {
+          const f = tr.frames[i];
+          if (f.key && f.codec && f.codec !== tr.codec) {
+            tr.codec = f.codec;
+            const sw: VideoDecoderConfig = { codec: f.codec, optimizeForLatency: true, hardwareAcceleration: "prefer-software" };
+            tr.dec.configure((await VideoDecoder.isConfigSupported(sw).catch(() => ({ supported: false }))).supported ? sw : { codec: f.codec, optimizeForLatency: true });
+          }
+          if (tr.codec && f.data) tr.dec.decode(new EncodedVideoChunk({ type: f.key ? "key" : "delta", timestamp: i, data: f.data }));
+        }
+        tr.at = idx;
+        const vf = await frameOf(tr, idx);
+        if (!vf) throw new Error("no frame");
+        const c = new OffscreenCanvas(vf.displayWidth, vf.displayHeight);
+        c.getContext("2d")!.drawImage(vf, 0, 0);
+        vf.close();
+        post({ id, idx, blob: await c.convertToBlob({ type: "image/png" }) });
+      } catch (e) {
+        tr.dec = undefined;
+        post({ id, idx, err: `${(e as Error).message || e}` });
+      }
+    }
+    tr.busy = false;
+  };
+  return (m) => {
+    if (m.frames) tracks.set(m.id, { frames: m.frames, codec: "", at: -1, out: [], q: [] });
+    const tr = tracks.get(m.id);
+    if (!tr || m.idx === undefined) return;
+    tr.q.push(m.idx);
+    if (!tr.busy) void run(m.id, tr);
+  };
 }
 
-class TileTrack {
+/** The tile codec, in a Worker when the page allows one, else in this thread (same code). */
+function codecPort(onResult: (m: CodecOut) => void): (m: CodecIn) => void {
+  try {
+    const src = `const h=(${tileCodec})(m=>postMessage(m));onmessage=e=>h(e.data)`;
+    const w = new Worker(URL.createObjectURL(new Blob([src], { type: "text/javascript" })));
+    let ok = false;
+    const local = tileCodec(onResult);
+    const queued: CodecIn[] = [];
+    w.onmessage = (e) => {
+      ok = true;
+      onResult(e.data);
+    };
+    // A page CSP that forbids blob: workers fails the worker: run the same code here instead.
+    w.onerror = () => {
+      if (ok) return;
+      w.terminate();
+      send = (m) => local(m);
+      for (const m of queued) local(m);
+    };
+    // Copied, not transferred: a fallback replays the queue here.
+    let send = (m: CodecIn): void => {
+      queued.push(m);
+      w.postMessage(m);
+    };
+    return (m) => send(m);
+  } catch {
+    const local = tileCodec(onResult);
+    return (m) => local(m);
+  }
+}
+
+/** Sets `url` as `el`'s pixels (re-applied each sync: recorded style mutations replace it). */
+function paint(el: Element, url: string): void {
+  const st = (el as HTMLElement).style;
+  if (!st) return;
+  const v = `url("${url}") 0 0/100% 100% no-repeat content-box`;
+  if (st.getPropertyValue("background-image").indexOf(url) < 0) st.setProperty("background", v, "important");
+}
+
+class PixelTrack {
   frames: Frame[] = [];
-  private bytes: Array<Uint8Array | undefined> = [];
-  private loaded: Promise<void> | null = null;
-  private dec: VideoDecoder | null = null;
-  private codec = "";
-  private decIdx = -1;
+  /** Decoded images ready to show, by frame index (object URLs this track made, except `can`). */
+  private ready = new Map<number, string>();
+  private asked = new Set<number>();
   private want = -1;
-  shown = -1;
-  private busy = false;
+  private shown = -1;
   private el: Element | null = null;
-  private surface: HTMLCanvasElement | null = null;
-  private view: HTMLVideoElement | null = null;
-  private presented = true;
-  private last: VideoFrame | null = null;
-  private broken = false;
+  private sent: Promise<void> | null = null;
+  private broken = "";
 
   constructor(
     private readonly host: MediaHost,
-    private readonly id: number,
+    readonly id: number,
+    private readonly codec: () => (m: CodecIn) => void,
   ) {}
 
-  show(el: Element, idx: number): void {
-    if (el !== this.el) {
-      this.el = el;
-      this.view = null;
-      this.shown = -1;
-    }
-    if (idx === this.shown) return;
+  show(el: Element, idx: number, playing: boolean): void {
+    this.el = el;
     this.want = idx;
-    const f = this.frames[idx];
-    if (f.drm) return this.placeholder("Protected video (DRM): not recorded", idx);
-    if (!HAS_WEBCODECS) return this.placeholder("Video tile needs WebCodecs", idx);
-    if (this.broken) return this.placeholder("Video tile could not be decoded", idx);
-    // Re-attaching to a rebuilt element: the decoder already holds this frame.
-    if (this.last && this.decIdx === idx && this.last.timestamp === idx) {
-      this.draw(this.last);
+    const url = this.ready.get(idx);
+    if (url) {
+      paint(el, url);
       this.shown = idx;
-      return;
     }
-    void this.run();
+    if (url === undefined) this.ask(idx);
+    // Playing: the next frames, so each is ready by its time.
+    if (playing) for (let i = idx + 1; i <= idx + AHEAD && i < this.frames.length; i++) this.ask(i);
   }
 
-  private load(): Promise<void> {
-    if (!this.loaded) {
-      this.loaded = Promise.all(
-        this.frames.map(async (f, i) => {
-          const url = f.a ? this.host.assetUrls.get(f.a) : undefined;
-          if (url) this.bytes[i] = new Uint8Array(await (await fetch(url)).arrayBuffer());
-        }),
-      ).then(() => undefined);
-    }
-    return this.loaded;
-  }
-
-  private async run(): Promise<void> {
-    if (this.busy) return;
-    this.busy = true;
-    try {
-      await this.load();
-      const idx = this.want;
-      let k = idx;
-      while (k > 0 && !this.frames[k].key) k--;
-      if (!this.dec || this.dec.state === "closed" || this.decIdx < k - 1 || this.decIdx >= idx) {
-        this.dec?.close();
-        this.dec = new VideoDecoder({
-          output: (vf) => this.output(vf),
-          error: (e) => {
-            // Never a silently empty element: say so, and show it in the element's box.
-            this.dec = null;
-            this.broken = true;
-            console.error(`domcast: pixel tile of node ${this.id} (${this.codec}) failed to decode: ${e.message}`);
-            if (this.el) this.placeholder("Video tile could not be decoded", this.want);
-          },
-        });
-        this.codec = "";
-        this.decIdx = k - 1;
-      }
-      for (let i = this.decIdx + 1; i <= idx; i++) {
-        const f = this.frames[i];
-        const data = this.bytes[i];
-        if (!data) continue;
-        if (f.key && f.codec && f.codec !== this.codec) {
-          this.codec = f.codec;
-          this.dec.configure(await decoderConfig(f.codec));
-        }
-        if (!this.codec) continue;
-        this.dec.decode(new EncodedVideoChunk({ type: f.key ? "key" : "delta", timestamp: i, data }));
-      }
-      this.decIdx = idx;
-    } catch {
-      this.dec = null;
-    } finally {
-      this.busy = false;
-    }
-    if (this.want !== this.decIdx) void this.run();
-  }
-
-  private output(vf: VideoFrame): void {
-    if (vf.timestamp !== this.want) {
-      vf.close();
-      return;
-    }
-    this.last?.close();
-    this.last = vf;
-    this.draw(vf);
-    this.shown = this.want;
-  }
-
-  /** The surface's 2D context (sized `w`x`h`), shown in the element's box. */
-  private ctx(w: number, h: number): CanvasRenderingContext2D | null {
-    const el = this.el;
-    if (!el) return null;
-    const s = (this.surface ??= document.createElement("canvas"));
-    if (s.width !== w || s.height !== h) {
-      s.width = w;
-      s.height = h;
-    }
-    if (!this.view && typeof s.captureStream === "function") {
-      let v = el as HTMLVideoElement;
-      if (el.localName !== "video") {
-        v = el.ownerDocument.createElement("video");
-        v.setAttribute("data-dc-tile", "");
-        el.appendChild(v);
-      }
-      // A tile is pixels, not a media element the viewer uses: inert in every engine. (WebKit
-      // still draws its controls bar: it exposes controls on any video in a document that
-      // cannot run script, which a replay never can.)
-      v.removeAttribute("controls");
-      v.muted = v.playsInline = v.disablePictureInPicture = true;
-      v.srcObject = s.captureStream();
-      v.play().catch(() => {});
-      this.view = v;
-    }
-    const v = this.view;
-    if (v && v !== el) {
-      // Sized to the recorded content box (key frames carry it).
-      let box: [number, number] | undefined;
-      for (let i = Math.max(0, this.want); i >= 0 && !box; i--) box = this.frames[i].box;
-      // A block child: the canvas's base CSS indents its fallback line box out of view, and a
-      // block is in no line box (the canvas is overflow:hidden, so its baseline stays its bottom).
-      const css = "display:block!important;object-fit:fill;pointer-events:none;" +
-        (box ? `width:${box[0]}px;height:${box[1]}px` : "width:100%;height:100%");
-      if (v.style.cssText !== css) v.style.cssText = css;
-    }
-    return s.getContext("2d");
-  }
-
-  private draw(vf: VideoFrame): void {
-    const c = this.ctx(vf.displayWidth, vf.displayHeight);
-    if (!c) return;
-    c.drawImage(vf, 0, 0);
-    this.present();
-  }
-
-  /** Marks the frame pending until the element's video shows it. */
-  private present(): void {
-    const v = this.view;
-    if (v && typeof v.requestVideoFrameCallback === "function") {
-      this.presented = false;
-      v.requestVideoFrameCallback(() => {
-        this.presented = true;
-      });
-    }
-  }
-
-  private placeholder(text: string, idx: number): void {
+  private ask(idx: number): void {
+    if (this.asked.has(idx)) return;
+    this.asked.add(idx);
     const f = this.frames[idx];
-    const c = this.ctx(Math.max(2, f.w), Math.max(2, f.h));
-    if (c) {
-      const { width: w, height: h } = c.canvas;
-      c.fillStyle = "#1b1b1f";
-      c.fillRect(0, 0, w, h);
-      c.fillStyle = "#e6e6e6";
-      c.font = `${Math.max(10, Math.round(h / 14))}px system-ui, sans-serif`;
-      c.textAlign = "center";
-      c.textBaseline = "middle";
-      c.fillText(text, w / 2, h / 2, w * 0.9);
-      this.present();
+    if (!f.tile) {
+      const url = f.a && this.host.assetUrls.get(f.a);
+      if (url) void this.decoded(idx, url);
+      return;
     }
-    this.shown = idx;
+    const why = f.drm ? "Protected video (DRM): not recorded" : !HAS_CODEC ? "Video tile needs WebCodecs" : this.broken;
+    if (why) return void this.placeholder(why, idx);
+    this.sent ??= Promise.all(
+      this.frames.map(async (fr) => {
+        const u = fr.a && this.host.assetUrls.get(fr.a);
+        return { key: fr.key, codec: fr.codec, data: u ? await (await fetch(u)).arrayBuffer() : undefined };
+      }),
+    ).then((frames) => this.codec()({ id: this.id, frames }));
+    void this.sent.then(() => this.codec()({ id: this.id, idx }));
+  }
+
+  /** A codec result for this track. */
+  result(m: CodecOut): void {
+    if (m.idx === undefined) return;
+    if (m.blob) return void this.decoded(m.idx, URL.createObjectURL(m.blob));
+    // Never a silently empty element: say so, and show it in the element's box.
+    this.broken = "Video tile could not be decoded";
+    console.error(`domcast: pixel tile of node ${this.id} failed to decode: ${m.err}`);
+    void this.placeholder(this.broken, m.idx);
+  }
+
+  /** Shows `url` for frame `idx` once its image is decoded (the old frame stays until then). */
+  private async decoded(idx: number, url: string): Promise<void> {
+    const im = new Image();
+    im.src = url;
+    await im.decode?.().catch(() => {});
+    this.ready.set(idx, url);
+    // Keep the frames around the playhead; free the rest.
+    for (const [i, u] of this.ready) {
+      if (Math.abs(i - this.want) > AHEAD + 1 && i !== this.shown) {
+        this.ready.delete(i);
+        this.asked.delete(i);
+        // Tile images are this track's; `can` images are the recording's assets.
+        if (this.frames[i].tile) URL.revokeObjectURL(u);
+      }
+    }
+    if (idx === this.want && this.el) {
+      paint(this.el, url);
+      this.shown = idx;
+    }
+  }
+
+  private async placeholder(text: string, idx: number): Promise<void> {
+    const f = this.frames[idx];
+    const c = new OffscreenCanvas(Math.max(2, f.w), Math.max(2, f.h));
+    const x = c.getContext("2d")!;
+    const { width: w, height: h } = c;
+    x.fillStyle = "#1b1b1f";
+    x.fillRect(0, 0, w, h);
+    x.fillStyle = "#e6e6e6";
+    x.font = `${Math.max(10, Math.round(h / 14))}px system-ui, sans-serif`;
+    x.textAlign = "center";
+    x.textBaseline = "middle";
+    x.fillText(text, w / 2, h / 2, w * 0.9);
+    await this.decoded(idx, URL.createObjectURL(await c.convertToBlob()));
   }
 
   settled(): boolean {
-    return this.want < 0 || !this.el || (this.shown === this.want && this.presented);
+    return this.want < 0 || !this.el || this.shown === this.want;
   }
 
   destroy(): void {
-    this.last?.close();
-    try {
-      this.dec?.close();
-    } catch {
-      // already closed
-    }
+    for (const [i, u] of this.ready) if (this.frames[i].tile) URL.revokeObjectURL(u);
+    this.ready.clear();
   }
 }
 
 export function create(host: MediaHost): MediaExt {
-  const tiles = new Map<string, TileTrack>();
+  const tiles = new Map<string, PixelTrack>();
+  const byId = new Map<number, PixelTrack>();
+  let port: ((m: CodecIn) => void) | null = null;
+  const codec = () => (port ??= codecPort((m) => byId.get(m.id)?.result(m)));
   const media = new Map<string, State[]>();
   const kfs: Array<{ t: number; epoch: number }> = [];
   let indexed = 0;
@@ -274,11 +295,15 @@ export function create(host: MediaHost): MediaExt {
     for (; indexed < events.length; indexed++) {
       const [t, code, p] = events[indexed];
       if (code === "kf") kfs.push({ t, epoch: p.epoch });
-      else if (code === "tile") {
+      else if (code === "tile" || code === "can") {
         const key = `${p.epoch}:${p.id}`;
         let tr = tiles.get(key);
-        if (!tr) tiles.set(key, (tr = new TileTrack(host, p.id)));
-        tr.frames.push({ ...p, t });
+        if (!tr) {
+          // Tracks are numbered for the codec (an element id repeats across epochs).
+          tiles.set(key, (tr = new PixelTrack(host, tiles.size, codec)));
+          byId.set(tr.id, tr);
+        }
+        tr.frames.push(code === "can" ? { t, a: p.asset, w: p.w, h: p.h } : { ...p, t, tile: true });
       } else if (code === "media") {
         const key = `${p.epoch}:${p.id}`;
         let list = media.get(key);
@@ -324,8 +349,8 @@ export function create(host: MediaHost): MediaExt {
         const el = host.byId(id);
         // The first capture lands a few frames after the keyframe that made the element a
         // target; until then it is the best (and only) knowledge of its pixels.
-        const idx = Math.max(0, lastAt(tr.frames, ms));
-        if (el && el.nodeType === 1) tr.show(el as Element, idx);
+        const idx = lastAt(tr.frames, ms);
+        if (el && el.nodeType === 1 && (idx >= 0 || tr.frames[0].tile)) tr.show(el as Element, Math.max(0, idx), playing);
       }
       for (const [key, list] of media) {
         const [e, id] = key.split(":").map(Number);

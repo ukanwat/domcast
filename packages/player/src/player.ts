@@ -559,11 +559,11 @@ export async function createPlayer(
     return hits;
   };
 
-  if (doc.events.some((e) => e[1] === "tile" || e[1] === "media")) {
+  if (doc.events.some((e) => e[1] === "tile" || e[1] === "can" || e[1] === "media")) {
     const m = await loadMedia(opts.mediaModule);
     if (m && !destroyed) renderer.media = m.create({ doc, assetUrls, byId: (id) => renderer.byId(id) });
     // Never drop pixels silently: without the module canvases and videos replay empty.
-    else if (!m) console.error("domcast: media.min.js not loaded; pixel tiles and media will not show");
+    else if (!m) console.error("domcast: media.min.js not loaded; canvas, tile and media pixels will not show");
   }
 
   // Render initial frame synchronously at t = 0

@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { decodeDcastBuffer } from "../src/decode";
 import { createPlayer } from "../src/player";
+// Pixels (`can`, tiles) are shown by media.min.js; registering it here stands in for loading it.
+import "../src/media";
 import { CSP_POLICY, SANDBOX_ATTR } from "../src/sanitize";
 import type { DcastDocument } from "../src/types";
 import { encodeDcast, installBlobUrlMocks, makeDoc, makeFrame } from "./helpers";
@@ -314,8 +316,9 @@ describe("DcastRenderer & deterministic seek()", () => {
     expect(btn.classList.contains("dc-focus")).toBe(true);
     expect(btn.classList.contains("dc-active")).toBe(true);
 
-    // Canvas frames are painted as the canvas's background once decoded; jsdom can't decode
-    // images, so that path is covered in real Chrome by tests/chrome/seek-paint.mjs.
+    // The canvas shows its latest frame as its background (media.min.js). jsdom parses neither
+    // that background nor images, so this is checked in real engines by tests/chrome/seek-paint.mjs
+    // and tests/chrome/engines.mjs.
 
     player.destroy();
     // Blob URLs revoked cleanly on destroy

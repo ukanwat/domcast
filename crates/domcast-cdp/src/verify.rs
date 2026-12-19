@@ -91,7 +91,9 @@ const STATE_JS: &str = r#"async (samples, dur) => {
       for (const c of n.childNodes) walk(c);
     };
     walk(f.contentDocument);
-    return out.join('\n');
+    // Pixel images get a blob URL per decode, so URLs compare as "blob:" (which frame shows is
+    // the tile pixel check's job).
+    return out.join('\n').replace(/blob:[^"')\s]*/g, 'blob:');
   };
   const read = (s) => {
     const w = f.contentWindow, bad = [];
@@ -100,12 +102,19 @@ const STATE_JS: &str = r#"async (samples, dur) => {
       bad.push(`window scroll ${w.scrollX},${w.scrollY} != recorded ${s.scroll[0]},${s.scroll[1]}`);
     for (const [id, x, y] of s.el) {
       const e = byId(id);
+      // The document's own scroller is the window scroll, checked above (older recordings also
+      // list it as an element, last updated whenever it last differed from the window).
+      if (e && e === e.ownerDocument.scrollingElement) continue;
       if (e && (!near(e.scrollLeft, x) || !near(e.scrollTop, y))) bad.push(`node ${id} scroll ${e.scrollLeft},${e.scrollTop} != recorded ${x},${y}`);
     }
     for (const [id, bw, bh] of s.sizes) {
       const e = byId(id), b = e && e.getBoundingClientRect && e.getBoundingClientRect();
       if (b && (!near(b.width, bw) || !near(b.height, bh))) bad.push(`node ${id} box ${Math.round(b.width)}x${Math.round(b.height)} != recorded ${bw}x${bh} (content-visibility: auto)`);
     }
+    // Every content-visibility: auto element needs its recorded box: without it the replay's
+    // layout depends on what the viewer renders (older recordings: record again).
+    const d = f.contentDocument, cv = [...d.querySelectorAll('*')].filter((e) => w.getComputedStyle(e).contentVisibility === 'auto').length;
+    if (cv > s.sizes.length) bad.push(`${cv - s.sizes.length} content-visibility: auto element(s) without a recorded box (recorded before sizes were recorded? record again)`);
     return { bad, dom: dom() };
   };
   const settle = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
@@ -119,7 +128,6 @@ const STATE_JS: &str = r#"async (samples, dur) => {
     const s = samples[i];
     await p.seek(dur); await p.seek(s.t); await settle();
     const seek = read(s);
-    // Blob URLs are made per load but stay the same within this one player.
     if (seek.dom !== played[i].dom) seek.bad.push('playback and seek reach different DOM at this time');
     out.push({ t: s.t, path: 'play', mismatches: played[i].bad });
     out.push({ t: s.t, path: 'seek', mismatches: seek.bad });

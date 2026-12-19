@@ -20,13 +20,13 @@ rmSync(distDir, { recursive: true, force: true });
 const PRIVATE = (
   "animStartMs applyAdoptedSheets applyCss applyDoctype applyEvent applyInputState applyKeyframe " +
   "applyMut applyPtr applyState applySelection applyTopLayer audioEntries audioInitialized " +
-  "baseStyleEl buildNode canvasDue canvasLatest canvasOverlays canvasRules chain createSheetStyleEl " +
+  "baseStyleEl buildNode chain createSheetStyleEl " +
   "currentEventIdx currentKfIdx currentMs cursorState dcast docUrl ensureSafeHead frameDocs initAudio " +
   "injectedCss injectedSeq injectedStyleEls jumpMatch kfIndices mountInjectedStyle nodeMap nodeToId " +
-  "onClick paintCanvas pending populateHtmlNode registerNode renderFrameIntoDocument resetEpochState " +
+  "onClick populateHtmlNode registerNode renderFrameIntoDocument resetEpochState " +
   "resolveUrl rootGutter runSearch scrubAnimations setActive setState setViewport sheetCssText " +
   "scrollState sizeState sheetMap stateEls syncAttributes syncAudio teardown toggleSearch topLayerIds unregisterSubtree " +
-  "updateBaseStyle"
+  "updateBaseStyle syncTracks detachExisting vpChanged emitEvent linkClicked"
 ).split(" ");
 {
   const srcDir = path.join(root, "src");

@@ -10,8 +10,11 @@ import { expect, run } from "./harness.mjs";
 
 const here = path.dirname(new URL(import.meta.url).pathname);
 const rec = path.join(here, "../../../../site/public/rec");
-// Every real recording the site ships (whatever the page currently shows).
-const files = fs.readdirSync(rec).filter((n) => n.endsWith(".dcast")).sort().map((n) => path.join(rec, n));
+// Every real recording the site ships (whatever the page currently shows); ONLY=1 with
+// DCAST_FILES tests just those files.
+const files = process.env.ONLY
+  ? []
+  : fs.readdirSync(rec).filter((n) => n.endsWith(".dcast")).sort().map((n) => path.join(rec, n));
 if (process.env.DCAST_FILES) files.push(...process.env.DCAST_FILES.split(","));
 const SAMPLES = Number(process.env.SAMPLES || 8);
 

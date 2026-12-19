@@ -63,6 +63,8 @@ ${body}
     if (req.url === "/page.html") return res.writeHead(200, { "content-type": "text/html" }).end(page);
     if (req.url === "/file.dcast") return res.writeHead(200).end(file);
     if (req.url === "/hold") return result ? res.end() : hold.push(res);
+    // Pixels (canvas `can`, tiles) are shown by media.min.js, loaded next to the player.
+    if (req.url === "/media.min.js") return res.writeHead(200, { "content-type": "text/javascript" }).end(fs.readFileSync(path.join(path.dirname(PLAYER), "media.min.js")));
     if (req.url === "/done") {
       let b = "";
       req.on("data", (c) => (b += c));

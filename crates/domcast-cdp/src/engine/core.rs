@@ -191,6 +191,9 @@ pub enum Followup {
     Subtree { root: u32 },
     /// Subtree read: a node whose own attributes / text changed (`describeNode` depth 0).
     NodeContent { id: u32 },
+    /// Subtree read: the box of a `content-visibility: auto` element (`DOM.getBoxModel`); its
+    /// size changes with what renders (a scroll or a change elsewhere), not only with its subtree.
+    BoxSize { id: u32 },
     /// Subtree read, end of the structure phase (`Page.getLayoutMetrics`).
     SubtreeStructureDone,
     /// Live values of one node (`DOM.resolveNode` in the isolated world, then a property read).
@@ -1879,6 +1882,8 @@ impl<S: EventSink> RecorderEngine<S> {
             self.child_values = None;
             cmds.extend(Self::child_read_cmds(first));
         }
+        let boxes: Vec<u32> = self.values.sizes.keys().copied().filter(|id| self.mirror.nodes.contains_key(id)).collect();
+        cmds.extend(boxes.into_iter().map(|id| CdpCommand::new("DOM.getBoxModel", json!({ "backendNodeId": id }), Followup::BoxSize { id })));
         cmds.push(CdpCommand::new("Page.getLayoutMetrics", json!({}), Followup::SubtreeStructureDone));
         self.subtree = Some(SubtreeRead {
             started: now_ms,
@@ -2763,6 +2768,17 @@ impl<S: EventSink> RecorderEngine<S> {
             Followup::NodeContent { id } => {
                 if let (Some(read), Some(node)) = (self.subtree.as_mut(), result.ok().and_then(|r| r.get("node"))) {
                     read.nodes.push((id, node.clone()));
+                }
+                Vec::new()
+            }
+            Followup::BoxSize { id } => {
+                // The border quad (CSS px, unrounded like the full read's bounds); `width`/`height` are integers.
+                if let Some(q) = result.ok().and_then(|r| r.pointer("/model/border")).and_then(|q| q.as_array())
+                    && q.len() == 8
+                {
+                    let c = |i: usize| q[i].as_f64().unwrap_or(0.0);
+                    let px = |v: f64| (v * 100.0).round() / 100.0;
+                    self.values.sizes.insert(id, (px(c(2) - c(0)), px(c(5) - c(1))));
                 }
                 Vec::new()
             }
