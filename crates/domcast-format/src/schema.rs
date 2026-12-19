@@ -650,6 +650,11 @@ pub struct FrameSnapshot {
     /// CSS transitions running in this document's tree (see [`Transition`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trans: Vec<Transition>,
+    /// The computed box styles of each `<video>` (`[id, css]`, `prop:value;...`), from the engine.
+    /// A replay presents a video as an image (no engine's media controls can show in a document
+    /// that runs no script), which the page's `video` rules don't match: it carries these instead.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vstyle: Vec<(u32, String)>,
 }
 
 /// A CSS transition as the engine ran it: it starts from the style before a change, which a
@@ -940,6 +945,9 @@ pub struct MutEvent {
     /// Transitions that started (see [`Transition`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tr: Vec<Transition>,
+    /// Changed `vstyle` entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vstyle: Vec<(u32, String)>,
 }
 
 impl MutEvent {
@@ -952,6 +960,7 @@ impl MutEvent {
             && self.size.is_empty()
             && self.anim.is_empty()
             && self.tr.is_empty()
+            && self.vstyle.is_empty()
     }
 }
 

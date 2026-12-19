@@ -174,11 +174,18 @@ struct TileSample {
 fn tile_samples(archive: &DcastArchive) -> (Vec<TileSample>, Vec<TileRegionCheck>) {
     use domcast_format::EventPayload;
     let mut tracks: std::collections::BTreeMap<(u32, u32), Vec<(u64, &domcast_format::TileEvent)>> = Default::default();
+    let mut media = std::collections::BTreeSet::new();
     for e in &archive.doc.events {
-        if let EventPayload::Tile(t) = &e.payload {
-            tracks.entry((t.epoch, t.id)).or_default().push((e.t, t));
+        match &e.payload {
+            EventPayload::Tile(t) => tracks.entry((t.epoch, t.id)).or_default().push((e.t, t)),
+            EventPayload::Media(m) => {
+                media.insert((m.epoch, m.id));
+            }
+            _ => {}
         }
     }
+    // An element whose media bytes are packed shows them, not its tiles (the file is truer).
+    tracks.retain(|k, _| !media.contains(k));
     let (mut samples, mut skipped) = (Vec::new(), Vec::new());
     for ((_, id), frames) in tracks.into_iter().rev().take(4) {
         if frames.iter().any(|(_, t)| t.drm) {
@@ -219,12 +226,12 @@ const TILE_RECT_JS: &str = r#"async (id, t) => {
   // The node is the canvas/video whose box is exactly the player's rect for it (not a hit
   // test: other content may lie on top of it).
   const near = (a, b) => Math.abs(a - b) < 0.5;
-  const el = [...doc.querySelectorAll('canvas, video:not([data-dc-tile])')].find((e) => {
+  // A replayed <video> is an <img data-dc-video> (the recorded video's id and box).
+  const el = [...doc.querySelectorAll('canvas, img[data-dc-video]')].find((e) => {
     const b = e.getBoundingClientRect();
     return near(b.left, r.x) && near(b.top, r.y) && near(b.width, r.w) && near(b.height, r.h);
   });
   if (!el) return null;
-  const tile = el.matches('canvas') ? el.querySelector('video[data-dc-tile]') : null;
   // Only the element's own pixels: everything else is hidden (layout kept) for the screenshot,
   // so content lying over it in the page does not count. Undone by TILE_RESTORE_JS.
   // The recorded pixels are the composited result, ancestor effects included (e.g. a stats
@@ -235,14 +242,15 @@ const TILE_RECT_JS: &str = r#"async (id, t) => {
   doc.head.appendChild(hide);
   const saved = [];
   const set = (e, k, v) => { saved.push([e, k, e.style.getPropertyValue(k), e.style.getPropertyPriority(k)]); e.style.setProperty(k, v, 'important'); };
-  for (const e of [el, tile]) if (e) set(e, 'visibility', 'visible');
+  // Its pixels are its own background (media.min.js), so the element is the region.
+  set(el, 'visibility', 'visible');
   for (let a = el; a && a.style; a = a.parentElement || (a.getRootNode && a.getRootNode().host)) {
     set(a, 'opacity', '1'); set(a, 'filter', 'none'); set(a, 'mix-blend-mode', 'normal');
   }
   window.__dcTileCheck = () => { hide.remove(); for (const [e, k, v, p] of saved.reverse()) v ? e.style.setProperty(k, v, p) : e.style.removeProperty(k); };
   await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
-  const box = (tile || el).getBoundingClientRect();
-  const cs = doc.defaultView.getComputedStyle(tile || el);
+  const box = el.getBoundingClientRect();
+  const cs = doc.defaultView.getComputedStyle(el);
   const px = (k) => parseFloat(cs[k]) || 0;
   const x = box.left + px('borderLeftWidth') + px('paddingLeft'), y = box.top + px('borderTopWidth') + px('paddingTop');
   const w = box.width - px('borderLeftWidth') - px('borderRightWidth') - px('paddingLeft') - px('paddingRight');

@@ -12,7 +12,10 @@
  *   once its image is decoded, so there is never a blank frame in between; while playing, the
  *   next frames are decoded ahead.
  * - `media`: a `<video>`/`<audio>` whose bytes are packed plays them; its state at time t is
- *   the latest recorded state, advanced by the elapsed time while playing.
+ *   the latest recorded state, advanced by the elapsed time while playing. A replayed `<video>`
+ *   is an `<img>` (pixels are images): a host-side `<video>` plays the file (and its sound), and
+ *   each frame it shows becomes the image's `src`, so `object-fit` and its recorded box styles
+ *   (`vstyle`) apply as they did to the video.
  * - CSS transitions: the replay starts none of its own (a transition starts from the style before
  *   a change, which a seek never had). Each recorded one (values and timing from the engine) runs
  *   as a Web Animation on its element, at `t - start` for every t in it: playback and seek alike.
@@ -284,6 +287,8 @@ class PixelTrack {
   }
 }
 
+type Host = { v: HTMLVideoElement; el: HTMLElement; at: number; busy: boolean; url?: string };
+
 export function create(host: MediaHost): MediaExt {
   const tiles = new Map<string, PixelTrack>();
   const byId = new Map<number, PixelTrack>();
@@ -293,6 +298,18 @@ export function create(host: MediaHost): MediaExt {
   const kfs: Array<{ t: number; epoch: number }> = [];
   /** Recorded transitions by epoch, and the Web Animations running them (by element/property/start). */
   const trans = new Map<number, Map<string, Transition>>();
+  /** Each video's recorded box styles over time, by epoch:id. */
+  const vstyles = new Map<string, Array<{ t: number; css: string }>>();
+  const addVstyle = (epoch: number, t: number, list: [number, string][] | undefined): void => {
+    for (const [id, css] of list || []) {
+      const k = `${epoch}:${id}`;
+      let l = vstyles.get(k);
+      if (!l) vstyles.set(k, (l = []));
+      l.push({ t, css });
+    }
+  };
+  /** Host-side players of replayed videos, their image, and the frame it shows. */
+  const hosts = new Map<string, Host>();
   const running = new Map<string, Animation>();
   const addTrans = (epoch: number, list: Transition[] | undefined): void => {
     let m = trans.get(epoch);
@@ -308,7 +325,11 @@ export function create(host: MediaHost): MediaExt {
       if (code === "kf") {
         kfs.push({ t, epoch: p.epoch });
         addTrans(p.epoch, p.frame.trans);
-      } else if (code === "mut") addTrans(p.epoch, p.tr);
+        addVstyle(p.epoch, t, p.frame.vstyle);
+      } else if (code === "mut") {
+        addTrans(p.epoch, p.tr);
+        addVstyle(p.epoch, t, p.vstyle);
+      }
       else if (code === "tile" || code === "can") {
         const key = `${p.epoch}:${p.id}`;
         let tr = tiles.get(key);
@@ -351,6 +372,29 @@ export function create(host: MediaHost): MediaExt {
     else if (!run && !el.paused) el.pause();
   };
 
+  /** Shows the host video's current frame on its image, once decoded (the old one stays until then). */
+  const frame = async (h: Host): Promise<void> => {
+    const { v, el } = h;
+    if (h.busy || v.seeking || v.readyState < 2 || (v.currentTime === h.at && el.getAttribute("src") === h.url)) return;
+    h.busy = true;
+    try {
+      const at = v.currentTime;
+      const c = new OffscreenCanvas(v.videoWidth, v.videoHeight);
+      c.getContext("2d")!.drawImage(v, 0, 0);
+      const url = URL.createObjectURL(await c.convertToBlob({ type: "image/jpeg", quality: 0.92 }));
+      const im = new Image();
+      im.src = url;
+      await im.decode?.().catch(() => {});
+      el.setAttribute("src", url);
+      await (el as HTMLImageElement).decode?.().catch(() => {});
+      if (h.url) URL.revokeObjectURL(h.url);
+      h.url = url;
+      h.at = at;
+    } finally {
+      h.busy = false;
+    }
+  };
+
   return {
     sync(ms, playing, rate, muted) {
       index();
@@ -361,6 +405,8 @@ export function create(host: MediaHost): MediaExt {
         const [e, id] = key.split(":").map(Number);
         if (e !== epoch) continue;
         const el = host.byId(id);
+        // An element whose media bytes are packed shows them: the file is truer than pixels.
+        if (media.has(key)) continue;
         // The first capture lands a few frames after the keyframe that made the element a
         // target; until then it is the best (and only) knowledge of its pixels.
         const idx = lastAt(tr.frames, ms);
@@ -385,10 +431,39 @@ export function create(host: MediaHost): MediaExt {
         } else a.pause();
         a.currentTime = ms - tr.t;
       }
+      for (const [key, list] of vstyles) {
+        const [e, id] = key.split(":").map(Number);
+        const el = e === epoch ? (host.byId(id) as HTMLElement | null) : null;
+        const s = list[lastAt(list, ms)];
+        if (el?.style && s) for (const d of s.css.split(";")) {
+          const i = d.indexOf(":");
+          const [p, v] = [d.slice(0, i), d.slice(i + 1)];
+          if (el.style.getPropertyValue(p) !== v) el.style.setProperty(p, v, "important");
+        }
+      }
       for (const [key, list] of media) {
         const [e, id] = key.split(":").map(Number);
-        const el = e === epoch ? (host.byId(id) as HTMLMediaElement | null) : null;
-        if (el && typeof el.play === "function") syncMedia(el, list[lastAt(list, ms)], ms, playing, rate, muted);
+        const el = e === epoch ? (host.byId(id) as HTMLElement | null) : null;
+        if (!el) continue;
+        const s = list[lastAt(list, ms)];
+        if (typeof (el as HTMLMediaElement).play === "function") {
+          syncMedia(el as HTMLMediaElement, s, ms, playing, rate, muted);
+          continue;
+        }
+        // A replayed <video> (an <img>): its file plays host-side; its current frame is the image.
+        const src = el.getAttribute("data-dc-src") || el.querySelector("source[src]")?.getAttribute("src");
+        if (!src) continue;
+        let h = hosts.get(key);
+        if (!h) {
+          const v = document.createElement("video");
+          v.preload = "auto";
+          v.playsInline = true;
+          v.src = src;
+          hosts.set(key, (h = { v, el, at: -1, busy: false }));
+        }
+        h.el = el;
+        syncMedia(h.v, s, ms, playing, rate, muted);
+        void frame(h);
       }
     },
     settled() {
@@ -397,6 +472,10 @@ export function create(host: MediaHost): MediaExt {
         const poll = (): void => {
           let done = true;
           for (const tr of tiles.values()) if (!tr.settled()) done = false;
+          for (const h of hosts.values()) {
+            void frame(h);
+            if (h.v.seeking || (h.v.readyState >= 2 && h.v.currentTime !== h.at)) done = false;
+          }
           if (done || performance.now() - start > 5000) resolve();
           else setTimeout(poll, 10);
         };
@@ -404,6 +483,11 @@ export function create(host: MediaHost): MediaExt {
       });
     },
     destroy() {
+      for (const h of hosts.values()) {
+        h.v.pause();
+        h.v.removeAttribute("src");
+        if (h.url) URL.revokeObjectURL(h.url);
+      }
       for (const a of running.values()) a.cancel();
       for (const tr of tiles.values()) tr.destroy();
       tiles.clear();

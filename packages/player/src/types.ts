@@ -105,6 +105,8 @@ export interface FrameSnapshot {
   anims?: [number, string, number, number][];
   /** CSS transitions running (see `Transition`). */
   trans?: Transition[];
+  /** Computed box styles of each `<video>`: `[id, "prop:value;..."]`. */
+  vstyle?: [number, string][];
 }
 
 export interface KfPayload {
@@ -131,6 +133,8 @@ export interface MutPayload {
   anim?: [number, string, [number, number] | null][];
   /** Transitions that started. */
   tr?: Transition[];
+  /** Changed `vstyle` entries. */
+  vstyle?: [number, string][];
 }
 
 export interface CssPayload {

@@ -166,6 +166,20 @@ export interface FrameSnapshot {
   topLayer?: TopLayerState[];
   scrollbar?: number;          // vertical scrollbar gutter (CSS px) this document's recorded layout reserved; 0 = none (overlay/hidden); absent in a nested #f = browser default
   opaque?: number[];           // node ids whose content is pixels, not DOM (canvas, video without a fetchable src)
+  // Layout and timing state the DOM doesn't carry, read from the engine. A replay applies it as state at t, so
+  // playback and seek agree and neither depends on what the replay itself rendered or animated before:
+  sizes?: [number, number, number][];          // [id, w, h]: border box of each content-visibility:auto element (its size
+                                               // depends on what it last rendered); players set it as the element's box
+  anims?: [number, string, number, number][];  // [id, animationName, start (timeline ms), playbackRate]: running CSS animations;
+                                               // rate 0 = paused, start = its currentTime. Players set currentTime = (t - start) * rate
+  trans?: Transition[];        // running CSS transitions; players run each as a Web Animation at t - t0 (the replay starts none itself)
+  vstyle?: [number, string][]; // [id, "prop:value;..."]: computed box styles of each <video> (see 4.2)
+}
+
+export interface Transition {  // a CSS transition as the engine ran it
+  id: number; p: string;       // element; property as Web Animations names it (e.g. "backgroundColor")
+  t: number; d: number; delay?: number; e?: string;  // start (timeline ms), duration, delay (ms), timing function (default linear)
+  from: string; to: string;    // computed values
 }
 ```
 
@@ -178,7 +192,7 @@ Every event is `[t_ms: number, code: string, payload: object]`:
 | Code | Payload | Description |
 |---|---|---|
 | `"kf"` | `{ epoch: number, frame: FrameSnapshot }` | Full keyframe (`t=0`, every full-page `nav`, and periodic ~5s / ~500 mutations for `<30ms` backward seek). State outside the tree is re-stated at the same `t` right after it: element scroll offsets (`scr`), the latest frame of every canvas (`can`) and the focus (`ptr` with `focus`/`fv`), so a seek never depends on events before the keyframe |
-| `"mut"` | `{ epoch: number, add?: Array<{ p: number, prev?: number | null, n: DomNode }>, rem?: number[], txt?: Array<[number, string]>, attr?: Array<[number, string, string | null]>, top?: TopLayerState[] }` | rAF-coalesced DOM mutation batch (`p` = parent nodeId, `prev` = previousSibling nodeId or `null` for first child) |
+| `"mut"` | `{ epoch: number, add?: Array<{ p: number, prev?: number | null, n: DomNode }>, rem?: number[], txt?: Array<[number, string]>, attr?: Array<[number, string, string | null]>, top?: TopLayerState[], size?: Array<[number, [number, number] \| null]>, anim?: Array<[number, string, [number, number] \| null]>, tr?: Transition[], vstyle?: Array<[number, string]> }` | rAF-coalesced DOM mutation batch (`p` = parent nodeId, `prev` = previousSibling nodeId or `null` for first child), plus changes of the frame's `sizes`, `anims` (`null` = stopped), `trans` (started) and `vstyle` |
 | `"css"` | `{ epoch: number, op: "add" \| "replace" \| "insert" \| "delete" \| "adopted", sheetId?: number, css?: string, idx?: number, rule?: string, ownerId?: number, sheetIds?: number[] }` | Live CSSOM / `adoptedStyleSheets` update |
 | `"inp"` | `{ epoch: number, id: number, val?: string, chk?: boolean, sel?: number }` | Form element value/checked/selectedIndex update |
 | `"scr"` | `{ epoch: number, id: number, x: number, y: number }` | Scroll (`id = 0` for window) |
@@ -213,6 +227,7 @@ A `<video>`/`<audio>` with a fetchable source keeps its `src` (packed as `dcast:
 - The state at timeline time `t'` is the latest event `(t, state)` with `t <= t'`. Position = `ct` when `p`, else `ct + (t' - t) / 1000 * r`.
 - Recorders emit a `k: "time"` sample per media element right after every `kf` (so seeks and stream joins need no earlier events) and on every play/pause/seeked/ratechange/volumechange/ended. While paused, `ct` should be the media time of the **presented** frame (`requestVideoFrameCallback` `mediaTime`): just after `pause()` the shown frame can be one frame ahead of `currentTime`.
 - Players set the element's position exactly when paused. While playing they let it run and correct only drift above ~0.3 s.
+- A replay presents a `<video>` as an `<img>` with the video's id (pixels in a replay are images; and a `<video>` in a document that runs no script shows the engine's native media controls in some engines, which are browser chrome, not page content, so a replay never shows them). The player plays the file host-side, sets the image to the frame it shows (so `object-fit`/`object-position` apply) and plays the sound from there. Page rules written for `video` don't match the image, so it carries the video's computed box styles: `FrameSnapshot.vstyle` `[[id, "prop:value;..."], ...]`, read from the engine at every state read, and their changes in `mut.vstyle`. Its media attributes (`src`, `controls`, `autoplay`, ...) don't apply; `poster` is its image until the first frame. An element with packed media shows them, not any pixel tiles of it.
 
 ---
 

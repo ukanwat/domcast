@@ -1,6 +1,6 @@
 use super::boot::{
     INTERACTION_BINDING, INTERACTION_JS, ISOLATED_WORLD, OBJECT_GROUP, READ_CANVAS_FN,
-    READ_MEDIA_FN, READ_SHEET_FN, READ_TRANSITION_FN, READ_VALUE_FN, VERIFY_SHEET_FN,
+    READ_MEDIA_FN, READ_SHEET_FN, READ_TRANSITION_FN, READ_VALUE_FN, READ_VIDEO_STYLE_FN, VERIFY_SHEET_FN,
 };
 use super::diff::{diff_attrs, diff_subtree_into, diff_trees, find, find_mut};
 use super::mirror::{Kind, Mirror, SerializeCtx, SynthIds, walk_pushed};
@@ -200,6 +200,9 @@ pub enum Followup {
     /// A CSS transition's element in the isolated world, then its values (keyframes) and timing.
     TransObject { tr: Box<Transition>, name: String },
     TransRead { tr: Box<Transition> },
+    /// A `<video>` in the isolated world, then its computed box styles.
+    VideoStyleObject { id: u32 },
+    VideoStyleRead { id: u32 },
     /// Subtree read, end of the structure phase (`Page.getLayoutMetrics`).
     SubtreeStructureDone,
     /// Live values of one node (`DOM.resolveNode` in the isolated world, then a property read).
@@ -378,6 +381,7 @@ struct Shown {
     sizes: BTreeMap<u32, (f64, f64)>,
     anims: BTreeMap<(u32, String), (f64, f64)>,
     trans: BTreeMap<(u32, String), Transition>,
+    vstyle: BTreeMap<u32, String>,
     win_scroll: (f64, f64),
     top_layer: Vec<TopLayerState>,
     vp: Viewport,
@@ -478,6 +482,8 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     /// covers: scroll offsets are stamped when the scroll happened, not when they were read.
     scroll_t: Option<u64>,
     read_scroll_t: Option<u64>,
+    /// Computed box styles of each `<video>` (`FrameSnapshot::vstyle`), read in the isolated world.
+    vstyle: BTreeMap<u32, String>,
     win_scroll: (f64, f64),
     measured_vp: Option<Viewport>,
     /// Vertical scrollbar width in the page layout (0 = overlay/hidden).
@@ -663,6 +669,7 @@ impl<S: EventSink> RecorderEngine<S> {
             trans: BTreeMap::new(),
             scroll_t: None,
             read_scroll_t: None,
+            vstyle: BTreeMap::new(),
             win_scroll: (0.0, 0.0),
             measured_vp: None,
             scrollbar_w: None,
@@ -1252,6 +1259,7 @@ impl<S: EventSink> RecorderEngine<S> {
                 .filter(|tr| self.mirror.nodes.contains_key(&tr.id) && tr.t + tr.delay + tr.d > self.last_t as f64)
                 .cloned()
                 .collect(),
+            vstyle: self.vstyle.iter().filter(|(id, _)| self.mirror.nodes.contains_key(id)).map(|(id, c)| (*id, c.clone())).collect(),
             url: self.mirror.document_url(),
             title: self.mirror.title(),
             vp: self.vp(),
@@ -1974,7 +1982,25 @@ impl<S: EventSink> RecorderEngine<S> {
             children: HashMap::new(),
             heartbeat,
         });
-        self.state_read_cmds()
+        let mut cmds = self.video_style_cmds();
+        cmds.extend(self.state_read_cmds());
+        cmds
+    }
+
+    /// The computed box styles of every `<video>`, read with each state read: a style rule or a
+    /// layout change elsewhere changes them without touching the element.
+    fn video_style_cmds(&self) -> Vec<CdpCommand> {
+        self.mirror
+            .elements_by_tag("video")
+            .into_iter()
+            .map(|id| {
+                let mut params = json!({ "backendNodeId": id, "objectGroup": OBJECT_GROUP });
+                if let Some(ctx) = self.iso_ctx {
+                    params["executionContextId"] = json!(ctx);
+                }
+                CdpCommand::new("DOM.resolveNode", params, Followup::VideoStyleObject { id })
+            })
+            .collect()
     }
 
     /// A subtree read: only what DOM events and interactions marked dirty.
@@ -2099,6 +2125,7 @@ impl<S: EventSink> RecorderEngine<S> {
             self.child_values = None;
             cmds.extend(Self::child_read_cmds(first));
         }
+        cmds.extend(self.video_style_cmds());
         let boxes: Vec<u32> = self.values.sizes.keys().copied().filter(|id| self.mirror.nodes.contains_key(id)).collect();
         cmds.extend(boxes.into_iter().map(|id| CdpCommand::new("DOM.getBoxModel", json!({ "backendNodeId": id }), Followup::BoxSize { id })));
         cmds.push(CdpCommand::new("Page.getLayoutMetrics", json!({}), Followup::SubtreeStructureDone));
@@ -2482,6 +2509,7 @@ impl<S: EventSink> RecorderEngine<S> {
         self.values.sizes.remove(&id);
         self.anims.retain(|(n, _), _| *n != id);
         self.trans.retain(|(n, _), _| *n != id);
+        self.vstyle.remove(&id);
         self.canvas_hash.remove(&id);
         self.canvas_latest.remove(&id);
         self.media.remove(&id);
@@ -2659,6 +2687,7 @@ impl<S: EventSink> RecorderEngine<S> {
             sizes: self.values.sizes.clone(),
             anims: self.anims.clone(),
             trans: self.trans.clone(),
+            vstyle: self.vstyle.clone(),
             win_scroll: self.win_scroll,
             top_layer: self.top_layer.clone(),
             vp: frame.vp,
@@ -2876,6 +2905,12 @@ impl<S: EventSink> RecorderEngine<S> {
             }
         }
         shown.anims = self.anims.iter().filter(|((id, _), _)| self.mirror.nodes.contains_key(id)).map(|(k, v)| (k.clone(), *v)).collect();
+        for (id, css) in &self.vstyle {
+            if shown.vstyle.get(id) != Some(css) && self.mirror.nodes.contains_key(id) {
+                m.vstyle.push((*id, css.clone()));
+                shown.vstyle.insert(*id, css.clone());
+            }
+        }
         for (key, tr) in &self.trans {
             if shown.trans.get(key) != Some(tr) && self.mirror.nodes.contains_key(&tr.id) {
                 m.tr.push(tr.clone());
@@ -3115,6 +3150,19 @@ impl<S: EventSink> RecorderEngine<S> {
                     self.trans.insert((tr.id, tr.p.clone()), *tr);
                     self.dirty.other = true;
                     self.dirty.since.get_or_insert(now_ms);
+                }
+                Vec::new()
+            }
+            Followup::VideoStyleObject { id } => match result.ok().and_then(|r| r.pointer("/object/objectId")).and_then(|o| o.as_str()) {
+                Some(oid) => vec![Self::call_on(oid, READ_VIDEO_STYLE_FN, Vec::new(), Followup::VideoStyleRead { id })],
+                None => Vec::new(),
+            },
+            Followup::VideoStyleRead { id } => {
+                if let Some(css) = result.ok().and_then(|r| r.pointer("/result/value")).and_then(|v| v.as_str())
+                    && self.vstyle.get(&id).map(String::as_str) != Some(css)
+                {
+                    self.vstyle.insert(id, css.to_string());
+                    self.dirty.other = true;
                 }
                 Vec::new()
             }

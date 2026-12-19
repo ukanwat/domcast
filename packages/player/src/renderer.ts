@@ -86,8 +86,8 @@ function baseCss(select: string, gutter: number | undefined): string {
     // like the live replaced canvas: natural size and ratio from its width/height attributes
     // (author CSS still wins), baseline at its bottom, fallback content invisible, and no new
     // stacking context (so no paint/content-visibility containment). Its pixels are its background
-    // (media.min.js). A replayed video without `controls` gets no native controls.
-    "canvas{display:inline-block;contain:size;contain-intrinsic-size:attr(width px,300px) attr(height px,150px);aspect-ratio:attr(width type(<number>),300)/attr(height type(<number>),150);width:fit-content;min-width:0;min-height:0;overflow:hidden;white-space:nowrap;text-indent:-99in}canvas>*{display:none!important}video:not([controls])::-webkit-media-controls{display:none!important}" +
+    // (media.min.js). (A replay has no <video>: see buildNode.)
+    "canvas{display:inline-block;contain:size;contain-intrinsic-size:attr(width px,300px) attr(height px,150px);aspect-ratio:attr(width type(<number>),300)/attr(height type(<number>),150);width:fit-content;min-width:0;min-height:0;overflow:hidden;white-space:nowrap;text-indent:-99in}canvas>*{display:none!important}" +
     // The recorded gutter is the document scroller's only: inner scrollers keep their own (a
     // global ::-webkit-scrollbar rule also removed theirs, e.g. a `scrollbar-gutter: stable` box).
     (gutter === undefined ? "" : gutter ? ":root{scrollbar-gutter:stable}" : "html{scrollbar-width:none}")
@@ -155,6 +155,16 @@ function setElementAttr(
 
   // A replay holds its images in memory: load them eagerly so seek() can wait for them.
   if (lowerName === "loading") return;
+
+  // A <video> is presented as an <img> (see buildNode): its media attributes don't apply; its
+  // file is played host-side (media.min.js, `data-dc-src`) and its poster is the image until then.
+  if (el.hasAttribute("data-dc-video") && /^(src|poster|controls|autoplay|loop|muted|playsinline|preload)$/.test(lowerName)) {
+    if (lowerName === "src" || lowerName === "poster") {
+      const v = sanitizeAttrValue("img", "src", rawValue, resolveUrl);
+      if (v !== null) el.setAttribute(lowerName === "src" ? "data-dc-src" : "src", v);
+    }
+    return;
+  }
 
   const val = sanitizeAttrValue(tag, name, rawValue, resolveUrl);
   if (val === null) return;
@@ -849,6 +859,10 @@ export class DcastRenderer {
     try {
       if (ns === "svg") el = doc.createElementNS(SVG_NS, tag);
       else if (ns === "math") el = doc.createElementNS(MATH_NS, tag);
+      // A <video> is an <img> in a replay: pixels are images, and a <video> in a document that
+      // runs no script shows the engine's media controls (WebKit), which aren't page content.
+      // Its recorded box styles come with it (`vstyle`, media.min.js); its id is the video's.
+      else if (lowerTag === "video") (el = doc.createElement("img")).setAttribute("data-dc-video", "");
       else el = doc.createElement(tag);
     } catch {
       return null;
