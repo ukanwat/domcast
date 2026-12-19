@@ -104,7 +104,8 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
 
     /// See [`RecorderEngine::set_reads_paused`]. Resuming also asks for a read.
     pub async fn set_reads_paused(&self, paused: bool) {
-        self.engine().set_reads_paused(paused);
+        let now = self.now_ms();
+        self.engine().set_reads_paused(paused, now);
         if !paused {
             self.request_read().await;
         }

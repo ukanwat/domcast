@@ -378,3 +378,104 @@ fn a_continuously_changing_sheet_never_starves_the_state_read() {
     }
     assert!(engine.read_stats().reads >= before + 20, "{:?}", engine.read_stats());
 }
+
+/// A read pause is a lease: pauses are counted, and one never released (its holder went
+/// away mid-pause) expires, so reads cannot stay paused for good.
+#[test]
+fn a_read_pause_that_is_never_released_expires() {
+    let mut page = Page { body: vec![(10, "p", "a".into())], input_value: String::new() };
+    let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    let setup = engine.setup_commands();
+    answer(&mut engine, &mut page, setup, 0);
+    tick(&mut engine, &mut page, 10);
+    tick(&mut engine, &mut page, 60);
+    assert!(engine.has_keyframe());
+    let changed = |engine: &mut RecorderEngine<Collect>, now: u64| {
+        engine.handle_event("DOM.characterDataModified", &json!({ "nodeId": 1010 }), now);
+    };
+    let reads_at = |engine: &mut RecorderEngine<Collect>, page: &mut Page, now: u64| {
+        let before = engine.read_stats().reads;
+        tick(engine, page, now);
+        engine.read_stats().reads - before
+    };
+    // Two holders pause; one resumes: still paused (the heartbeat too).
+    engine.set_reads_paused(true, 100);
+    engine.set_reads_paused(true, 110);
+    engine.set_reads_paused(false, 120);
+    changed(&mut engine, 130);
+    assert_eq!(reads_at(&mut engine, &mut page, 140), 0, "still paused by the other holder");
+    // The other holder never resumes (it went away): the lease (1 s) runs out.
+    assert_eq!(reads_at(&mut engine, &mut page, 900), 0, "within the lease");
+    assert!(reads_at(&mut engine, &mut page, 1150) >= 1, "lease expired: reads run again");
+    // A new pause after an expired one works normally.
+    engine.set_reads_paused(true, 1300);
+    changed(&mut engine, 1310);
+    assert_eq!(reads_at(&mut engine, &mut page, 1320), 0, "paused again");
+    engine.set_reads_paused(false, 1330);
+    assert_eq!(reads_at(&mut engine, &mut page, 1340), 1, "resumed");
+}
+
+/// A sheet whose source cannot be read and whose CSSOM is hidden (a cross-origin sheet
+/// without its text) ends its read: source and CSSOM are each tried once, never in a loop.
+#[test]
+fn an_unreadable_sheet_does_not_loop() {
+    let mut page = Page { body: vec![(10, "p", "a".into())], input_value: String::new() };
+    let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    let setup = engine.setup_commands();
+    answer(&mut engine, &mut page, setup, 0);
+    tick(&mut engine, &mut page, 10);
+    tick(&mut engine, &mut page, 60);
+    let added = json!({ "header": { "styleSheetId": "X1", "origin": "regular", "ownerNode": 4, "sourceURL": "https://cdn.other.test/a.css", "isConstructed": false, "disabled": false } });
+    let mut q = engine.handle_event("CSS.styleSheetAdded", &added, 100);
+    let mut sent = 0;
+    while !q.is_empty() {
+        sent += 1;
+        assert!(sent < 50, "the sheet read loops: {:?}", q.iter().map(|c| c.method.clone()).collect::<Vec<_>>());
+        let cmd = q.remove(0);
+        let more = match cmd.followup {
+            // No source text; the CSSOM node resolves, but its rules are hidden.
+            Followup::SheetSource { .. } => engine.handle_response(cmd.followup, Err(()), 100),
+            Followup::SheetObject { .. } => engine.handle_response(cmd.followup, Ok(&json!({ "object": { "objectId": "sheet-1" } })), 100),
+            Followup::SheetRules { .. } => engine.handle_response(cmd.followup, Ok(&json!({ "result": { "value": { "x": true } } })), 100),
+            f => engine.handle_response(f, Err(()), 100),
+        };
+        for (i, c) in more.into_iter().enumerate() {
+            q.insert(i, c);
+        }
+    }
+    // The next tick's state read starts normally.
+    engine.handle_event("DOM.childNodeInserted", &json!({}), 150);
+    let before = engine.read_stats().started;
+    tick(&mut engine, &mut page, 200);
+    assert!(engine.read_stats().started > before, "reads go on");
+}
+
+/// A cross-site navigation swaps renderer processes, whose backend node ids start over: the
+/// new document can have the same root id as the old one. It is still a new document (a new
+/// epoch, a nav event, a keyframe), not a diff.
+#[test]
+fn a_new_document_with_the_same_root_id_is_a_new_document() {
+    let mut page = Page { body: vec![(10, "p", "first site".into())], input_value: String::new() };
+    let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    let setup = engine.setup_commands();
+    answer(&mut engine, &mut page, setup, 0);
+    tick(&mut engine, &mut page, 10);
+    tick(&mut engine, &mut page, 60);
+    assert_eq!(engine.read_stats().keyframes, 1);
+    // The main frame commits a navigation; the new document's ids repeat the old ones.
+    engine.handle_event("Page.frameNavigated", &json!({ "frame": { "id": "main", "url": "https://other.test/", "loaderId": "L2" } }), 100);
+    page.body = vec![(10, "p", "second site".into())];
+    engine.handle_event("Page.loadEventFired", &json!({}), 120);
+    for t in [130u64, 200, 300] {
+        tick(&mut engine, &mut page, t);
+    }
+    assert_eq!(engine.read_stats().keyframes, 2, "a keyframe for the new document");
+    let sink = engine.sink();
+    assert!(sink.events.iter().any(|e| matches!(e.payload, EventPayload::Nav(_))), "a nav event");
+    let epochs: Vec<u32> = sink.events.iter().filter_map(|e| match &e.payload { EventPayload::Kf(k) => Some(k.epoch), _ => None }).collect();
+    assert_eq!(epochs.len(), 2);
+    assert_ne!(epochs[0], epochs[1], "a new epoch");
+}

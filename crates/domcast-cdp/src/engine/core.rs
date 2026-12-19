@@ -42,6 +42,12 @@ impl Default for ReadPacing {
     }
 }
 
+/// Dirty stylesheets re-read per tick (the rest wait for the next ticks).
+const SHEET_READS_PER_TICK: usize = 4;
+
+/// Longest reads stay paused without being resumed (see `set_reads_paused`).
+const PAUSE_LEASE_MS: u64 = 1000;
+
 /// A full state read (whole document) happens at least this often, and at most once per
 /// `FULL_READ_SPACING` x its own cost: it catches what no event reports (values set by
 /// script, media sources) and checks the event-driven path (drift).
@@ -363,6 +369,8 @@ struct Values {
 /// What the timeline currently shows (the diff base).
 struct Shown {
     root: u32,
+    /// The main-frame document generation it belongs to (see `doc_gen`).
+    doc_gen: u64,
     tree: DomNode,
     inputs: BTreeMap<u32, InputState>,
     el_scroll: BTreeMap<u32, (f64, f64)>,
@@ -424,6 +432,8 @@ struct SubtreeRead {
 struct ReadInFlight {
     /// The read's index (`ReadStats::started` when it began).
     index: u64,
+    /// The main-frame document generation when it began.
+    doc_gen: u64,
     started: u64,
     values: Option<Value>,
     /// Consistent structure waiting for the child reads and the `:defined` query.
@@ -476,8 +486,15 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     shown: Option<Shown>,
     read: Option<ReadInFlight>,
     subtree: Option<SubtreeRead>,
-    /// No read starts while paused (see `set_reads_paused`).
-    reads_paused: bool,
+    /// Main-frame document generation: +1 at every committed main-frame navigation. A new
+    /// document is a new generation even when its node ids repeat the old one's (a cross-site
+    /// navigation swaps renderer processes, whose backend node ids start over).
+    doc_gen: u64,
+    /// The generation of the full read being accepted.
+    accepting_gen: u64,
+    /// Read pauses held (see `set_reads_paused`) and when the oldest began: a lease.
+    pauses: u32,
+    pause_since: u64,
     /// The host asked for a read although nothing is marked dirty.
     read_requested: bool,
     /// A structure being completed chunk by chunk: slot, partial state, chunks in flight.
@@ -630,7 +647,10 @@ impl<S: EventSink> RecorderEngine<S> {
             shown: None,
             read: None,
             subtree: None,
-            reads_paused: false,
+            doc_gen: 0,
+            accepting_gen: 0,
+            pauses: 0,
+            pause_since: 0,
             read_requested: false,
             building: None,
             child_attempt: 0,
@@ -1259,6 +1279,7 @@ impl<S: EventSink> RecorderEngine<S> {
                     self.loaded = false;
                     self.fonts_ok = false;
                     self.doc_started = now_ms;
+                    self.doc_gen += 1;
                 }
                 self.trigger(now_ms);
                 Vec::new()
@@ -1699,7 +1720,7 @@ impl<S: EventSink> RecorderEngine<S> {
 
     /// Is the shown state the current document's (so changes can be read as subtrees)?
     fn shown_current(&self) -> bool {
-        self.shown.as_ref().is_some_and(|s| Some(s.root) == self.mirror.root)
+        self.shown.as_ref().is_some_and(|s| Some(s.root) == self.mirror.root && s.doc_gen == self.doc_gen)
     }
 
     /// How long the oldest pending change waited for this read.
@@ -1726,6 +1747,7 @@ impl<S: EventSink> RecorderEngine<S> {
         self.stats.started += 1;
         self.read = Some(ReadInFlight {
             index: self.stats.started,
+            doc_gen: self.doc_gen,
             started: now_ms,
             values: None,
             accepted: None,
@@ -2200,7 +2222,8 @@ impl<S: EventSink> RecorderEngine<S> {
         if self.mirror.document_url() == "about:blank" && self.opts.url.is_some() && self.kf_count == 0 {
             return cmds;
         }
-        let new_doc = self.shown.as_ref().is_none_or(|s| s.root != root);
+        let doc_gen = self.accepting_gen;
+        let new_doc = self.shown.as_ref().is_none_or(|s| s.root != root || s.doc_gen != doc_gen);
         if new_doc {
             if !self.ready(now_ms) {
                 // Nothing partial is recorded: the readiness signals (load, fonts, sheets, the
@@ -2255,6 +2278,7 @@ impl<S: EventSink> RecorderEngine<S> {
         let epoch = self.epoch;
         self.shown = Some(Shown {
             root,
+            doc_gen: self.accepting_gen,
             tree: frame.tree.clone(),
             inputs: self.values.inputs.clone(),
             el_scroll: self.values.el_scroll.clone(),
@@ -2446,8 +2470,23 @@ impl<S: EventSink> RecorderEngine<S> {
     /// host that acts on the page (e.g. dispatches input) can pause, wait until
     /// [`read_in_flight`](Self::read_in_flight) is false, act, and resume: every read is then
     /// wholly before or wholly after its action.
-    pub fn set_reads_paused(&mut self, paused: bool) {
-        self.reads_paused = paused;
+    pub fn set_reads_paused(&mut self, paused: bool, now_ms: u64) {
+        if paused {
+            if !self.reads_paused(now_ms) {
+                self.pauses = 0;
+                self.pause_since = now_ms;
+            }
+            self.pauses += 1;
+        } else {
+            self.pauses = self.pauses.saturating_sub(1);
+        }
+    }
+
+    /// Pauses are counted (several hosts may pause at once) and are a lease: one never
+    /// released (its holder went away) expires after `PAUSE_LEASE_MS`, so reads cannot stay
+    /// paused for good.
+    fn reads_paused(&self, now_ms: u64) -> bool {
+        self.pauses > 0 && now_ms < self.pause_since + PAUSE_LEASE_MS
     }
 
     pub fn read_in_flight(&self) -> bool {
@@ -2461,7 +2500,7 @@ impl<S: EventSink> RecorderEngine<S> {
                 "accepted": r.accepted.is_some(), "values": r.values.is_some(), "childQueue": r.child_queue.len(), "children": r.children.len() })),
             "subtree": self.subtree.as_ref().map(|r| json!({ "index": r.index, "ageMs": now_ms.saturating_sub(r.started), "childQueue": r.child_queue.len() })),
             "building": self.building.as_ref().map(|(slot, _, pending)| json!({ "slot": format!("{slot:?}"), "pending": pending })),
-            "paused": self.reads_paused, "dirtyFull": self.dirty.full, "awaitingReady": self.awaiting_ready,
+            "paused": self.reads_paused(now_ms), "pauses": self.pauses, "dirtyFull": self.dirty.full, "awaitingReady": self.awaiting_ready,
             "loaded": self.loaded, "fontsOk": self.fonts_ok, "sheetsReading": self.sheets_reading.len(),
             "started": self.stats.started, "reads": self.stats.reads, "childSessions": self.child_sessions.len(),
         })
@@ -2491,7 +2530,7 @@ impl<S: EventSink> RecorderEngine<S> {
             }
             cmds.push(CdpCommand::new("Runtime.evaluate", p, Followup::Fonts));
         }
-        if self.read.is_none() && self.subtree.is_none() && !self.reads_paused {
+        if self.read.is_none() && self.subtree.is_none() && !self.reads_paused(now_ms) {
             self.flush_held();
             let heartbeat = now_ms >= self.last_full_end + HEARTBEAT_MS.max(self.last_full_ms * FULL_READ_SPACING);
             if self.awaiting_ready && now_ms >= self.doc_started + READY_TIMEOUT_MS {
@@ -2510,11 +2549,13 @@ impl<S: EventSink> RecorderEngine<S> {
             }
             self.read_requested = false;
         }
-        // Sheets that changed while they were read (or that the heartbeat re-reads): once per
-        // tick each, queued after this tick's state read so they never hold it up.
-        if !self.sheets_dirty.is_empty() {
+        // Sheets that changed while they were read (or that the heartbeat re-reads): a few per
+        // tick, queued after this tick's state read, so a page with hundreds of sheets (or one
+        // that edits them continuously) never keeps the state reads from starting.
+        if !self.sheets_dirty.is_empty() && self.sheets_reading.len() < SHEET_READS_PER_TICK {
             let mut sids: Vec<String> = self.sheets_dirty.iter().filter(|s| !self.sheets_reading.contains(*s)).cloned().collect();
             sids.sort();
+            sids.truncate(SHEET_READS_PER_TICK - self.sheets_reading.len());
             for sid in sids {
                 self.sheets_dirty.remove(&sid);
                 cmds.extend(self.read_sheet(&sid));
@@ -2836,13 +2877,17 @@ impl<S: EventSink> RecorderEngine<S> {
                         self.sheet_text_done(&sheet, Some(css), now_ms)
                     }
                     // Cross-origin sheets hide cssRules (and cannot be scripted): source is exact.
-                    None => {
+                    // Only when the CSSOM was read because the sheet was mutated: if the
+                    // source already failed (that is how we got here), the sheet is unreadable,
+                    // and asking for the source again would loop forever.
+                    None if self.sheets.get(&sheet).is_some_and(|s| s.mutated) => {
                         if let Some(s) = self.sheets.get_mut(&sheet) {
                             s.mutated = false;
                         }
                         self.sheets_reading.remove(&sheet);
                         self.read_sheet(&sheet)
                     }
+                    None => self.sheet_text_done(&sheet, None, now_ms),
                 }
             }
             Followup::ResponseBody { url, mime, res_type } => {
@@ -3406,6 +3451,7 @@ impl<S: EventSink> RecorderEngine<S> {
         }
         self.sink.on_read_result(read.index, false);
         self.flush_held_until(read.started);
+        self.accepting_gen = read.doc_gen;
         let cmds = self.accept_state(mirror, read.values, child_values, read.started);
         self.flush_held();
         self.sink.on_read_result(read.index, true);
