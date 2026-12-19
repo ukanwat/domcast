@@ -1445,12 +1445,13 @@ impl<S: EventSink> RecorderEngine<S> {
             // Owned sheets are part of the tree: the next diff carries the new text.
             self.reserialize_owner(sheet.owner, now_ms);
         }
-        if self.awaiting_ready && self.sheets_reading.is_empty() {
+        if self.awaiting_ready && !self.first_sheet_reads_pending() {
             self.trigger(now_ms);
         }
-        if self.sheets_dirty.remove(sid) {
-            return self.read_sheet(sid);
-        }
+        // Changed while it was read: the next tick reads it again. Not a follow-up here: a
+        // sheet that changes continuously (an animation editing its rules) would otherwise
+        // chain reads forever in front of whatever this command queue holds next (a state
+        // read, which then never completes).
         Vec::new()
     }
 
@@ -2149,8 +2150,14 @@ impl<S: EventSink> RecorderEngine<S> {
 
     /// Is the current document ready for its first keyframe?
     fn ready(&self, now_ms: u64) -> bool {
-        (self.loaded && self.fonts_ok && self.sheets_reading.is_empty())
-            || now_ms >= self.doc_started + READY_TIMEOUT_MS
+        (self.loaded && self.fonts_ok && !self.first_sheet_reads_pending()) || now_ms >= self.doc_started + READY_TIMEOUT_MS
+    }
+
+    /// A sheet is being read for the first time (its text is not known yet). Re-reads of a
+    /// sheet already read do not count: a page that changes a sheet continuously would never
+    /// be ready otherwise.
+    fn first_sheet_reads_pending(&self) -> bool {
+        self.sheets_reading.iter().any(|sid| self.sheets.get(sid).is_some_and(|s| s.text.is_none()))
     }
 
     /// A consistent full state was read at `now_ms` (its start): emit a keyframe or the diff
@@ -2447,6 +2454,27 @@ impl<S: EventSink> RecorderEngine<S> {
         self.read.is_some() || self.subtree.is_some()
     }
 
+    /// Where the read in flight stands, for diagnostics.
+    pub fn read_debug(&self, now_ms: u64) -> Value {
+        json!({
+            "full": self.read.as_ref().map(|r| json!({ "index": r.index, "ageMs": now_ms.saturating_sub(r.started),
+                "accepted": r.accepted.is_some(), "values": r.values.is_some(), "childQueue": r.child_queue.len(), "children": r.children.len() })),
+            "subtree": self.subtree.as_ref().map(|r| json!({ "index": r.index, "ageMs": now_ms.saturating_sub(r.started), "childQueue": r.child_queue.len() })),
+            "building": self.building.as_ref().map(|(slot, _, pending)| json!({ "slot": format!("{slot:?}"), "pending": pending })),
+            "paused": self.reads_paused, "dirtyFull": self.dirty.full, "awaitingReady": self.awaiting_ready,
+            "loaded": self.loaded, "fontsOk": self.fonts_ok, "sheetsReading": self.sheets_reading.len(),
+            "started": self.stats.started, "reads": self.stats.reads, "childSessions": self.child_sessions.len(),
+        })
+    }
+
+    /// The read in flight, for diagnostics: kind, index and start time (engine ms).
+    pub fn read_in_flight_info(&self) -> Option<(&'static str, u64, u64)> {
+        if let Some(r) = &self.read {
+            return Some(("full", r.index, r.started));
+        }
+        self.subtree.as_ref().map(|r| ("subtree", r.index, r.started))
+    }
+
     /// The host knows the page may have changed (e.g. it dispatched input): the next tick
     /// reads, even if no event marked anything dirty (then the read is nearly empty).
     pub fn request_read(&mut self) {
@@ -2474,17 +2502,23 @@ impl<S: EventSink> RecorderEngine<S> {
                     // The heartbeat re-reads every state class, not only the DOM: an event that
                     // was missed (or never sent) cannot leave sheets or the top layer stale.
                     self.top_dirty = true;
-                    let mut sids: Vec<String> = self.sheets.keys().cloned().collect();
-                    sids.sort();
-                    for sid in sids {
-                        cmds.extend(self.read_sheet(&sid));
-                    }
+                    self.sheets_dirty.extend(self.sheets.keys().cloned());
                 }
                 cmds.extend(self.begin_read(now_ms));
             } else if self.shown_current() && (!self.dirty.is_empty() || self.read_requested) {
                 cmds.extend(self.begin_subtree(now_ms));
             }
             self.read_requested = false;
+        }
+        // Sheets that changed while they were read (or that the heartbeat re-reads): once per
+        // tick each, queued after this tick's state read so they never hold it up.
+        if !self.sheets_dirty.is_empty() {
+            let mut sids: Vec<String> = self.sheets_dirty.iter().filter(|s| !self.sheets_reading.contains(*s)).cloned().collect();
+            sids.sort();
+            for sid in sids {
+                self.sheets_dirty.remove(&sid);
+                cmds.extend(self.read_sheet(&sid));
+            }
         }
         if self.read.is_none() && self.subtree.is_none() {
             cmds.extend(self.media_reads(now_ms));

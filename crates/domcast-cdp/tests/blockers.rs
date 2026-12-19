@@ -1,6 +1,7 @@
 //! Regression tests for the REVIEW-W25 blockers, against real Chrome (skipped without it).
 #![cfg(feature = "native")]
 
+use domcast_cdp::engine::CdpTransport;
 use domcast_cdp::{CdpRecorder, EphemeralServer, RecordOpts, find_chrome_binary};
 use domcast_format::{DcastArchive, EventPayload, reconstruct_at};
 use std::collections::HashMap;
@@ -232,4 +233,84 @@ async fn b2_large_page() {
     }
     assert_eq!(reads.drift, 0, "{reads:?}");
     assert!(report.self_check.unwrap().ok);
+}
+
+/// Reads always complete: pages that edit a stylesheet's rules (CSSOM) on every animation frame and faster (like a
+/// fundraising banner) linked to each other, clicked 50 times while recording. Every new
+/// document reaches the recording and no state read is left in flight.
+#[tokio::test]
+async fn reads_complete_across_50_navigations_on_animated_stylesheets() {
+    if find_chrome_binary().is_err() {
+        return;
+    }
+    let page = |me: &str, other: &str| {
+        format!(
+            r#"<!doctype html><html><head><title>{me}</title><style id="s">.x{{color:red}}</style></head><body>
+<a id="go" href="/{other}" style="position:fixed;left:0;top:0;width:300px;height:120px;display:block;background:#ddd">go to {other}</a>
+<p class="x" style="margin-top:140px">page {me}</p>
+<script>let i=0;const sh=document.getElementById('s').sheet;setInterval(()=>{{for(let k=0;k<5;k++){{sh.deleteRule(0);sh.insertRule('.x{{color:rgb('+(i++%255)+',0,0)}}',0)}}}},1);</script>
+</body></html>"#
+        )
+    };
+    let (a, b) = (page("a", "b"), page("b", "a"));
+    let server = EphemeralServer::start(routes(&[("/a", "text/html; charset=utf-8", &a), ("/b", "text/html; charset=utf-8", &b)])).await.unwrap();
+    let recorder = CdpRecorder::start(RecordOpts {
+        url: Some(format!("{}/a", server.base_url)),
+        viewport_w: 800,
+        viewport_h: 600,
+        canvas_fps: 0,
+        read_pacing: domcast_cdp::ReadPacing::INTERACTIVE,
+        ..Default::default()
+    })
+    .await
+    .expect("start");
+    let session = recorder.session();
+    let t = session.transport();
+    let path = || async {
+        t.send(None, "Runtime.evaluate", serde_json::json!({ "expression": "location.pathname", "returnByValue": true }))
+            .await
+            .ok()
+            .and_then(|r| r["result"]["value"].as_str().map(String::from))
+            .unwrap_or_default()
+    };
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let mut navigations: usize = 0;
+    let mut kf_ms = Vec::new();
+    for _ in 0..50 {
+        let before = path().await;
+        for ty in ["mousePressed", "mouseReleased"] {
+            let _ = t
+                .send(None, "Input.dispatchMouseEvent", serde_json::json!({ "type": ty, "x": 50, "y": 50, "button": "left", "clickCount": 1 }))
+                .await;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while path().await == before && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_ne!(path().await, before, "the click navigated");
+        navigations += 1;
+        let kf0 = session.read_stats().await.keyframes;
+        let t_nav = std::time::Instant::now();
+        while session.read_stats().await.keyframes == kf0 && t_nav.elapsed() < Duration::from_secs(2) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            session.read_stats().await.keyframes > kf0,
+            "navigation {navigations}: no keyframe within 2 s; engine {}",
+            session.read_debug().await
+        );
+        kf_ms.push(t_nav.elapsed().as_millis());
+        // A person stays on a page a few hundred ms at least; at a varying moment of its reads.
+        tokio::time::sleep(Duration::from_millis(300 + (navigations as u64 * 37) % 200)).await;
+    }
+    // Settle, then no read is stuck and every document was recorded.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let stuck = session.read_in_flight_info().await;
+    assert!(stuck.is_none_or(|(_, _, age)| age < 1000), "a read stuck: {stuck:?}");
+    let (archive, report) = recorder.stop_with_report().await.expect("stop");
+    server.shutdown();
+    let pages = archive.doc.meta.pages.len();
+    kf_ms.sort_unstable();
+    eprintln!("navigations {navigations}, pages recorded {pages}, navigation -> keyframe ms p50 {} max {}, reads {:?}", kf_ms[kf_ms.len() / 2], kf_ms[kf_ms.len() - 1], report.reads);
+    assert!(pages >= navigations, "every navigation's document was recorded ({pages} of {})", navigations + 1);
 }

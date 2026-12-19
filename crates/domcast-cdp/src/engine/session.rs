@@ -1,7 +1,7 @@
 use super::core::{CdpCommand, RecordOpts, RecorderEngine};
 use super::sink::{ArchiveSink, EventSink, PendingArchive};
 use super::transport::{CdpTransport, Clock, TransportError, TransportEvent};
-use futures_util::lock::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use serde_json::Value;
 use thiserror::Error;
 
@@ -34,9 +34,7 @@ impl<T: CdpTransport> RecordingSession<T, ArchiveSink> {
     /// Ends the recording and returns the archive to pack.
     pub async fn finish(&self) -> PendingArchive {
         self.end().await;
-        self.engine
-            .lock()
-            .await
+        self.engine()
             .sink_mut()
             .take()
             .expect("ArchiveSink receives on_end from RecorderEngine::end")
@@ -52,9 +50,16 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
         }
     }
 
+    /// The engine. Held only for synchronous engine calls, never across an await, so a plain
+    /// (blocking, starvation-free) mutex: an async mutex let a burst of page events starve the
+    /// task that drives state reads, leaving a read "in flight" for many seconds.
+    fn engine(&self) -> MutexGuard<'_, RecorderEngine<S>> {
+        self.engine.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Runs `f` on the sink (e.g. to read a live sink's state).
     pub async fn with_sink_mut<R>(&self, f: impl FnOnce(&mut S) -> R) -> R {
-        f(self.engine.lock().await.sink_mut())
+        f(self.engine().sink_mut())
     }
 
     pub fn transport(&self) -> &T {
@@ -67,13 +72,13 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
 
     /// Enables domains, installs the interaction reporter and snapshots the document.
     pub async fn setup(&self) -> Result<(), SessionError> {
-        let cmds = self.engine.lock().await.setup_commands();
+        let cmds = self.engine().setup_commands();
         self.execute(cmds).await
     }
 
     /// Navigates to `opts.url` if set.
     pub async fn begin(&self) -> Result<(), SessionError> {
-        let cmds = self.engine.lock().await.start_commands();
+        let cmds = self.engine().start_commands();
         self.execute(cmds).await
     }
 
@@ -87,74 +92,95 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
     /// Feeds one page event (for push-style transports such as `chrome.debugger.onEvent`).
     pub async fn handle_event(&self, ev: TransportEvent) {
         let now = self.now_ms();
-        let cmds = self.engine.lock().await.handle_event_from(ev.session.as_deref(), &ev.method, &ev.params, now);
+        let cmds = self.engine().handle_event_from(ev.session.as_deref(), &ev.method, &ev.params, now);
         let _ = self.execute(cmds).await;
     }
 
     pub async fn tick(&self) {
         let now = self.now_ms();
-        let cmds = self.engine.lock().await.tick(now);
+        let cmds = self.engine().tick(now);
         let _ = self.execute(cmds).await;
     }
 
     /// See [`RecorderEngine::set_reads_paused`]. Resuming also asks for a read.
     pub async fn set_reads_paused(&self, paused: bool) {
-        self.engine.lock().await.set_reads_paused(paused);
+        self.engine().set_reads_paused(paused);
         if !paused {
             self.request_read().await;
         }
     }
 
     pub async fn read_in_flight(&self) -> bool {
-        self.engine.lock().await.read_in_flight()
+        self.engine().read_in_flight()
+    }
+
+    /// Where the read in flight stands, for diagnostics.
+    pub async fn read_debug(&self) -> Value {
+        let now = self.now_ms();
+        self.engine().read_debug(now)
+    }
+
+    /// The read in flight (kind, index, age in ms), for diagnostics.
+    pub async fn read_in_flight_info(&self) -> Option<(&'static str, u64, u64)> {
+        let now = self.now_ms();
+        self.engine().read_in_flight_info().map(|(k, i, s)| (k, i, now.saturating_sub(s)))
     }
 
     /// Asks for a state read at the next tick (see [`RecorderEngine::request_read`]).
     pub async fn request_read(&self) {
-        self.engine.lock().await.request_read();
+        self.engine().request_read();
     }
 
     pub async fn read_stats(&self) -> super::core::ReadStats {
-        self.engine.lock().await.read_stats().clone()
+        self.engine().read_stats().clone()
     }
 
     pub async fn navigation_error(&self) -> Option<String> {
-        self.engine.lock().await.navigation_error().map(|s| s.to_string())
+        self.engine().navigation_error().map(|s| s.to_string())
     }
 
     pub async fn has_keyframe(&self) -> bool {
-        self.engine.lock().await.has_keyframe()
+        self.engine().has_keyframe()
     }
 
     /// Resizes the page's emulated viewport and records it (`vp` event).
     pub async fn set_viewport(&self, w: u32, h: u32) {
         let now = self.now_ms();
-        let cmd = self.engine.lock().await.set_viewport(w, h, now);
+        let cmd = self.engine().set_viewport(w, h, now);
         let _ = self.execute(vec![cmd]).await;
     }
 
     /// Adds a marker; returns its timeline timestamp (ms since the first keyframe).
     pub async fn mark(&self, name: &str, label: Option<&str>, selector: Option<&str>, data: Option<Value>) -> u64 {
         let now = self.now_ms();
-        let (t, cmd) = self.engine.lock().await.mark(name, label, selector, data, now);
+        let (t, cmd) = self.engine().mark(name, label, selector, data, now);
         let _ = self.execute(cmd.into_iter().collect()).await;
-        self.engine.lock().await.timeline_ms(t)
+        self.engine().timeline_ms(t)
     }
 
     /// Collects cached resources and fetch hints, then ends the stream (`EventSink::on_end`).
     /// Stop calling `run`/`tick` first.
     pub async fn end(&self) {
-        let cmds = self.engine.lock().await.finalize_commands();
+        let cmds = self.engine().finalize_commands();
         let _ = self.execute(cmds).await;
         let now = self.now_ms();
-        self.engine.lock().await.end(now);
+        self.engine().end(now);
     }
 
     /// Sends commands depth-first, feeding each result back and queueing follow-ups.
     async fn execute(&self, cmds: Vec<CdpCommand>) -> Result<(), SessionError> {
         let mut queue: std::collections::VecDeque<CdpCommand> = cmds.into();
         while let Some(cmd) = queue.pop_front() {
+            let sent_at = self.now_ms();
             let res = self.transport.send(cmd.session.as_deref(), &cmd.method, cmd.params).await;
+            let took = self.now_ms().saturating_sub(sent_at);
+            if took > 1000 && std::env::var_os("DOMCAST_ENGINE_TRACE").is_some() {
+                // Diagnostics: a CDP command that held this command queue for over a second.
+                eprintln!(
+                    "{}",
+                    serde_json::json!({ "ev": "slow_cdp", "method": cmd.method, "session": cmd.session, "ms": took, "ok": res.is_ok() })
+                );
+            }
             if cmd.required
                 && let Err(e) = &res
             {
@@ -164,10 +190,7 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
                 });
             }
             let now = self.now_ms();
-            let more = self
-                .engine
-                .lock()
-                .await
+            let more = self.engine()
                 .handle_response(cmd.followup, res.as_ref().map_err(|_| ()), now);
             for c in more.into_iter().rev() {
                 queue.push_front(c);
