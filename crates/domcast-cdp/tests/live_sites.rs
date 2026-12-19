@@ -170,6 +170,17 @@ fn metrics_from_tree(n: &DomNode, m: &mut Metrics, text_ok: bool) {
 }
 
 /// Replay side: a CDP `DOM.Node` tree of the replay iframe document.
+fn is_empty_blank_document(d: &Value) -> bool {
+    fn has_content(n: &Value) -> bool {
+        match n["nodeType"].as_u64() {
+            Some(3) => !n["nodeValue"].as_str().unwrap_or("").trim().is_empty(),
+            Some(1) if !matches!(n["localName"].as_str(), Some("html" | "head" | "body")) => true,
+            _ => n["children"].as_array().into_iter().flatten().any(has_content),
+        }
+    }
+    d["documentURL"].as_str().is_some_and(|u| u == "about:blank" || u.is_empty()) && !has_content(d)
+}
+
 fn metrics_from_cdp(n: &Value, m: &mut Metrics, text_ok: bool) {
     match n["nodeType"].as_u64() {
         Some(1) => {
@@ -192,7 +203,9 @@ fn metrics_from_cdp(n: &Value, m: &mut Metrics, text_ok: bool) {
             for c in n["children"].as_array().into_iter().flatten() {
                 metrics_from_cdp(c, m, text_ok);
             }
-            if let Some(d) = n.get("contentDocument") {
+            // An iframe with no recorded document shows an empty about:blank one in a replay:
+            // nothing recorded, not page content.
+            if let Some(d) = n.get("contentDocument").filter(|d| !is_empty_blank_document(d)) {
                 metrics_from_cdp(d, m, true);
             }
         }
@@ -207,6 +220,21 @@ fn metrics_from_cdp(n: &Value, m: &mut Metrics, text_ok: bool) {
 }
 
 /// Metrics of the player's replay frame (the first iframe document in the replay page).
+/// The replay's metrics once its nested frame documents are built: two identical measurements
+/// in a row (bounded), not a fixed wait.
+async fn measure_stable(c: &CdpClient) -> Metrics {
+    let mut last = measure_replay(c).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let now = measure_replay(c).await;
+        if now == last || std::time::Instant::now() >= deadline {
+            return now;
+        }
+        last = now;
+    }
+}
+
 async fn measure_replay(c: &CdpClient) -> Metrics {
     let gd = c
         .call_with_timeout(None, "DOM.getDocument", json!({ "depth": -1, "pierce": true }), Duration::from_secs(30))
@@ -444,11 +472,11 @@ html, body {{ margin: 0; padding: 0; width: {W}px; height: {H}px; overflow: hidd
         )
     };
     rc.eval_json(None, &seek(0), true, Duration::from_secs(30)).await.unwrap();
-    let t0 = measure_replay(&rc).await;
+    let t0 = measure_stable(&rc).await;
     let t0_png = out.join(format!("{}.t0.png", site.name));
     screenshot(&rc, &t0_png).await;
     rc.eval_json(None, &seek(end_ms), true, Duration::from_secs(30)).await.unwrap();
-    let end = measure_replay(&rc).await;
+    let end = measure_stable(&rc).await;
     let end_png = out.join(format!("{}.end.png", site.name));
     screenshot(&rc, &end_png).await;
     chrome.shutdown().await;
@@ -488,6 +516,13 @@ html, body {{ margin: 0; padding: 0; width: {W}px; height: {H}px; overflow: hidd
             });
             let mut kf = Metrics::default();
             metrics_from_tree(first.expect("first keyframe"), &mut kf, true);
+            let (tm, te) = multiset_diff(&t0.tags, &kf.tags);
+            let (wm, we) = multiset_diff(&t0.words, &kf.words);
+            std::fs::write(
+                out.join(format!("{}.t0diff.txt", site.name)),
+                format!("missing tags {tm:?}\nextra tags {te:?}\nmissing words {:?}\nextra words {:?}\n", wm.iter().take(60).collect::<Vec<_>>(), we.iter().take(60).collect::<Vec<_>>()),
+            )
+            .unwrap();
             t0.word_ratio(&kf).min(t0.element_ratio(&kf))
         },
         t0_word_ratio: t0.word_ratio(&truth),

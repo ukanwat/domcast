@@ -851,10 +851,13 @@ impl<S: EventSink> RecorderEngine<S> {
         self.dirty.since.get_or_insert(now_ms);
     }
 
-    /// An event about `id` arrived: it explains a pending drift suspicion involving it.
+    /// An event about `id` arrived: it explains a pending drift suspicion at `id` or at any of
+    /// its ancestors (a change deep inside a re-added subtree, e.g. a frame document, is reported
+    /// at the node that changed).
     fn explained(&mut self, id: u32) {
         if let Some((_, ids)) = self.pending_drift.as_mut() {
-            ids.remove(&id);
+            let mirror = &self.mirror;
+            ids.retain(|s| !mirror.is_within(id, *s));
         }
     }
 
