@@ -776,6 +776,11 @@ async fn cmd_rec(
     })
     .await
     .map_err(session::recorder_start_error)?;
+    // Progress (stderr, also in --json mode): the first keyframe is captured, so anything that
+    // happens from now on is recorded. Scripts driving the page can wait for this line.
+    if !quiet && recorder.has_keyframe().await {
+        eprintln!("domcast: recording");
+    }
 
     let cdp_url = recorder.cdp_ws_url().to_string();
 

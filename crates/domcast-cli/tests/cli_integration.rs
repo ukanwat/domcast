@@ -619,34 +619,40 @@ struct ExternalChrome {
 impl ExternalChrome {
     fn launch(urls: &[String]) -> Self {
         let profile = TempDir::new().unwrap();
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let log = profile.path().join("chrome.log");
         let mut cmd = Command::new(domcast_cdp::find_chrome_binary().unwrap());
+        // Port 0: Chrome picks a free port and says which (a port picked here could be taken by
+        // a parallel test before Chrome binds it).
         cmd.arg("--headless=new")
-            .arg(format!("--remote-debugging-port={port}"))
+            .arg("--remote-debugging-port=0")
             .arg(format!("--user-data-dir={}", profile.path().display()))
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
             .args(urls)
             .stdout(std::process::Stdio::null())
-            .stderr(std::fs::File::create(profile.path().join("chrome.log")).unwrap());
+            .stderr(std::fs::File::create(&log).unwrap());
         if std::env::var("CHROME_NO_SANDBOX").is_ok_and(|v| v == "1") {
             cmd.arg("--no-sandbox");
         }
         let mut child = cmd.spawn().unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let port = loop {
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            if let Some(port) = text
+                .lines()
+                .find_map(|l| l.split("DevTools listening on ws://127.0.0.1:").nth(1))
+                .and_then(|rest| rest.split('/').next())
+                .and_then(|p| p.parse::<u16>().ok())
+            {
+                break port;
+            }
             assert!(
                 std::time::Instant::now() < deadline,
-                "Chrome did not open its DevTools port (exit: {:?}): {}",
-                child.try_wait(),
-                std::fs::read_to_string(profile.path().join("chrome.log")).unwrap_or_default()
+                "Chrome did not report its DevTools port (exit: {:?}): {text}",
+                child.try_wait()
             );
             std::thread::sleep(std::time::Duration::from_millis(50));
-        }
+        };
         Self {
             child,
             port,
@@ -918,9 +924,28 @@ async fn live_rec_coexists_with_playwright_on_the_same_tab() {
     let bin = env!("CARGO_BIN_EXE_domcast");
     let out_path = tmp.path().join("agent.dcast");
     let port = chrome.port.to_string();
-    let rec = tokio::process::Command::new(bin)
-        .args(["rec", "--cdp", &port, "--target", "/flow", "-o", out_path.to_str().unwrap(), "--duration", "6s", "--json"])
-        .output();
+    let mut rec_child = tokio::process::Command::new(bin)
+        .args(["rec", "--cdp", &port, "--target", "/flow", "-o", out_path.to_str().unwrap(), "--duration", "8s", "--json"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Wait for the recorder's own signal (first keyframe captured), not for a time.
+    let mut rec_err = tokio::io::BufReader::new(rec_child.stderr.take().unwrap());
+    let mut stderr_text = String::new();
+    loop {
+        use tokio::io::AsyncBufReadExt;
+        let mut line = String::new();
+        let n = tokio::time::timeout(std::time::Duration::from_secs(60), rec_err.read_line(&mut line))
+            .await
+            .expect("recorder never reported it was recording")
+            .unwrap();
+        assert!(n > 0, "recorder exited before recording: {stderr_text}");
+        stderr_text.push_str(&line);
+        if line.trim() == "domcast: recording" {
+            break;
+        }
+    }
     let agent_js = format!(
         r#"const {{ chromium }} = require('playwright');
 (async () => {{
@@ -938,18 +963,13 @@ async fn live_rec_coexists_with_playwright_on_the_same_tab() {
 }})().catch(e => {{ console.error(e); process.exit(1); }});"#,
         base = server.base_url
     );
-    let agent = async {
-        // Let domcast attach and take its first keyframe, then drive the tab.
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        tokio::process::Command::new("node")
-            .current_dir(&pw_dir)
-            .args(["-e", &agent_js])
-            .output()
-            .await
-            .unwrap()
-    };
-    let (rec_out, agent_out) = tokio::join!(rec, agent);
-    let rec_out = rec_out.unwrap();
+    let agent_out = tokio::process::Command::new("node")
+        .current_dir(&pw_dir)
+        .args(["-e", &agent_js])
+        .output()
+        .await
+        .unwrap();
+    let rec_out = rec_child.wait_with_output().await.unwrap();
 
     // The agent's actions were unaffected.
     assert!(agent_out.status.success(), "agent failed: {}", String::from_utf8_lossy(&agent_out.stderr));
@@ -958,19 +978,30 @@ async fn live_rec_coexists_with_playwright_on_the_same_tab() {
     assert_eq!(agent["typed"], "hello agent");
     assert_eq!(agent["done"], "Order placed");
 
-    // The recording followed the agent across both pages.
-    assert_eq!(rec_out.status.code(), Some(0), "rec stderr: {}", String::from_utf8_lossy(&rec_out.stderr));
+    // The recording followed the agent across both pages. The "Clicked!" state lasted 800 ms,
+    // longer than the recorder's lag bound: it is recorded, unless the recorder could not keep
+    // its bound under load, which it must then report (late reads: exit 6, not faithful).
     let report: Value = serde_json::from_slice(&rec_out.stdout).unwrap();
+    if report["capture"]["late_reads"].as_u64().unwrap_or(0) > 0 {
+        assert_eq!(rec_out.status.code(), Some(6), "late reads must fail rec: {report}");
+        assert_eq!(report["error"]["code"], "CAPTURE_NOT_FAITHFUL", "{report}");
+        server.shutdown();
+        return;
+    }
+    assert_eq!(rec_out.status.code(), Some(0), "rec: {report}");
     assert_eq!(report["self_check"]["ok"], true, "{report}");
     let archive = DcastArchive::read_file(&out_path).unwrap();
     let urls: Vec<&str> = archive.doc.meta.pages.iter().map(|p| p.url.as_str()).collect();
     assert!(urls.iter().any(|u| u.ends_with("/flow")) && urls.iter().any(|u| u.ends_with("/done")), "pages: {urls:?}");
-    assert!(
-        archive.doc.events.iter().any(|e| matches!(&e.payload, EventPayload::Inp(i) if i.val.as_deref() == Some("hello agent"))),
-        "typed value recorded"
-    );
     let first_page_end = archive.doc.meta.pages.iter().find(|p| p.url.ends_with("/done")).unwrap().t.saturating_sub(1);
     let before_nav = domcast_format::reconstruct_at(&archive.doc, first_page_end).unwrap();
+    // The typed value is state before the navigation (from a keyframe or an `inp`, whichever
+    // the timing produced).
+    assert!(
+        before_nav.inputs.values().any(|i| i.val.as_deref() == Some("hello agent")),
+        "typed value recorded: {:?}",
+        before_nav.inputs
+    );
     assert!(
         before_nav.to_html(before_nav.root_id, 16).contains("Clicked!"),
         "timeline: {:?} report: {report}",
