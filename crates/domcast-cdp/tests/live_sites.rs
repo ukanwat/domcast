@@ -460,6 +460,19 @@ async fn run_site(site: &Site, out: &Path) -> SiteResult {
         .unwrap();
     let user = CdpClient::connect(&ws).await.unwrap();
 
+    // The recorder shows a page at its first paint; the user acts on it once it has loaded (its
+    // scripts wired up), as a person would.
+    let loaded = std::time::Instant::now() + Duration::from_secs(20);
+    while std::time::Instant::now() < loaded
+        && user
+            .call("Runtime.evaluate", json!({ "expression": "document.readyState === 'complete'", "returnByValue": true }))
+            .await
+            .ok()
+            .and_then(|v| v["result"]["value"].as_bool())
+            != Some(true)
+    {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     tokio::time::sleep(Duration::from_millis(2000)).await;
     if site.action == "cmdk" {
         // Open the site's search (cmd-K / ctrl-K) and ask something, as the designer's scene did.

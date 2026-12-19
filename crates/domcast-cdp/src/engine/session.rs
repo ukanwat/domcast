@@ -15,6 +15,9 @@ pub enum SessionError {
     },
 }
 
+/// Sheet reads [`RecordingSession::pump`] has in flight at once.
+const SHEET_READS_AT_ONCE: usize = 16;
+
 /// Runtime-agnostic async driver: owns a [`CdpTransport`] and a [`RecorderEngine`], sends the
 /// engine's commands and feeds results and events back. No timers or spawning: the host calls
 /// [`run`](Self::run) (or [`handle_event`](Self::handle_event) per event),
@@ -119,18 +122,25 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
         let mut n = 0;
         // A command leaves its queue only once handled: one interrupted (e.g. the host stops
         // this loop) is run again by `end`, so no read is lost. Queues only grow at the back.
+        // Sheet reads go out up to `SHEET_READS_AT_ONCE` at a time (CDP pipelines them; each
+        // ends in its response or error): a new document's first keyframe waits for its
+        // sheets' first reads, and one round trip each took seconds on a page with 100 sheets.
         loop {
-            let (queue, next) = {
+            let (queue, batch) = {
                 let sheets = self.sheets.lock().unwrap_or_else(|e| e.into_inner());
-                match sheets.front() {
-                    Some(c) => (&self.sheets, Some(c.clone())),
-                    None => (&self.background, self.background.lock().unwrap_or_else(|e| e.into_inner()).front().cloned()),
+                if sheets.is_empty() {
+                    (&self.background, self.background.lock().unwrap_or_else(|e| e.into_inner()).front().cloned().into_iter().collect::<Vec<_>>())
+                } else {
+                    (&self.sheets, sheets.iter().take(SHEET_READS_AT_ONCE).cloned().collect())
                 }
             };
-            let Some(cmd) = next else { break };
-            let _ = self.execute(vec![cmd]).await;
-            queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-            n += 1;
+            if batch.is_empty() {
+                break;
+            }
+            let k = batch.len();
+            futures_util::future::join_all(batch.into_iter().map(|cmd| self.execute(vec![cmd]))).await;
+            queue.lock().unwrap_or_else(|e| e.into_inner()).drain(..k);
+            n += k;
         }
         n
     }

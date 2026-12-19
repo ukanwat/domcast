@@ -313,9 +313,9 @@ impl CdpRecorder {
             recorder.abandon().await;
             return Err(RecorderError::NavigationFailed(err));
         }
-        // Readiness comes from the page's state (with its own bound, READY_TIMEOUT_MS): the
-        // first keyframe is due well before this. Not getting one is an error, named, never a
-        // silently empty recording or stream.
+        // Readiness comes from the remote browser (its first paint of the document, or the
+        // end of its loading without one): the first keyframe is due well before this. Not
+        // getting one is an error, named, never a silently empty recording or stream.
         let wait = if opts.url.is_some() { 15 } else { 5 };
         let deadline = Instant::now() + Duration::from_secs(wait);
         while Instant::now() < deadline && !recorder.session.has_keyframe().await {

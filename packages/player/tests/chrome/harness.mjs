@@ -45,11 +45,12 @@ export function makeDoc(frame, events = [], durationMs = 3000) {
  * No virtual time (it doesn't wait for off-thread image decodes): the page holds its load event
  * on /hold until it has posted its result to /done, and Chrome dumps/screenshots after load.
  * `png` also writes a screenshot of the page after the script finished.
+ * `pre` runs before the player is created (e.g. a watcher of every frame from the start).
  */
-export async function run({ file, body, png, size = [800, 500] }) {
+export async function run({ file, body, png, size = [800, 500], pre = "" }) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dc-chrome-"));
   const page = `<!doctype html><style>body{margin:0}</style><div id=m style="width:${size[0]}px;height:${size[1]}px"></div>
-<script>${fs.readFileSync(PLAYER, "utf8").replace(/<\/script/g, "<\\/script")}</script><script>
+<script>${fs.readFileSync(PLAYER, "utf8").replace(/<\/script/g, "<\\/script")}</script><script>${pre}
 (async()=>{const r={};try{const b=new Uint8Array(await (await fetch("/file.dcast")).arrayBuffer());
 const p=await window.domcast.createPlayer(document.getElementById("m"),{src:b});
 const f=document.querySelector("#m iframe"),d=f.contentDocument,w=f.contentWindow;

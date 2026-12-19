@@ -134,6 +134,11 @@ impl Lanes {
         self.t0.get_or_insert_with(Instant::now).elapsed().as_secs_f64() * 1000.0
     }
 
+    /// Bulk bytes wait for the pacer: assets, or a large frame at the front.
+    fn bulk_waiting(&self) -> bool {
+        !self.assets.is_empty() || self.frames.front().is_some_and(|f| f.bytes.len() > SMALL_FRAME)
+    }
+
     /// What to write next: control first; then state frames in order (small ones whole, large
     /// ones in paced pieces); then asset pieces, paced. Never a backlog of bulk bytes ahead of
     /// a frame beyond what the pacer allows.
@@ -233,6 +238,11 @@ impl Client {
             l.pacer.on_write(b.len(), now);
             return Poll::Send(out.unwrap());
         }
+        // Nothing bulk to send under the cap (or bulk held to measure the round trip): the
+        // link is not full, so the pacer's next samples measure the sender, not the link.
+        if !l.bulk_waiting() || l.pacer.probing() {
+            l.pacer.on_idle();
+        }
         if l.behind {
             return Poll::NeedState;
         }
@@ -246,8 +256,7 @@ impl Client {
     pub fn got(&self, n: usize) {
         let mut l = self.lanes.lock().unwrap();
         let now = l.now_ms();
-        let bulk_waiting = !l.assets.is_empty() || l.frames.front().is_some_and(|f| f.bytes.len() > SMALL_FRAME);
-        l.pacer.on_got(n as u64, now, bulk_waiting);
+        l.pacer.on_got(n as u64, now);
         drop(l);
         self.notify.notify_one();
     }

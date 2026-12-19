@@ -136,7 +136,7 @@ fn answer(engine: &mut RecorderEngine<Collect>, page: &mut Page, cmds: Vec<CdpCo
             Followup::ValueObject { id } => Some(json!({ "object": { "objectId": format!("node-{id}") } })),
             Followup::ValueRead { .. } => Some(json!({ "result": { "value": { "v": page.input_value, "x": 0, "y": 0 } } })),
             Followup::SubtreeDone | Followup::Scrollbar => Some(json!({ "result": { "value": 0 } })),
-            Followup::ReadyState => Some(json!({ "result": { "value": "complete" } })),
+            Followup::Painted => Some(json!({ "result": { "value": true } })),
             Followup::FrameTree => Some(json!({ "frameTree": { "frame": { "id": "top" } } })),
             Followup::ResponseBody { .. } => Some(json!({ "body": "iVBORw0KGgo=", "base64Encoded": true })),
             _ => None,
@@ -241,7 +241,7 @@ fn state_reads_stream_kf_diffs_and_self_check() {
         &json!({ "context": { "id": 7, "name": "domcast", "auxData": { "frameId": "" } } }),
         5,
     );
-    // Loaded, no font loading: the first state read is the keyframe.
+    // The page has painted already (attached as it is): the first state read is the keyframe.
     assert_eq!(tick(&mut engine, &mut page, 10), 1, "first state read");
     assert!(engine.has_keyframe(), "ready page: first state read is the keyframe");
 
@@ -314,8 +314,8 @@ fn archive_sink_self_check_replays_to_final_state() {
             let r = match cmd.followup {
                 Followup::StructureA => Some(page.document()),
                 Followup::Values => Some(page.snapshot()),
-                Followup::ReadyState => Some(json!({ "result": { "value": "complete" } })),
-                    _ => None,
+                Followup::Painted => Some(json!({ "result": { "value": true } })),
+                _ => None,
             };
             let more = match &r {
                 Some(r) => engine.handle_response(cmd.followup, Ok(r), now),
@@ -455,7 +455,7 @@ fn a_move_read_in_two_batches_is_never_duplicated() {
                 Followup::StructureA => Some(d),
                 Followup::Values => Some(json!({ "strings": [], "documents": [] })),
                 Followup::Metrics | Followup::SubtreeStructureDone => Some(json!({})),
-                Followup::ReadyState => Some(json!({ "result": { "value": "complete" } })),
+                Followup::Painted => Some(json!({ "result": { "value": true } })),
                 Followup::SubtreeDone | Followup::Scrollbar => Some(json!({ "result": { "value": 0 } })),
                 Followup::Subtree { .. } => cmd.params["backendNodeId"].as_u64().and_then(|b| find_node(&d["root"], b)).map(|n| json!({ "node": n })),
                 _ => None,
@@ -737,7 +737,7 @@ fn a_new_document_with_the_same_root_id_is_a_new_document() {
     // The main frame commits a navigation; the new document's ids repeat the old ones.
     engine.handle_event("Page.frameNavigated", &json!({ "frame": { "id": "main", "url": "https://other.test/", "loaderId": "L2" } }), 100);
     page.body = vec![(10, "p", "second site".into())];
-    engine.handle_event("Page.loadEventFired", &json!({}), 120);
+    engine.handle_event("Page.lifecycleEvent", &json!({ "frameId": "main", "loaderId": "L2", "name": "firstContentfulPaint" }), 120);
     for t in [130u64, 200, 300] {
         tick(&mut engine, &mut page, t);
     }
@@ -749,8 +749,36 @@ fn a_new_document_with_the_same_root_id_is_a_new_document() {
     assert_ne!(epochs[0], epochs[1], "a new epoch");
 }
 
-/// Back and Forward restore a document from the back/forward cache: no load event comes for it,
-/// it is the loaded document it was. It shows at once, not after the readiness timeout.
+/// A new document's first keyframe is taken when the remote browser first paints it, not at
+/// its load event (images, fonts and late sheets of a large page take seconds more; they
+/// follow as assets). A paint event of the previous document's loader does not count.
+#[test]
+fn a_new_document_is_shown_at_its_first_paint_not_at_load() {
+    let mut page = Page { body: vec![(10, "p", "first".into())], input_value: String::new() };
+    let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    let setup = engine.setup_commands();
+    assert!(setup.iter().any(|c| c.method == "Page.setLifecycleEventsEnabled" && c.params["enabled"] == true), "lifecycle events on");
+    answer(&mut engine, &mut page, setup, 0);
+    tick(&mut engine, &mut page, 10);
+    assert_eq!(engine.read_stats().keyframes, 1);
+    engine.handle_event("Page.frameNavigated", &json!({ "frame": { "id": "main", "url": "https://other.test/", "loaderId": "L2" } }), 100);
+    page.body = vec![(10, "p", "second".into())];
+    // The old document's late paint, another frame's paint, a DOMContentLoaded: not this one's.
+    engine.handle_event("Page.lifecycleEvent", &json!({ "frameId": "main", "loaderId": "L1", "name": "firstPaint" }), 110);
+    engine.handle_event("Page.lifecycleEvent", &json!({ "frameId": "child", "loaderId": "L2", "name": "firstPaint" }), 115);
+    engine.handle_event("Page.lifecycleEvent", &json!({ "frameId": "main", "loaderId": "L2", "name": "DOMContentLoaded" }), 118);
+    for t in [120u64, 200, 400, 1000, 15_000] {
+        tick(&mut engine, &mut page, t);
+    }
+    assert_eq!(engine.read_stats().keyframes, 1, "not shown before its paint (and no timer shows it)");
+    engine.handle_event("Page.lifecycleEvent", &json!({ "frameId": "main", "loaderId": "L2", "name": "firstPaint" }), 15_010);
+    tick(&mut engine, &mut page, 15_020);
+    assert_eq!(engine.read_stats().keyframes, 2, "shown at the next tick after the paint, with no load event");
+}
+
+/// Back and Forward restore a document from the back/forward cache: no paint event comes for
+/// it, it is the painted document it was. It shows at once.
 #[test]
 fn a_document_restored_from_the_back_forward_cache_shows_at_once() {
     let mut page = Page { body: vec![(10, "p", "first".into())], input_value: String::new() };
@@ -766,7 +794,7 @@ fn a_document_restored_from_the_back_forward_cache_shows_at_once() {
     for t in [130u64, 200, 300] {
         tick(&mut engine, &mut page, t);
     }
-    assert_eq!(engine.read_stats().keyframes, 2, "the restored document shows within 200 ms, with no load event");
+    assert_eq!(engine.read_stats().keyframes, 2, "the restored document shows within 200 ms, with no paint event");
 }
 
 /// A JS dialog is browser UI, not DOM, and blocks the page: while it is open no state read
@@ -803,7 +831,7 @@ fn a_js_dialog_holds_reads_and_is_recorded() {
     assert_eq!(engine.sink().dialogs, [Some(json!({ "type": "confirm", "message": "Sure?", "default": "" })), None]);
 }
 
-/// A readiness signal (load, fonts, the first sheets read) only asks for the read that shows
+/// A readiness signal (the first paint, the first sheets read) only asks for the read that shows
 /// the document. One that arrives while that read is in flight is moot once it shows the
 /// first keyframe: the changes that follow are read as subtrees, never behind a second full
 /// read (on a large page that full read held a child frame's change past the lag bound).
@@ -812,24 +840,24 @@ fn a_readiness_signal_during_the_first_read_does_not_force_another_full_read() {
     let mut page = Page { body: vec![(10, "p", "a".into())], input_value: String::new() };
     let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
     let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
-    // The page is still loading: the first read cannot show it.
+    // The page has not painted yet: the first read cannot show it.
     for cmd in engine.setup_commands() {
-        if cmd.followup == Followup::ReadyState {
-            engine.handle_response(cmd.followup, Ok(&json!({ "result": { "value": "loading" } })), 0);
+        if cmd.followup == Followup::Painted {
+            engine.handle_response(cmd.followup, Ok(&json!({ "result": { "value": false } })), 0);
         } else {
             answer(&mut engine, &mut page, vec![cmd], 0);
         }
     }
     tick(&mut engine, &mut page, 10);
-    assert!(!engine.has_keyframe(), "not loaded yet");
-    // The load event asks for the read that shows the page; a second readiness signal lands
+    assert!(!engine.has_keyframe(), "not painted yet");
+    // The first paint asks for the read that shows the page; a second readiness signal lands
     // while that read is in flight.
-    engine.handle_event("Page.loadEventFired", &json!({}), 50);
+    engine.handle_event("Page.lifecycleEvent", &json!({ "frameId": "top", "loaderId": "L1", "name": "firstPaint" }), 50);
     let mut q = engine.tick(60);
     let mut in_flight = Vec::new();
     while let Some(cmd) = q.pop() {
         if cmd.followup == Followup::StructureA {
-            engine.handle_event("Page.loadEventFired", &json!({}), 70);
+            engine.handle_event("Page.lifecycleEvent", &json!({ "frameId": "top", "loaderId": "L1", "name": "firstContentfulPaint" }), 70);
         }
         in_flight.insert(0, cmd);
     }
@@ -874,8 +902,8 @@ fn a_child_frame_navigation_reads_its_owner_not_the_page() {
     assert_eq!(stats.subtree_reads, subtree + 1, "{stats:?}");
 }
 
-/// Answers like `answer`, except that the page never becomes ready (it stays `loading` and its
-/// fonts never settle) and the window is scrolled to `scroll_y` once it is `Some`.
+/// Answers like `answer`, except that the page has not painted and the window is scrolled to
+/// `scroll_y` once it is `Some`.
 fn answer_never_ready(engine: &mut RecorderEngine<Collect>, page: &mut Page, cmds: Vec<CdpCommand>, now: u64, scroll_y: Option<f64>) {
     for cmd in cmds {
         match cmd.followup {
@@ -883,8 +911,8 @@ fn answer_never_ready(engine: &mut RecorderEngine<Collect>, page: &mut Page, cmd
                 let more = engine.handle_response(cmd.followup, Ok(&json!({ "cssVisualViewport": { "pageX": 0, "pageY": scroll_y } })), now);
                 answer_never_ready(engine, page, more, now, scroll_y);
             }
-            Followup::ReadyState => {
-                engine.handle_response(cmd.followup, Ok(&json!({ "result": { "value": "loading" } })), now);
+            Followup::Painted => {
+                engine.handle_response(cmd.followup, Ok(&json!({ "result": { "value": false } })), now);
             }
             _ => {
                 answer(engine, page, vec![cmd], now);
@@ -893,23 +921,30 @@ fn answer_never_ready(engine: &mut RecorderEngine<Collect>, page: &mut Page, cmd
     }
 }
 
-/// A page whose readiness never completes (no load event, fonts never settle) is still shown,
-/// once the readiness timeout passes, and from then on its mutations, scrolls and console
-/// output are recorded: nothing waits for a signal that never comes.
+/// A page that never paints (an empty or failed document) is shown when it stops loading, and
+/// from then on its mutations, scrolls and console output are recorded: nothing waits for a
+/// signal that never comes.
 #[test]
-fn a_page_that_never_becomes_ready_is_still_shown_and_recorded() {
+fn a_page_that_never_paints_is_shown_when_it_stops_loading_and_recorded() {
     let mut page = Page { body: vec![(10, "p", "a".into())], input_value: String::new() };
     let opts = RecordOpts { url: None, canvas_fps: 0, trace: true, ..Default::default() };
     let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
     let setup = engine.setup_commands();
     answer_never_ready(&mut engine, &mut page, setup, 0, None);
     let mut now = 0;
-    while !engine.has_keyframe() {
+    for _ in 0..20 {
         now += 100;
-        assert!(now <= 20_000, "never shown: {:?}", engine.read_stats());
         let cmds = engine.tick(now);
         answer_never_ready(&mut engine, &mut page, cmds, now, None);
     }
+    assert!(!engine.has_keyframe(), "nothing is shown before the paint or the end of loading");
+    engine.handle_event("Page.frameStoppedLoading", &json!({ "frameId": "top" }), now + 1);
+    for _ in 0..3 {
+        now += 100;
+        let cmds = engine.tick(now);
+        answer_never_ready(&mut engine, &mut page, cmds, now, None);
+    }
+    assert!(engine.has_keyframe(), "shown once it stopped loading: {:?}", engine.read_stats());
 
     // After the first keyframe: a mutation, a console message and a window scroll.
     page.body[0].2 = "b".into();
@@ -1138,7 +1173,7 @@ fn a_read_racing_a_navigation_never_adds_to_the_old_epoch() {
     // The read answers with the new document's content.
     page.body = vec![(40, "meta", String::new()), (41, "title", "second".into()), (42, "p", "second site".into())];
     answer(&mut engine, &mut page, in_flight, 180);
-    engine.handle_event("Page.loadEventFired", &json!({}), 190);
+    engine.handle_event("Page.lifecycleEvent", &json!({ "frameId": "main", "loaderId": "L2", "name": "firstPaint", "timestamp": 1.0 }), 190);
     for t in [200u64, 260, 320, 400] {
         tick(&mut engine, &mut page, t);
     }
@@ -1156,23 +1191,4 @@ fn a_read_racing_a_navigation_never_adds_to_the_old_epoch() {
     assert!(late.is_empty(), "the old epoch gains no nodes after the commit: {late:?}");
     let kfs: Vec<u32> = sink.events.iter().filter_map(|e| match &e.payload { EventPayload::Kf(k) => Some(k.epoch), _ => None }).collect();
     assert!(kfs.len() >= 2 && kfs.last() != Some(&old_epoch), "the new document has its own keyframe: {kfs:?}");
-}
-
-/// Font readiness is the engine's network state, not page JS: a font request of the document in
-/// flight holds its first keyframe (text in a fallback font reflows), and its end releases it.
-#[test]
-fn a_loading_font_holds_the_first_keyframe_until_it_lands() {
-    let mut page = Page { body: vec![(10, "p", "a".into())], input_value: String::new() };
-    let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
-    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
-    let setup = engine.setup_commands();
-    engine.handle_event("Network.requestWillBeSent", &json!({ "requestId": "f1", "type": "Font", "frameId": "", "request": { "url": "https://app.test/a.woff2", "method": "GET" } }), 1);
-    answer(&mut engine, &mut page, setup, 0);
-    for t in [10u64, 60, 110] {
-        tick(&mut engine, &mut page, t);
-    }
-    assert!(!engine.has_keyframe(), "a font still loading holds the first keyframe");
-    engine.handle_event("Network.loadingFinished", &json!({ "requestId": "f1", "encodedDataLength": 10 }), 150);
-    tick(&mut engine, &mut page, 160);
-    assert!(engine.has_keyframe(), "its end releases it");
 }
