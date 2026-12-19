@@ -345,6 +345,10 @@ export function mountBench(root: HTMLElement) {
   loaded(el).then((player) => {
     p = player;
     dur = p.meta().durationMs;
+    const vp = (p.meta() as any).viewport;
+    if (vp?.w && vp?.h) stage.style.aspectRatio = `${vp.w} / ${vp.h}`;
+    const durEl = root.querySelector<HTMLElement>(".time .dur");
+    if (durEl) durEl.textContent = ` / ${fmt(dur)}`;
     ruler.setAttribute("aria-valuemax", String(dur));
     buildRuler();
     new ResizeObserver(() => { buildRuler(); setTime(ms); place(pin, picked); }).observe(ruler);

@@ -377,7 +377,7 @@ h2 .sn { font: 400 13px/1 var(--mono); color: var(--accent-ink); letter-spacing:
 .bench { margin-top: 0; border-radius: 0; border-top: 0; }
 .panel { border-radius: 0; }
 .panel-h { font-size: 12px; }
-.sec { padding-top: 128px; }
+.sec { padding-top: 96px; }
 .sec-head { grid-template-columns: minmax(0, 1fr); gap: 12px; margin-bottom: 32px; }
 .sec-head p { font-size: 16px; padding-left: 0; }
 .cmp thead th { border-bottom-color: var(--text); }
@@ -436,4 +436,52 @@ h2 .sn { font: 400 13px/1 var(--mono); color: var(--accent-ink); letter-spacing:
   .impls li { grid-template-columns: 1fr auto; }
   .impls li > span:last-child { grid-column: 1 / -1; }
   .frozen { height: 440px; }
+}
+
+.tagbox { position: absolute; z-index: 2; outline: 1.5px solid var(--del); background: color-mix(in srgb, var(--del) 8%, transparent); cursor: default; }
+.tagbox span { position: absolute; left: -1px; top: calc(100% + 4px); white-space: nowrap; font: 500 10.5px/1 var(--mono); color: #fff; background: var(--del); padding: 3px 5px; border-radius: 2px; }
+.tagbox.hot { background: color-mix(in srgb, var(--del) 20%, transparent); }
+.ln.hot { background: color-mix(in srgb, var(--del) 14%, transparent); }
+.kicker a { color: inherit; }
+.kicker b { color: var(--text); font-weight: 500; }
+@media (max-width: 640px) {
+  h2 { font-size: 24px; gap: 10px; }
+  .sec { padding-top: 64px; }
+  .kicker { flex-wrap: wrap; }
+  .acts .cmd { flex-basis: 100%; }
+}
+
+/* ==== use-case replays: one big real recording each ==== */
+.wrap.wide { max-width: calc(1280px + 2 * var(--gut)); }
+.hero .rp { margin-top: 72px; }
+.rp { margin: 0; }
+.rp-cap { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; padding: 0 0 12px; border-bottom: 1px solid var(--text); font: 400 12.5px/1.4 var(--mono); color: var(--faint); }
+.rp-cap b { font: 450 22px/1.2 var(--sans); letter-spacing: -0.02em; color: var(--text); }
+.rp-stage { position: relative; aspect-ratio: 1280 / 800; background: var(--bg-2); border: 1px solid var(--line-2); border-top: 0; overflow: hidden; }
+.rp-stage domcast-player { position: absolute; inset: 0; width: 100%; height: 100%; border-radius: 0; background: transparent; min-height: 0; }
+.rp .tl { border: 1px solid var(--line-2); border-top: 0; background: var(--surface); }
+.rp .time { min-width: 96px; }
+.ruler .mk.step, .ruler .mk.err { top: -2px; width: 16px; height: 16px; margin-left: -8px; border-radius: 50%; border: 0; background: var(--accent); color: #fff; font: 600 10px/16px var(--mono); text-align: center; padding: 0; transform: none; }
+.ruler .mk.err { background: var(--del); }
+.rp-steps { display: flex; flex-wrap: wrap; gap: 8px; padding: 12px 0 0; }
+.rp-steps:empty { display: none; }
+.rp-steps button { display: inline-flex; align-items: center; gap: 8px; height: 30px; padding: 0 12px 0 6px; border: 1px solid var(--line-2); border-radius: 15px; background: var(--surface); color: var(--muted); font: 400 13px/1 var(--sans); cursor: pointer; transition: border-color .15s, color .15s; }
+.rp-steps button b { display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; background: var(--raise); color: var(--muted); font: 600 10px/1 var(--mono); }
+.rp-steps button:hover { color: var(--text); border-color: var(--text); }
+.rp-steps button.on { color: var(--text); border-color: var(--accent); }
+.rp-steps button.on b { background: var(--accent); color: #fff; }
+.rp-foot { display: flex; flex-wrap: wrap; gap: 8px 20px; align-items: center; padding: 12px 0 0; font: 400 12px/1.4 var(--mono); color: var(--faint); }
+.rp-foot a { color: var(--text); text-decoration: none; }
+.rp-foot a:hover { color: var(--accent-ink); }
+.rp-foot .cmdline { color: var(--muted); }
+.rp-foot .pr { color: var(--faint); }
+.slot-body { aspect-ratio: 1280 / 400; border: 1px dashed var(--line-2); border-top: 0; background: repeating-linear-gradient(-45deg, transparent 0 8px, var(--line) 8px 9px); }
+.get { max-width: 760px; }
+.get .tabs { margin-bottom: 10px; }
+.get .cmd { width: 100%; justify-content: space-between; }
+.get .cmd[hidden] { display: none; }
+.hero .actions .btn { height: 38px; }
+@media (max-width: 640px) {
+  .rp-cap b { font-size: 18px; }
+  .rp-foot .cmdline { display: none; }
 }
