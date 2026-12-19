@@ -106,22 +106,26 @@ impl Tap for StreamTap {
         if !done {
             self.read = Some(Vec::new());
         } else if let Some(batch) = self.read.take() {
+            let at = std::time::Instant::now();
             let (wire, ready) = self.prep.events(&batch);
+            let prep = at.elapsed().as_millis();
             let mut hub = self.hub.lock().unwrap();
+            let locked = at.elapsed().as_millis();
             hub.insert(ready);
             hub.publish_read(index, &wire);
+            let ms = at.elapsed().as_millis();
+            if ms >= 5 {
+                trace(serde_json::json!({ "ev": "tap", "t": hub::wall_ms(), "read": index, "prep": prep, "lock": locked - prep, "ms": ms, "events": batch.len() }));
+            }
         }
     }
 
     fn on_asset(&mut self, key: &str, mime: &str, bytes: &[u8]) {
-        let (asset, fixups) = self.publisher.asset(key, mime, bytes);
-        let mut ready = asset.map(|a| self.prep.asset(a.hash, a.mime, a.bytes)).unwrap_or_default();
-        let (wire, texts) = self.prep.events(&fixups);
-        let mut hub = self.hub.lock().unwrap();
-        hub.insert(std::mem::take(&mut ready));
-        hub.insert(texts);
-        if !fixups.is_empty() {
-            hub.publish(&wire);
+        let at = std::time::Instant::now();
+        self.asset(key, mime, bytes);
+        let ms = at.elapsed().as_millis();
+        if ms >= 5 {
+            trace(serde_json::json!({ "ev": "tapasset", "t": hub::wall_ms(), "mime": mime, "bytes": bytes.len(), "ms": ms }));
         }
     }
 
@@ -132,6 +136,20 @@ impl Tap for StreamTap {
     fn on_dialog(&mut self, dialog: Option<&serde_json::Value>) {
         let shown = dialog.map(|d| self.publisher.dialog(d));
         self.hub.lock().unwrap().set_dialog(shown);
+    }
+}
+
+impl StreamTap {
+    fn asset(&mut self, key: &str, mime: &str, bytes: &[u8]) {
+        let (asset, fixups) = self.publisher.asset(key, mime, bytes);
+        let mut ready = asset.map(|a| self.prep.asset(a.hash, a.mime, a.bytes)).unwrap_or_default();
+        let (wire, texts) = self.prep.events(&fixups);
+        let mut hub = self.hub.lock().unwrap();
+        hub.insert(std::mem::take(&mut ready));
+        hub.insert(texts);
+        if !fixups.is_empty() {
+            hub.publish(&wire);
+        }
     }
 }
 

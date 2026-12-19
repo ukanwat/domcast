@@ -210,7 +210,7 @@ impl Lanes {
         let (rate, rtt, cap, inflight) = self.pacer.state();
         let asset_bytes: usize = self.assets.iter().map(|a| a.bytes.len()).sum::<usize>() - self.asset_off.min(self.assets.front().map_or(0, |a| a.bytes.len()));
         json!({ "frames": self.frames.len(), "frameBytes": self.frame_bytes, "assets": self.assets.len(), "assetBytes": asset_bytes, "media": self.media.len(),
-            "rate": rate.round(), "rtt": if rtt.is_finite() { rtt.round() } else { -1.0 }, "cap": cap, "inflight": inflight, "behind": self.behind })
+            "rate": rate.round(), "rtt": if rtt.is_finite() { rtt.round() } else { -1.0 }, "cap": cap, "inflight": inflight, "behind": self.behind, "startup": self.pacer.in_startup() })
     }
 
     fn now_ms(&mut self) -> f64 {

@@ -17,10 +17,19 @@
 //!   once for the bytes in flight to drain, so the next write measures it (as BBR's ProbeRTT);
 //!   that is one round trip at join, then about 1% of the time. PING/PONG samples (urgent, but
 //!   behind whatever is on the link) count too.
-//! - **Cap** = 2 × rate × round trip (at least `MIN_CAP` and two pieces); one × for the first
-//!   round trip after the pipe ran empty, so a restart never writes a round trip of queue. Startup needs no
-//!   mode: each round trip delivers the cap, which is twice the rate, so the estimate doubles
-//!   per round trip until the link is full, and climbs back the same way after a slow spell.
+//! - **Startup** (a new connection, as BBR's): the cap is 2.885 (2/ln 2) × rate × round trip,
+//!   until the rate estimate stops growing (less than 25% in two rounds without running out
+//!   of bulk): the link is full. Each round delivers the cap over the loaded round trip, so the
+//!   estimate grows 2.885 × bare / loaded round trip per round. With the former 2 × on a path
+//!   whose loaded round trip is about twice the bare one, each round delivered about what the
+//!   last one did: a new viewer stayed at 9-90 KB/s for seconds.
+//! - **Then the cap** = 1.25 × rate × round trip + the ack aggregation the path shows (at least
+//!   `MIN_CAP` and two pieces); one × for the first round trip after the pipe ran empty, so a
+//!   restart never writes a round trip of queue. Bulk in flight cannot be recalled: a frame
+//!   written behind it (a new page's keyframe) waits for it. So the cap is what keeps the link
+//!   busy (one bandwidth-delay product, plus the bytes acknowledgements arrive in bursts of),
+//!   with a quarter more to find a faster link: the estimate climbs 25% per round trip after a
+//!   slow spell, and at most a quarter of a round trip of bulk sits in a queue.
 
 use std::collections::VecDeque;
 
@@ -31,8 +40,14 @@ const RTT_WINDOW_MS: f64 = 10_000.0;
 /// The rate window: this many round trips of busy time (at least `MIN_BW_WINDOW_MS`).
 const BW_WINDOW_RTTS: f64 = 10.0;
 const MIN_BW_WINDOW_MS: f64 = 1000.0;
-/// Cap gain over the bandwidth-delay product.
-const CAP_GAIN: f64 = 2.0;
+/// Cap gain over the bandwidth-delay product, after startup.
+const CAP_GAIN: f64 = 1.25;
+/// Startup's gain (BBR's 2/ln 2): the cap it allows over the estimate while it doubles.
+const STARTUP_GAIN: f64 = 2.885;
+/// Startup ends after this many rounds in which the estimate grew less than `FULL_BW_GROWTH`
+/// (BBR waits three; each extra round adds most of a round trip of queue to drain).
+const FULL_BW_ROUNDS: u32 = 2;
+const FULL_BW_GROWTH: f64 = 1.25;
 
 #[derive(Debug, Clone, Copy)]
 struct Write {
@@ -83,6 +98,17 @@ pub struct Pacer {
     probe_from: Option<f64>,
     /// The viewer acknowledges bytes (a viewer that never does is not paced).
     active: bool,
+    /// Startup: until the rate estimate stops growing.
+    startup: bool,
+    /// The current round ends when the bytes written by its start are acknowledged.
+    round_end: u64,
+    /// The estimate at the last growth of at least `FULL_BW_GROWTH`, and rounds since.
+    full_bw: f64,
+    full_bw_rounds: u32,
+    /// Ack aggregation (BBR's extra_acked): the epoch's start and bytes acknowledged in it, and
+    /// `(busy time, bytes acknowledged beyond what the rate explains)` samples (max-filtered).
+    ack_epoch: (f64, u64),
+    extra: VecDeque<(f64, f64)>,
     /// The latest time seen.
     now: f64,
 }
@@ -103,6 +129,12 @@ impl Default for Pacer {
             restart: None,
             probe_from: None,
             active: false,
+            startup: true,
+            round_end: 0,
+            full_bw: 0.0,
+            full_bw_rounds: 0,
+            ack_epoch: (0.0, 0),
+            extra: VecDeque::new(),
             now: 0.0,
         }
     }
@@ -190,6 +222,7 @@ impl Pacer {
         if n <= self.got {
             return;
         }
+        let acked = n.min(self.sent) - self.got;
         self.got = n.min(self.sent);
         // Only a write with nothing in flight ahead of it measures the link's round trip
         // exactly (any other includes the queue the pacer allowed).
@@ -237,8 +270,45 @@ impl Pacer {
                 }
             }
             self.first_sent_at = w.at;
+            if !w.app_limited {
+                self.on_acked(acked, now, window);
+            }
         }
         self.delivered_at = now;
+    }
+
+    /// Startup's end, and ack aggregation, for `acked` bytes acknowledged while the
+    /// sender was not application-limited.
+    fn on_acked(&mut self, acked: u64, now: f64, window: f64) {
+        if self.got >= self.round_end {
+            self.round_end = self.sent;
+            let bw = self.btl_bw();
+            if bw >= FULL_BW_GROWTH * self.full_bw {
+                self.full_bw = bw;
+                self.full_bw_rounds = 0;
+            } else {
+                self.full_bw_rounds += 1;
+                if self.full_bw_rounds >= FULL_BW_ROUNDS {
+                    self.startup = false;
+                }
+            }
+        }
+        // Bytes acknowledged beyond what the rate explains since the epoch began: the path
+        // delivers acknowledgements in bursts that big, and the cap must cover them to keep the
+        // link busy between bursts. A new epoch begins whenever the rate explains them all.
+        let bw = self.btl_bw();
+        let expected = bw * (now - self.ack_epoch.0);
+        if self.ack_epoch.1 as f64 <= expected {
+            self.ack_epoch = (now, 0);
+        }
+        self.ack_epoch.1 += acked;
+        let extra = (self.ack_epoch.1 as f64 - bw * (now - self.ack_epoch.0)).clamp(0.0, self.bdp());
+        self.extra.push_back((self.busy, extra));
+        expire(&mut self.extra, self.busy, window);
+    }
+
+    fn extra_acked(&self) -> f64 {
+        self.extra.iter().map(|&(_, x)| x).fold(0.0, f64::max)
     }
 
     /// A probe holds bulk for at most a round trip (200 ms at least), as BBR's ProbeRTT: frames
@@ -304,11 +374,15 @@ impl Pacer {
     /// The cap on bytes in flight for bulk writes.
     pub fn cap(&self) -> u64 {
         let bdp = self.bdp();
-        if bdp <= 0.0 {
-            return MIN_CAP;
-        }
-        let gain = if self.restart.is_some() { 1.0 } else { CAP_GAIN };
-        ((gain * bdp) as u64).max(2 * self.piece() as u64).max(MIN_CAP)
+        let floor = (2 * self.piece() as u64).max(MIN_CAP);
+        let gain = if self.restart.is_some() {
+            1.0
+        } else if self.startup {
+            STARTUP_GAIN
+        } else {
+            CAP_GAIN
+        };
+        ((gain * bdp) as u64).max(floor)
     }
 
     /// Bulk is held back to measure the round trip (the bytes in flight must drain first).
@@ -323,6 +397,11 @@ impl Pacer {
             return true;
         }
         !self.probing() && self.in_flight() < self.cap()
+    }
+
+    /// Still in startup (for the trace log).
+    pub fn in_startup(&self) -> bool {
+        self.startup
     }
 
     /// Current estimates, for the trace log: (rate bytes/s, min rtt ms, cap, in flight).
@@ -364,8 +443,9 @@ mod tests {
 
     struct Run {
         p: Pacer,
-        /// The worst queueing delay a small frame written after `settle` would see.
+        /// The worst queueing delay a small frame written after `settle` would see, and when.
         worst: f64,
+        worst_at: f64,
         /// Bytes delivered in each 100 ms.
         delivered: Vec<u64>,
         /// The largest cap seen after the stall.
@@ -406,6 +486,7 @@ mod tests {
             let mut loaded_rtts = Vec::new();
             let mut next_ping = 0.0;
             let mut worst: f64 = 0.0;
+            let mut worst_at = 0.0;
             let mut delivered = vec![0u64; (ms / 100.0) as usize + 1];
             let mut last_n = 0;
             let mut bulk_left = 0u64;
@@ -479,7 +560,10 @@ mod tests {
                 }
                 if now > settle {
                     // A small frame written now waits for the link to drain what is ahead of it.
-                    worst = worst.max(link_free_at.max(now) - now);
+                    if link_free_at.max(now) - now > worst {
+                        worst = link_free_at.max(now) - now;
+                        worst_at = now;
+                    }
                 }
                 let waiting = self.bursts.is_none() || bulk_left > 0;
                 if waiting && p.bulk_open() {
@@ -495,7 +579,7 @@ mod tests {
                     now += 1.0;
                 }
             }
-            Run { p, worst, delivered, cap_after, bursts, loaded_rtts }
+            Run { p, worst, worst_at, delivered, cap_after, bursts, loaded_rtts }
         }
     }
 
@@ -510,8 +594,12 @@ mod tests {
             let rtt_ms = 2.0 * owd;
             let bdp = rate * rtt_ms;
             let gate = ((bdp / MIN_CAP as f64).log2().max(0.0) + 3.0) * rtt_ms;
-            let r = Sim::link(rate, owd).run(8000.0, gate + rtt_ms);
-            let (p, worst, delivered) = (r.p, r.worst, r.delivered);
+            // Small frames: once startup saw the rate stop growing (two rounds) and drained the
+            // queue its 2.885 x gain built (up to two bandwidth-delay products: two or three
+            // more; at 100 KB/s with a 90 ms round trip, where the 16 KB floor is two BDPs, ten
+            // in all). That queue is the price of reaching the link in a few round trips.
+            let r = Sim::link(rate, owd).run(8000.0, gate + 10.0 * rtt_ms);
+            let (p, worst, delivered) = (&r.p, r.worst, &r.delivered);
             // From the gate on, every round trip carries at least 80% of the link (ack-clocked
             // sending is bursty within one).
             let from = (gate / 100.0).ceil() as usize;
@@ -519,7 +607,7 @@ mod tests {
             let low = (from..delivered.len() - per).map(|i| delivered[i..i + per].iter().sum::<u64>() as f64 / (rate * 100.0 * per as f64)).fold(f64::INFINITY, f64::min);
             let first = delivered.iter().position(|&d| d as f64 >= 0.8 * rate * 100.0).map(|i| (i + 1) * 100);
             let (est, rtt, cap, _) = p.state();
-            eprintln!("{kbps} KB/s, rtt {rtt_ms}: 80% of the link first at {first:?} ms (gate {gate:.0} ms), lowest after the gate {:.0}%, worst wait after the gate {worst:.0} ms, cap {} KB, rate est {:.0} KB/s, rtt est {rtt:.0}", low * 100.0, cap / 1024, est / 1024.0);
+            eprintln!("{kbps} KB/s, rtt {rtt_ms}: 80% of the link first at {first:?} ms (gate {gate:.0} ms), lowest after the gate {:.0}%, worst wait after the gate {worst:.0} ms at {:.0} ms, cap {} KB, rate est {:.0} KB/s, rtt est {rtt:.0}", low * 100.0, r.worst_at, cap / 1024, est / 1024.0);
             assert!(low >= 0.8, "{kbps} KB/s: {:.0}% of the link after the gate", low * 100.0);
             // Within 1.5 round trips, plus the piece on the wire.
             assert!(worst <= 1.5 * 2.0 * owd + p.piece() as f64 / rate, "{kbps} KB/s: a small frame waited {worst:.0} ms");
@@ -608,9 +696,10 @@ mod tests {
         // 100 KB/s, 1 MB/s, 10 MB/s, with a 160 ms round trip (India <-> Frankfurt).
         for (kbps, owd) in [(100.0, 80.0), (1000.0, 80.0), (10_000.0, 80.0)] {
             let rate = kbps * 1024.0 / 1000.0; // bytes per ms
-            let r = Sim::link(rate, owd).run(20_000.0, 2000.0);
+            // After startup: at 10 MB/s it fills a 1.6 MB bandwidth-delay product in about 2 s.
+            let r = Sim::link(rate, owd).run(20_000.0, 3000.0);
             let (est, rtt, cap, _) = r.p.state();
-            eprintln!("{kbps} KB/s: cap {} KB, worst wait {:.0} ms, rate est {:.0} KB/s, min rtt {rtt:.0} ms", cap / 1024, r.worst, est / 1024.0);
+            eprintln!("{kbps} KB/s: cap {} KB, worst wait {:.0} ms, rate est {:.0} KB/s, min rtt {rtt:.0} ms, worst at {:.0} ms", cap / 1024, r.worst, est / 1024.0, r.worst_at);
             // Within 1.5 round trips (2 x one-way delay), plus the piece on the wire.
             assert!(r.worst <= 1.5 * 2.0 * owd + r.p.piece() as f64 / rate, "{kbps} KB/s: a small frame waited {:.0} ms", r.worst);
             assert!(est > 0.6 * rate * 1000.0, "{kbps} KB/s: the rate estimate ({:.0}) reaches the link", est / 1024.0);
@@ -664,7 +753,9 @@ mod tests {
             let bdp = r_full * rtt_ms;
             let (est, rtt, cap, _) = r.p.state();
             eprintln!("{kbps} KB/s: loaded rtt p50 {p50:.0} p90 {p90:.0} ms (bare {rtt_ms}), est {:.0} KB/s, rtt est {rtt:.0}, cap {} KB, BDP {} KB", est / 1024.0, cap / 1024, bdp as u64 / 1024);
-            assert!(p90 > 2.0 * rtt_ms, "the path loads the round trip: p90 {p90:.0}");
+            // Bulk in flight cannot be recalled: what the pacer queues on the path is what a new
+            // page's keyframe waits behind (2 x rate x round trip queued a whole round trip).
+            assert!(p50 < 2.0 * rtt_ms, "{kbps} KB/s: the pacer's queue doubles the round trip: p50 {p50:.0}");
             for (i, &(at, bytes)) in bursts.iter().enumerate() {
                 let (cap, done) = r.bursts[i];
                 let took = done - at;

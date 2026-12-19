@@ -1203,6 +1203,9 @@ fn a_first_read_overtaken_by_the_commit_does_not_make_two_pages() {
     let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
     let setup = engine.setup_commands();
     answer(&mut engine, &mut page, setup, 0);
+    // Reads start once a document painted: here the tab's empty document, done loading.
+    assert!(engine.tick(4).is_empty() || !engine.read_in_flight(), "no read before a paint");
+    engine.handle_event("Page.frameStoppedLoading", &json!({ "frameId": "top" }), 6);
     let in_flight = engine.tick(8);
     assert!(engine.read_in_flight(), "the first read is in flight");
     engine.handle_event("Page.frameNavigated", &json!({ "frame": { "id": "main", "url": "https://app.test/", "loaderId": "L1" } }), 9);

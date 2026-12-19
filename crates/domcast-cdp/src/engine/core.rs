@@ -301,6 +301,10 @@ pub struct CdpCommand {
     pub followup: Followup,
     /// A failure must abort the recording (otherwise it is ignored).
     pub required: bool,
+    /// Sent together with the pipelined commands next to it: they read one state and none
+    /// needs another's answer, so the page answers them in one turn instead of one round trip
+    /// (and one wait behind the page's own tasks) each. Answers are still handled in order.
+    pub pipelined: bool,
 }
 
 impl CdpCommand {
@@ -311,12 +315,24 @@ impl CdpCommand {
             params,
             followup,
             required: false,
+            pipelined: false,
         }
     }
 
     fn required(mut self) -> Self {
         self.required = true;
         self
+    }
+
+    fn pipelined(mut self) -> Self {
+        self.pipelined = true;
+        self
+    }
+
+    /// Reads page state (its answer is handled): dead with the document it reads. Commands
+    /// whose answer is ignored are effects (e.g. starting the screencast), not reads.
+    pub fn reads_document(&self) -> bool {
+        !matches!(self.followup, Followup::Ignore | Followup::Tile(TileFollowup::Ignore))
     }
 
     fn on(mut self, session: Option<&str>) -> Self {
@@ -588,6 +604,11 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     drift_check: bool,
     /// The current document was read but is not ready for its first keyframe yet.
     awaiting_ready: bool,
+    /// A painted new document's read that waits only for the texts of sheets being read for
+    /// the first time: (read index, read start, document generation). It becomes the keyframe
+    /// once they are in; a read is never thrown away for sheets (a loading page keeps adding
+    /// them, and each new read found more).
+    held_kf: Option<(u64, u64, u64)>,
     /// The JS dialog the page shows (`Page.javascriptDialogOpening`): browser UI, not DOM.
     dialog: Option<Value>,
     /// A readiness signal (load, fonts, first sheets, the timeout) asks for the read that can
@@ -797,6 +818,7 @@ impl<S: EventSink> RecorderEngine<S> {
             known_tags: HashSet::new(),
             drift_check: false,
             awaiting_ready: false,
+            held_kf: None,
             dialog: None,
             ready_kick: false,
             child_sessions: BTreeMap::new(),
@@ -1197,6 +1219,7 @@ impl<S: EventSink> RecorderEngine<S> {
             json!({ "nodeId": node_id, "depth": READ_DEPTH, "pierce": true }),
             Followup::Ignore,
         )
+        .pipelined()
     }
 
     /// Page DOM events say *where* the state changed; the next read re-reads just there.
@@ -1708,6 +1731,8 @@ impl<S: EventSink> RecorderEngine<S> {
                 if p.pointer("/frame/parentId").is_none() {
                     self.need_get_document = true;
                     self.doc_gen += 1;
+                    self.held_kf = None;
+                    super::trace(|| json!({ "ev": "commit", "gen": self.doc_gen, "url": str_at(p, "/frame/url") }));
                     self.value_objs.clear();
                     self.top_frame_id = Some(str_at(p, "/frame/id"));
                     self.nav_url = str_at(p, "/frame/url");
@@ -1957,6 +1982,40 @@ impl<S: EventSink> RecorderEngine<S> {
         .on(self.sheet_session(sid).as_deref())
     }
 
+    /// A sheet's source text arrived (`CSS.getStyleSheetText`).
+    fn sheet_source(&mut self, sheet: String, result: Result<&Value, ()>, now_ms: u64) -> Vec<CdpCommand> {
+        let Some(text) = result.ok().and_then(|r| r.get("text")).and_then(|t| t.as_str()).map(|t| t.to_string()) else {
+            return match self.sheets.get(&sheet).is_some_and(|s| !s.mutated) {
+                // No source (e.g. constructed via insertRule only): read the CSSOM.
+                true => match self.resolve_sheet_node(&sheet, None) {
+                    Some(c) => vec![c],
+                    None => self.sheet_text_done(&sheet, None, now_ms),
+                },
+                false => self.sheet_text_done(&sheet, None, now_ms),
+            };
+        };
+        if let Some(s) = self.sheets.get(&sheet)
+            && s.owner_key.is_none()
+            && !s.constructed
+        {
+            // `@import`ed sheet: inlined into its importer at pack time.
+            if is_http(&s.source_url) {
+                let url = s.source_url.clone();
+                let css = absolutize_css_urls(&text, &url);
+                self.emit_asset(url, "text/css", css.clone().into_bytes());
+                return self.sheet_text_done(&sheet, Some(css), now_ms);
+            }
+            return self.sheet_text_done(&sheet, Some(text), now_ms);
+        }
+        match self.resolve_sheet_node(&sheet, Some(text.clone())) {
+            Some(c) => vec![c],
+            None => {
+                let css = absolutize_css_urls(&text, &self.sheet_base(&sheet));
+                self.sheet_text_done(&sheet, Some(css), now_ms)
+            }
+        }
+    }
+
     fn sheet_text_done(&mut self, sid: &str, text: Option<String>, now_ms: u64) -> Vec<CdpCommand> {
         self.sheets_reading.remove(sid);
         let mut changed = false;
@@ -1990,7 +2049,18 @@ impl<S: EventSink> RecorderEngine<S> {
             self.reserialize_owner(sheet.owner, now_ms);
         }
         if self.awaiting_ready && !self.first_sheet_reads_pending() && self.painted {
-            self.ready_kick = true;
+            super::trace(|| json!({ "ev": "sheetsready", "gen": self.doc_gen, "held": self.held_kf.is_some() }));
+            match self.held_kf.take().filter(|&(_, _, g)| g == self.doc_gen && g == self.accepting_gen) {
+                // The held read is the document as painted, now with its sheets: its keyframe.
+                Some((index, t, _)) => {
+                    self.awaiting_ready = false;
+                    self.sink.on_read_result(index, false);
+                    self.emit_kf(KfReason::NewDocument, t);
+                    self.flush_held();
+                    self.sink.on_read_result(index, true);
+                }
+                None => self.ready_kick = true,
+            }
         }
         // Changed while it was read: the next tick reads it again. Not a follow-up here: a sheet
         // that changes continuously (an animation editing its rules) would otherwise chain reads
@@ -2236,7 +2306,7 @@ impl<S: EventSink> RecorderEngine<S> {
 
     /// One full state read: structure, values, metrics, structure again (consistency check).
     fn state_read_cmds(&self) -> Vec<CdpCommand> {
-        vec![
+        let cmds = vec![
             self.scrollbar_cmd(Followup::Scrollbar),
             CdpCommand::new("Page.getLayoutMetrics", json!({}), Followup::Metrics),
             CdpCommand::new(
@@ -2245,7 +2315,8 @@ impl<S: EventSink> RecorderEngine<S> {
                 Followup::Values,
             ),
             self.structure_cmd(),
-        ]
+        ];
+        cmds.into_iter().map(CdpCommand::pipelined).collect()
     }
 
     /// The structure read of a full read. `DOM.getDocument` re-numbers every node, so in-flight
@@ -2293,6 +2364,8 @@ impl<S: EventSink> RecorderEngine<S> {
         self.read_scroll_t = self.scroll_t.take();
         self.building = None;
         self.stats.started += 1;
+        super::trace(|| json!({ "ev": "frb", "i": self.stats.started, "gen": self.doc_gen, "shown": self.shown_current(), "painted": self.painted,
+            "sheets": self.sheets_reading.iter().filter(|sid| self.sheets.get(*sid).is_some_and(|s| s.text.is_none())).count(), "awaiting": self.awaiting_ready }));
         self.read = Some(ReadInFlight {
             index: self.stats.started,
             doc_gen: self.doc_gen,
@@ -2321,7 +2394,7 @@ impl<S: EventSink> RecorderEngine<S> {
         if ids.first() != Some(&head) {
             return Vec::new();
         }
-        vec![CdpCommand::new("DOM.pushNodesByBackendIdsToFrontend", json!({ "backendNodeIds": backends }), Followup::VideoStyleNodes { ids })]
+        vec![CdpCommand::new("DOM.pushNodesByBackendIdsToFrontend", json!({ "backendNodeIds": backends }), Followup::VideoStyleNodes { ids }).pipelined()]
     }
 
     /// The value-bearing nodes of the state whose values no event reports: every form field
@@ -2464,6 +2537,7 @@ impl<S: EventSink> RecorderEngine<S> {
         let boxes: Vec<u32> = self.values.sizes.keys().copied().filter(|id| self.mirror.nodes.contains_key(id)).collect();
         cmds.extend(boxes.into_iter().map(|id| CdpCommand::new("DOM.getBoxModel", json!({ "backendNodeId": self.page_backend(id) }), Followup::BoxSize { id })));
         cmds.push(CdpCommand::new("Page.getLayoutMetrics", json!({}), Followup::SubtreeStructureDone));
+        let cmds: Vec<CdpCommand> = cmds.into_iter().map(CdpCommand::pipelined).collect();
         self.stats.started += 1;
         self.subtree = Some(SubtreeRead {
             index: self.stats.started,
@@ -3068,6 +3142,7 @@ impl<S: EventSink> RecorderEngine<S> {
             return;
         }
         self.painted = true;
+        super::trace(|| json!({ "ev": "painted", "gen": self.doc_gen, "reading": self.read.is_some() }));
         if !self.shown_current() {
             self.ready_kick = true;
         }
@@ -3558,6 +3633,33 @@ impl<S: EventSink> RecorderEngine<S> {
         self.subtree.as_ref().map(|r| ("subtree", r.index, r.started))
     }
 
+    /// The top-level document generation: it changes with every top-level commit.
+    pub fn doc_gen(&self) -> u64 {
+        self.doc_gen
+    }
+
+    /// The host abandoned a chain of commands that read a document a top-level commit replaced
+    /// (their answers would only describe the dead document, and may take long to come while
+    /// the page swaps documents). Everything that waited on them is forgotten, and the new
+    /// document's reads start as soon as it is ready.
+    pub fn abandon_reads(&mut self, now_ms: u64) {
+        super::trace(|| json!({ "ev": "abandon", "gen": self.doc_gen, "read": self.read.as_ref().map(|r| r.index), "subtree": self.subtree.as_ref().map(|r| r.index) }));
+        self.read = None;
+        self.subtree = None;
+        self.building = None;
+        self.held_kf = None;
+        self.child_attempt = 0;
+        self.child_first_hash = None;
+        self.child_values = None;
+        self.hover_probe = 0;
+        self.canvas_inflight = 0;
+        if let Some(tc) = self.tiles.as_mut() {
+            tc.abandon();
+        }
+        self.flush_held();
+        self.trigger(now_ms);
+    }
+
     /// The host knows the page may have changed (e.g. it dispatched input): the next tick
     /// reads, even if no event marked anything dirty (then the read is nearly empty).
     pub fn request_read(&mut self) {
@@ -3578,7 +3680,12 @@ impl<S: EventSink> RecorderEngine<S> {
             if self.scroll_t.is_none() {
                 self.flush_held();
             }
-            if self.dirty.full || (!self.shown_current() && (self.ready_kick || now_ms >= self.last_full_end + HEARTBEAT_MS)) {
+            // A new document's state becomes its keyframe only once the browser painted it: a read
+            // before that is discarded, and it would delay the read that counts by its whole cost
+            // (and slow the page's own load meanwhile). Its read starts at the paint, while its
+            // first sheet texts are still read; the read waits for them (`held_kf`).
+            let shown = self.shown_current();
+            if (self.dirty.full || (!shown && (self.ready_kick || now_ms >= self.last_full_end + HEARTBEAT_MS))) && (shown || self.painted) {
                 cmds.extend(self.begin_read(now_ms));
             } else if self.shown_current() && (!self.dirty.is_empty() || self.read_requested) {
                 cmds.extend(self.begin_subtree(now_ms));
@@ -3773,7 +3880,7 @@ impl<S: EventSink> RecorderEngine<S> {
                 if nids.len() != ids.len() || nids[0] == 0 {
                     return Vec::new();
                 }
-                let style = |nid: u64, f: Followup| CdpCommand::new("CSS.getComputedStyleForNode", json!({ "nodeId": nid }), f);
+                let style = |nid: u64, f: Followup| CdpCommand::new("CSS.getComputedStyleForNode", json!({ "nodeId": nid }), f).pipelined();
                 let mut cmds = vec![style(nids[0], Followup::StyleDefaults)];
                 cmds.extend(ids.iter().zip(&nids).skip(1).filter(|(_, n)| **n != 0).map(|(id, n)| style(*n, Followup::VideoStyleRead { id: *id })));
                 cmds
@@ -4000,36 +4107,13 @@ impl<S: EventSink> RecorderEngine<S> {
                 Vec::new()
             }
             Followup::SheetSource { sheet } => {
-                let Some(text) = result.ok().and_then(|r| r.get("text")).and_then(|t| t.as_str()).map(|t| t.to_string()) else {
-                    return match self.sheets.get(&sheet).is_some_and(|s| !s.mutated) {
-                        // No source (e.g. constructed via insertRule only): read the CSSOM.
-                        true => match self.resolve_sheet_node(&sheet, None) {
-                            Some(c) => vec![c],
-                            None => self.sheet_text_done(&sheet, None, now_ms),
-                        },
-                        false => self.sheet_text_done(&sheet, None, now_ms),
-                    };
-                };
-                if let Some(s) = self.sheets.get(&sheet)
-                    && s.owner_key.is_none()
-                    && !s.constructed
-                {
-                    // `@import`ed sheet: inlined into its importer at pack time.
-                    if is_http(&s.source_url) {
-                        let url = s.source_url.clone();
-                        let css = absolutize_css_urls(&text, &url);
-                        self.emit_asset(url, "text/css", css.clone().into_bytes());
-                        return self.sheet_text_done(&sheet, Some(css), now_ms);
-                    }
-                    return self.sheet_text_done(&sheet, Some(text), now_ms);
+                let (len, t0) = (result.ok().and_then(|r| r.get("text")).and_then(|t| t.as_str()).map_or(0, str::len), super::trace_clock());
+                let cmds = self.sheet_source(sheet, result, now_ms);
+                let ms = super::trace_clock() - t0;
+                if ms >= 5.0 {
+                    super::trace(|| json!({ "ev": "sheet", "len": len, "ms": ms.round() }));
                 }
-                match self.resolve_sheet_node(&sheet, Some(text.clone())) {
-                    Some(c) => vec![c],
-                    None => {
-                        let css = absolutize_css_urls(&text, &self.sheet_base(&sheet));
-                        self.sheet_text_done(&sheet, Some(css), now_ms)
-                    }
-                }
+                cmds
             }
             Followup::SheetObject { sheet, index, verify } => {
                 let oid = result.ok().and_then(|r| r.pointer("/object/objectId")).and_then(|o| o.as_str());
@@ -4403,6 +4487,7 @@ impl<S: EventSink> RecorderEngine<S> {
                     Followup::Expand { slot: slot.clone() },
                 )
                 .on(slot.session())
+                .pipelined()
             })
             .collect()
     }
@@ -4525,7 +4610,7 @@ impl<S: EventSink> RecorderEngine<S> {
     }
 
     fn child_read_cmds(session: &str) -> Vec<CdpCommand> {
-        vec![
+        let cmds = vec![
             CdpCommand::new("DOM.getDocument", json!({ "depth": READ_DEPTH, "pierce": true }), Followup::ChildA { session: session.to_string() })
                 .on(Some(session)),
             CdpCommand::new(
@@ -4536,7 +4621,8 @@ impl<S: EventSink> RecorderEngine<S> {
             .on(Some(session)),
             CdpCommand::new("DOM.getDocument", json!({ "depth": READ_DEPTH, "pierce": true }), Followup::ChildB { session: session.to_string() })
                 .on(Some(session)),
-        ]
+        ];
+        cmds.into_iter().map(CdpCommand::pipelined).collect()
     }
 
     /// Reads the next child frame, or continues with the `:defined` query once all are read.
@@ -4716,7 +4802,13 @@ impl<S: EventSink> RecorderEngine<S> {
         self.sink.on_read_result(read.index, false);
         self.flush_held_until(read.started.min(self.read_scroll_t.unwrap_or(u64::MAX)));
         self.accepting_gen = read.doc_gen;
+        let (index, nodes) = (read.index, self.mirror.nodes.len());
+        self.held_kf = None;
         let cmds = self.accept_state(mirror, read.values, child_values, read.started);
+        if self.awaiting_ready && self.painted && read.doc_gen == self.doc_gen {
+            self.held_kf = Some((read.index, read.started, read.doc_gen));
+        }
+        super::trace(|| json!({ "ev": "fr", "i": index, "cost": cost, "nodes": self.stats.last_nodes, "prev_nodes": nodes, "kfs": self.stats.keyframes, "awaiting": self.awaiting_ready, "gen": self.doc_gen, "accepting": self.accepting_gen }));
         self.flush_held();
         self.sink.on_read_result(read.index, true);
         cmds
@@ -4852,6 +4944,7 @@ impl<S: EventSink> RecorderEngine<S> {
     }
 
     fn abort_read(&mut self, now_ms: u64) {
+        super::trace(|| json!({ "ev": "abort", "i": self.read.as_ref().map(|r| r.index) }));
         self.read = None;
         self.building = None;
         self.flush_held();
