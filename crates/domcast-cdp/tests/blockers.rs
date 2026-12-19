@@ -109,6 +109,61 @@ async fn b3_deep_dom() {
     }
 }
 
+/// A DOM deeper than the format's limit (script can build any depth) is clipped, not refused:
+/// the recording keeps the rest of the page, encodes, decodes, verifies with a warning and
+/// passes its self-check; nodes later added under the clipped part are left out. 1,500 levels:
+/// headless Chrome's renderer itself crashes on a script-built DOM about 1,850 deep (2,000 too).
+#[test]
+fn a_script_built_dom_1500_deep_records_clipped() {
+    const STACK: usize = 512 * 1024 * 1024;
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(STACK)
+                .build()
+                .unwrap()
+                .block_on(deep_1500())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn deep_1500() {
+    if find_chrome_binary().is_err() {
+        return;
+    }
+    let page = r#"<!doctype html><html><head><title>deep 1500</title></head><body><p id=top>top</p><script>
+let n = document.body;
+for (let i = 0; i < 1500; i++) { const d = document.createElement("div"); n.appendChild(d); n = d; }
+n.textContent = "leaf at 1500";
+setTimeout(() => { const b = document.createElement("b"); b.textContent = "later, deep"; n.appendChild(b); }, 300);
+setTimeout(() => { const p = document.createElement("p"); p.id = "later"; p.textContent = "later, shallow"; document.body.appendChild(p); }, 500);
+</script></body></html>"#;
+    let server = EphemeralServer::start(routes(&[("/", "text/html; charset=utf-8", page)])).await.unwrap();
+    let (archive, report) = record(&format!("{}/", server.base_url), 1500).await;
+    assert_eq!(archive.doc.meta.title, "deep 1500");
+    assert!(report.self_check.as_ref().unwrap().ok, "{:?}", report.self_check);
+    let back = DcastArchive::decode(&archive.encode().expect("a deep page encodes")).expect("and decodes");
+    let end = reconstruct_at(&back.doc, back.doc.meta.duration_ms).unwrap();
+    let html = end.to_html(end.root_id, usize::MAX);
+    assert!(html.contains("later, shallow") && html.contains(">top<"), "the rest of the page is recorded");
+    assert!(!html.contains("leaf at 1500") && !html.contains("later, deep"));
+    assert!(html.contains(domcast_format::CLIPPED_ATTR));
+    let deepest = end
+        .nodes
+        .keys()
+        .map(|&id| std::iter::successors(end.nodes.get(&id), |n| n.parent().and_then(|p| end.nodes.get(&p))).count())
+        .max()
+        .unwrap();
+    assert_eq!(deepest, domcast_format::MAX_DOM_DEPTH);
+    let v = domcast_format::verify_archive(&back);
+    assert!(v.violations.is_empty(), "{:?}", v.violations);
+    assert_eq!(v.warnings.iter().map(|w| w.code.as_str()).collect::<Vec<_>>(), ["DOM_DEPTH_CLIPPED"]);
+}
+
 /// B4: password / payment / one-time-code values never reach the file, attribute or live.
 #[tokio::test]
 async fn b4_sensitive_values_are_masked_everywhere() {

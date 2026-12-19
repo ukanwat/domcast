@@ -506,6 +506,8 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     pre_kf: Vec<DcastEvent>,
     last_emit_t: u64,
     origin_t: Option<u64>,
+    /// Clips what the file and the stream hold to the format's DOM depth (SCHEMA.md §1).
+    depth: domcast_format::DepthClamp,
     pages: Vec<PageEntry>,
     markers: Vec<MarkerEntry>,
 
@@ -709,6 +711,7 @@ impl<S: EventSink> RecorderEngine<S> {
             pre_kf: Vec::new(),
             last_emit_t: 0,
             origin_t: None,
+            depth: Default::default(),
             pages: Vec::new(),
             markers: Vec::new(),
             mirror: Mirror::default(),
@@ -986,6 +989,9 @@ impl<S: EventSink> RecorderEngine<S> {
     /// Hands an event to the sink on the timeline clock (t=0 at the first keyframe,
     /// non-decreasing). Before the first keyframe only marks and traces are kept.
     fn emit(&mut self, mut ev: DcastEvent) {
+        // Script can build any depth; a DOM deeper than the format's limit is clipped here,
+        // so the file and a live stream hold the same events.
+        self.depth.event(&mut ev);
         let origin = match self.origin_t {
             Some(o) => o,
             None if matches!(ev.payload, EventPayload::Kf(_)) => {
@@ -4509,6 +4515,11 @@ impl<S: EventSink> RecorderEngine<S> {
             markers,
         };
         let epoch = self.epoch;
+        // The final state is clipped as the events were, so the self-check compares like with like.
+        let final_frame = final_frame.map(|mut f| {
+            domcast_format::clip_tree(&mut f.tree, 1, &mut |_, _| {});
+            f
+        });
         self.sink.on_end(meta, final_frame.map(|f| (epoch, f)));
     }
 }

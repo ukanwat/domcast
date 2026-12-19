@@ -178,7 +178,9 @@ fn read_meta_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     let gz = bytes
         .get(16..16usize.saturating_add(meta_len))
         .ok_or_else(|| invalid("truncated metadata section".into()))?;
-    let json = flate2::read::GzDecoder::new(gz);
+    // The same inflate bound as the decoder (SCHEMA.md §1): past it the JSON ends short and fails.
+    let limit = (512u64 << 20).min(64 * gz.len() as u64);
+    let json = std::io::Read::take(flate2::read::GzDecoder::new(gz), limit);
     serde_json::from_reader(json).map_err(|e| invalid(format!("metadata: {e}")))
 }
 

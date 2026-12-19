@@ -1,4 +1,5 @@
 use crate::codec::{DcastArchive, DcastError, Result};
+use crate::depth::{CLIPPED_ATTR, MAX_DOM_DEPTH, clip_tree, tree_height};
 use crate::sanitize::{
     css_has_forbidden_uri, extract_css_urls, has_forbidden_uri,
     is_forbidden_attr, is_forbidden_meta, is_forbidden_tag, is_uri_attr,
@@ -225,16 +226,31 @@ impl VirtualDom {
                 }
                 for add in &m.add {
                     let node_id = add.n.id();
-                    // An add of an existing node id is a move, never a duplicate: every node of
-                    // the added subtree that is live elsewhere leaves its old place first.
                     let mut ids = BTreeSet::new();
                     collect_dom_node_ids(&add.n, &mut ids);
+                    // Nothing lands deeper than the format's limit (SCHEMA.md §1), and a node is
+                    // never placed under itself: the tree walks after this stay bounded.
+                    let base = self.depth_of(add.p);
+                    if base >= MAX_DOM_DEPTH || ids.contains(&add.p) {
+                        continue;
+                    }
+                    let mut clipped = None;
+                    if base + tree_height(&add.n) > MAX_DOM_DEPTH {
+                        let mut n = add.n.clone();
+                        clip_tree(&mut n, base + 1, &mut |_, _| {});
+                        ids.clear();
+                        collect_dom_node_ids(&n, &mut ids);
+                        clipped = Some(n);
+                    }
+                    let n = clipped.as_ref().unwrap_or(&add.n);
+                    // An add of an existing node id is a move, never a duplicate: every node of
+                    // the added subtree that is live elsewhere leaves its old place first.
                     for id in ids {
                         if self.nodes.contains_key(&id) {
                             self.detach_node(id);
                         }
                     }
-                    insert_dom_node(&mut self.nodes, &add.n, Some(add.p));
+                    insert_dom_node(&mut self.nodes, n, Some(add.p));
                     if let Some(parent_node) = self.nodes.get_mut(&add.p)
                         && let Some(children) = parent_node.children_mut()
                     {
@@ -462,6 +478,21 @@ impl VirtualDom {
             }
             EventPayload::Mark(_) => {}
         }
+    }
+
+    /// Level of `node_id` in the tree (its root is 1; 0 if absent), counted up the parent links
+    /// and capped past [`MAX_DOM_DEPTH`].
+    fn depth_of(&self, node_id: u32) -> usize {
+        let mut depth = 0;
+        let mut cur = self.nodes.get(&node_id);
+        while let Some(n) = cur {
+            depth += 1;
+            if depth > MAX_DOM_DEPTH {
+                break;
+            }
+            cur = n.parent().and_then(|p| self.nodes.get(&p));
+        }
+        depth
     }
 
     fn detach_node(&mut self, node_id: u32) {
@@ -1905,9 +1936,12 @@ pub struct VerifyReport {
     pub ok: bool,
     pub sanitized: bool,
     pub violations: Vec<InvariantViolation>,
+    /// Facts about the file that don't make it invalid (see [`verify_warnings`]).
+    #[serde(default)]
+    pub warnings: Vec<InvariantViolation>,
 }
 
-/// Checks invariants and the sanitized flag; `ok` requires both.
+/// Checks invariants and the sanitized flag; `ok` requires both. Warnings don't affect `ok`.
 pub fn verify_archive(archive: &DcastArchive) -> VerifyReport {
     let violations = verify_invariants(archive);
     let sanitized = archive.is_sanitized();
@@ -1915,7 +1949,52 @@ pub fn verify_archive(archive: &DcastArchive) -> VerifyReport {
         ok: violations.is_empty() && sanitized,
         sanitized,
         violations,
+        warnings: verify_warnings(archive),
     }
+}
+
+/// What a valid file leaves out: `DOM_DEPTH_CLIPPED` when parts of the page were deeper than
+/// the format's limit (elements marked [`CLIPPED_ATTR`], SCHEMA.md §1).
+pub fn verify_warnings(archive: &DcastArchive) -> Vec<InvariantViolation> {
+    let mut marked = BTreeSet::new();
+    let mut scan = |n: &DomNode| {
+        let mut todo = vec![n];
+        while let Some(n) = todo.pop() {
+            match n {
+                DomNode::Element { id, attrs, children, .. } => {
+                    if attrs.contains_key(CLIPPED_ATTR) {
+                        marked.insert(*id);
+                    }
+                    todo.extend(children);
+                }
+                DomNode::ShadowRoot { children, .. } => todo.extend(children),
+                DomNode::Frame { frame, .. } => todo.push(&frame.tree),
+                _ => {}
+            }
+        }
+    };
+    let mut via_attr = BTreeSet::new();
+    for ev in &archive.doc.events {
+        match &ev.payload {
+            EventPayload::Kf(kf) => scan(&kf.frame.tree),
+            EventPayload::Mut(m) => {
+                m.add.iter().for_each(|a| scan(&a.n));
+                via_attr.extend(m.attr.iter().filter(|(_, name, v)| name == CLIPPED_ATTR && v.is_some()).map(|(id, ..)| *id));
+            }
+            _ => {}
+        }
+    }
+    marked.extend(via_attr);
+    if marked.is_empty() {
+        return Vec::new();
+    }
+    vec![InvariantViolation::new(
+        "DOM_DEPTH_CLIPPED",
+        format!(
+            "{} element(s) lost children deeper than {MAX_DOM_DEPTH} levels (marked {CLIPPED_ATTR}); the rest of the page is recorded",
+            marked.len()
+        ),
+    )]
 }
 
 /// Validates all structural, security, and offline-asset invariants of a `.dcast` archive.

@@ -11,35 +11,27 @@ export const FLAG_SANITIZED = 0x04;
 
 const HEADER_SIZE = 16;
 
+/** A parsed document: `v === 1` and an `events` array (bytes, Blobs and URLs have neither). */
 function isDcastDocument(src: unknown): src is DcastDocument {
-  return (
-    typeof src === "object" &&
-    src !== null &&
-    !(src instanceof ArrayBuffer) &&
-    !(src instanceof Uint8Array) &&
-    !(typeof Blob !== "undefined" && src instanceof Blob) &&
-    !(src instanceof URL) &&
-    (src as DcastDocument).v === 1 &&
-    Array.isArray((src as DcastDocument).events)
-  );
+  return (src as DcastDocument | null)?.v === 1 && Array.isArray((src as DcastDocument).events);
 }
 
 function assertValidDoc(doc: unknown): asserts doc is DcastDocument {
   if (!isDcastDocument(doc) || typeof doc.meta !== "object" || typeof doc.assets !== "object" || !doc.meta || !doc.assets) {
-    throw new Error("Invalid .dcast document payload: expected v=1 with meta, assets and events");
+    throw new Error("INVALID_DCAST: not a v1 document");
   }
 }
 
-/** Default inflate cap for the JSON section (SCHEMA.md §1): 512 MiB. */
+/** Default inflate cap for a whole file (SCHEMA.md §1): the JSON and every gzip asset together, 512 MiB. */
 export const MAX_JSON_BYTES = 512 * 1024 * 1024;
 /** A gzip member may inflate to at most this multiple of its compressed size (real recordings: < 10×). */
 export const MAX_INFLATE_RATIO = 64;
 
 /** Decodes an asset's stored bytes by its `enc` (absent: identity), with the same bound as the JSON. */
-export async function decodeAssetBytes(bytes: Uint8Array, enc: string | undefined): Promise<Uint8Array> {
+export async function decodeAssetBytes(bytes: Uint8Array, enc: string | undefined, maxBytes = MAX_JSON_BYTES): Promise<Uint8Array> {
   if (!enc) return bytes;
   if (enc !== "gzip") throw new Error(`Unknown asset encoding "${enc}"`);
-  return gunzip(bytes, MAX_JSON_BYTES, "asset");
+  return gunzip(bytes, maxBytes, "asset");
 }
 
 /**
@@ -96,12 +88,12 @@ export async function decodeDcastBuffer(
       : new Uint8Array(input);
 
   if (bytes.byteLength < HEADER_SIZE) {
-    throw new Error(`Invalid .dcast buffer: truncated header (${bytes.byteLength} bytes)`);
+    throw new Error(`INVALID_DCAST: truncated header (${bytes.byteLength} B)`);
   }
 
   for (let i = 0; i < 8; i++) {
     if (bytes[i] !== DCAST_MAGIC[i]) {
-      throw new Error("Invalid .dcast magic/version header: expected DCAST\\x01\\x00\\x00");
+      throw new Error("INVALID_DCAST: bad magic");
     }
   }
 
@@ -110,14 +102,15 @@ export async function decodeDcastBuffer(
   const flags = view.getUint32(12, true);
 
   if (HEADER_SIZE + metaLen > bytes.byteLength) {
-    throw new Error(
-      `Invalid .dcast buffer: meta_len (${metaLen}) exceeds payload size (${bytes.byteLength - HEADER_SIZE})`,
-    );
+    throw new Error(`INVALID_DCAST: meta_len ${metaLen} B past the end`);
   }
 
   const gzSlice = bytes.subarray(HEADER_SIZE, HEADER_SIZE + metaLen);
-  const jsonText = new TextDecoder().decode(await gunzip(gzSlice, maxBytes ?? MAX_JSON_BYTES, "JSON"));
-  const doc: unknown = JSON.parse(jsonText);
+  // One inflate budget for the whole file: the JSON, then each gzip asset (SCHEMA.md §1).
+  let budget = maxBytes ?? MAX_JSON_BYTES;
+  const json = await gunzip(gzSlice, budget, "JSON");
+  budget -= json.byteLength;
+  const doc: unknown = JSON.parse(new TextDecoder().decode(json));
   assertValidDoc(doc);
 
   const assetPack = bytes.subarray(HEADER_SIZE + metaLen);
@@ -126,17 +119,20 @@ export async function decodeDcastBuffer(
   const revokeList: string[] = [];
   const utf8 = new TextDecoder();
 
-  for (const [hash, entry] of Object.entries(doc.assets)) {
-    if (
-      !entry ||
-      entry.off < 0 ||
-      entry.len < 0 ||
-      entry.off + entry.len > assetPack.byteLength
-    ) {
-      for (const url of revokeList) URL.revokeObjectURL(url);
-      throw new Error(`Invalid .dcast asset bounds for "${hash}"`);
+  // Every asset lies in the pack and no two share bytes, checked before anything inflates.
+  const table = Object.entries(doc.assets).sort((a, b) => a[1]?.off - b[1]?.off);
+  let end = 0;
+  for (const [hash, e] of table) {
+    if (!(e?.off >= 0 && e.len >= 0 && e.off + e.len <= assetPack.byteLength)) throw new Error(`ASSET_OUT_OF_BOUNDS: "${hash}"`);
+    if (e.len) {
+      if (e.off < end) throw new Error(`ASSET_RANGE_OVERLAP: "${hash}"`);
+      end = e.off + e.len;
     }
-    const slice = await decodeAssetBytes(assetPack.subarray(entry.off, entry.off + entry.len), entry.enc);
+  }
+
+  for (const [hash, entry] of table) {
+    const slice = await decodeAssetBytes(assetPack.subarray(entry.off, entry.off + entry.len), entry.enc, budget);
+    if (entry.enc) budget -= slice.byteLength;
     if (entry.mime?.startsWith("text/css")) cssTexts.set(hash, utf8.decode(slice));
     const blob = new Blob([slice as BlobPart], { type: entry.mime || "application/octet-stream" });
     const url = URL.createObjectURL(blob);

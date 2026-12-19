@@ -11,7 +11,7 @@
 //! which pulls in the image and font stacks and is loaded only when used).
 
 use domcast_format::{
-    DcastArchive, DcastDocument, DcastError, InspectAtOpts, filter_summary_fields, inspect_at,
+    DcastArchive, DcastError, InspectAtOpts, filter_summary_fields, inspect_at,
     inspect_diff, inspect_summary, search_timeline, verify_archive,
 };
 use domcast_opt::{
@@ -54,7 +54,7 @@ pub struct Output {
 
 fn read(bytes: &[u8]) -> CoreResult<DcastArchive> {
     DcastArchive::decode(bytes).map_err(|e| {
-        CoreError::new("INVALID_DCAST", format!("Failed to decode archive: {e}"))
+        CoreError::new(e.code(), format!("Failed to decode archive: {e}"))
     })
 }
 
@@ -126,8 +126,11 @@ pub fn decode_doc(bytes: &[u8]) -> CoreResult<(String, AssetList)> {
 
 /// Encodes a document and its asset bytes (keyed by asset hash) into a `.dcast` archive.
 pub fn encode_doc(doc_json: &str, assets: HashMap<String, Vec<u8>>, flags: u32) -> CoreResult<Vec<u8>> {
-    let doc: DcastDocument = serde_json::from_str(doc_json)
-        .map_err(|e| CoreError::new("INVALID_DOCUMENT", format!("Invalid document: {e}")))?;
+    // The same parse as a file's JSON section: deep DOMs, within the format's depth limit.
+    let doc = domcast_format::parse_document(doc_json.as_bytes()).map_err(|e| {
+        let code = if matches!(e, DcastError::JsonTooDeep { .. }) { e.code() } else { "INVALID_DOCUMENT" };
+        CoreError::new(code, format!("Invalid document: {e}"))
+    })?;
     write(&DcastArchive { doc, assets, flags })
 }
 

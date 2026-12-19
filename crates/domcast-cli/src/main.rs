@@ -822,7 +822,7 @@ fn read_archive(path: &Path) -> Result<DcastArchive, CliError> {
     })?;
     DcastArchive::decode(&bytes).map_err(|e| {
         CliError::bad_args(
-            "INVALID_DCAST",
+            e.code(),
             format!("Failed to decode '{}': {e}", path.display()),
             "Ensure the file is a valid .dcast v1 archive.",
         )
@@ -2372,6 +2372,7 @@ async fn cmd_verify(args: VerifyArgs, json_mode: bool) -> Result<(), CliError> {
         ok: offline_ok,
         sanitized,
         violations,
+        warnings,
     } = verify_archive(&archive);
 
     let browser_report = if args.browser {
@@ -2410,6 +2411,7 @@ async fn cmd_verify(args: VerifyArgs, json_mode: bool) -> Result<(), CliError> {
         "ok": ok,
         "sanitized": sanitized,
         "violations": violations,
+        "warnings": warnings,
         "browser": browser_report,
     });
 
@@ -2443,6 +2445,9 @@ async fn cmd_verify(args: VerifyArgs, json_mode: bool) -> Result<(), CliError> {
         );
         for v in &violations {
             eprintln!("  [{}] {}", v.code, v.message);
+        }
+        for w in &warnings {
+            eprintln!("  warning [{}] {}", w.code, w.message);
         }
         if let Some(br) = &browser_report {
             for e in br.console_errors.iter().chain(&br.page_errors) {

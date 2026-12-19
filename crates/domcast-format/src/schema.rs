@@ -766,6 +766,15 @@ impl Serialize for DcastEvent {
     }
 }
 
+/// An event payload from its parsed JSON. Natively on a growable stack, as the document's parse
+/// (`codec::parse_document`): a keyframe's tree needs over 2 KB of stack per DOM level here.
+fn payload<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> Result<T, serde_json::Error> {
+    #[cfg(not(target_arch = "wasm32"))]
+    return T::deserialize(serde_stacker::Deserializer::new(v));
+    #[cfg(target_arch = "wasm32")]
+    serde_json::from_value(v)
+}
+
 impl<'de> Deserialize<'de> for DcastEvent {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct EventVisitor;
@@ -800,49 +809,49 @@ impl<'de> Deserialize<'de> for DcastEvent {
 
                 let payload = match code.as_str() {
                     "kf" => EventPayload::Kf(
-                        serde_json::from_value(payload_val).map_err(de::Error::custom)?,
+                        payload(payload_val).map_err(de::Error::custom)?,
                     ),
                     "mut" => EventPayload::Mut(
-                        serde_json::from_value(payload_val).map_err(de::Error::custom)?,
+                        payload(payload_val).map_err(de::Error::custom)?,
                     ),
                     "css" => EventPayload::Css(
-                        serde_json::from_value(payload_val).map_err(de::Error::custom)?,
+                        payload(payload_val).map_err(de::Error::custom)?,
                     ),
                     "inp" => EventPayload::Inp(
-                        serde_json::from_value(payload_val).map_err(de::Error::custom)?,
+                        payload(payload_val).map_err(de::Error::custom)?,
                     ),
                     "scr" => EventPayload::Scr(
-                        serde_json::from_value(payload_val).map_err(de::Error::custom)?,
+                        payload(payload_val).map_err(de::Error::custom)?,
                     ),
                     "ptr" => EventPayload::Ptr(
-                        serde_json::from_value(payload_val).map_err(de::Error::custom)?,
+                        payload(payload_val).map_err(de::Error::custom)?,
                     ),
                     "sel" => EventPayload::Sel(
-                        serde_json::from_value(payload_val).map_err(de::Error::custom)?,
+                        payload(payload_val).map_err(de::Error::custom)?,
                     ),
                     "vp" => EventPayload::Vp(
-                        serde_json::from_value(payload_val).map_err(de::Error::custom)?,
+                        payload(payload_val).map_err(de::Error::custom)?,
                     ),
                     "can" => EventPayload::Can(
-                        serde_json::from_value(payload_val).map_err(de::Error::custom)?,
+                        payload(payload_val).map_err(de::Error::custom)?,
                     ),
                     "tile" => EventPayload::Tile(
-                        serde_json::from_value(payload_val).map_err(de::Error::custom)?,
+                        payload(payload_val).map_err(de::Error::custom)?,
                     ),
                     "media" => EventPayload::Media(
-                        serde_json::from_value(payload_val).map_err(de::Error::custom)?,
+                        payload(payload_val).map_err(de::Error::custom)?,
                     ),
                     "nav" => EventPayload::Nav(
-                        serde_json::from_value(payload_val).map_err(de::Error::custom)?,
+                        payload(payload_val).map_err(de::Error::custom)?,
                     ),
                     "log" => EventPayload::Log(
-                        serde_json::from_value(payload_val).map_err(de::Error::custom)?,
+                        payload(payload_val).map_err(de::Error::custom)?,
                     ),
                     "net" => EventPayload::Net(
-                        serde_json::from_value(payload_val).map_err(de::Error::custom)?,
+                        payload(payload_val).map_err(de::Error::custom)?,
                     ),
                     "mark" => EventPayload::Mark(
-                        serde_json::from_value(payload_val).map_err(de::Error::custom)?,
+                        payload(payload_val).map_err(de::Error::custom)?,
                     ),
                     other => {
                         return Err(de::Error::unknown_variant(
