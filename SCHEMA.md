@@ -48,6 +48,8 @@ export interface DcastDocument {
   audio?: AudioTrack[];
   /** Monotonically non-decreasing events sorted by timestamp `t` (ms from 0). */
   events: DcastEvent[];
+  /** Optional data-only annotations sorted by `t`. Omitted when empty (older files have none). */
+  annotations?: Annotation[];
 }
 
 export interface DcastMeta {
@@ -78,6 +80,26 @@ export interface AudioTrack {
   kind: "mic" | "tab" | "narration";
 }
 ```
+
+### `Annotation` (optional track, data only)
+
+```ts
+export interface Annotation {
+  id: string;                          // unique within the file (`domcast annotate` assigns a1, a2, …)
+  t: number;                           // ms from 0
+  dur?: number;                        // ms; omitted = a point in time
+  kind: "note" | "chapter" | "callout"; // writers use these; readers keep unknown kinds
+  text: string;
+  target?: { id?: number; sel?: string }; // node id in the epoch active at `t`, and/or a CSS selector
+  meta?: unknown;                      // free-form JSON for the consumer
+}
+```
+
+Annotations never carry pixels or styling and players never paint them: a player exposes them
+(`annotations(player)` from `@domcast/player/extras`) and the consumer decides what, if anything, to show.
+Backward compatible: v1 readers that predate the field ignore it, and files without annotations
+encode exactly as before. Timeline edits (`edit --trim/--cut/--speed/--compress-idle`, `concat`)
+move annotations with the timeline; one whose start is cut away is dropped (like markers).
 
 ### `Locator` (optional, on `ptr` clicks)
 

@@ -27,6 +27,7 @@ Which workflow do you need?
 3. **Always run PII verification before publishing or sharing:**
    - Run `domcast patch raw.dcast -o clean.dcast --spec patches.json --verify-no-pii` (or inline `--replace`/`--redact`/`--remove`).
    - Exit code `6` means residual email, JWT, API key, or card patterns were detected — fix the patch rules and re-run until exit code `0`.
+   - Selector rules (`--redact`, `--remove`, `--set-*`) apply to the page state at every moment, including elements added later by the app; `--replace 'preset:pii=[REDACTED]'` scrubs every email/JWT/API key/card number, including in traces and annotations.
    - Use `--dry-run --json` to preview mutating transforms safely. Commands never prompt on non-TTY stdin and refuse to overwrite existing outputs without `--force` or `--in-place`.
 4. **Use non-blocking sessions when driving a live browser (BrowserOS / Playwright / CDP):**
    - Prefer `start` → drive browser + `mark` → `stop` over juggling background subshells, `SIGINT`, or timing races.
@@ -105,6 +106,14 @@ domcast inspect bug.dcast --diff 3.9s..4.3s [--json]
 domcast inspect bug.dcast --search "Internal Server Error" [--json]
 domcast inspect bug.dcast --assets [--json]
 domcast inspect bug.dcast --to-playwright [-o repro.spec.ts]
+
+# Semantic diff of TWO recordings (or two moments): added/removed/changed elements, text, assets, styles
+domcast diff before.dcast after.dcast [--at-a 3s --at-b 4s] --json   # read `identical`, `summary`, `changes[]`
+
+# Data-only annotations (note | chapter | callout); never rendered by the player
+domcast annotate demo.dcast add --at 3.2s --kind callout --text "Click Save" --selector "#save" --in-place
+domcast annotate demo.dcast list --json
+domcast annotate demo.dcast rm a1 --in-place
 ```
 
 ### Export, Preview & Skill
@@ -112,6 +121,10 @@ domcast inspect bug.dcast --to-playwright [-o repro.spec.ts]
 domcast export demo.dcast -o demo.html [--template minimal|tour|./my-wrapper.html]
 domcast export demo.dcast -o launch.mp4 [--fps 60] [--scale 2] [--wrapper ./my-scene.html]
 domcast export demo.dcast -o guide.md [--crop-pad 48]
+# Freeze one moment as a static, offline, script-free page (selectable text, opens anywhere)
+domcast export demo.dcast --at 3.2s -o page.html --json
+# EXPERIMENTAL (html only): another viewport / theme; scroll and cursor positions are approximate
+domcast export demo.dcast --at 3.2s -o mobile.html --viewport 390x844 --theme dark
 # Explicit target override: --to html|mp4|webm|gif|guide
 
 domcast play demo.dcast [--wrapper ./my-scene.html] [--port 4173]

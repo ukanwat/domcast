@@ -232,6 +232,19 @@ export interface DcastDocument {
   assets: Record<string, AssetEntry>;
   audio?: AudioTrack[];
   events: DcastEvent[];
+  annotations?: DcastAnnotation[];
+}
+
+/** Data-only timeline annotation (SCHEMA.md §2). The player exposes it, never paints it. */
+export interface DcastAnnotation {
+  id: string;
+  t: number;
+  dur?: number;
+  kind: "note" | "chapter" | "callout" | (string & {});
+  text: string;
+  /** Node id in the epoch active at `t` and/or a CSS selector. */
+  target?: { id?: number; sel?: string };
+  meta?: unknown;
 }
 
 export interface DecodedDcast {
@@ -262,6 +275,9 @@ export interface PlayerOptions {
   muted?: boolean;
   /** Inflate cap for the file's JSON section (default 512 MiB; it is also capped at 64× its compressed size). */
   maxJsonBytes?: number;
+  /** Rewrites the decoded document before anything renders (e.g. `retarget()` from
+   *  `@domcast/player/extras`). Must return a valid document; the original is not reused. */
+  transform?: (doc: DcastDocument) => DcastDocument;
 }
 
 export interface ScreenBox {
@@ -355,6 +371,8 @@ export interface StateEvent {
 export interface TimeEvent {
   ms: number;
   durationMs: number;
+  /** Set when playback (not a seek) moved time continuously from `from` to `ms`. */
+  from?: number;
 }
 
 /** A recorded link was clicked in the replay. Replays never navigate; the embedder decides. */
@@ -417,5 +435,7 @@ export interface DomcastPlayer {
     fn: (payload: PlayerEventMap[K]) => void,
   ): () => void;
   meta(): PlayerMeta;
+  /** The decoded (and transformed) document being played. Treat as read-only. */
+  doc(): DcastDocument;
   destroy(): void;
 }

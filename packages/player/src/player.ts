@@ -189,7 +189,8 @@ export async function createPlayer(
   opts: PlayerOptions,
 ): Promise<DomcastPlayer> {
   const decoded = await decodeDcast(opts.src, opts.maxJsonBytes);
-  const { doc, assetUrls } = decoded;
+  const { assetUrls } = decoded;
+  const doc = opts.transform ? opts.transform(decoded.doc) : decoded.doc;
 
   const fit: FitMode = opts.fit ?? "contain";
   let copyMode = opts.copyMode ?? false;
@@ -411,6 +412,7 @@ export async function createPlayer(
 
   const tick = (now: number): void => {
     if (destroyed || !playing) return;
+    const from = currentMs;
     const dt = Math.max(0, now - lastWallMs);
     lastWallMs = now;
     let nextMs = currentMs + dt * rate;
@@ -419,7 +421,7 @@ export async function createPlayer(
       nextMs = playUntilTarget;
       currentMs = nextMs;
       renderer.seek(nextMs, true);
-      emit("time", { ms: currentMs, durationMs });
+      emit("time", { ms: currentMs, durationMs, from });
       runFrameHooks(currentMs);
       pause();
       finishPlayUntil();
@@ -433,7 +435,7 @@ export async function createPlayer(
         nextMs = durationMs;
         currentMs = nextMs;
         renderer.seek(nextMs, true);
-        emit("time", { ms: currentMs, durationMs });
+        emit("time", { ms: currentMs, durationMs, from });
         runFrameHooks(currentMs);
         pause();
         finishPlayUntil();
@@ -443,7 +445,7 @@ export async function createPlayer(
 
     currentMs = nextMs;
     renderer.seek(nextMs, true);
-    emit("time", { ms: currentMs, durationMs });
+    emit("time", { ms: currentMs, durationMs, from });
     runFrameHooks(currentMs);
     rafId = requestAnimationFrame(tick);
   };
@@ -560,6 +562,7 @@ export async function createPlayer(
         set?.delete(fn as (p: unknown) => void);
       };
     },
+    doc: () => doc,
     meta: () => ({
       ...playerMeta,
       viewport: { ...renderer.getViewport() },

@@ -36,6 +36,7 @@ fn base_archive(tree: DomNode, sheets: Vec<StyleSheetRecord>) -> DcastArchive {
         },
         assets: BTreeMap::new(),
         audio: vec![],
+        annotations: vec![],
         events: vec![DcastEvent::new(
             0,
             EventPayload::Kf(KfEvent {

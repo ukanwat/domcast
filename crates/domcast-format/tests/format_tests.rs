@@ -26,6 +26,7 @@ fn make_base_doc(tree: DomNode, sheets: Vec<StyleSheetRecord>) -> DcastDocument 
         },
         assets: BTreeMap::new(),
         audio: vec![],
+        annotations: vec![],
         events: vec![DcastEvent::new(
             0,
             EventPayload::Kf(KfEvent {

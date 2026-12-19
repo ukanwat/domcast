@@ -7,6 +7,7 @@ pub mod edit;
 pub mod font;
 pub mod optimize;
 pub mod patch;
+mod rewrite;
 
 pub use css::{collect_used_font_families, prune_unused_font_faces, rewrite_css_asset_urls};
 pub use edit::{AudioAddition, EditOpts, compress_idle_opts, concat, edit};

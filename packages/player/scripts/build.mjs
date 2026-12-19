@@ -71,6 +71,12 @@ await Promise.all([
   }),
   build({
     ...common,
+    entryPoints: [path.join(root, "src/extras.ts")],
+    outfile: path.join(distDir, "extras.js"),
+    format: "esm",
+  }),
+  build({
+    ...common,
     entryPoints: [path.join(root, "src/standalone.ts")],
     outfile: path.join(distDir, "player.min.js"),
     format: "iife",
@@ -84,7 +90,7 @@ execFileSync(tscBin, ["-p", path.join(root, "tsconfig.json")], {
   stdio: "inherit",
 });
 
-const targets = ["index.js", "element.js", "player.min.js"];
+const targets = ["index.js", "element.js", "player.min.js", "extras.js"];
 let failed = false;
 
 console.log("\n@domcast/player bundle sizes (gate: <= 15,360 B gzipped):");

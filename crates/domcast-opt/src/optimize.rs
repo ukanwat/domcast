@@ -221,6 +221,10 @@ pub fn collect_referenced_assets(doc: &DcastDocument) -> BTreeSet<String> {
                         extract_asset_hashes(v, &mut refs);
                     }
                 }
+                // Text changes of <style> elements can carry asset URLs.
+                for (_id, text) in &m.txt {
+                    extract_asset_hashes(text, &mut refs);
+                }
             }
             EventPayload::Css(c) => {
                 if let Some(css) = &c.css {

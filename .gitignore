@@ -5,6 +5,7 @@
 **/.turbo
 *.dcast
 !bench/fixtures/*.dcast
+!crates/*/tests/fixtures/*.dcast
 .DS_Store
 .worktrees
 *.log

@@ -2,15 +2,24 @@
 //! virtual DOM state reconstructor, inspector, Playwright test generator,
 //! and structural invariant verifier.
 
+pub mod annotate;
 pub mod codec;
+pub mod freeze;
+pub mod ops;
+pub mod retarget;
 pub mod sanitize;
 pub mod schema;
 pub mod selector;
+pub mod semdiff;
 pub mod state;
 pub mod urls;
 
+pub use annotate::{add_annotation, list_annotations, remove_annotations, retime_annotations};
 pub use urls::{CssUrl, ElementIndex, SrcsetCandidate, css_urls, map_css_urls, UrlAttr, format_srcset, is_self_contained_url, parse_srcset, subresource_attr};
 pub use codec::{DcastArchive, DcastError, HEADER_LEN, Result};
+pub use freeze::{FreezeOpts, FreezeReport, freeze_html, resolve_color_scheme_css};
+pub use retarget::retarget_document;
+pub use ops::{OpError, OpErrorKind, OpResult, state_at};
 pub use sanitize::{
     FORBIDDEN_TAGS, SanitizeStats, URI_ATTRS, css_has_forbidden_uri, extract_css_urls,
     has_forbidden_uri, is_external_http_url, is_forbidden_attr, is_forbidden_meta,
@@ -18,14 +27,19 @@ pub use sanitize::{
     sanitize_frame, sanitize_node, sanitize_stylesheet,
 };
 pub use schema::{
-    ASSET_URL_PREFIX, AssetEntry, AudioKind, AudioTrack, CanEvent, MediaEvent, MediaKind, ColorScheme, CssEvent, CssOp,
+    ANNOTATION_KINDS, ASSET_URL_PREFIX, Annotation, AnnotationTarget, AssetEntry, AudioKind, AudioTrack, CanEvent,
+    MediaEvent, MediaKind, ColorScheme, CssEvent, CssOp,
     DcastDocument, DcastEvent, DcastMeta, DomNode, EventPayload, FLAG_HAS_AUDIO, FLAG_HAS_TRACE,
     FLAG_SANITIZED, FORMAT_VERSION, FrameSnapshot, InpEvent, InputState, KfEvent, Locator, LogEvent,
     LogLevel, MAGIC, MarkEvent, MarkerEntry, MutAdd, MutEvent, Namespace, NavEvent, NavKind,
     NetEvent, PageEntry, PtrEvent, PtrKind, ScrEvent, SelEvent, ShadowMode, StyleSheetRecord,
     TopLayerKind, TopLayerState, Viewport, VpEvent,
 };
-pub use selector::{AttrMatcher, AttrOp, Combinator, ComplexSelector, CompoundSelector, ElementView, SelectorList};
+pub use semdiff::{
+    AssetDiff, AssetRef, ChangeOp, DiffSide, DiffSummary, DomChange, SemanticDiff, SheetRef,
+    StyleDiff, format_semantic_diff, semantic_diff, truncate_changes,
+};
+pub use selector::{MatchDependency, AttrMatcher, AttrOp, Combinator, ComplexSelector, CompoundSelector, ElementView, SelectorList};
 pub use state::{
     ClickSummary, ConsoleErrorSummary, CursorState, FailedNetSummary, InputDiff, InspectAtOpts,
     InspectAtResult, InvariantViolation, SearchHit, SizeStats, TimelineDiff, TimelineSummary,

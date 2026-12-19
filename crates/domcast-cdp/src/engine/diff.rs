@@ -315,6 +315,7 @@ mod tests {
                 DcastEvent::new(0, EventPayload::Kf(KfEvent { epoch: 0, frame: frame(a) })),
                 DcastEvent::new(5, EventPayload::Mut(m.clone())),
             ],
+            annotations: Vec::new(),
         };
         let got = reconstruct_at(&doc, 10).unwrap().to_frame_snapshot().tree;
         assert_eq!(serde_json::to_string(&got).unwrap(), serde_json::to_string(&b).unwrap(), "diff: {m:?}");

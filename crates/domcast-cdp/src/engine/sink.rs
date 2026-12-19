@@ -139,6 +139,7 @@ impl ArchiveSink {
             assets: BTreeMap::new(),
             audio: Vec::new(),
             events: std::mem::take(&mut self.events),
+            annotations: Vec::new(),
         };
         let final_frame = self.final_state.as_ref().map(|(_, f)| f.clone());
         let self_check = self.final_state.take().map(|(epoch, frame)| self_check(&mut doc, epoch, frame));
