@@ -4,8 +4,8 @@ An open format for recording the web.
 
 ![A domcast recording of a small todo app, exported to GIF by domcast itself](docs/media/demo.gif)
 
-<sub>That's a 15-second recording of a small todo app, turned into a GIF by <code>domcast export todo.dcast -o demo.gif</code>.
-The recording itself, <a href="site/public/rec/todo.dcast">todo.dcast</a>, is 8 KB; the GIF is 64 KB.</sub>
+<sub>That's a 16-second recording of a small todo app, turned into a GIF by <code>domcast export todo.dcast -o demo.gif</code>.
+The recording itself, <a href="site/public/rec/todo.dcast">todo.dcast</a>, is 8 KB; the GIF is 51 KB.</sub>
 
 domcast records a web page as the page itself (DOM, CSS, fonts, images) instead of pixels, into one
 self-contained `.dcast` file. It plays in any browser with a ~16 KB player, and the CLI can read it,
@@ -39,11 +39,11 @@ viewport):
 
 | Recording | `.dcast` | MP4 |
 |---|---:|---:|
-| the todo app above, 15 s, 1000×640 | 8 KB | 74 KB |
-| a walkthrough of bun.sh, 14 s, 1280×800 | 238 KB | 387 KB |
-| an agent's run on Stripe's docs, 13 s, 1280×800 | 1.03 MB | 668 KB |
+| the todo app above, 16 s, 1000×640 | 8 KB | 70 KB |
+| a walkthrough of bun.sh, 15 s, 1280×800 | 234 KB | 407 KB |
+| an agent's run on Stripe's docs, 17 s, 1280×800 | 995 KB | 781 KB |
 
-The Stripe one is bigger than its video because the page loads two PNGs (483 KB and 205 KB), and a
+The Stripe one is bigger than its video because the page loads two PNGs (472 KB and 200 KB), and a
 `.dcast` stores the bytes the page actually loaded. `domcast opt` dedupes assets, converts PNGs to
 WebP where that's lossless-safe and subsets fonts, but it can't make a page's own images small.
 
