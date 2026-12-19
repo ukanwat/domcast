@@ -22,7 +22,7 @@ const r={};await p.seek(0);r.h1_t0=col("t");const sh=f.contentDocument.getElemen
 await p.seek(1500);r.btn_back1500=col("b");document.title="RESULT "+JSON.stringify(r);})().catch(e=>document.title="ERR "+e);
 </script>`);
 const chrome=process.env.CHROME||"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-const args=["--headless=new","--disable-gpu","--no-first-run",`--user-data-dir=${tmp}/prof`,"--virtual-time-budget=5000","--dump-dom",`file://${tmp}/page.html`];
+const args=["--headless=new","--mute-audio","--disable-gpu","--no-first-run",`--user-data-dir=${tmp}/prof`,"--virtual-time-budget=5000","--dump-dom",`file://${tmp}/page.html`];
 if(process.env.CHROME_NO_SANDBOX) args.unshift("--no-sandbox");
 const html=execFileSync(chrome,args,{encoding:"utf8",stdio:["ignore","pipe","ignore"]});
 const m=html.match(/<title>RESULT ([^<]*)/); if(!m){console.error("no result:",html.match(/<title>[^<]*/)?.[0]);process.exit(1);}

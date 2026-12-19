@@ -75,6 +75,9 @@ fn transport_error(method: &str, e: JsValue) -> TransportError {
 struct JsTransport {
     send: Function,
     events: Mutex<mpsc::UnboundedReceiver<TransportEvent>>,
+    /// The page's open JS dialog and the last close, set as `pushEvent` receives them (ahead of
+    /// the event loop, as the native `WsTransport` sees them; see [`CdpTransport::dialog`]).
+    dialog: RefCell<(Option<Value>, Option<Value>)>,
 }
 
 impl CdpTransport for JsTransport {
@@ -90,6 +93,10 @@ impl CdpTransport for JsTransport {
 
     async fn next_event(&self) -> Option<TransportEvent> {
         self.events.lock().await.next().await
+    }
+
+    fn dialog(&self) -> (Option<Value>, Option<Value>) {
+        self.dialog.borrow().clone()
     }
 }
 
@@ -108,6 +115,9 @@ struct Options {
     trace: Option<bool>,
     keyframe_interval_ms: Option<u64>,
     canvas_fps: Option<u32>,
+    /// Answer the page's JS dialogs (see `RecordOpts::answer_dialogs`). Off by default: whoever
+    /// drives the page answers them.
+    answer_dialogs: Option<bool>,
 }
 
 impl Options {
@@ -123,6 +133,7 @@ impl Options {
             trace: self.trace.unwrap_or(false),
             keyframe_interval_ms: self.keyframe_interval_ms.unwrap_or(d.keyframe_interval_ms),
             canvas_fps: self.canvas_fps.unwrap_or(d.canvas_fps),
+            answer_dialogs: self.answer_dialogs.unwrap_or(d.answer_dialogs),
             ..d
         }
     }
@@ -164,7 +175,7 @@ impl Recorder {
         let t0 = now.call0(&perf).ok().and_then(|v| v.as_f64()).unwrap_or(0.0);
         let clock = move || (now.call0(&perf).ok().and_then(|v| v.as_f64()).unwrap_or(t0) - t0).max(0.0) as u64;
         let created_at = js_sys::Date::new_0().to_iso_string().as_string().unwrap_or_default();
-        let transport = JsTransport { send, events: Mutex::new(rx) };
+        let transport = JsTransport { send, events: Mutex::new(rx), dialog: RefCell::default() };
         Ok(Recorder {
             inner: Rc::new(Inner {
                 session: RecordingSession::new(transport, opts, created_at, clock),
@@ -182,6 +193,7 @@ impl Recorder {
     #[wasm_bindgen(js_name = pushEvent)]
     pub fn push_event(&self, method: String, params: JsValue, session_id: Option<String>) {
         let Some(tx) = self.inner.tx.borrow().as_ref().cloned() else { return };
+        let page = session_id.is_none();
         let params = match from_js(&params) {
             Ok(p) => p,
             // An event we cannot read would desync the mirror: re-snapshot instead.
@@ -190,6 +202,14 @@ impl Recorder {
                 return;
             }
         };
+        if page {
+            let mut d = self.inner.session.transport().dialog.borrow_mut();
+            match method.as_str() {
+                "Page.javascriptDialogOpening" => d.0 = Some(params.clone()),
+                "Page.javascriptDialogClosed" => *d = (None, Some(params.clone())),
+                _ => {}
+            }
+        }
         let ev = match session_id {
             Some(s) => TransportEvent::child(method, params, s),
             None => TransportEvent::new(method, params),
@@ -274,13 +294,15 @@ impl Recorder {
         })
     }
 
-    /// Live status JSON: `{ keyframe, reads }`.
+    /// Live status JSON: `{ keyframe, reads, dialog }` (`dialog`: the page's open JS dialog as
+    /// the recording knows it, `{type, message, default, url}`, or null).
     pub fn status(&self) -> Promise {
         let inner = self.inner.clone();
         future_to_promise(async move {
             let s = json!({
                 "keyframe": inner.session.has_keyframe().await,
                 "reads": inner.session.read_stats().await,
+                "dialog": inner.session.dialog(),
             });
             Ok(s.to_string().into())
         })
@@ -296,15 +318,23 @@ impl Recorder {
             // in (hosts deliver a connection's events before its later responses, and `pushEvent`
             // queues synchronously): a CDP round-trip barrier. Closing the queue then ends the
             // event loop after those; `finish` does a final state read.
-            let _ = inner.session.barrier().await;
+            // A page blocked by a JS dialog answers nothing: no barrier, and the loops are left
+            // (as the native host aborts its tasks), since one may wait on a command it never
+            // answers; its last state read stands (see `RecordingSession::end`).
+            let blocked = inner.session.transport().dialog().0.is_some();
+            if !blocked {
+                let _ = inner.session.barrier().await;
+            }
             inner.stopping.set(true);
             if let Some(w) = inner.pump_waker.borrow_mut().take() {
                 w.wake();
             }
             inner.tx.borrow_mut().take();
             let loops: Vec<_> = inner.loops.borrow_mut().drain(..).collect();
-            for l in loops {
-                let _ = l.await;
+            if !blocked {
+                for l in loops {
+                    let _ = l.await;
+                }
             }
             let pending = inner.session.finish().await;
             if !pending.document().events.iter().any(|e| matches!(e.payload, EventPayload::Kf(_))) {

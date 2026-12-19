@@ -23,6 +23,17 @@ export interface RecordOptions {
   trace?: boolean;
   keyframeIntervalMs?: number;
   canvasFps?: number;
+  /** Answer the page's JS dialogs (alert/beforeunload accepted, confirm/prompt dismissed). Off by
+   *  default: whoever drives the page answers them, and reads wait while one is open. */
+  answerDialogs?: boolean;
+}
+
+/** The page's open JS dialog, as the recording knows it. */
+export interface JsDialog {
+  type: "alert" | "confirm" | "prompt" | "beforeunload";
+  message: string;
+  default?: string;
+  url?: string;
 }
 
 /** Element and word counts of a page state (as the real-site fidelity harness counts them). */
@@ -58,7 +69,8 @@ export interface Recording {
   keyframe: boolean;
   /** Adds a marker; resolves to its timeline time (ms). */
   mark(name: string, opts?: { label?: string; selector?: string; data?: unknown }): Promise<number>;
-  status(): Promise<{ keyframe: boolean; reads: Record<string, number> }>;
+  /** `dialog`: the page's open JS dialog (reads hold while one is open; stop never waits on it). */
+  status(): Promise<{ keyframe: boolean; reads: Record<string, number>; dialog: JsDialog | null }>;
   /** Final state read, self-check, packing: the finished `.dcast` bytes. */
   stop(): Promise<{ bytes: Uint8Array; report: StopReport }>;
 }

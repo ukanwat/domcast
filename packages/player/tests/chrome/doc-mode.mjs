@@ -47,7 +47,7 @@ const r={docBoldB:wb.getComputedStyle(db.getElementById("t")).fontWeight,shadowC
 document.title="RESULT "+JSON.stringify(r);})().catch(e=>document.title="ERR "+e);
 </script>`);
 const chrome=process.env.CHROME||"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-const args=["--headless=new","--disable-gpu","--no-first-run",`--user-data-dir=${tmp}/prof`,"--virtual-time-budget=5000","--dump-dom",`file://${tmp}/page.html`];
+const args=["--headless=new","--mute-audio","--disable-gpu","--no-first-run",`--user-data-dir=${tmp}/prof`,"--virtual-time-budget=5000","--dump-dom",`file://${tmp}/page.html`];
 if(process.env.CHROME_NO_SANDBOX) args.unshift("--no-sandbox");
 const out=execFileSync(chrome,args,{encoding:"utf8",stdio:["ignore","pipe","ignore"]});
 const m=out.match(/<title>RESULT ([^<]*)/); if(!m){console.error("no result:",out.match(/<title>[^<]*/)?.[0]);process.exit(1);}

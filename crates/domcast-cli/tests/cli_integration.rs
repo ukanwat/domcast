@@ -657,6 +657,7 @@ impl ExternalChrome {
         // Port 0: Chrome picks a free port and says which (a port picked here could be taken by
         // a parallel test before Chrome binds it).
         cmd.arg("--headless=new")
+            .arg("--mute-audio")
             .arg("--remote-debugging-port=0")
             .arg(format!("--user-data-dir={}", profile.path().display()))
             .arg("--no-first-run")

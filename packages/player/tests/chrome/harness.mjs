@@ -85,7 +85,7 @@ ${body}
   // Resolves to Chrome's exit code and the end of its stderr (why it gave no result, if so).
   const chrome = (extra) =>
     new Promise((resolve, reject) => {
-      const args = ["--headless=new", "--disable-gpu", "--no-first-run", "--hide-scrollbars", `--user-data-dir=${tmp}/prof`, "--timeout=60000", `--window-size=${size[0]},${size[1]}`, ...extra, url];
+      const args = ["--headless=new", "--mute-audio", "--disable-gpu", "--no-first-run", "--hide-scrollbars", `--user-data-dir=${tmp}/prof`, "--timeout=60000", `--window-size=${size[0]},${size[1]}`, ...extra, url];
       if (process.env.CHROME_NO_SANDBOX) args.unshift("--no-sandbox");
       const cp = spawn(CHROME, args, { stdio: ["ignore", "ignore", "pipe"] });
       let err = "";

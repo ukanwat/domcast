@@ -266,6 +266,12 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
         self.engine().has_keyframe()
     }
 
+    /// The JS dialog the engine knows is open (see [`RecorderEngine::dialog`]): reads hold
+    /// while it is.
+    pub fn dialog(&self) -> Option<Value> {
+        self.engine().dialog()
+    }
+
     /// Resizes the page's emulated viewport and records it (`vp` event).
     pub async fn set_viewport(&self, w: u32, h: u32) {
         let now = self.now_ms();
@@ -284,7 +290,19 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
     /// Collects cached resources and fetch hints, then ends the stream (`EventSink::on_end`).
     /// Stop calling `run`/`tick` first.
     pub async fn end(&self) {
-        self.pump().await;
+        // The dialog as the transport saw it last (it may have opened after the last tick): a
+        // page blocked by one answers nothing, so neither the queued sheet and byte reads nor a
+        // final state read are sent (the last read stands; see `finalize_commands`).
+        let (open, closed) = self.transport.dialog();
+        let now = self.now_ms();
+        let blocked = {
+            let mut e = self.engine();
+            e.set_dialog(open.as_ref(), closed.as_ref(), now);
+            e.dialog().is_some()
+        };
+        if !blocked {
+            self.pump().await;
+        }
         let now = self.now_ms();
         let cmds = self.engine().finalize_commands(now);
         let _ = self.execute(cmds).await;

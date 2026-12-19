@@ -26,6 +26,8 @@ export interface MediaHost {
   doc: DcastDocument;
   assetUrls: Map<string, string>;
   byId(id: number): Node | null;
+  /** The replay's animations, finished ones included (getAnimations() drops those). */
+  anims(): Animation[];
 }
 
 export interface MediaExt {
@@ -539,13 +541,18 @@ export function create(host: MediaHost): MediaExt {
       // CSS animations: timed from their record at t (the player timed every animation from the
       // timeline before this; a recorded one runs from its engine start and rate). Only one on
       // the document timeline has a time: a scroll- or view-driven one follows the scroll state.
+      const of = new Map<Element | null, Animation[]>();
+      if (anims.size) for (const a of host.anims()) {
+        const t = (a.effect as KeyframeEffect).target;
+        (of.get(t) || of.set(t, []).get(t)!).push(a);
+      }
       for (const [key, list] of anims) {
         let rec: number[] | undefined;
         for (const x of list) if (x[0] <= ms) rec = x;
         const i = key.indexOf(" ");
         const el = rec && (host.byId(+key.slice(0, i)) as Element | null);
-        if (!rec || !el?.getAnimations) continue;
-        for (const a of el.getAnimations()) {
+        if (!rec || !el) continue;
+        for (const a of of.get(el) || []) {
           if ((a as CSSAnimation).animationName !== key.slice(i + 1) || a.timeline !== el.ownerDocument.timeline) continue;
           try {
             if (playing && rec[2]) {

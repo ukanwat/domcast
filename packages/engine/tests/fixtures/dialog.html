@@ -1,0 +1,11 @@
+<!doctype html>
+<title>dialog</title>
+<p id="p">before</p>
+<script>
+  // The page asks; whoever drives it answers.
+  window.ask = () => {
+    const p = document.getElementById("p");
+    p.textContent = "asking";
+    p.textContent = confirm("Sure?") ? "yes" : "no";
+  };
+</script>

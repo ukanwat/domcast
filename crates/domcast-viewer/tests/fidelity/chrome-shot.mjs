@@ -36,6 +36,7 @@ const chrome =
   process.env.CHROME || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const args = [
   "--headless=new",
+  "--mute-audio",
   "--disable-gpu",
   "--no-first-run",
   "--hide-scrollbars",

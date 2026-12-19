@@ -75,7 +75,7 @@ await dc("export", rec, "--at", "3s", "-o", frozen, "-f", "-q");
 await dc("export", rec, "--at", "3s", "--viewport", "390x844", "--theme", "dark", "-o", retarget, "-f", "-q");
 
 // --- minimal CDP client -------------------------------------------------------------------
-const args = ["--headless=new", "--disable-gpu", "--hide-scrollbars", "--remote-debugging-port=0", `--user-data-dir=${path.join(OUT, "profile")}`, "about:blank"];
+const args = ["--headless=new", "--mute-audio", "--disable-gpu", "--hide-scrollbars", "--remote-debugging-port=0", `--user-data-dir=${path.join(OUT, "profile")}`, "about:blank"];
 if (process.env.CHROME_NO_SANDBOX) args.unshift("--no-sandbox");
 const chrome = spawn(CHROME, args, { stdio: ["ignore", "ignore", "pipe"] });
 let errBuf = "";
