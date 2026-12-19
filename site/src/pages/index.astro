@@ -144,6 +144,7 @@ $ domcast stop --session demo -o demo.dcast`}</pre>
           </div>
         </div>
         <p class="card-cap" data-demo-cap>Click the dot or Next. Each step plays the recording to the next mark.</p>
+        <p class="file-row"><a href={`${base}rec/demo.dcast`} download>↓ demo.dcast</a><a href={`${base}rec/demo.inspect.txt`}>view source</a></p>
       </section>
 
       <section class="feature" id="agents">
@@ -152,13 +153,24 @@ $ domcast stop --session demo -o demo.dcast`}</pre>
         <p class="serif-sub">The agent records its own browser, marks each step, and can answer questions about the run from the file.</p>
         <div class="card" data-card>
           <div class="win"><div class="win-bar"><span class="dots"><i></i><i></i><i></i></span><span class="url" data-card-url>docs.stripe.com/payments</span></div>
-            <div class="screen"><domcast-player studio="1.4" copy-mode data-src="rec/stripe.dcast"></domcast-player></div></div>
+            <div class="screen">
+              <domcast-player studio="1.4" copy-mode data-src="rec/stripe.dcast"></domcast-player>
+              <pre class="term-pane" data-pane="setup" hidden>{`$ claude mcp add domcast -- domcast mcp
+
+> record the checkout docs and find the server code
+
+  record_start   docs.stripe.com/payments
+${agentMarks.map((m) => `  record_mark    "${m.name}"  · ${m.label}`).join("\n")}
+  record_stop    stripe.dcast · ${mb(stripe.bytes)}`}</pre>
+            </div></div>
           <div class="tabbar" role="tablist" aria-label="The agent's run">
             {agentMarks.map((m, i) => <button role="tab" type="button" aria-selected={String(i === 0)} data-at={m.t} data-cap={`Step ${i + 1}, marked by the agent while it worked.`}>{i + 1} · {m.label}</button>)}
-            <button role="tab" type="button" aria-selected="false" data-at={copyMark.t} data-cap={`<b>“When did you copy the code?”</b> The agent reads the file and answers “step ${agentMarks.indexOf(copyMark) + 1}, at ${fmt(copyMark.t)}”. The replay is at that moment.`}>Ask it</button>
+            <button role="tab" type="button" aria-selected="false" data-ask data-at={copyMark.t} data-cap={`<b>“When did you copy the code?”</b> The agent reads the file and answers “step ${agentMarks.indexOf(copyMark) + 1}, at ${fmt(copyMark.t)}”. The replay is at that moment.`}>Ask it</button>
+            <button role="tab" type="button" aria-selected="false" data-pane="setup" data-url="claude code · domcast mcp" data-cap="The agent's side: the MCP server gives it record_start, record_mark and record_stop.">Set up</button>
           </div>
         </div>
         <p class="card-cap" data-card-cap>Step 1, marked by the agent while it worked.</p>
+        <p class="file-row"><a href={`${base}rec/stripe.dcast`} download>↓ stripe.dcast</a><a href={`${base}rec/stripe.inspect.txt`}>view source</a></p>
         <div class="install sm center" data-copy="claude mcp add domcast -- domcast mcp"><span class="pr">$</span><code>claude mcp add domcast -- domcast mcp</code><button type="button" class="copy" aria-label="Copy MCP setup" set:html={copyIcon} /></div>
       </section>
 
@@ -177,6 +189,49 @@ $ domcast stop --session demo -o demo.dcast`}</pre>
           </div>
         </div>
         <p class="card-cap" data-card-cap>The version now reads v1.6.0. The old text is gone from the file.</p>
+        <p class="file-row"><a href={`${base}rec/bun.v16.dcast`} download>↓ bun.v16.dcast</a><a href={`${base}rec/bun.v16.inspect.txt`}>view source</a></p>
+      </section>
+
+      <section class="try">
+        <div class="try-box">
+          <div><h3>Record your next session</h3><p>MIT licensed. One binary, runs locally, writes one file.</p></div>
+          <div class="install sm" data-copy={install}><span class="pr">$</span><code>cargo install … domcast-cli</code><button type="button" class="copy" aria-label="Copy install command" set:html={copyIcon} /></div>
+        </div>
+      </section>
+
+      <section class="split">
+        <div class="split-text">
+          <span class="mode-pill">freeze</span>
+          <h2>Save one moment <em>as a web page.</em></h2>
+          <p class="serif-sub left"><b>domcast export --at 7.5s</b> writes that moment as static HTML with no scripts. The text stays text.</p>
+          <ul class="bullets">
+            <li><b>Script-free.</b> One HTML file with its styles and images inlined.</li>
+            <li><b>Selectable.</b> Copy the text, search it, link to it.</li>
+            <li><b>Or pixels.</b> MP4, WebM and GIF when you need video ({mb(stripe.mp4)} for this run).</li>
+            <li><b>Or a guide.</b> A Markdown walkthrough with cropped screenshots.</li>
+          </ul>
+        </div>
+        <div class="card side">
+          <div class="win"><div class="win-bar"><span class="dots"><i></i><i></i><i></i></span><span class="url">page.html · static</span></div>
+            <div class="screen frozen-box"><iframe class="frozen" title="A frozen moment of the agent run, as static HTML" sandbox="allow-same-origin" loading="lazy" data-src={`${base}rec/stripe.frozen.html`}></iframe></div></div>
+        </div>
+      </section>
+
+      <section class="feature" id="where">
+        <span class="mode-pill">everywhere</span>
+        <h2>Use it from the <em>tools you have.</em></h2>
+        <p class="serif-sub">A CLI for <b>macOS, Linux and Windows</b>, a player for any web page, a desktop viewer, and a Chrome extension.</p>
+        <div class="os3">
+          <a class="os" href={`${docs}cli/`}><b>CLI</b><span>Record, inspect, patch, diff, export, verify.</span><code>domcast rec run.dcast https://…</code></a>
+          <a class="os" href={`${docs}player/`}><b>Player</b><span>Any page, no dependencies.</span><code>&lt;domcast-player src="run.dcast"&gt;</code></a>
+          <a class="os" href={`${docs}viewer/`}><b>Desktop viewer</b><span>A native window. Double-click a .dcast.</span><code>domcast play run.dcast</code></a>
+        </div>
+        <div class="os2">
+          <a class="os ext" href={`${docs}extension/`}><div><b>Chrome extension</b><span>Record the tab you're on, trim and redact. No backend.</span></div><img src={`${base}assets/extension-popup.png`} alt="The domcast extension's popup, with a Record button" width="320" height="250" loading="lazy" /></a>
+          <a class="os dev" href={`${docs}player/`}><b>Built for developers</b><span>Record every Playwright test; play in React or render with Remotion.</span><pre>{`const cast = await attachDomcast(page);
+await cast.mark("checkout");
+await cast.save("test.dcast");`}</pre></a>
+        </div>
       </section>
 
       <section class="feature" id="hosts">

@@ -491,6 +491,12 @@ em { font-weight: 600; }
 .mode-pill, .tabbar, .install, .pill-btn, .copy, .install .copy, .demo-tip, .demo-nav button, .faq summary::after { border-radius: 4px !important; }
 .tabbar button { border-radius: 3px !important; }
 .demo-progress i { border-radius: 1px !important; }
-@media (max-width: 860px) { h1 { font-size: 36px; } h2 { font-size: 28px; } }
+.try-box, .os { border-radius: 6px; box-shadow: 0 0 0 1px var(--line); }
+.os:hover { box-shadow: 0 0 0 1px var(--line), 0 6px 18px -10px rgb(0 0 0 / .18); }
+.os code, .os pre, .try .install { border-radius: 4px; }
+.os.ext img { border-radius: 5px; }
+.split-text h2 { font-size: 38px; }
+@media (max-width: 860px) { h1 { font-size: 36px; } h2, .split-text h2 { font-size: 28px; } }
+@media (max-width: 480px) { .os { padding: 20px; } .os pre { padding: 12px; font-size: 11px; } }
 /* The nav keeps its original look: wordmark and [ docs ] [ github ] in Geist Mono. */
 .nav .wordmark, .nav .nav-link.mono { font-family: "Geist Mono Variable", ui-monospace, Menlo, monospace !important; }

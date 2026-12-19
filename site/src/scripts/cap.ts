@@ -126,8 +126,15 @@ for (const card of $$("[data-card]")) {
 
   // A card whose tabs are moments of one recording (the agent's marks) plays through, and the
   // tab follows the playhead; clicking a tab jumps there and plays on.
-  const stepsOnly = tabs.every((t) => t.dataset.at !== undefined && !t.dataset.file && !t.dataset.pane);
-  tabs.forEach((t) => t.addEventListener("click", () => activate(t, stepsOnly)));
+  // Step tabs are moments of the one recording; other tabs (a pane, an "ask" moment) pause the
+  // follow until a step is clicked again.
+  const steps = tabs.filter((t) => t.dataset.at !== undefined && !t.dataset.file && !t.dataset.pane && t.dataset.ask === undefined);
+  const stepsOnly = steps.length >= 2 && !tabs.some((t) => t.dataset.file);
+  let manual = false;
+  tabs.forEach((t) => t.addEventListener("click", () => {
+    manual = !steps.includes(t);
+    activate(t, stepsOnly && !manual);
+  }));
 
   new IntersectionObserver((e) => {
     visible = e[0].isIntersecting;
@@ -137,8 +144,9 @@ for (const card of $$("[data-card]")) {
     if (stepsOnly && el) {
       loaded(el, url(defaultFile!)).then((p) => {
         follow = p.on("time", (ev) => {
-          let cur = tabs[0];
-          for (const t of tabs) if (Number(t.dataset.at) <= ev.ms + 60) cur = t;
+          if (manual) return;
+          let cur = steps[0];
+          for (const t of steps) if (Number(t.dataset.at) <= ev.ms + 60) cur = t;
           if (cur.getAttribute("aria-selected") !== "true") {
             tabs.forEach((t) => t.setAttribute("aria-selected", String(t === cur)));
             if (cap && cur.dataset.cap) cap.innerHTML = cur.dataset.cap;
