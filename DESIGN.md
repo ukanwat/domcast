@@ -84,8 +84,10 @@ CDP session or `chrome.debugger` in the extension.
 page never run and the replay makes no network requests; links are reported to the embedder
 instead of navigating. The same renderer plays files and live streams.
 
-`player.min.js` is at most 16,384 B gzipped (a build gate). Pixel tiles and synced media live in
-`media.min.js`, which loads only for recordings that use them.
+`player.min.js` is at most 16,384 B gzipped (a build gate). Pixel tiles, synced media and
+audio tracks, recorded animations and transitions, and state few pages have (a top layer,
+`content-visibility: auto` boxes) live in `media.min.js`, which loads only for recordings that
+use them.
 
 ## 5. Security and privacy
 

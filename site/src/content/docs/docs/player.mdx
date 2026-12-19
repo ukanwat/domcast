@@ -4,9 +4,8 @@ description: "@domcast/player: the <domcast-player> element and the headless JS 
 ---
 
 `@domcast/player` plays `.dcast` files in the browser. It has no dependencies; the standalone
-bundle (`player.min.js`) is 16,216 B gzipped at v1, and the build fails above 16,384 B. That
-covers DOM-only recordings; recordings with pixel tiles or synced media also load `media.min.js`
-(4,919 B gzipped). The
+bundle (`player.min.js`) is 15,761 B gzipped, and the build fails above 16,384 B. Recordings with
+pixel tiles, synced media and audio tracks, recorded animations and transitions, a top layer (modal dialogs, popovers) or `content-visibility: auto` boxes also load `media.min.js` (7,921 B gzipped). The
 recording is mounted in a sandboxed iframe with a strict CSP: scripts from the recording don't
 run and it can't make network requests.
 
@@ -18,8 +17,8 @@ run and it can't make network requests.
 ```
 
 Put `media.min.js` (from the same package) next to `player.min.js`. The player loads it only for
-recordings with pixel tiles (canvas, WebGL, MSE video) or synced media, and logs a console error if it
-can't. Before you publish, check every recording with the bundle you ship:
+recordings that need it (pixel tiles for canvas, WebGL and MSE video, and the rest listed above),
+and logs a console error if it can't. Before you publish, check every recording with the bundle you ship:
 `domcast verify demo.dcast --browser --player path/to/player.min.js`.
 
 Attributes: `src`, `controls`, `copy-mode`, `search`, `fit` (`contain` | `cover` | `none`),
