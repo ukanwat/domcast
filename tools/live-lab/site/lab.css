@@ -1,0 +1,61 @@
+/* domcast live lab: one stylesheet, fixed webfonts, fixed transition timings, no randomness. */
+@font-face { font-family: "LabSans"; src: url(/font/sans) format("opentype"); font-display: block; }
+@font-face { font-family: "LabMono"; src: url(/font/mono) format("truetype"); font-display: block; }
+* { box-sizing: border-box; }
+/* A blinking caret is an animation that is not time-locked: hidden, so frames are deterministic. */
+input, textarea { caret-color: transparent; }
+html { scroll-behavior: auto; }
+body { margin: 0; font: 16px/1.4 "LabSans", sans-serif; color: #1d2330; background: #f4f5f8; }
+header { position: sticky; top: 0; z-index: 10; height: 56px; background: #20263a; color: #fff; display: flex; align-items: center; gap: 4px; padding: 0 16px; }
+header .logo { font-weight: 700; margin-right: 24px; }
+nav.menu { display: flex; height: 100%; }
+nav.menu > .item { position: relative; height: 100%; }
+nav.menu > .item > a, nav.menu > .item > span { display: flex; align-items: center; height: 100%; padding: 0 16px; color: #dfe4f5; text-decoration: none; transition: background-color 120ms linear, color 120ms linear; cursor: pointer; }
+nav.menu > .item:hover > a, nav.menu > .item:hover > span { background: #3a4466; color: #fff; }
+nav.menu > .item > a:active { background: #5a6aa0; }
+.dropdown { position: absolute; top: 56px; left: 0; min-width: 200px; background: #fff; color: #1d2330; box-shadow: 0 6px 18px rgba(0,0,0,.2); visibility: hidden; opacity: 0; transform: translateY(-6px); transition: opacity 150ms linear, transform 150ms linear, visibility 0s linear 150ms; }
+.item.css:hover .dropdown { visibility: visible; opacity: 1; transform: none; transition: opacity 150ms linear, transform 150ms linear, visibility 0s; }
+.item.js.open .dropdown { visibility: visible; opacity: 1; transform: none; transition: opacity 150ms linear, transform 150ms linear, visibility 0s; }
+.dropdown a { display: block; padding: 10px 16px; color: inherit; text-decoration: none; transition: background-color 100ms linear; }
+.dropdown a:hover { background: #e3e8ff; }
+main { max-width: 1100px; margin: 0 auto; padding: 24px; }
+h1 { margin: 0 0 16px; font-size: 28px; }
+.row { display: flex; gap: 16px; margin: 16px 0; flex-wrap: wrap; align-items: center; }
+.card { background: #fff; border-radius: 10px; padding: 16px; box-shadow: 0 1px 3px rgba(0,0,0,.12); }
+button.b { font: inherit; padding: 10px 18px; border-radius: 8px; border: 1px solid #3a4466; background: #fff; color: #20263a; cursor: pointer; transition: background-color 100ms linear, color 100ms linear, box-shadow 100ms linear; }
+button.b:hover { background: #e3e8ff; box-shadow: 0 2px 6px rgba(0,0,0,.18); }
+button.b:active { background: #3a4466; color: #fff; }
+button.b.on { background: #2f9e55; color: #fff; border-color: #2f9e55; }
+.count { font: 700 32px/1 "LabMono", monospace; min-width: 80px; text-align: center; }
+.tabs { display: flex; border-bottom: 2px solid #ccd; }
+.tabs button { font: inherit; border: 0; background: none; padding: 10px 18px; cursor: pointer; border-bottom: 3px solid transparent; margin-bottom: -2px; }
+.tabs button:hover { background: #eef; }
+.tabs button[aria-selected=true] { border-bottom-color: #3a4466; font-weight: 700; }
+.panel { padding: 16px; min-height: 80px; }
+.modal-bg { position: fixed; inset: 0; background: rgba(10,12,20,.5); display: none; align-items: center; justify-content: center; z-index: 50; }
+.modal-bg.open { display: flex; }
+.modal { background: #fff; border-radius: 12px; padding: 24px; width: 420px; }
+.tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+.tile { height: 70px; border-radius: 8px; background: #dde3f3; display: flex; align-items: center; justify-content: center; transition: transform 120ms linear, background-color 120ms linear; }
+.tile:hover { transform: scale(1.06); background: #b9c6ee; }
+.list .li { display: flex; gap: 12px; align-items: center; padding: 8px; border-bottom: 1px solid #dde; background: #fff; }
+.list .li:hover { background: #fff6d8; }
+.list img { width: 96px; height: 64px; background: #ccd; }
+form.f label { display: block; margin: 10px 0 4px; }
+form.f input[type=text], form.f select, form.f input[type=date] { font: inherit; padding: 6px 8px; width: 280px; }
+.spa-view { min-height: 120px; }
+.sys { font-family: Verdana, Georgia, system-ui, sans-serif; }
+.sys h2 { font-family: Georgia, serif; }
+.sys code { font-family: Menlo, Consolas, monospace; }
+/* Real-site patterns. */
+#tick { margin-left: auto; font: 13px "LabMono", monospace; color: #9aa3c0; }
+.slow { transition: background-color 300ms ease, transform 300ms ease, box-shadow 300ms ease; }
+.slow:hover { background: #ffe1a8; transform: translateY(-3px); box-shadow: 0 8px 18px rgba(0,0,0,.2); }
+.cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+.lcard { position: relative; background: #fff; border-radius: 10px; padding: 14px; box-shadow: 0 1px 3px rgba(0,0,0,.12); transition: box-shadow 250ms ease; }
+.lcard:hover { box-shadow: 0 6px 16px rgba(0,0,0,.22); }
+.lcard a { display: block; width: max-content; color: #2346b8; }
+.lcard a::after { content: ""; position: absolute; inset: 0; }
+.ovf { height: 22px; width: 260px; line-height: 22px; background: #eef; cursor: pointer; }
+button.grow { transition: transform 200ms ease; }
+button.grow:hover { transform: scale(1.15); }
