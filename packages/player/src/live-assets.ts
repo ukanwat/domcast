@@ -267,12 +267,14 @@ export class LateAssets implements AssetTracker {
         }
       }
     }
-    // Layout before the stylesheets are in is not the page's: the fonts are judged after. The
-    // faces visible text uses are asked for first: the gate waits for those alone.
-    if (texts) return true;
+    // The faces visible text uses are asked for first: the gate waits for those alone. While
+    // stylesheets are on the way the layout is not yet the page's, so these are a best guess,
+    // made again as each one lands: asked for now, the fonts follow the last stylesheet on the
+    // link instead of starting a round trip after it.
     const shown = faces.length ? faces.filter(shownBy(visibleFonts(doc))) : [];
+    this.first.clear();
     for (const r of shown) for (const m of r.style.getPropertyValue("src").matchAll(REF)) if (!this.gone.has(m[0].slice(10))) this.first.add(m[0].slice(10));
-    return shown.length > 0;
+    return texts || shown.length > 0;
   }
 
   /** Fonts the gate waits for (see `holds`): asked for right after the stylesheet texts. */
