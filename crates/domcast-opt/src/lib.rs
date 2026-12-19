@@ -7,6 +7,7 @@ pub mod edit;
 pub mod font;
 pub mod optimize;
 pub mod patch;
+pub mod normalize;
 mod rewrite;
 
 pub use css::{
@@ -20,5 +21,5 @@ pub use optimize::{
 };
 pub use patch::{
     PII_PRESET, PatchOp, PatchOpts, PatchReport, PatchSpec, PiiFinding, PiiKind, patch, redact_pii,
-    verify_no_pii,
+    pattern_matches, verify_no_pii, verify_patterns,
 };

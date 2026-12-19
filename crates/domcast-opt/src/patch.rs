@@ -1,12 +1,13 @@
 use crate::optimize::collect_referenced_assets;
-use crate::rewrite::{Hit, Rewriter, Scope, in_range, rewrite_timeline};
+use crate::normalize;
+use crate::rewrite::{Hit, Key, Rewriter, Scope, in_range, rewrite_timeline};
 use domcast_format::{
     DcastArchive, DcastDocument, DcastError, DomNode, EventPayload, PtrEvent, Result,
     SelectorList,
 };
 use regex::{Captures, NoExpand, Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
 
 /// Declarative patch specification matching `patches.json` in `CLI-AND-API.md`.
@@ -101,6 +102,24 @@ impl TextMatcher {
         } else {
             Ok(TextMatcher::Literal(spec.to_string()))
         }
+    }
+
+    fn is_match(&self, text: &str) -> bool {
+        match self {
+            TextMatcher::Literal(lit) => !lit.is_empty() && text.contains(lit.as_str()),
+            TextMatcher::Regex(re) => re.is_match(text),
+            TextMatcher::Pii => {
+                EMAIL_RE.is_match(text)
+                    || JWT_RE.is_match(text)
+                    || API_KEY_RE.is_match(text)
+                    || CARD_CANDIDATE_RE.find_iter(text).any(|m| is_card_number(m.as_str()))
+            }
+        }
+    }
+
+    /// Whether the rule matches any normalised view of `text` (see [`crate::normalize`]).
+    fn matches_normalized(&self, text: &str) -> bool {
+        normalize::views(text).iter().any(|v| self.is_match(v))
     }
 
     fn replace_in(&self, text: &str, replacement: &str) -> (String, usize) {
@@ -284,9 +303,16 @@ fn replace_text(
         Some(s) => Scope::of_selector(doc, SelectorList::parse(s)?, range),
         None => Scope::All,
     };
+    // Pass A finds the matching fields without changing anything; pass B rewrites them.
+    let mut scan = ScanRw {
+        matcher,
+        fields: HashSet::new(),
+    };
+    rewrite_timeline(doc, &scope, &mut scan, range, false);
     let mut rw = ReplaceRw {
         matcher,
         with,
+        fields: scan.fields,
         count: 0,
     };
     rewrite_timeline(doc, &scope, &mut rw, range, false);
@@ -468,52 +494,126 @@ impl Rewriter for RedactRw<'_> {
     }
 }
 
+/// One field of one node: its text, one attribute, or its form value (the `value` attribute
+/// and the typed value are one field).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Field {
+    Text,
+    Attr(String),
+    Value,
+}
+
+fn attr_field(name: &str) -> Field {
+    if name.eq_ignore_ascii_case("value") {
+        Field::Value
+    } else {
+        Field::Attr(name.to_string())
+    }
+}
+
+/// Pass A of a text rule: every (node, field) whose normalised value matches at any moment.
+struct ScanRw<'a> {
+    matcher: &'a TextMatcher,
+    fields: HashSet<(Key, Field)>,
+}
+
+impl ScanRw<'_> {
+    fn see(&mut self, hit: Hit, field: Field, v: &str) {
+        if hit.inside && self.matcher.matches_normalized(v) {
+            self.fields.insert((hit.key, field));
+        }
+    }
+}
+
+impl Rewriter for ScanRw<'_> {
+    fn element(&mut self, hit: Hit, _tag: &str, attrs: &mut BTreeMap<String, String>) -> bool {
+        for (k, v) in attrs.iter() {
+            self.see(hit, attr_field(k), v);
+        }
+        true
+    }
+
+    fn text(&mut self, hit: Hit, text: &mut String) {
+        self.see(hit, Field::Text, text);
+    }
+
+    fn attr_change(&mut self, hit: Hit, name: &str, val: &mut Option<String>) -> bool {
+        if let Some(v) = val {
+            self.see(hit, attr_field(name), v);
+        }
+        true
+    }
+
+    fn input_value(&mut self, hit: Hit, val: &mut Option<String>) {
+        if let Some(v) = val {
+            self.see(hit, Field::Value, v);
+        }
+    }
+}
+
+/// Pass B of a text rule. A field that matched at any moment is rewritten at every moment:
+/// where a value contains the match literally, the match is replaced (keeping its context);
+/// any other value of that field (a keystroke prefix, an encoded copy, an earlier version) is
+/// replaced whole. Strings outside the DOM are rewritten the same way when they match.
 struct ReplaceRw<'a> {
     matcher: &'a TextMatcher,
     with: &'a str,
+    fields: HashSet<(Key, Field)>,
     count: usize,
 }
 
 impl ReplaceRw<'_> {
-    fn apply(&mut self, s: &mut String) {
+    /// Rewrites a value of a field that matched at some moment.
+    fn rewrite(&mut self, s: &mut String) {
+        if s.trim().is_empty() || s == self.with {
+            return;
+        }
         let (out, n) = self.matcher.replace_in(s, self.with);
-        if n > 0 {
+        if n > 0 && !self.matcher.matches_normalized(&out) {
             *s = out;
             self.count += n;
+        } else {
+            *s = self.with.to_string();
+            self.count += 1;
+        }
+    }
+
+    /// A string that is not a DOM field: rewritten when it matches itself.
+    fn apply(&mut self, s: &mut String) {
+        if self.matcher.matches_normalized(s) {
+            self.rewrite(s);
+        }
+    }
+
+    fn field(&mut self, hit: Hit, field: Field, s: &mut String) {
+        if hit.inside && self.fields.contains(&(hit.key, field)) {
+            self.rewrite(s);
         }
     }
 }
 
 impl Rewriter for ReplaceRw<'_> {
     fn element(&mut self, hit: Hit, _tag: &str, attrs: &mut BTreeMap<String, String>) -> bool {
-        if hit.inside {
-            for v in attrs.values_mut() {
-                self.apply(v);
-            }
+        for (k, v) in attrs.iter_mut() {
+            self.field(hit, attr_field(k), v);
         }
         true
     }
 
     fn text(&mut self, hit: Hit, text: &mut String) {
-        if hit.inside {
-            self.apply(text);
-        }
+        self.field(hit, Field::Text, text);
     }
 
-    fn attr_change(&mut self, hit: Hit, _name: &str, val: &mut Option<String>) -> bool {
-        if hit.inside
-            && let Some(v) = val.as_mut()
-        {
-            self.apply(v);
+    fn attr_change(&mut self, hit: Hit, name: &str, val: &mut Option<String>) -> bool {
+        if let Some(v) = val.as_mut() {
+            self.field(hit, attr_field(name), v);
         }
         true
     }
 
     fn input_value(&mut self, hit: Hit, val: &mut Option<String>) {
-        if hit.inside
-            && let Some(v) = val.as_mut()
-        {
-            self.apply(v);
+        if let Some(v) = val.as_mut() {
+            self.field(hit, Field::Value, v);
         }
     }
 
@@ -585,13 +685,15 @@ static API_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
 static CARD_CANDIDATE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(?:\d[ -]*?){13,19}\b").unwrap());
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Hash, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PiiKind {
     Email,
     Jwt,
     ApiKey,
     CreditCard,
+    /// A string still matching a text rule's own pattern (`verify_patterns`).
+    Pattern,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -603,73 +705,127 @@ pub struct PiiFinding {
     pub preview: String,
 }
 
-/// Scans every text node, attribute, input value, click label, console log, network event, and
-/// annotation for
-/// residual emails, JWTs, API keys (`sk-`, `ghp_`, `AKIA`), and Luhn-valid credit cards.
+/// Scans every string a recording carries (DOM text and attributes, form values, click labels,
+/// console and network traces, navigation, markers, page titles/URLs, annotations), in every
+/// normalised view ([`crate::normalize`]), for residual emails, JWTs, API keys (`sk-`, `ghp_`,
+/// `AKIA`), and Luhn-valid credit cards. Every state of the recording is made of these strings,
+/// so a clean scan means no state shows one.
 pub fn verify_no_pii(archive: &DcastArchive) -> Vec<PiiFinding> {
     let mut findings = Vec::new();
+    walk_strings(archive, &mut |t, node, loc, s| scan_str_pii(t, node, loc, s, &mut findings));
+    findings
+}
+
+/// Whether a text rule's `match` value matches any normalised view of `s`.
+pub fn pattern_matches(pattern: &str, s: &str) -> Result<bool> {
+    Ok(TextMatcher::compile(pattern)?.matches_normalized(s))
+}
+
+/// Like [`verify_no_pii`], for the `match` values of text rules (`re:/…/`, literals,
+/// `preset:pii`): reports every string whose normalised view still matches one of them.
+pub fn verify_patterns(archive: &DcastArchive, patterns: &[String]) -> Result<Vec<PiiFinding>> {
+    let matchers = patterns.iter().map(|p| TextMatcher::compile(p)).collect::<Result<Vec<_>>>()?;
+    let mut findings = Vec::new();
+    walk_strings(archive, &mut |t, node, loc, s| {
+        if matchers.iter().any(|m| m.matches_normalized(s)) {
+            findings.push(PiiFinding {
+                kind: PiiKind::Pattern,
+                location: loc.to_string(),
+                t_ms: t,
+                node_id: node,
+                preview: mask_preview(s),
+            });
+        }
+    });
+    Ok(findings)
+}
+
+/// Called with (time, node id, location, string) for every string a recording carries.
+type StringVisitor<'a> = dyn FnMut(u64, Option<u32>, &str, &str) + 'a;
+
+fn walk_strings(archive: &DcastArchive, f: &mut StringVisitor) {
     for ev in &archive.doc.events {
         match &ev.payload {
             EventPayload::Kf(kf) => {
-                scan_node_pii(ev.t, &kf.frame.tree, &mut findings);
+                walk_node(ev.t, &kf.frame.tree, f);
                 for inp in &kf.frame.inputs {
                     if let Some(v) = &inp.val {
-                        scan_str_pii(ev.t, Some(inp.id), "input.val", v, &mut findings);
+                        f(ev.t, Some(inp.id), "input.val", v);
                     }
                 }
             }
             EventPayload::Mut(m) => {
                 for add in &m.add {
-                    scan_node_pii(ev.t, &add.n, &mut findings);
+                    walk_node(ev.t, &add.n, f);
                 }
                 for (id, txt) in &m.txt {
-                    scan_str_pii(ev.t, Some(*id), "mut.txt", txt, &mut findings);
+                    f(ev.t, Some(*id), "mut.txt", txt);
                 }
                 for (id, name, val) in &m.attr {
                     if let Some(v) = val {
-                        scan_str_pii(ev.t, Some(*id), &format!("mut.attr[{name}]"), v, &mut findings);
+                        f(ev.t, Some(*id), &format!("mut.attr[{name}]"), v);
                     }
                 }
             }
             EventPayload::Inp(inp) => {
                 if let Some(v) = &inp.val {
-                    scan_str_pii(ev.t, Some(inp.id), "inp.val", v, &mut findings);
+                    f(ev.t, Some(inp.id), "inp.val", v);
                 }
             }
             EventPayload::Log(log) => {
-                scan_str_pii(ev.t, None, "console.log", &log.text, &mut findings);
+                f(ev.t, None, "console.log", &log.text);
             }
             EventPayload::Net(net) => {
-                scan_str_pii(ev.t, None, "net.url", &net.url, &mut findings);
+                f(ev.t, None, "net.url", &net.url);
                 if let Some(rb) = &net.req_body {
-                    scan_str_pii(ev.t, None, "net.reqBody", rb, &mut findings);
+                    f(ev.t, None, "net.reqBody", rb);
                 }
                 if let Some(rb) = &net.res_body {
-                    scan_str_pii(ev.t, None, "net.resBody", rb, &mut findings);
+                    f(ev.t, None, "net.resBody", rb);
                 }
             }
             EventPayload::Ptr(ptr) => {
                 if let Some(l) = &ptr.label {
-                    scan_str_pii(ev.t, ptr.id, "ptr.label", l, &mut findings);
+                    f(ev.t, ptr.id, "ptr.label", l);
                 }
                 if let Some(loc) = &ptr.loc {
                     for v in [Some(&loc.name), loc.label.as_ref(), loc.text.as_ref()].into_iter().flatten() {
-                        scan_str_pii(ev.t, ptr.id, "ptr.loc", v, &mut findings);
+                        f(ev.t, ptr.id, "ptr.loc", v);
                     }
                 }
             }
             _ => {}
         }
     }
-    for a in &archive.doc.annotations {
-        scan_str_pii(a.t, a.target.as_ref().and_then(|t| t.id), "annotation.text", &a.text, &mut findings);
+    for ev in &archive.doc.events {
+        match &ev.payload {
+            EventPayload::Nav(nav) => {
+                f(ev.t, None, "nav.url", &nav.url);
+                f(ev.t, None, "nav.title", &nav.title);
+            }
+            EventPayload::Mark(m) => {
+                if let Some(l) = &m.label {
+                    f(ev.t, m.id, "mark.label", l);
+                }
+            }
+            EventPayload::Kf(kf) => f(ev.t, None, "frame.title", &kf.frame.title),
+            _ => {}
+        }
     }
-    findings
+    for p in &archive.doc.meta.pages {
+        f(p.t, None, "meta.pages.url", &p.url);
+        f(p.t, None, "meta.pages.title", &p.title);
+    }
+    f(0, None, "meta.url", &archive.doc.meta.url);
+    f(0, None, "meta.title", &archive.doc.meta.title);
+    for a in &archive.doc.annotations {
+        f(a.t, a.target.as_ref().and_then(|t| t.id), "annotation.text", &a.text);
+    }
 }
 
-fn scan_node_pii(t_ms: u64, node: &DomNode, out: &mut Vec<PiiFinding>) {
+fn walk_node(t_ms: u64, node: &DomNode, f: &mut StringVisitor) {
     match node {
-        DomNode::Text { id, text } => scan_str_pii(t_ms, Some(*id), "dom.text", text, out),
+        DomNode::Text { id, text } => f(t_ms, Some(*id), "dom.text", text),
         DomNode::Element {
             id,
             attrs,
@@ -677,25 +833,42 @@ fn scan_node_pii(t_ms: u64, node: &DomNode, out: &mut Vec<PiiFinding>) {
             ..
         } => {
             for (k, v) in attrs {
-                scan_str_pii(t_ms, Some(*id), &format!("dom.attr[{k}]"), v, out);
+                f(t_ms, Some(*id), &format!("dom.attr[{k}]"), v);
             }
             for c in children {
-                scan_node_pii(t_ms, c, out);
+                walk_node(t_ms, c, f);
             }
         }
         DomNode::ShadowRoot { children, .. } => {
             for c in children {
-                scan_node_pii(t_ms, c, out);
+                walk_node(t_ms, c, f);
             }
         }
         DomNode::Frame { frame, .. } => {
-            scan_node_pii(t_ms, &frame.tree, out);
+            walk_node(t_ms, &frame.tree, f);
         }
         _ => {}
     }
 }
 
-fn scan_str_pii(
+fn scan_str_pii(t_ms: u64, node_id: Option<u32>, location: &str, text: &str, out: &mut Vec<PiiFinding>) {
+    let start = out.len();
+    for view in normalize::views(text) {
+        scan_view_pii(t_ms, node_id, location, &view, out);
+    }
+    // One finding per distinct match, whichever views revealed it.
+    let mut seen = HashSet::new();
+    let mut i = start;
+    while i < out.len() {
+        if seen.insert((out[i].kind, out[i].preview.clone())) {
+            i += 1;
+        } else {
+            out.remove(i);
+        }
+    }
+}
+
+fn scan_view_pii(
     t_ms: u64,
     node_id: Option<u32>,
     location: &str,

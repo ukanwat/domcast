@@ -177,3 +177,38 @@ fn mcp_exposes_diff_and_annotate() {
     assert!(doc.annotations.is_empty(), "removed by the last call");
     assert_eq!(replies[5]["result"]["structuredContent"]["removed"][0]["text"], "mail [REDACTED]");
 }
+
+#[test]
+fn verify_no_pii_sees_encoded_and_typed_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let tree = json!([1, "#doc", {}, [[3, "html", {}, [[5, "body", {}, [
+        [10, "a", {"href": "/login?prefill_email=jane.doe%40example.com"}, [[11, "#t", "Sign in"]]],
+        [12, "input", {"name": "full_name"}, []]
+    ]]]]]]);
+    let events: Vec<Value> = std::iter::once(json!([0, "kf", {"epoch": 0, "frame": {"url": "https://a.test/", "title": "R",
+        "vp": {"w": 800, "h": 600, "dpr": 1}, "scroll": [0, 0], "sheets": [], "tree": tree}}]))
+        .chain((1..="Jane Doe".len()).map(|n| json!([100 * n as u64, "inp", {"epoch": 0, "id": 12, "val": &"Jane Doe"[..n]}])))
+        .collect();
+    let doc: DcastDocument = serde_json::from_value(json!({
+        "v": 1,
+        "meta": {"createdAt": "2026-12-21T00:00:00Z", "generator": "t", "title": "R", "url": "https://a.test/",
+                 "viewport": {"w": 800, "h": 600, "dpr": 1}, "colorScheme": "light", "durationMs": 2000, "pages": []},
+        "assets": {}, "events": events
+    }))
+    .unwrap();
+    let input = dir.path().join("reg.dcast");
+    std::fs::write(&input, DcastArchive::new(doc).encode().unwrap()).unwrap();
+    let (input, out) = (input.to_str().unwrap(), dir.path().join("out.dcast"));
+    let out = out.to_str().unwrap();
+
+    // The percent-encoded email is found even with no text rule.
+    let (code, v) = run(&["patch", input, "-o", out, "--redact", "#none", "--verify-no-pii"]);
+    assert_eq!((code, v["error"]["code"].clone()), (6, json!("PII_DETECTED")), "{v}");
+    // With rules for both, every typed prefix and encoded copy goes, and verification (PII plus
+    // the run's own patterns, over every normalised view) passes.
+    let (code, _) = run(&["patch", input, "-o", out, "--redact-regex", r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "--redact-regex", "Jane Doe", "--verify-no-pii"]);
+    assert_eq!(code, 0);
+    let patched = DcastArchive::decode(&std::fs::read(out).unwrap()).unwrap();
+    let json = serde_json::to_string(&patched.doc).unwrap();
+    assert!(!json.contains("jane") && !json.contains("Jane") && !json.contains("%40"), "{json}");
+}

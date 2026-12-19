@@ -276,6 +276,8 @@ fn collect_tree(
 pub(crate) struct Hit {
     pub matched: bool,
     pub inside: bool,
+    /// The node's identity, for rules that track fields per node.
+    pub key: Key,
 }
 
 /// An op, applied to every representation of the nodes in its scope.
@@ -409,7 +411,7 @@ pub(crate) fn rewrite_timeline(
 }
 
 fn hit(scope: &Scope, key: Key) -> Hit {
-    Hit { matched: scope.matched(key), inside: scope.inside(key) }
+    Hit { matched: scope.matched(key), inside: scope.inside(key), key }
 }
 
 /// Rewrites one tree in place; false if its root is dropped.

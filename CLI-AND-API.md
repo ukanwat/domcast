@@ -119,11 +119,19 @@ and iframe documents inside are redacted whole. Asset bytes that nothing referen
 left out of the output file. Redaction is
 permanent: an element that matches during the range is erased everywhere it appears in the file.
 `--remove` drops matching elements and everything later added inside them. `--set-attr`
-sets the attribute on every representation of a matching element. Text rules without a selector
-(`--replace`, `--redact-regex`, and `preset:pii` as a match value, e.g. `--replace
-'preset:pii=[REDACTED]'`) also cover console and network traces, markers, page titles and URLs,
-stylesheets, and annotation text. `--verify-no-pii` scans DOM text and attributes, form values,
-click labels, traces and annotations.
+sets the attribute on every representation of a matching element. Text rules (`--replace`, `--redact-regex`, and `preset:pii` as a match value, e.g. `--replace
+'preset:pii=[REDACTED]'`) work per *field*: a node's text, each of its attributes, and its form
+value (the `value` attribute and the typed value are one field). If a rule matches a field at
+any moment, that field is rewritten at every moment: where a value contains the match it is
+replaced in place (keeping its context), and every other value of that field is replaced whole,
+so keystroke prefixes ("j", "ja", … "jane.doe@exam"), earlier versions and encoded copies go too.
+Without a selector, rules also cover console and network traces, markers, page titles and URLs,
+navigation, stylesheets and annotation text. Matching sees one normalised view of every string,
+shared with `--verify-no-pii`: the raw string, HTML character references decoded,
+percent-decoding (repeated, and with `+` as a space), and each path segment, query key/value and
+fragment of URL-shaped values. `--verify-no-pii` fails (exit 6) if any normalised view of any
+string in the file matches an email, JWT, API key or card number, or one of the run's own text
+patterns.
 
 **Declarative `patches.json` (for reproducible CI & agent edits):**
 ```json
