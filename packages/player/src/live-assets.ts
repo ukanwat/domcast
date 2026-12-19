@@ -123,6 +123,7 @@ export class LateAssets implements AssetTracker {
   }
 
   reset(): void {
+    this.first.clear();
     this.waiting.clear();
     this.waitingOf.clear();
     this.texts.clear();
@@ -178,6 +179,7 @@ export class LateAssets implements AssetTracker {
   /** An asset landed (the renderer's asset maps hold it). */
   arrived(hash: string): void {
     this.unasked.delete(hash);
+    this.first.delete(hash);
     const m = this.waiting.get(hash);
     if (!m) return;
     this.waiting.delete(hash);
@@ -198,6 +200,7 @@ export class LateAssets implements AssetTracker {
   unavailable(hash: string): void {
     this.gone.add(hash);
     this.unasked.delete(hash);
+    this.first.delete(hash);
     const m = this.waiting.get(hash);
     this.waiting.delete(hash);
     this.texts.delete(hash);
@@ -208,10 +211,11 @@ export class LateAssets implements AssetTracker {
     }
   }
 
-  /** Assets the shown state uses that are not here: stylesheet texts first, then the rest in
-   *  the order the state uses them (document order). */
+  /** Assets the shown state uses that are not here: stylesheet texts first, then the fonts of
+   *  the text in the viewport (the rest of the first paint), then the rest in the order the
+   *  state uses them (document order). */
   missing(): string[] {
-    return [...new Set([...this.texts, ...this.unasked, ...this.waiting.keys()])];
+    return [...new Set([...this.texts, ...this.first, ...this.unasked, ...this.waiting.keys()])];
   }
 
   /** The server cannot supply it (`MISSING`). */
@@ -258,9 +262,16 @@ export class LateAssets implements AssetTracker {
         }
       }
     }
-    // (Layout before the stylesheets are in is not the page's: the fonts are judged after.)
-    return texts || (faces.length > 0 && faces.some(shownBy(visibleFonts(doc))));
+    // Layout before the stylesheets are in is not the page's: the fonts are judged after. The
+    // faces visible text uses are asked for first: the gate waits for those alone.
+    if (texts) return true;
+    const shown = faces.length ? faces.filter(shownBy(visibleFonts(doc))) : [];
+    for (const r of shown) for (const m of r.style.getPropertyValue("src").matchAll(REF)) if (!this.gone.has(m[0].slice(10))) this.first.add(m[0].slice(10));
+    return shown.length > 0;
   }
+
+  /** Fonts the gate waits for (see `holds`): asked for right after the stylesheet texts. */
+  private first = new Set<string>();
 
   /** Refs the gate waits on that no write is waiting for (asked for with WANT). */
   private unasked = new Set<string>();

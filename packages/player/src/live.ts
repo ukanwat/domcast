@@ -267,14 +267,14 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     if (assetUrls.has(hash)) {
       // Sent again because we asked (WANT): whatever waits for it is redone.
       assets.arrived(hash);
-      if (gated()) requestAnimationFrame(() => requestAnimationFrame(styleGate));
+      if (gated()) gateSoon();
       return;
     }
     assetUrls.set(hash, URL.createObjectURL(blob));
     if (blob.type.startsWith("text/css")) cssTexts.set(hash, bytes ? new TextDecoder().decode(bytes) : await blob.text());
     assets.arrived(hash);
     landed();
-    if (gated()) requestAnimationFrame(() => requestAnimationFrame(styleGate));
+    if (gated()) gateSoon();
   };
 
   // Tells the server which missing assets the shown state uses, stylesheet texts first, then
@@ -304,6 +304,15 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     // Whatever the gate waits on is asked for (the server may not have sent it with the frame).
     if (gated() && !wantRaf) wantRaf = requestAnimationFrame(askWant);
   };
+  // Assets land in bursts: the gate (a style and layout pass of the new document) looks again
+  // once per frame, after the writes they redo.
+  let gateRaf = 0;
+  const gateSoon = (): void => {
+    gateRaf ||= requestAnimationFrame(() => requestAnimationFrame(() => {
+      gateRaf = 0;
+      styleGate();
+    }));
+  };
 
   // A frame is applied together with its render-blocking closure: the stylesheet texts it
   // sets and the fonts they use. Until those are here (or MISSING) it is held, and the frames
@@ -318,6 +327,8 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   const newKf = (seq: number): void => {
     if (seq > latestKf) {
       latestKf = seq;
+      // Pieces of a frame before it (the server dropped the rest: it is superseded) go too.
+      for (const k of parts.keys()) if (k < seq) parts.delete(k);
       landed();
     }
   };

@@ -37,8 +37,10 @@ window.ready=(async()=>{const p=await window.domcast.createPlayer(document.getEl
 const d=document.querySelector("#m iframe").contentDocument;const r={};
 await p.seek(2086);const img=d.querySelector("img[data-dc-video]");const cs=d.defaultView.getComputedStyle(img);
 r.videos=d.querySelectorAll("video").length;r.fit=cs.objectFit;r.radius=cs.borderTopLeftRadius;r.width=cs.width;r.seek=tenth(img,20);
-// Seeking back rebuilds the document: the image is a new element.
-await p.seek(1000);await p.playUntil(2832);await p.seek(2832);r.play=tenth(d.querySelector("img[data-dc-video]"),28);return r})();</script>`;
+// Seeking back rebuilds the document in a new iframe (paint holding): the image is a new element
+// in a new document. Reading the first document showed its last playing frame (tenths 30/31).
+await p.seek(1000);await p.playUntil(2832);await p.seek(2832);
+const d2=[...document.querySelectorAll("#m iframe")].pop().contentDocument;r.play=tenth(d2.querySelector("img[data-dc-video]"),28);return r})();</script>`;
 const server = http.createServer((q, r) => {
   if (q.url === "/") return r.writeHead(200, { "content-type": "text/html" }).end(page);
   if (q.url === "/f.dcast") return r.end(fs.readFileSync(file));
