@@ -322,9 +322,10 @@ export async function createPlayer(
 
   const updateLayout = (): void => {
     const vp = renderer.getViewport();
-    const box = stageEl.getBoundingClientRect();
-    const cw = box.width || stageEl.clientWidth || vp.w;
-    const ch = box.height || stageEl.clientHeight || vp.h;
+    // Fit to the stage's layout size, not its on-screen box: a CSS transform on the stage or an
+    // ancestor (a zoom, a scaled slide) already scales the replay, and must not count twice.
+    const cw = stageEl.clientWidth || stageEl.getBoundingClientRect().width || vp.w;
+    const ch = stageEl.clientHeight || stageEl.getBoundingClientRect().height || vp.h;
     transform = computeFitTransform(cw, ch, vp.w, vp.h, fit);
     renderer.iframe.style.transform =
       `translate(${transform.offsetX}px, ${transform.offsetY}px) scale(${transform.scale})`;
