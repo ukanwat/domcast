@@ -99,38 +99,6 @@ rec astro-v7 https://docs.astro.build/en/getting-started/ still
     .map(({ op, a_id, b_id, path }) => ({ op, a_id, b_id, path }));
   process.stdout.write(JSON.stringify({ summary: d.summary, changes }));' >"$out/astro.diff.json"
 
-# 5. A bug report: a real failed request, captured with --trace; its moments go next to it.
-rec vercel https://vercel.com/pricing pricing --trace
-# End on the searched feature table, before the closing scroll.
-"$domcast" edit "$out/vercel.dcast" --in-place --trim 0s..6.0s --force --json >/dev/null
-"$domcast" inspect "$out/vercel.dcast" --json | node -e '
-  const d = JSON.parse(require("fs").readFileSync(0));
-  const marks = [...d.failed_network.map((n) => ({ ms: n.t_ms, kind: "err", label: `${n.method} ${new URL(n.url).pathname} → ${n.status}` })),
-    ...d.console_errors.map((c) => ({ ms: c.t_ms, kind: "err", label: String(c.text).slice(0, 60) })),
-    ...d.clicks.map((c) => ({ ms: c.t_ms, kind: "step", label: c.label || c.selector }))];
-  process.stdout.write(JSON.stringify(marks));' >"$out/vercel.marks.json"
-
-# 6. WebGL as pixel tiles. Headless Chrome has no GPU, so render with SwiftShader, and let the
-#    model load before recording.
-port=9334
-profile="$(mktemp -d)"
-"$chrome" --headless=new ${CHROME_NO_SANDBOX:+--no-sandbox} --remote-debugging-port=$port --user-data-dir="$profile" \
-  --window-size=800,500 --use-angle=swiftshader --enable-unsafe-swiftshader --hide-scrollbars --no-first-run \
-  https://threejs.org/examples/webgl_animation_keyframes.html >/dev/null 2>&1 &
-chrome_pid=$!
-sleep 25
-"$domcast" rec "$out/tokyo.dcast" --cdp $port --target three --viewport 800x500 --duration 5s --opt --force --json >/dev/null
-kill $chrome_pid 2>/dev/null || true
-
-# What the explanatory sections show, all about the agent run: its inspect output, one moment
-# frozen as static HTML, and the same run as an MP4 (the page compares their sizes honestly).
-"$domcast" inspect "$out/stripe.dcast" >"$out/stripe.inspect.txt"
-"$domcast" inspect "$out/stripe.dcast" --json >"$out/stripe.inspect.json"
-"$domcast" export "$out/stripe.dcast" --at 7.5s -o "$out/stripe.frozen.html" --force --json >/dev/null
-"$domcast" export "$out/stripe.dcast" -o "$out/stripe.mp4" --fps 30 --force --json >/dev/null
-"$domcast" verify "$out/stripe.dcast" --browser --player "$assets/player.min.js" >"$out/stripe.verify.txt" 2>&1
-for f in demo demo.patched bun.v16 vercel signup.redacted astro-v7; do "$domcast" inspect "$out/$f.dcast" >"$out/$f.inspect.txt"; done  # "view source" links
-
 # 7. The README GIF: a tiny local app, rendered from its recording by domcast itself.
 python3 -m http.server 8731 --bind 127.0.0.1 --directory "$here/todo-app" >/dev/null 2>&1 &
 server=$!

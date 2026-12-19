@@ -113,16 +113,58 @@ export function attachStudio(el: HTMLElement & { player: DomcastPlayer | null },
     stage.style.transform = c.z === 1 ? "" : `translate(${tx.toFixed(2)}px,${ty.toFixed(2)}px) scale(${c.z.toFixed(4)})`;
   };
 
-  // Pointer: follows the recorded position with a critically damped spring, so sparse samples
-  // read as one continuous movement; time jumps (seek, loop) snap instead of sliding.
+  // Pointer: a pure function of playback time, drawn from the recording's own pointer samples
+  // (doc().events "ptr"). Between two samples it follows a centripetal Catmull-Rom curve through
+  // the neighbouring samples with eased timing, so sparse or bursty samples read as one smooth
+  // movement; a long pause holds still and the move happens in its last 450 ms. Seeking lands on
+  // the exact position, so there are no jumps to smooth over. Falls back to cursor() if the player
+  // doesn't expose doc().
+  type S = { t: number; x: number; y: number; down: boolean };
+  const samples: S[] = [];
+  {
+    const d = (p as unknown as { doc?: () => { events: [number, string, any][] } }).doc?.();
+    let down = false;
+    for (const ev of d?.events || []) {
+      if (ev[1] !== "ptr") continue;
+      const q = ev[2];
+      if (q.k === "d") down = true;
+      if (q.k === "u" || q.k === "c") down = false;
+      const last = samples[samples.length - 1];
+      if (last && ev[0] - last.t < 4) { last.x = q.x; last.y = q.y; last.down = down; continue; }
+      samples.push({ t: ev[0], x: q.x, y: q.y, down });
+    }
+  }
+  const smooth = (u: number) => u * u * (3 - 2 * u);
+  const cr = (p0: number, p1: number, p2: number, p3: number, u: number) => {
+    const u2 = u * u, u3 = u2 * u;
+    return 0.5 * (2 * p1 + (-p0 + p2) * u + (2 * p0 - 5 * p1 + 4 * p2 - p3) * u2 + (-p0 + 3 * p1 - 3 * p2 + p3) * u3);
+  };
+  const at = (t: number): { x: number; y: number; down: boolean } | null => {
+    if (!samples.length) {
+      const c = p.cursor();
+      return c.x || c.y ? { x: c.x, y: c.y, down: c.down } : null;
+    }
+    if (t < samples[0].t) return null;
+    let lo = 0, hi = samples.length - 1;
+    while (lo < hi) { const m = (lo + hi + 1) >> 1; if (samples[m].t <= t) lo = m; else hi = m - 1; }
+    const a = samples[lo], b = samples[lo + 1];
+    if (!b) return a;
+    const span = b.t - a.t, move = Math.min(span, 450);
+    const u0 = (t - (b.t - move)) / move;
+    if (u0 <= 0) return a;
+    const u = smooth(Math.min(1, u0));
+    const a0 = samples[lo - 1] || a, b1 = samples[lo + 2] || b;
+    return { x: cr(a0.x, a.x, b.x, b1.x, u), y: cr(a0.y, a.y, b.y, b1.y, u), down: a.down };
+  };
   let cursorEl: HTMLDivElement | null = null;
-  let pos = { x: -100, y: -100 }, vel = { x: 0, y: 0 }, lastMs = -1, lastWall = 0, raf = 0;
-  // Map the recorded pointer (viewport px) with our own, untransformed fit: cursor().screen is
-  // measured from the stage's on-screen box, which already includes the zoom transform, and the
-  // pointer is drawn inside that transformed stage, so using it would scale twice.
-  const target = () => {
-    const c = p.cursor(), f = fit();
-    return { x: f.ox + c.x * f.s, y: f.oy + c.y * f.s, down: c.down, seen: c.x !== 0 || c.y !== 0 };
+  const draw = (ms: number) => {
+    if (!cursorEl) return;
+    const c = at(ms);
+    if (!c) { cursorEl.style.opacity = "0"; return; }
+    const f = fit();
+    cursorEl.style.transform = `translate(${(f.ox + c.x * f.s).toFixed(2)}px,${(f.oy + c.y * f.s).toFixed(2)}px)`;
+    cursorEl.classList.toggle("down", c.down);
+    cursorEl.style.opacity = "1";
   };
   if (opts.cursor !== false) {
     cursorEl = document.createElement("div");
@@ -130,34 +172,10 @@ export function attachStudio(el: HTMLElement & { player: DomcastPlayer | null },
     cursorEl.innerHTML = ARROW;
     cursorEl.style.opacity = "0";
     stage.append(cursorEl);
-    const step = (wall: number) => {
-      raf = requestAnimationFrame(step);
-      const tg = target();
-      const dt = Math.min(0.05, (wall - (lastWall || wall)) / 1000);
-      lastWall = wall;
-      if (reduce || pos.x < -50) { pos = { x: tg.x, y: tg.y }; vel = { x: 0, y: 0 }; }
-      else {
-        const w = 2 * Math.PI * 4.2; // ~240 ms settle
-        for (const a of ["x", "y"] as const) {
-          const acc = w * w * (tg[a] - pos[a]) - 2 * w * vel[a];
-          vel[a] += acc * dt;
-          pos[a] += vel[a] * dt;
-        }
-      }
-      cursorEl!.style.transform = `translate(${pos.x.toFixed(1)}px,${pos.y.toFixed(1)}px)`;
-      cursorEl!.classList.toggle("down", tg.down);
-      cursorEl!.style.opacity = tg.seen ? "1" : "0";
-    };
-    raf = requestAnimationFrame(step);
   }
 
   const offFrame = p.onFrame((ms) => {
-    if (lastMs >= 0 && Math.abs(ms - lastMs) > 400) {
-      const tg = target();
-      pos = { x: tg.x, y: tg.y };
-      vel = { x: 0, y: 0 };
-    }
-    lastMs = ms;
+    draw(ms);
     applyCamera(ms);
   });
   const offClick = opts.cursor === false ? () => {} : p.on("click", (e) => {
@@ -172,7 +190,6 @@ export function attachStudio(el: HTMLElement & { player: DomcastPlayer | null },
   applyCamera(0);
 
   return () => {
-    cancelAnimationFrame(raf);
     offFrame();
     offClick();
     cursorEl?.remove();

@@ -7,20 +7,15 @@ const { chromium } = require(require.resolve("playwright", { paths: [path.join(_
 const { execFileSync } = require("node:child_process");
 const B = process.env.DOMCAST;
 const [port, out] = process.argv.slice(2);
-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const { wait, clickAt: moveClick, moveTo } = require("./pointer.cjs");
 const dc = (...a) => execFileSync(B, a, { env: { ...process.env, CHROME_NO_SANDBOX: "1" } }).toString();
-async function moveClick(page, x, y) {
-  await page.mouse.move(x, y, { steps: 22 });
-  await wait(250);
-  await page.mouse.down(); await page.mouse.up();
-}
 (async () => {
   const br = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
   const page = br.contexts()[0].pages()[0];
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto("https://resend.com/pricing", { waitUntil: "networkidle" });
   await wait(1200);
-  await page.mouse.move(640, 220);
+  await moveTo(page, 640, 220);
   dc("start", "--cdp", port, "--session", "demo", "--viewport", "1280x800", "--json", "-f");
   await wait(1200);
   const tab = await page.getByRole("tab", { name: "Marketing emails" }).boundingBox();
