@@ -109,6 +109,21 @@ sleep 1
 "$domcast" rec "$out/todo.dcast" "http://127.0.0.1:8731/" --viewport 1000x640 --opt --force --json -- node "$here/drive.cjs" todo >/dev/null
 "$domcast" export "$out/todo.dcast" -o "$root/docs/media/demo.gif" --fps 12 --size 800x512 --force --json >/dev/null
 
+# Every shipped file is optimized, including the ones patch and edit wrote (opt never makes a file
+# bigger, and a second pass changes nothing).
+for f in "$out"/*.dcast; do
+  "$domcast" opt "$f" --in-place --force --json >/dev/null
+done
+
+# What the explanatory sections show, all about the agent run: its inspect output, one moment
+# frozen as static HTML, and the same run as an MP4 (the page compares their sizes honestly).
+"$domcast" inspect "$out/stripe.dcast" >"$out/stripe.inspect.txt"
+"$domcast" inspect "$out/stripe.dcast" --json >"$out/stripe.inspect.json"
+"$domcast" export "$out/stripe.dcast" --at 7.5s -o "$out/stripe.frozen.html" --force --json >/dev/null
+"$domcast" export "$out/stripe.dcast" -o "$out/stripe.mp4" --fps 30 --force --json >/dev/null
+(cd "$out" && "$domcast" verify stripe.dcast --browser --player "$assets/player.min.js" >stripe.verify.txt 2>&1)  # names the file, not this machine's path
+for f in demo demo.patched bun.v16 signup.redacted astro-v7; do "$domcast" inspect "$out/$f.dcast" >"$out/$f.inspect.txt"; done  # "view source" links
+
 # Every shipped file replays cleanly with the player the site ships.
 for f in "$out"/*.dcast; do
   "$domcast" verify "$f" --browser --player "$assets/player.min.js" --json >/dev/null || { echo "verify failed: $f" >&2; exit 1; }
