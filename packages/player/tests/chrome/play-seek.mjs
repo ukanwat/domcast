@@ -29,8 +29,9 @@ const snap = (d) => {
     if (n.nodeType === 9) {
       out.push(pad + "#doc scroll=" + n.defaultView.scrollX + "," + n.defaultView.scrollY);
       // Focus is state: the focused element (and whether it shows a ring), and the document's own.
-      const fe = n.querySelector(".dc-focus"), ae = n.activeElement;
-      out.push(pad + "#focus " + (fe ? fe.localName + "#" + fe.id + " fv=" + fe.classList.contains("dc-focus-visible") + " within=" + n.querySelectorAll(".dc-focus-within").length : "none") + " active=" + (ae ? ae.localName : "none"));
+      // Hover and the pressed element are state too: every element's data-dc-s is compared below.
+      const fe = n.querySelector("[data-dc-s~=focus]"), ae = n.activeElement;
+      out.push(pad + "#focus " + (fe ? fe.localName + "#" + fe.id + " fv=" + fe.matches("[data-dc-s~=focus-visible]") + " within=" + n.querySelectorAll("[data-dc-s~=focus-within]").length : "none") + " active=" + (ae ? ae.localName : "none"));
     }
     if (n.nodeType === 1) {
       const a = [...n.attributes].map((x) => x.name + "=" + JSON.stringify(x.value)).sort().join(" ");
@@ -72,7 +73,9 @@ for (let i = 1; i <= ${SAMPLES}; i++) {
 
 // Plus recordings of what real ones may hold: a scroll-driven animation, focus changes.
 // tests/fixtures/focus-take.dcast: a real take whose focus moves in a ptr with no id or x/y.
-const synthetic = [["scroll-timeline", scrollTimelineFile()], ["focus", focusFile()], ["focus-take.dcast", fs.readFileSync(path.join(here, "../fixtures/focus-take.dcast"))]];
+const synthetic = [["scroll-timeline", scrollTimelineFile()], ["focus", focusFile()], ["focus-take.dcast", fs.readFileSync(path.join(here, "../fixtures/focus-take.dcast"))],
+  // REVIEW-V1 M4: hover across a keyframe and a recorded class write (compared via data-dc-s).
+  ...["hoverkf.dcast", "hoverclass.dcast"].map((n) => [n, fs.readFileSync(path.join(here, "../fixtures", n))])];
 for (const [name, file] of [...files.map((f) => [path.basename(f), fs.readFileSync(f)]), ...synthetic]) {
   const { result } = await run({ file, body });
   expect(`play-seek ${name}`, result, { diffs: [] });

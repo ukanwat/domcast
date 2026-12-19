@@ -81,17 +81,23 @@ ${body}
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const url = `http://127.0.0.1:${server.address().port}/page.html`;
+  // Resolves to Chrome's exit code and the end of its stderr (why it gave no result, if so).
   const chrome = (extra) =>
     new Promise((resolve, reject) => {
       const args = ["--headless=new", "--disable-gpu", "--no-first-run", "--hide-scrollbars", `--user-data-dir=${tmp}/prof`, "--timeout=60000", `--window-size=${size[0]},${size[1]}`, ...extra, url];
       if (process.env.CHROME_NO_SANDBOX) args.unshift("--no-sandbox");
-      const cp = spawn(CHROME, args, { stdio: "ignore" });
+      const cp = spawn(CHROME, args, { stdio: ["ignore", "ignore", "pipe"] });
+      let err = "";
+      cp.stderr.on("data", (d) => (err = (err + d).slice(-4000)));
       cp.on("error", reject);
-      cp.on("close", resolve);
+      cp.on("close", (code, signal) => resolve({ code, signal, err }));
     });
   try {
-    await chrome(["--dump-dom"]);
-    if (!result) throw new Error("page posted no result");
+    const ran = await chrome(["--dump-dom"]);
+    if (!result) {
+      const why = ran.code !== 0 || ran.signal ? `Chrome exited with ${ran.signal || `code ${ran.code}`}` : "Chrome exited normally";
+      throw new Error(`page posted no result (${why}${process.env.CHROME_NO_SANDBOX ? "" : "; inside a sandbox set CHROME_NO_SANDBOX=1"}). Chrome stderr:\n${ran.err.trim().split("\n").slice(-15).join("\n")}`);
+    }
     const first = result;
     if (png) {
       result = undefined;

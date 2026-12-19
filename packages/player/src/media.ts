@@ -30,7 +30,8 @@ export interface MediaHost {
 
 export interface MediaExt {
   sync(ms: number, playing: boolean, rate: number, muted: boolean): void;
-  /** Resolves when every visible pixel element shows its frame for the last synced time. */
+  /** Resolves when every pixel element and video the last sync touched shows its frame for that
+   *  time; rejects (`nodes`: their ids) if any can't be shown. Never on a timer. */
   settled(): Promise<void>;
   destroy(): void;
 }
@@ -70,16 +71,19 @@ const HAS_CODEC = typeof VideoDecoder !== "undefined" && typeof OffscreenCanvas 
 const AHEAD = 3;
 
 type CodecIn = { id: number; frames?: Array<{ key?: boolean; codec?: string; data?: ArrayBuffer }>; idx?: number };
-type CodecOut = { id: number; idx?: number; blob?: Blob; err?: string; retry?: boolean };
+type CodecOut = { id: number; idx?: number; blob?: Blob; err?: string };
 
 /**
  * Decodes tile tracks and encodes the requested frames as PNG. Self-contained (it runs as a
  * Worker's whole source): `post` sends results, the returned function takes requests.
  * Software decoding is preferred: it gives the same pixels on every machine, and hardware
- * decoders reject some streams (e.g. Chrome's macOS VP9 path fails on a 120x40 tile).
+ * decoders reject some streams (e.g. Chrome's macOS VP9 path fails on a 120x40 tile). A software
+ * decoder outputs each frame as it is decoded; a hardware one may hold the last frame until more
+ * input, so with one each request ends with a flush, which emits every frame decoded (the next
+ * chunk must then be a key frame). Either way a request ends in its frame or an error.
  */
 function tileCodec(post: (m: CodecOut) => void): (m: CodecIn) => void {
-  type Track = { frames: NonNullable<CodecIn["frames"]>; dec?: VideoDecoder; codec: string; at: number; out: VideoFrame[]; wake?: () => void; q: number[]; busy?: boolean; failed?: string };
+  type Track = { frames: NonNullable<CodecIn["frames"]>; dec?: VideoDecoder; codec: string; sw?: boolean; at: number; out: VideoFrame[]; wake?: () => void; q: number[]; busy?: boolean; failed?: string };
   const tracks = new Map<number, Track>();
   const frameOf = async (tr: Track, idx: number): Promise<VideoFrame | undefined> => {
     for (;;) {
@@ -90,14 +94,9 @@ function tileCodec(post: (m: CodecOut) => void): (m: CodecIn) => void {
         vf.close();
         continue;
       }
-      // A decode can take a while (a large tile, software decoding). Some decoders hold the last
-      // frame until more input: if nothing comes, flush (the next chunk must then be a key frame).
-      if (!(await new Promise<boolean>((r) => { tr.wake = () => r(true); setTimeout(() => r(false), 2000); }))) {
-        if (tr.failed || tr.dec?.state !== "configured") return;
-        await tr.dec.flush();
-        tr.at = -2;
-        if (!tr.out.length) return;
-      }
+      // Flushed: every frame is out, and this one is not among them.
+      if (!tr.sw) return;
+      await new Promise<void>((r) => (tr.wake = r));
     }
   };
   const run = async (id: number, tr: Track): Promise<void> => {
@@ -118,20 +117,19 @@ function tileCodec(post: (m: CodecOut) => void): (m: CodecIn) => void {
           if (f.key && f.codec && f.codec !== tr.codec) {
             tr.codec = f.codec;
             const sw: VideoDecoderConfig = { codec: f.codec, optimizeForLatency: true, hardwareAcceleration: "prefer-software" };
-            tr.dec.configure((await VideoDecoder.isConfigSupported(sw).catch(() => ({ supported: false }))).supported ? sw : { codec: f.codec, optimizeForLatency: true });
+            tr.sw = !!(await VideoDecoder.isConfigSupported(sw).catch(() => ({ supported: false }))).supported;
+            tr.dec.configure(tr.sw ? sw : { codec: f.codec, optimizeForLatency: true });
           }
           if (tr.codec && f.data) tr.dec.decode(new EncodedVideoChunk({ type: f.key ? "key" : "delta", timestamp: i, data: f.data }));
         }
         tr.at = idx;
+        if (!tr.sw) {
+          await tr.dec.flush();
+          tr.at = -2;
+        }
         const vf = await frameOf(tr, idx);
         if (tr.failed) throw new Error(tr.failed);
-        if (!vf) {
-          // No frame yet and no error: start over from the key frame when it is asked again.
-          tr.dec?.close();
-          tr.dec = undefined;
-          post({ id, idx, retry: true });
-          continue;
-        }
+        if (!vf) throw new Error("the decoder gave no frame");
         const c = new OffscreenCanvas(vf.displayWidth, vf.displayHeight);
         c.getContext("2d")!.drawImage(vf, 0, 0);
         vf.close();
@@ -241,6 +239,9 @@ class PixelTrack {
   private el: Element | null = null;
   private sent: Promise<void> | null = null;
   private broken = "";
+  /** Frames that could not be shown (a placeholder stands in), and who waits for the frame. */
+  private bad = new Set<number>();
+  private waiters: Array<() => void> = [];
 
   constructor(
     private readonly host: MediaHost,
@@ -271,6 +272,8 @@ class PixelTrack {
       return;
     }
     const why = f.drm ? "Protected video (DRM): not recorded" : !HAS_CODEC ? "Video tile needs WebCodecs" : this.broken;
+    // Protected media is recorded as such (no pixels exist); the others are this player's failure.
+    if (why && !f.drm) this.bad.add(idx);
     if (why) return void this.placeholder(why, idx);
     this.sent ??= Promise.all(
       this.frames.map(async (fr) => {
@@ -284,8 +287,8 @@ class PixelTrack {
   /** A codec result for this track. */
   result(m: CodecOut): void {
     if (m.idx === undefined) return;
-    if (m.retry) return void this.asked.delete(m.idx);
     if (m.blob) return void this.decoded(m.idx, URL.createObjectURL(m.blob));
+    this.bad.add(m.idx);
     // Never a silently empty element: say so, and show it in the element's box.
     this.broken = "Video tile could not be decoded";
     console.error(`domcast: pixel tile of node ${this.id} failed to decode: ${m.err}`);
@@ -296,7 +299,7 @@ class PixelTrack {
   private async decoded(idx: number, url: string): Promise<void> {
     const im = new Image();
     im.src = url;
-    await im.decode?.().catch(() => {});
+    await im.decode?.().catch(() => this.bad.add(idx));
     this.ready.set(idx, url);
     // Keep the frames around the playhead; free the rest.
     for (const [i, u] of this.ready) {
@@ -311,6 +314,9 @@ class PixelTrack {
       paint(this.el, url);
       this.shown = idx;
     }
+    const w = this.waiters;
+    this.waiters = [];
+    for (const f of w) f();
   }
 
   private async placeholder(text: string, idx: number): Promise<void> {
@@ -328,8 +334,12 @@ class PixelTrack {
     await this.decoded(idx, URL.createObjectURL(await c.convertToBlob()));
   }
 
-  settled(): boolean {
-    return this.want < 0 || !this.el || this.shown === this.want;
+  /** Resolves once the wanted frame is shown: true, or false if it could not be. */
+  settled(): Promise<boolean> {
+    return new Promise((res) => {
+      const c = (): unknown => (this.want < 0 || !this.el || this.shown === this.want ? res(!this.bad.has(this.want)) : this.waiters.push(c));
+      c();
+    });
   }
 
   destroy(): void {
@@ -338,7 +348,7 @@ class PixelTrack {
   }
 }
 
-type Host = { v: HTMLVideoElement; el: HTMLElement; at: number; busy: boolean; url?: string };
+type Host = { v: HTMLVideoElement; el: HTMLElement; at: number; busy: boolean; url?: string; bad?: boolean; wake?: () => void };
 
 export function create(host: MediaHost): MediaExt {
   const tiles = new Map<string, PixelTrack>();
@@ -369,6 +379,8 @@ export function create(host: MediaHost): MediaExt {
   };
   /** Host-side players of replayed videos, their image, and the frame it shows. */
   const hosts = new Map<string, Host>();
+  /** What the last sync showed: pixel tracks and host videos (by node id). */
+  const touched = new Map<PixelTrack | Host, number>();
   const running = new Map<string, Animation>();
   const addTrans = (epoch: number, list: Transition[] | undefined): void => {
     let m = trans.get(epoch);
@@ -474,14 +486,39 @@ export function create(host: MediaHost): MediaExt {
       if (h.url) URL.revokeObjectURL(h.url);
       h.url = url;
       h.at = at;
+    } catch {
+      h.bad = true;
     } finally {
       h.busy = false;
+      h.wake?.();
     }
   };
+
+  /** A host video's frame for the synced time is on its image: true, or false if it can't be.
+   *  Woken by the video's own events and by each frame shown. */
+  const hostSettled = (h: Host): Promise<boolean> =>
+    new Promise((res) => {
+      const v = h.v;
+      const evs = ["seeked", "loadeddata", "error"];
+      const end = (ok: boolean): void => {
+        for (const e of evs) v.removeEventListener(e, check);
+        h.wake = undefined;
+        res(ok);
+      };
+      const check = (): void => {
+        if (h.bad || v.error) return end(false);
+        if (!v.seeking && v.readyState >= 2 && v.currentTime === h.at && h.el.getAttribute("src") === h.url) return end(true);
+        void frame(h);
+      };
+      for (const e of evs) v.addEventListener(e, check);
+      h.wake = check;
+      check();
+    });
 
   return {
     sync(ms, playing, rate, muted) {
       index();
+      touched.clear();
       const k = lastAt(kfs, ms);
       if (k < 0) return;
       const epoch = kfs[k].epoch;
@@ -494,7 +531,10 @@ export function create(host: MediaHost): MediaExt {
         // The first capture lands a few frames after the keyframe that made the element a
         // target; until then it is the best (and only) knowledge of its pixels.
         const idx = lastAt(tr.frames, ms);
-        if (el && el.nodeType === 1 && (idx >= 0 || tr.frames[0].tile)) tr.show(el as Element, Math.max(0, idx), playing);
+        if (el && el.nodeType === 1 && (idx >= 0 || tr.frames[0].tile)) {
+          tr.show(el as Element, Math.max(0, idx), playing);
+          touched.set(tr, id);
+        }
       }
       // CSS animations: timed from their record at t (the player timed every animation from the
       // timeline before this; a recorded one runs from its engine start and rate). Only one on
@@ -569,24 +609,18 @@ export function create(host: MediaHost): MediaExt {
         }
         h.el = el;
         syncMedia(h.v, s, ms, playing, rate, muted);
+        touched.set(h, id);
         void frame(h);
       }
     },
-    settled() {
-      return new Promise<void>((resolve) => {
-        const start = performance.now();
-        const poll = (): void => {
-          let done = true;
-          for (const tr of tiles.values()) if (!tr.settled()) done = false;
-          for (const h of hosts.values()) {
-            void frame(h);
-            if (h.v.seeking || (h.v.readyState >= 2 && h.v.currentTime !== h.at)) done = false;
-          }
-          if (done || performance.now() - start > 5000) resolve();
-          else setTimeout(poll, 10);
-        };
-        poll();
-      });
+    async settled() {
+      const failed: number[] = [];
+      await Promise.all(
+        [...touched].map(async ([x, id]) => {
+          if (!(await (x instanceof PixelTrack ? x.settled() : hostSettled(x)))) failed.push(id);
+        }),
+      );
+      if (failed.length) throw Object.assign(new Error(`domcast: nodes ${failed.join(", ")} could not be painted`), { nodes: failed });
     },
     destroy() {
       for (const h of hosts.values()) {

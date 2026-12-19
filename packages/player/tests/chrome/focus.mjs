@@ -12,7 +12,7 @@ import { expect, run } from "./harness.mjs";
 const ts = Object.keys(focusWant).map(Number);
 const { result } = await run({
   file: focusFile(),
-  body: `const fo=(d)=>[...d.querySelectorAll(".dc-focus,.dc-focus-visible")].map((e)=>e.id+(e.classList.contains("dc-focus-visible")?"+fv":"")).join(" ");
+  body: `const fo=(d)=>[...d.querySelectorAll("[data-dc-s~=focus],[data-dc-s~=focus-visible]")].map((e)=>e.id+(e.matches("[data-dc-s~=focus-visible]")?"+fv":"")).join(" ");
 const mk=async()=>{const div=document.createElement("div");div.style.cssText="width:800px;height:500px";document.body.appendChild(div);const q=await window.domcast.createPlayer(div,{src:b});return [q,div.querySelector("iframe")];};
 r.play={};r.seek={};r.forward={};r.cold={};
 await p.seek(0);
@@ -30,7 +30,7 @@ const takeTs = [2112, 3000, 3200, 3760, 5151];
 const tk = await run({
   file: take,
   size: [1280, 800],
-  body: `const fo=(d)=>[...d.querySelectorAll(".dc-focus,.dc-focus-visible")].map((e)=>e.id+(e.classList.contains("dc-focus-visible")?"+fv":"")).join(" ");
+  body: `const fo=(d)=>[...d.querySelectorAll("[data-dc-s~=focus],[data-dc-s~=focus-visible]")].map((e)=>e.id+(e.matches("[data-dc-s~=focus-visible]")?"+fv":"")).join(" ");
 const mk=async()=>{const div=document.createElement("div");div.style.cssText="width:1280px;height:800px";document.body.appendChild(div);const q=await window.domcast.createPlayer(div,{src:b,fit:"none"});return [q,div.querySelector("iframe")];};
 r.play={};r.cold={};
 for(const t of ${JSON.stringify(takeTs)}){await p.playUntil(t);r.play[t]=fo(f.contentDocument);}

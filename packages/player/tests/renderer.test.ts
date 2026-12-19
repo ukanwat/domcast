@@ -310,11 +310,9 @@ describe("DcastRenderer & deterministic seek()", () => {
     // Top-layer dialog
     expect(idoc.getElementById("modal")?.hasAttribute("open")).toBe(true);
 
-    // Pointer hover/focus/active classes
+    // Pointer hover/focus/active state (in data-dc-s, outside the recorded class)
     const btn = idoc.getElementById("btn")!;
-    expect(btn.classList.contains("dc-hover")).toBe(true);
-    expect(btn.classList.contains("dc-focus")).toBe(true);
-    expect(btn.classList.contains("dc-active")).toBe(true);
+    expect(btn.matches("[data-dc-s~=hover][data-dc-s~=focus][data-dc-s~=active]")).toBe(true);
 
     // The canvas shows its latest frame as its background (media.min.js). jsdom parses neither
     // that background nor images, so this is checked in real engines by tests/chrome/seek-paint.mjs
