@@ -17,13 +17,13 @@ use domcast_cdp::{
     render_video, verify_in_browser,
 };
 use domcast_format::{
-    AudioKind, DcastArchive, EventPayload, FLAG_HAS_AUDIO, FLAG_SANITIZED, InspectAtOpts,
-    format_diff, format_summary, generate_playwright_test, inspect_at, inspect_diff,
-    inspect_summary, search_timeline, verify_invariants,
+    AudioKind, DcastArchive, EventPayload, FLAG_HAS_AUDIO, InspectAtOpts, VerifyReport,
+    filter_summary_fields, format_diff, format_summary, generate_playwright_test, inspect_at,
+    inspect_diff, inspect_summary, search_timeline, verify_archive, verify_invariants,
 };
 use domcast_opt::{
-    AudioAddition, EditOpts, OptimizeOpts, PatchOp, PatchOpts, PatchSpec, concat, edit, optimize,
-    patch, verify_no_pii,
+    AudioAddition, EditOpts, OptimizeOpts, PatchOp, PatchOpts, PatchSpec, compress_idle_opts,
+    concat, edit, optimize, patch, verify_no_pii,
 };
 use error::{CliError, EXIT_OK};
 use export::{HtmlBundleOpts, build_standalone_html};
@@ -1334,9 +1334,7 @@ fn cmd_edit(
         opts.cuts.push(parse_range_ms(c)?);
     }
     if let Some(ref idle) = args.compress_idle {
-        let thresh = parse_duration_ms(idle)?;
-        let target = (thresh / 3).min(500);
-        opts.compress_idle = Some((thresh, target));
+        opts.compress_idle = Some(compress_idle_opts(parse_duration_ms(idle)?));
     }
     for sp in &args.speed {
         match parse_speed_spec(sp)? {
@@ -1635,7 +1633,7 @@ fn cmd_inspect(args: InspectArgs, json_mode: bool) -> Result<(), CliError> {
                 other => CliError::bad_args("INSPECT_FAILED", other.to_string(), ""),
             }
         })?;
-        if args.selector.is_some() && !res.content.contains("- ") && !res.content.contains('<') {
+        if args.selector.is_some() && !res.has_nodes() {
             return Err(CliError::not_found(
                 "SELECTOR_NOT_FOUND",
                 format!(
@@ -1666,35 +1664,10 @@ fn cmd_inspect(args: InspectArgs, json_mode: bool) -> Result<(), CliError> {
     let summary = inspect_summary(&archive.doc);
     if json_mode {
         if let Some(ref fields_str) = args.fields {
-            let full = serde_json::to_value(&summary).unwrap_or(Value::Null);
-            let mut filtered = serde_json::Map::new();
-            for field in fields_str.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
-                match field {
-                    "meta" => {
-                        for k in ["title", "url", "generator", "duration_ms", "viewport", "color_scheme"] {
-                            if let Some(v) = full.get(k) {
-                                filtered.insert(k.to_string(), v.clone());
-                            }
-                        }
-                    }
-                    "errors" => {
-                        if let Some(v) = full.get("console_errors") {
-                            filtered.insert("console_errors".into(), v.clone());
-                        }
-                    }
-                    "network" => {
-                        if let Some(v) = full.get("failed_network") {
-                            filtered.insert("failed_network".into(), v.clone());
-                        }
-                    }
-                    other => {
-                        if let Some(v) = full.get(other) {
-                            filtered.insert(other.to_string(), v.clone());
-                        }
-                    }
-                }
-            }
-            println!("{}", serde_json::to_string_pretty(&Value::Object(filtered)).unwrap());
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&filter_summary_fields(&summary, fields_str)).unwrap()
+            );
         } else {
             println!("{}", serde_json::to_string_pretty(&summary).unwrap());
         }
@@ -2003,8 +1976,11 @@ async fn cmd_verify(args: VerifyArgs, json_mode: bool) -> Result<(), CliError> {
     }
     let input = args.input.clone().unwrap_or_default();
     let archive = read_archive(&input)?;
-    let violations = verify_invariants(&archive);
-    let sanitized = (archive.flags & FLAG_SANITIZED) != 0;
+    let VerifyReport {
+        ok: offline_ok,
+        sanitized,
+        violations,
+    } = verify_archive(&archive);
 
     let browser_report = if args.browser {
         let bytes = archive.encode().map_err(|e| {
@@ -2026,7 +2002,7 @@ async fn cmd_verify(args: VerifyArgs, json_mode: bool) -> Result<(), CliError> {
     };
 
     let browser_ok = browser_report.as_ref().map(|r| r.passed).unwrap_or(true);
-    let ok = violations.is_empty() && sanitized && browser_ok;
+    let ok = offline_ok && browser_ok;
 
     if json_mode {
         println!(

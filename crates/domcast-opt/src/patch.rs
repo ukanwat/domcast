@@ -2,7 +2,7 @@ use domcast_format::{
     DcastArchive, DcastError, DomNode, ElementView, EventPayload, FrameSnapshot, Result,
     SelectorList,
 };
-use regex::{Regex, RegexBuilder};
+use regex::{Captures, NoExpand, Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
@@ -69,15 +69,22 @@ pub struct PatchReport {
     pub applied: bool,
 }
 
-/// Compiled matcher supporting either literal substring or `re:/pattern/[i]`.
+/// `match` value that selects every email, JWT, API key, and Luhn-valid card number
+/// (the patterns `verify_no_pii` reports).
+pub const PII_PRESET: &str = "preset:pii";
+
+/// Compiled matcher supporting a literal substring, `re:/pattern/[i]`, or [`PII_PRESET`].
 enum TextMatcher {
     Literal(String),
     Regex(Regex),
+    Pii,
 }
 
 impl TextMatcher {
     fn compile(spec: &str) -> Result<Self> {
-        if let Some(rest) = spec.strip_prefix("re:/") {
+        if spec == PII_PRESET {
+            Ok(TextMatcher::Pii)
+        } else if let Some(rest) = spec.strip_prefix("re:/") {
             let last_slash = rest.rfind('/').ok_or_else(|| {
                 DcastError::InvalidSelector(format!("invalid regex literal '{spec}': missing closing '/'"))
             })?;
@@ -115,8 +122,47 @@ impl TextMatcher {
                     (re.replace_all(text, replacement).into_owned(), count)
                 }
             }
+            TextMatcher::Pii => {
+                let mut out = text.to_string();
+                let mut count = 0usize;
+                for re in [&*EMAIL_RE, &*JWT_RE, &*API_KEY_RE] {
+                    let n = re.find_iter(&out).count();
+                    if n > 0 {
+                        out = re.replace_all(&out, NoExpand(replacement)).into_owned();
+                        count += n;
+                    }
+                }
+                let mut cards = 0usize;
+                let replaced = CARD_CANDIDATE_RE.replace_all(&out, |c: &Captures| {
+                    if is_card_number(&c[0]) {
+                        cards += 1;
+                        replacement.to_string()
+                    } else {
+                        c[0].to_string()
+                    }
+                });
+                if cards > 0 {
+                    out = replaced.into_owned();
+                    count += cards;
+                }
+                (out, count)
+            }
         }
     }
+}
+
+/// Redacts every PII match ([`PII_PRESET`]) across the archive with `[REDACTED]`.
+pub fn redact_pii(archive: &mut DcastArchive) -> Result<PatchReport> {
+    let spec = PatchSpec {
+        ops: vec![PatchOp::Redact {
+            selector: None,
+            pattern: Some(PII_PRESET.to_string()),
+            placeholder: None,
+            blur_class: None,
+            range: None,
+        }],
+    };
+    patch(archive, &spec, &PatchOpts::default())
 }
 
 fn in_range(t_ms: u64, range: Option<[u64; 2]>) -> bool {
@@ -1097,8 +1143,8 @@ fn scan_str_pii(
         });
     }
     for m in CARD_CANDIDATE_RE.find_iter(text) {
-        let digits: String = m.as_str().chars().filter(|c| c.is_ascii_digit()).collect();
-        if (13..=19).contains(&digits.len()) && luhn_check(&digits) {
+        if is_card_number(m.as_str()) {
+            let digits: String = m.as_str().chars().filter(|c| c.is_ascii_digit()).collect();
             out.push(PiiFinding {
                 kind: PiiKind::CreditCard,
                 location: location.to_string(),
@@ -1119,6 +1165,11 @@ fn mask_preview(s: &str) -> String {
         let tail: String = chars[chars.len() - 2..].iter().collect();
         format!("{head}***{tail}")
     }
+}
+
+fn is_card_number(candidate: &str) -> bool {
+    let digits: String = candidate.chars().filter(|c| c.is_ascii_digit()).collect();
+    (13..=19).contains(&digits.len()) && luhn_check(&digits)
 }
 
 fn luhn_check(digits: &str) -> bool {
