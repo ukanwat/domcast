@@ -238,7 +238,9 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   // Frames never wait for their assets. A write that uses an asset still on the way is done
   // again when it lands (the renderer indexes those writes by hash). A stylesheet's text is a
   // `text/css` asset like any other.
+  const arrivedLog: string[] = [];
   const addAsset = async (hash: string, blob: Blob, bytes?: Uint8Array): Promise<void> => {
+    arrivedLog.push(`${hash}:${blob.type}:${assetUrls.has(hash) ? "dup" : "new"}`);
     if (assetUrls.has(hash)) return;
     assetUrls.set(hash, URL.createObjectURL(blob));
     if (blob.type.startsWith("text/css")) cssTexts.set(hash, bytes ? new TextDecoder().decode(bytes) : await blob.text());
@@ -1062,7 +1064,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     },
     loading: () => !!pendingNav,
     debugNav: () => ({ pendingNav, epoch }),
-    debugAssets: () => ({ missing: assets.missing(), pendingTexts: assets.pendingTexts(), have: assetUrls.size, gated: gated() }),
+    debugAssets: () => ({ missing: assets.missing().map((h) => `${h}:${assetUrls.has(h) ? "have" : "no"}:${assets.isWaited(h) ? "waited" : "unwaited"}`), pendingTexts: assets.pendingTexts(), have: assetUrls.size, gated: gated(), arrivedLog: arrivedLog.slice(-12) }),
     stop: () => nav("stop"),
     navError: () => navError,
     onControl: (fn) => {

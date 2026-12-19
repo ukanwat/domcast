@@ -196,4 +196,31 @@ describe("stylesheet text as text/css assets", () => {
     expect(html(el)).toContain("body {background: url(blob:late-image);} em {color: green;}");
     expect(tracker.missing()).toEqual([]);
   });
+
+  it("a stylesheet's font that lands after the stylesheet is resolved too (inputs rebuilt in turn)", async () => {
+    const cssHash = "00000000000000c1", font = "00000000000000f1";
+    const frame = makeFrame({
+      sheets: [],
+      tree: [0, "#doc", {}, [[1, "#d", "html"], [2, "html", {}, [[3, "head", {}, [[4, "style", {}, [[5, "#t", `dcast://a/${cssHash}`]]]]], body]]]],
+    });
+    const doc = makeDoc({ events: [[0, "kf", { epoch: 0, frame }]] });
+    const decoded = await decodeDcastBuffer(encodeDcast(doc));
+    const tracker = new LateAssets(decoded.assetUrls);
+    const el = mount();
+    await mountPlayer(el, { src: doc, tracker }, decoded);
+    const styleText = () => el.querySelector("iframe")!.contentDocument!.querySelector("style:not([data-dc-base])")!.textContent;
+    expect(styleText()).toBe("");
+    // The stylesheet lands first; its font is still on the way.
+    decoded.cssTexts!.set(cssHash, `@font-face{font-family:X;src:url(dcast://a/${font})}h1{font-family:X}`);
+    tracker.arrived(cssHash);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(styleText()).toContain(`dcast://a/${font}`);
+    expect(tracker.missing()).toEqual([font]);
+    // Then the font.
+    decoded.assetUrls.set(font, "blob:late-font");
+    tracker.arrived(font);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(styleText()).toContain("blob:late-font");
+    expect(tracker.missing()).toEqual([]);
+  });
 });

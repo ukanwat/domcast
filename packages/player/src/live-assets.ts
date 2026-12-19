@@ -42,7 +42,10 @@ export class LateAssets implements AssetTracker {
       this.textMissed = outerText || textMissed;
       outer?.push(...misses);
       // A sheet whose text is here keeps the rules edited since: late urls are swapped in them.
-      const redo = sheet && !textMissed ? () => (again && !this.edits.has(sheet) ? again() : this.swap(target, sheet)) : again ?? write;
+      // Redone when an input lands, tracked again: what it still lacks (a stylesheet text
+      // landed, its fonts did not yet) is waited for in turn; nothing is resolved only once.
+      const rewrite = again ?? (() => this.track(target, write, undefined, sheet));
+      const redo = sheet && !textMissed ? () => (again && !this.edits.has(sheet) ? again() : this.swap(target, sheet)) : rewrite;
       this.wait(target, misses, redo);
     }
   }
@@ -194,6 +197,11 @@ export class LateAssets implements AssetTracker {
 
   /** Refs the gate waits on that no write is waiting for (asked for with WANT). */
   private unasked = new Set<string>();
+
+  /** Diagnostics: a write waits for this asset. */
+  isWaited(hash: string): boolean {
+    return this.waiting.has(hash);
+  }
 
   /** Stylesheet texts the shown state uses that are not here. */
   pendingTexts(): number {
