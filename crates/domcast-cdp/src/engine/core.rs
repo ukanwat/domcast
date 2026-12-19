@@ -1346,7 +1346,7 @@ impl<S: EventSink> RecorderEngine<S> {
         if self.tiles.is_none() {
             return;
         }
-        let dpr = self.vp().dpr;
+        let Viewport { dpr, w: vp_w, .. } = self.vp();
         let m = &self.mirror;
         let target = |id, video| Some(Target { id, backend: self.page_backend(id)?, video });
         let mut targets: Vec<Target> = m.elements_by_tag("canvas").into_iter().filter_map(|id| target(id, false)).collect();
@@ -1361,7 +1361,7 @@ impl<S: EventSink> RecorderEngine<S> {
                 .filter_map(|id| target(id, true)),
         );
         let Some(tc) = self.tiles.as_mut() else { return };
-        let cmds = tc.set_targets(&targets, self.iso_ctx, dpr, f64::from(self.scrollbar_w.unwrap_or(0)), now_ms);
+        let cmds = tc.set_targets(&targets, self.iso_ctx, dpr, f64::from(vp_w), now_ms);
         let cmds = self.tile_commands(cmds);
         self.tile_cmds.extend(cmds);
     }

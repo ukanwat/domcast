@@ -653,6 +653,13 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     doc.meta.durationMs = Math.max(doc.meta.durationMs, head());
     if (!player) return;
     if (evs.some(needsMedia)) startMedia();
+    if (evs.every((e) => e[1] === "tile" || e[1] === "aud")) {
+      // Media only (a playing video sends 30-60 of these a second): the page's state did not
+      // change, so nothing about it is redone (the replica, the first-paint gate's font sampling,
+      // asset wants); the media module plays what landed.
+      player.renderer.media?.pump?.();
+      return;
+    }
     player.renderer.reindex();
     if (live) void player.seek(head());
     if (gated()) styleGate();
