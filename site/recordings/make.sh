@@ -81,6 +81,8 @@ rec astro-v7 https://docs.astro.build/en/getting-started/ still
 
 # 5. A bug report: a real failed request, captured with --trace; its moments go next to it.
 rec vercel https://vercel.com/pricing pricing --trace
+# End on the searched feature table, before the closing scroll.
+"$domcast" edit "$out/vercel.dcast" --in-place --trim 0s..6.0s --force --json >/dev/null
 "$domcast" inspect "$out/vercel.dcast" --json | node -e '
   const d = JSON.parse(require("fs").readFileSync(0));
   const marks = [...d.failed_network.map((n) => ({ ms: n.t_ms, kind: "err", label: `${n.method} ${new URL(n.url).pathname} → ${n.status}` })),
