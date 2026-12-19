@@ -25,11 +25,14 @@ const TILE_MIME: &str = "video/x-dcast-tile";
 /// With state-based capture it is just another "something changed" trigger.
 pub const RESYNC_EVENT: &str = "Domcast.resync";
 
-/// A full state read (whole document) happens at least this often, and at most once per
-/// `FULL_READ_SPACING` x its own cost: it catches what no event reports (values set by
+/// Before a document's first keyframe, a full read repeats at least this often (readiness).
+/// After it, the heartbeat is a round-robin of bounded chunks: it catches what no event reports (values set by
 /// script, media sources) and checks the event-driven path (drift).
 const HEARTBEAT_MS: u64 = 1000;
-const FULL_READ_SPACING: u64 = 20;
+/// Dirty stylesheets re-read per tick (the rest wait for the next ticks).
+const SHEET_READS_PER_TICK: usize = 4;
+/// Largest heartbeat chunk (nodes): the most a subtree read can wait behind a heartbeat.
+const HEARTBEAT_CHUNK_NODES: usize = 2000;
 /// A change that waited longer than this for its read is reported (`ReadStats::late_reads`):
 /// states in between were coalesced away and the recording fails its self-check.
 pub const LAG_BOUND_MS: u64 = 500;
@@ -247,6 +250,15 @@ impl CdpCommand {
     pub fn is_asset_read(&self) -> bool {
         matches!(self.followup, Followup::ResponseBody { .. } | Followup::ResourceContent { .. })
     }
+
+    /// Reads a stylesheet's text or rules (no tree state): may run off the event loop and the
+    /// tick. Its result marks what shows the sheet for the next state read.
+    pub fn is_sheet_read(&self) -> bool {
+        matches!(
+            self.followup,
+            Followup::SheetSource { .. } | Followup::SheetObject { .. } | Followup::SheetVerify { .. } | Followup::SheetRules { .. }
+        )
+    }
 }
 
 /// Cost, consistency and latency of state reads. Full reads are `getDocument` +
@@ -355,6 +367,8 @@ struct Values {
 /// What the timeline currently shows (the diff base).
 struct Shown {
     root: u32,
+    /// The main-frame document generation it belongs to (see `doc_gen`).
+    doc_gen: u64,
     tree: DomNode,
     inputs: BTreeMap<u32, InputState>,
     el_scroll: BTreeMap<u32, (f64, f64)>,
@@ -369,7 +383,7 @@ struct Shown {
 struct Dirty {
     /// Time of the oldest unread change.
     since: Option<u64>,
-    /// Read everything (new document, resync, unknown node, readiness).
+    /// Read everything (new document, resync, unknown node).
     full: bool,
     /// Subtrees to re-read (structure changed below them).
     trees: BTreeSet<u32>,
@@ -410,9 +424,14 @@ struct SubtreeRead {
     reserialize: BTreeSet<u32>,
     child_queue: Vec<String>,
     children: HashMap<String, (Mirror, Option<Value>)>,
+    /// A heartbeat chunk: nothing was marked dirty, so what it finds changed is checked for
+    /// drift.
+    heartbeat: bool,
 }
 
 struct ReadInFlight {
+    /// The main-frame document generation when it began.
+    doc_gen: u64,
     started: u64,
     values: Option<Value>,
     /// Consistent structure waiting for the child reads and the `:defined` query.
@@ -461,12 +480,27 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     drift_check: bool,
     /// The current document was read but is not ready for its first keyframe yet.
     awaiting_ready: bool,
+    /// A readiness signal (load, fonts, first sheets, the timeout) asks for the read that can
+    /// show the document. Not a change: once the document is shown it is moot, so it never puts
+    /// a full read in front of the changes that follow the first keyframe.
+    ready_kick: bool,
     synth: SynthIds,
     shown: Option<Shown>,
     read: Option<ReadInFlight>,
     subtree: Option<SubtreeRead>,
+    /// Main-frame document generation: +1 at every committed main-frame navigation. A new
+    /// document is a new generation even when its node ids repeat the old one's (a cross-site
+    /// navigation swaps renderer processes, whose backend node ids start over).
+    doc_gen: u64,
+    /// The generation of the full read being accepted.
+    accepting_gen: u64,
     /// A structure being completed chunk by chunk: slot, partial state, chunks in flight.
     building: Option<(Slot, Mirror, usize)>,
+    /// Heartbeat units still to verify in this cycle (popped from the end).
+    hb_queue: Vec<u32>,
+    /// Earliest time of the next heartbeat chunk, and the spacing within the current cycle.
+    hb_next: u64,
+    hb_gap: u64,
     /// Child-frame read in progress: attempt, first structure hash, snapshot values.
     child_attempt: u8,
     child_first_hash: Option<u64>,
@@ -617,6 +651,7 @@ impl<S: EventSink> RecorderEngine<S> {
             known_tags: HashSet::new(),
             drift_check: false,
             awaiting_ready: false,
+            ready_kick: false,
             child_sessions: BTreeMap::new(),
             child_frames: HashMap::new(),
             id_map: IdMap::default(),
@@ -624,7 +659,12 @@ impl<S: EventSink> RecorderEngine<S> {
             shown: None,
             read: None,
             subtree: None,
+            doc_gen: 0,
+            accepting_gen: 0,
             building: None,
+            hb_queue: Vec::new(),
+            hb_next: 0,
+            hb_gap: 0,
             child_attempt: 0,
             child_first_hash: None,
             child_values: None,
@@ -1209,7 +1249,13 @@ impl<S: EventSink> RecorderEngine<S> {
                 if let Some(s) = self.sheets.get_mut(&sid) {
                     s.mutated = true;
                 }
-                self.read_sheet(&sid)
+                // Only marked: the tick re-reads it. The event loop never waits on a read (a page
+                // editing rules every few ms would put it behind the wire, and with it every
+                // state read ordered after those events).
+                if self.sheets.contains_key(&sid) {
+                    self.sheets_dirty.insert(sid);
+                }
+                Vec::new()
             }
             "CSS.styleSheetRemoved" => {
                 let sid = str_at(p, "/styleSheetId");
@@ -1345,6 +1391,7 @@ impl<S: EventSink> RecorderEngine<S> {
             "Page.frameNavigated" => {
                 if p.pointer("/frame/parentId").is_none() {
                     self.need_get_document = true;
+                    self.doc_gen += 1;
                     self.top_frame_id = Some(str_at(p, "/frame/id"));
                     self.nav_url = str_at(p, "/frame/url");
                     // The browser's own error page stands in for a document that failed to load.
@@ -1356,8 +1403,14 @@ impl<S: EventSink> RecorderEngine<S> {
                     self.loaded = false;
                     self.fonts_ok = false;
                     self.doc_started = now_ms;
+                    self.trigger(now_ms);
+                } else if let Some(owner) = self.frame_owner(&str_at(p, "/frame/id")) {
+                    // A child frame's commit changes only what its owner shows: read that
+                    // subtree, not the whole page. An owner not read yet is read with the
+                    // insertion that brought it.
+                    self.dirty.trees.insert(owner);
+                    self.dirty.since.get_or_insert(now_ms);
                 }
-                self.trigger(now_ms);
                 Vec::new()
             }
             "Page.frameStartedLoading" => {
@@ -1371,7 +1424,7 @@ impl<S: EventSink> RecorderEngine<S> {
             "Page.loadEventFired" => {
                 self.loaded = true;
                 if !self.shown_current() {
-                    self.trigger(now_ms);
+                    self.ready_kick = true;
                 }
                 Vec::new()
             }
@@ -1551,7 +1604,7 @@ impl<S: EventSink> RecorderEngine<S> {
             self.reserialize_owner(sheet.owner, now_ms);
         }
         if self.awaiting_ready && !self.first_sheet_reads_pending() && self.loaded && self.fonts_ok {
-            self.trigger(now_ms);
+            self.ready_kick = true;
         }
         // Changed while it was read: the next tick reads it again. Not a follow-up here: a sheet
         // that changes continuously (an animation editing its rules) would otherwise chain reads
@@ -1806,7 +1859,7 @@ impl<S: EventSink> RecorderEngine<S> {
 
     /// Is the shown state the current document's (so changes can be read as subtrees)?
     fn shown_current(&self) -> bool {
-        self.shown.as_ref().is_some_and(|s| Some(s.root) == self.mirror.root)
+        self.shown.as_ref().is_some_and(|s| Some(s.root) == self.mirror.root && s.doc_gen == self.doc_gen)
     }
 
     /// How long the oldest pending change waited for this read.
@@ -1829,8 +1882,10 @@ impl<S: EventSink> RecorderEngine<S> {
         // is drift.
         let heartbeat = self.dirty.is_empty();
         self.dirty = Dirty::default();
+        self.ready_kick = false;
         self.building = None;
         self.read = Some(ReadInFlight {
+            doc_gen: self.doc_gen,
             started: now_ms,
             values: None,
             accepted: None,
@@ -1845,6 +1900,84 @@ impl<S: EventSink> RecorderEngine<S> {
     fn begin_subtree(&mut self, now_ms: u64) -> Vec<CdpCommand> {
         self.account_lag(now_ms);
         let d = std::mem::take(&mut self.dirty);
+        self.begin_subtree_with(d, now_ms, false)
+    }
+
+    /// One heartbeat chunk: the next unit of the round-robin re-read (at most
+    /// [`HEARTBEAT_CHUNK_NODES`] nodes), as an ordinary subtree read with its values. A cycle
+    /// starts by re-reading sheets, the top layer and child frames.
+    fn begin_heartbeat_chunk(&mut self, now_ms: u64) -> Vec<CdpCommand> {
+        // A cycle covers the document about once per HEARTBEAT_MS: chunks are spread over it
+        // (each still bounded), not run back to back.
+        if now_ms < self.hb_next {
+            return Vec::new();
+        }
+        if self.hb_queue.is_empty() {
+            self.hb_queue = self.heartbeat_units();
+            self.hb_queue.reverse();
+            self.hb_gap = HEARTBEAT_MS / (self.hb_queue.len().max(1) as u64);
+            self.top_dirty = true;
+            self.sheets_dirty.extend(self.sheets.keys().cloned());
+            self.dirty.children.extend(self.child_sessions.keys().filter(|s| !self.unreadable.contains(*s)).cloned());
+            if !self.dirty.children.is_empty() {
+                self.dirty.since.get_or_insert(now_ms);
+            }
+        }
+        let Some(unit) = std::iter::from_fn(|| self.hb_queue.pop()).find(|u| self.mirror.nodes.contains_key(u)) else {
+            return Vec::new();
+        };
+        let mut values = BTreeSet::new();
+        let mut stack = vec![unit];
+        while let Some(id) = stack.pop() {
+            if self.mirror.tag(id).is_some_and(is_value_bearing) {
+                values.insert(id);
+            }
+            if let Some(n) = self.mirror.nodes.get(&id) {
+                stack.extend(Mirror::kids_of_pub(n));
+            }
+        }
+        self.hb_next = now_ms + self.hb_gap;
+        let d = Dirty { trees: [unit].into_iter().collect(), values, ..Default::default() };
+        self.begin_subtree_with(d, now_ms, true)
+    }
+
+    /// The heartbeat's units: subtrees of at most [`HEARTBEAT_CHUNK_NODES`] nodes covering the
+    /// document (a larger element is split into its children; a same-process frame is one unit).
+    fn heartbeat_units(&self) -> Vec<u32> {
+        let Some(root) = self.mirror.root else { return Vec::new() };
+        // Subtree sizes, post-order without recursion.
+        let mut size: HashMap<u32, usize> = HashMap::new();
+        let mut stack = vec![(root, false)];
+        while let Some((id, done)) = stack.pop() {
+            let Some(n) = self.mirror.nodes.get(&id) else { continue };
+            let kids = Mirror::kids_of_pub(n);
+            if done {
+                let s = 1 + kids.iter().map(|k| size.get(k).copied().unwrap_or(0)).sum::<usize>();
+                size.insert(id, s);
+            } else {
+                stack.push((id, true));
+                stack.extend(kids.into_iter().map(|k| (k, false)));
+            }
+        }
+        let mut units = Vec::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            let Some(n) = self.mirror.nodes.get(&id) else { continue };
+            let frame = matches!(&n.kind, Kind::Element { content_doc: Some(_), .. });
+            let element = matches!(&n.kind, Kind::Element { .. });
+            if element && (frame || size.get(&id).copied().unwrap_or(0) <= HEARTBEAT_CHUNK_NODES) {
+                units.push(id);
+            } else {
+                // Text, comments and a too-large element's own content are reported by events.
+                let mut kids = Mirror::kids_of_pub(n);
+                kids.reverse();
+                stack.extend(kids);
+            }
+        }
+        units
+    }
+
+    fn begin_subtree_with(&mut self, d: Dirty, now_ms: u64, heartbeat: bool) -> Vec<CdpCommand> {
         self.building = None;
         let mut roots: Vec<u32> = d.trees.iter().filter_map(|id| self.mirror.diff_root(*id)).collect();
         roots.sort_unstable();
@@ -1895,6 +2028,7 @@ impl<S: EventSink> RecorderEngine<S> {
             reserialize: d.reserialize,
             child_queue,
             children: HashMap::new(),
+            heartbeat,
         });
         cmds
     }
@@ -2038,7 +2172,7 @@ impl<S: EventSink> RecorderEngine<S> {
         {
             self.emit_kf(KfReason::Refresh, t);
         } else {
-            self.emit_subtree_diff(&units, &alone, t);
+            self.emit_subtree_diff(&units, &alone, t, read.heartbeat && !self.dirty.full);
         }
         self.flush_held();
         let mut cmds = self.read_unread_sheets();
@@ -2169,6 +2303,23 @@ impl<S: EventSink> RecorderEngine<S> {
         );
     }
 
+    /// Some of `changed` is not explained (at or below it) by a change that events handled so
+    /// far marked: the event-driven reads would have missed it.
+    fn unexplained(&self, changed: &HashSet<u32>) -> bool {
+        // Synthetic nodes (sheet text, frame wrappers) are tracked by their own events (CSS,
+        // child sessions), not DOM events.
+        let changed: Vec<u32> = changed.iter().copied().filter(|c| *c < super::mirror::SYNTHETIC_ID_BASE).collect();
+        let marks: Vec<u32> = self
+            .dirty
+            .trees
+            .iter()
+            .chain(self.dirty.nodes.iter())
+            .copied()
+            .chain(self.dirty.children.iter().filter_map(|s| self.child_sessions.get(s)).filter_map(|f| self.frame_owner(f)))
+            .collect();
+        changed.iter().any(|c| !marks.iter().any(|m| self.mirror.is_within(*m, *c)))
+    }
+
     /// Drops the live values of a node that left the state.
     fn note_status(&mut self, url: &str, response: &Value) {
         if is_success(response) {
@@ -2295,7 +2446,8 @@ impl<S: EventSink> RecorderEngine<S> {
         if self.mirror.document_url() == "about:blank" && self.opts.url.is_some() && self.kf_count == 0 {
             return cmds;
         }
-        let new_doc = self.shown.as_ref().is_none_or(|s| s.root != root);
+        let doc_gen = self.accepting_gen;
+        let new_doc = self.shown.as_ref().is_none_or(|s| s.root != root || s.doc_gen != doc_gen);
         if new_doc {
             if !self.ready(now_ms) {
                 // Nothing partial is recorded: the readiness signals (load, fonts, sheets, the
@@ -2353,6 +2505,7 @@ impl<S: EventSink> RecorderEngine<S> {
         let epoch = self.epoch;
         self.shown = Some(Shown {
             root,
+            doc_gen: self.accepting_gen,
             tree: frame.tree.clone(),
             inputs: self.values.inputs.clone(),
             el_scroll: self.values.el_scroll.clone(),
@@ -2407,40 +2560,31 @@ impl<S: EventSink> RecorderEngine<S> {
         let Some(next) = self.serialize_root() else {
             return;
         };
-        // Changes the events handled before this read reported (they explain what it finds).
-        let marks: Vec<u32> = self
-            .dirty
-            .trees
-            .iter()
-            .chain(self.dirty.nodes.iter())
-            .copied()
-            .chain(self.dirty.children.iter().filter_map(|s| self.child_sessions.get(s)).filter_map(|f| self.frame_owner(f)))
-            .collect();
         let Some(shown) = self.shown.as_mut() else {
             return;
         };
         let m: MutEvent = diff_trees(&shown.tree, &next, self.epoch);
-        if check_drift && !(m.add.is_empty() && m.rem.is_empty() && m.txt.is_empty()) {
-            // The read's result is handled only after every event that preceded it on the wire
-            // (ordered sends): each change it found must be explained by a change those events
-            // marked (at the node or below it). Whatever is unexplained, the event-driven reads
-            // missed: drift (this diff corrects it). No clock involved, only the wire order.
+        // The read's result is handled only after every event that preceded it on the wire
+        // (ordered sends): each change it found must be explained by a change those events
+        // marked (at the node or below it). Whatever is unexplained, the event-driven reads
+        // missed: drift (this diff corrects it). No clock involved, only the wire order.
+        let changed: Option<HashSet<u32>> = (check_drift && !(m.add.is_empty() && m.rem.is_empty() && m.txt.is_empty())).then(|| {
             let mut changed: HashSet<u32> = m.add.iter().map(|a| a.p).collect();
             changed.extend(m.txt.iter().map(|(id, _)| *id));
             let removed: HashSet<u32> = m.rem.iter().copied().collect();
             changed.extend(parents_of(&shown.tree, &removed));
-            let mirror = &self.mirror;
-            if changed.iter().any(|c| !marks.iter().any(|m| mirror.is_within(*m, *c))) {
-                self.stats.drift += 1;
-            }
-        }
+            changed
+        });
         shown.tree = next;
+        if changed.is_some_and(|c| self.unexplained(&c)) {
+            self.stats.drift += 1;
+        }
         self.emit_changes(m, t);
     }
 
     /// Diff of a subtree read: only `units` are serialized and diffed (each replaces its
     /// counterpart in the shown tree), and `alone` nodes only by their own content.
-    fn emit_subtree_diff(&mut self, units: &[u32], alone: &[u32], t: u64) {
+    fn emit_subtree_diff(&mut self, units: &[u32], alone: &[u32], t: u64, check_drift: bool) {
         // Decided before anything is touched: a unit missing from the shown tree or the state,
         // or units nested in the shown tree (a move the shown tree does not reflect yet), diff
         // the whole document instead.
@@ -2526,6 +2670,16 @@ impl<S: EventSink> RecorderEngine<S> {
         }
         m.rem.sort_unstable();
         m.rem.dedup();
+        if check_drift && !(m.add.is_empty() && m.rem.is_empty() && m.txt.is_empty()) {
+            // A heartbeat chunk found structure that no event handled before its result marked
+            // (same rule as full reads): drift.
+            let mut changed: HashSet<u32> = m.add.iter().map(|a| a.p).collect();
+            changed.extend(m.txt.iter().map(|(id, _)| *id));
+            changed.extend(m.rem.iter().filter_map(|id| self.mirror.node(*id).and_then(|n| n.parent)));
+            if self.unexplained(&changed) {
+                self.stats.drift += 1;
+            }
+        }
         self.emit_changes(m, t);
     }
 
@@ -2616,27 +2770,25 @@ impl<S: EventSink> RecorderEngine<S> {
         }
         if self.read.is_none() && self.subtree.is_none() {
             self.flush_held();
-            let heartbeat = now_ms >= self.last_full_end + HEARTBEAT_MS.max(self.last_full_ms * FULL_READ_SPACING);
             if self.awaiting_ready && now_ms >= self.doc_started + READY_TIMEOUT_MS {
-                self.trigger(now_ms);
+                self.ready_kick = true;
             }
-            if self.dirty.full || heartbeat {
-                if heartbeat && !self.dirty.full && self.shown_current() {
-                    // The heartbeat re-reads every state class, not only the DOM: an event that
-                    // was missed (or never sent) cannot leave sheets or the top layer stale.
-                    self.top_dirty = true;
-                    self.sheets_dirty.extend(self.sheets.keys().cloned());
-                }
+            if self.dirty.full || (!self.shown_current() && (self.ready_kick || now_ms >= self.last_full_end + HEARTBEAT_MS)) {
                 cmds.extend(self.begin_read(now_ms));
             } else if self.shown_current() && !self.dirty.is_empty() {
                 cmds.extend(self.begin_subtree(now_ms));
+            } else if self.shown_current() {
+                // The heartbeat: one bounded chunk per idle tick, never a whole-page read, so a
+                // subtree read waits behind at most one chunk whatever the page size.
+                cmds.extend(self.begin_heartbeat_chunk(now_ms));
             }
         }
         // Sheets that changed while they were read (or that the heartbeat re-reads): once per
         // tick each, queued after this tick's state read so they never hold it up.
-        if !self.sheets_dirty.is_empty() {
+        if !self.sheets_dirty.is_empty() && self.sheets_reading.len() < SHEET_READS_PER_TICK {
             let mut sids: Vec<String> = self.sheets_dirty.iter().filter(|s| !self.sheets_reading.contains(*s)).cloned().collect();
             sids.sort();
+            sids.truncate(SHEET_READS_PER_TICK - self.sheets_reading.len());
             for sid in sids {
                 self.sheets_dirty.remove(&sid);
                 cmds.extend(self.read_sheet(&sid));
@@ -2682,13 +2834,14 @@ impl<S: EventSink> RecorderEngine<S> {
 
     /// Final state read plus the bytes renderers still hold that no network event reported
     /// (e.g. served from cache before attach). Nothing is ever fetched outside the browser.
-    pub fn finalize_commands(&mut self) -> Vec<CdpCommand> {
+    pub fn finalize_commands(&mut self, now_ms: u64) -> Vec<CdpCommand> {
         self.read = None;
         if self.subtree.take().is_some() {
             self.flush_held();
         }
-        let now = self.last_t;
-        let mut cmds = self.begin_read(now);
+        // The final read starts now (not at the last emitted event: on a quiet page that was the
+        // first keyframe, which misdated the final state and its read cost).
+        let mut cmds = self.begin_read(now_ms.max(self.last_t));
         // Events are no longer processed at stop: changes it finds are not drift.
         if let Some(read) = self.read.as_mut() {
             read.heartbeat = false;
@@ -2737,7 +2890,7 @@ impl<S: EventSink> RecorderEngine<S> {
                     self.fonts_ok = true;
                     // Readiness only gates a document's first keyframe.
                     if !self.shown_current() {
-                        self.trigger(now_ms);
+                        self.ready_kick = true;
                     }
                 }
                 Vec::new()
@@ -2984,13 +3137,17 @@ impl<S: EventSink> RecorderEngine<S> {
                         self.sheet_text_done(&sheet, Some(css), now_ms)
                     }
                     // Cross-origin sheets hide cssRules (and cannot be scripted): source is exact.
-                    None => {
+                    // Only when the CSSOM was read because the sheet was mutated: if the source
+                    // already failed (that is how we got here), the sheet is unreadable, and
+                    // asking for the source again would loop forever. (stream-feel 184f1b5)
+                    None if self.sheets.get(&sheet).is_some_and(|s| s.mutated) => {
                         if let Some(s) = self.sheets.get_mut(&sheet) {
                             s.mutated = false;
                         }
                         self.sheets_reading.remove(&sheet);
                         self.read_sheet(&sheet)
                     }
+                    None => self.sheet_text_done(&sheet, None, now_ms),
                 }
             }
             Followup::ResponseBody { url, mime, res_type } => {
@@ -3572,6 +3729,7 @@ impl<S: EventSink> RecorderEngine<S> {
             self.child_frames.insert(frame, m);
         }
         self.flush_held_until(read.started);
+        self.accepting_gen = read.doc_gen;
         let cmds = self.accept_state(mirror, read.values, child_values, read.started);
         self.flush_held();
         cmds

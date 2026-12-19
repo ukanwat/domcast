@@ -280,6 +280,11 @@ impl Mirror {
         self.nodes.get(&id).or_else(|| self.removed.get(&id))
     }
 
+    /// Children, shadow roots and content document of a node.
+    pub fn kids_of_pub(n: &MNode) -> Vec<u32> {
+        Self::kids_of(n)
+    }
+
     fn kids_of(n: &MNode) -> Vec<u32> {
         let mut out = n.children.clone();
         if let Kind::Element { shadow, content_doc, .. } = &n.kind {

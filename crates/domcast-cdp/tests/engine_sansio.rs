@@ -44,6 +44,10 @@ impl Page {
                     el["children"] = json!([]);
                     el["attributes"] = json!(["type", "text"]);
                 }
+                if *tag == "iframe" {
+                    el["children"] = json!([]);
+                    el["frameId"] = json!(format!("F{id}"));
+                }
                 el
             })
             .collect();
@@ -134,8 +138,8 @@ fn state_reads_stream_kf_diffs_and_self_check() {
         &json!({ "context": { "id": 7, "name": "domcast", "auxData": { "frameId": "" } } }),
         5,
     );
-    tick(&mut engine, &mut page, 10); // fonts become ready
-    assert_eq!(tick(&mut engine, &mut page, 100), 1, "first state read");
+    // Fonts become ready while the first state read is in flight: that read is the keyframe.
+    assert_eq!(tick(&mut engine, &mut page, 10), 1, "first state read");
     assert!(engine.has_keyframe(), "ready page: first state read is the keyframe");
 
     // App changes: text edit, a new subtree, a typed value. Events say where; the engine
@@ -167,7 +171,7 @@ fn state_reads_stream_kf_diffs_and_self_check() {
     // No event before the read marked it: drift, decided by order (no window, no clock).
     assert_eq!(engine.read_stats().drift, 1);
 
-    let fin = engine.finalize_commands();
+    let fin = engine.finalize_commands(1600);
     answer(&mut engine, &mut page, fin, 1600);
     engine.end(1600);
 
@@ -229,7 +233,7 @@ fn archive_sink_self_check_replays_to_final_state() {
         let cmds = engine.tick(t);
         run(&mut engine, cmds, &mut page, t);
     }
-    let fin = engine.finalize_commands();
+    let fin = engine.finalize_commands(700);
     run(&mut engine, fin, &mut page, 700);
     engine.end(700);
     let pending = engine.sink_mut().take().expect("archive");
@@ -381,7 +385,7 @@ fn a_move_read_in_two_batches_is_never_duplicated() {
     engine.handle_event("DOM.childNodeRemoved", &json!({ "parentNodeId": 10, "nodeId": 30 }), 160);
     let c = engine.tick(200);
     run(&mut engine, c, 200);
-    let fin = engine.finalize_commands();
+    let fin = engine.finalize_commands(300);
     run(&mut engine, fin, 300);
     engine.end(300);
 
@@ -425,15 +429,17 @@ fn drift_is_decided_by_event_order_not_time() {
         let mut q = engine.tick(2000);
         while !q.is_empty() {
             let cmd = q.remove(0);
-            if matches!(cmd.followup, Followup::StructureA) && event_before_response {
+            if matches!(cmd.followup, Followup::StructureA | Followup::Subtree { .. }) && event_before_response {
                 // On the wire the insertion event precedes this response: it is handled first.
                 let ins = json!({ "parentNodeId": 6, "previousNodeId": 10, "node": { "nodeId": 40, "backendNodeId": 40, "nodeType": 1, "localName": "p", "childNodeCount": 1 } });
                 engine.handle_event("DOM.childNodeInserted", &ins, 2000);
             }
             let r = match cmd.followup {
                 Followup::StructureA => Some(page.document()),
+                Followup::Subtree { root } => find_node(&page.document()["root"], u64::from(root)).map(|n| json!({ "node": n })),
                 Followup::Values => Some(page.snapshot()),
-                Followup::Metrics => Some(json!({})),
+                Followup::Metrics | Followup::SubtreeStructureDone => Some(json!({})),
+                Followup::SubtreeDone => Some(json!({ "result": { "value": 0 } })),
                 _ => None,
             };
             let more = match &r {
@@ -485,6 +491,14 @@ fn a_continuously_changing_sheet_never_starves_the_state_read() {
                     reads += 1;
                     engine.handle_response(cmd.followup, Ok(&page.document()), now)
                 }
+                // A heartbeat chunk (bounded subtree read).
+                Followup::Subtree { root } => {
+                    reads += 1;
+                    let node = find_node(&page.document()["root"], u64::from(root)).map(|n| json!({ "node": n })).unwrap_or(json!({}));
+                    engine.handle_response(cmd.followup, Ok(&node), now)
+                }
+                Followup::SubtreeStructureDone => engine.handle_response(cmd.followup, Ok(&json!({})), now),
+                Followup::SubtreeDone => engine.handle_response(cmd.followup, Ok(&json!({ "result": { "value": 0 } })), now),
                 Followup::Values => engine.handle_response(cmd.followup, Ok(&page.snapshot()), now),
                 Followup::SheetSource { .. } => engine.handle_response(cmd.followup, Ok(&json!({ "text": format!("p{{color:#{:06x}}}", now) })), now),
                 Followup::Fonts => engine.handle_response(cmd.followup, Ok(&json!({ "result": { "value": "loaded" } })), now),
@@ -496,9 +510,9 @@ fn a_continuously_changing_sheet_never_starves_the_state_read() {
         }
         (sent, reads)
     };
-    // The heartbeat: a full read plus a re-read of every sheet. It completes.
+    // The heartbeat: a bounded chunk read plus a re-read of every sheet. It completes.
     let (sent, reads) = run_tick(&mut engine, 2000);
-    assert_eq!(reads, 1, "the full read ran ({sent} commands)");
+    assert_eq!(reads, 1, "the heartbeat read ran ({sent} commands)");
     assert!(!engine.read_in_flight(), "and completed");
     // Later ticks keep reading the sheet once each, and state reads keep completing.
     let before = engine.read_stats().reads;
@@ -508,4 +522,161 @@ fn a_continuously_changing_sheet_never_starves_the_state_read() {
         assert!(!engine.read_in_flight(), "tick {t}: read completed");
     }
     assert!(engine.read_stats().reads >= before + 20, "{:?}", engine.read_stats());
+}
+
+/// The heartbeat never reads a whole large page at once: an idle tick verifies one unit of at
+/// most 2000 nodes, so a subtree read waits behind at most one such chunk, by construction.
+#[test]
+fn the_heartbeat_reads_bounded_chunks_on_large_pages() {
+    let body: Vec<(u64, &'static str, String)> = (0..3000).map(|i| (10 + i * 2, "p", format!("row {i}"))).collect();
+    let mut page = Page { body, input_value: String::new() };
+    let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    let setup = engine.setup_commands();
+    answer(&mut engine, &mut page, setup, 0);
+    tick(&mut engine, &mut page, 10);
+    tick(&mut engine, &mut page, 60);
+    assert!(engine.has_keyframe());
+    let cmds = engine.tick(2000);
+    let structure: Vec<&CdpCommand> = cmds.iter().filter(|c| c.method == "DOM.describeNode" || c.method == "DOM.getDocument").collect();
+    assert_eq!(structure.len(), 1, "one chunk per tick: {:?}", cmds.iter().map(|c| &c.method).collect::<Vec<_>>());
+    let root = structure[0].params["backendNodeId"].as_u64().expect("a subtree read, not getDocument");
+    assert!(![1, 2, 6].contains(&root), "a unit below the 6000-node body, not the document/html/body: {root}");
+}
+
+/// A sheet whose source cannot be read and whose CSSOM is hidden (a cross-origin sheet
+/// without its text) ends its read: source and CSSOM are each tried once, never in a loop.
+/// (stream-feel 184f1b5)
+#[test]
+fn an_unreadable_sheet_does_not_loop() {
+    let mut page = Page { body: vec![(10, "p", "a".into())], input_value: String::new() };
+    let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    let setup = engine.setup_commands();
+    answer(&mut engine, &mut page, setup, 0);
+    tick(&mut engine, &mut page, 10);
+    tick(&mut engine, &mut page, 60);
+    let added = json!({ "header": { "styleSheetId": "X1", "origin": "regular", "ownerNode": 4, "sourceURL": "https://cdn.other.test/a.css", "isConstructed": false, "disabled": false } });
+    let mut q = engine.handle_event("CSS.styleSheetAdded", &added, 100);
+    let mut sent = 0;
+    while !q.is_empty() {
+        sent += 1;
+        assert!(sent < 50, "the sheet read loops: {:?}", q.iter().map(|c| c.method.clone()).collect::<Vec<_>>());
+        let cmd = q.remove(0);
+        let more = match cmd.followup {
+            // No source text; the CSSOM node resolves, but its rules are hidden.
+            Followup::SheetSource { .. } => engine.handle_response(cmd.followup, Err(()), 100),
+            Followup::SheetObject { .. } => engine.handle_response(cmd.followup, Ok(&json!({ "object": { "objectId": "sheet-1" } })), 100),
+            Followup::SheetRules { .. } => engine.handle_response(cmd.followup, Ok(&json!({ "result": { "value": { "x": true } } })), 100),
+            f => engine.handle_response(f, Err(()), 100),
+        };
+        for (i, c) in more.into_iter().enumerate() {
+            q.insert(i, c);
+        }
+    }
+    // The next tick's state read starts and completes normally.
+    page.body.push((40, "p", "b".into()));
+    engine.handle_event("DOM.childNodeInserted", &json!({ "parentNodeId": 6, "previousNodeId": 10, "node": { "nodeId": 40, "backendNodeId": 40, "nodeType": 1, "localName": "p", "childNodeCount": 1 } }), 150);
+    let before = engine.read_stats().reads;
+    tick(&mut engine, &mut page, 200);
+    assert!(engine.read_stats().reads > before, "reads go on");
+}
+
+/// A cross-site navigation swaps renderer processes, whose backend node ids start over: the
+/// new document can have the same root id as the old one. It is still a new document (a new
+/// epoch, a nav event, a keyframe), not a diff. (stream-feel 184f1b5)
+#[test]
+fn a_new_document_with_the_same_root_id_is_a_new_document() {
+    let mut page = Page { body: vec![(10, "p", "first site".into())], input_value: String::new() };
+    let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    let setup = engine.setup_commands();
+    answer(&mut engine, &mut page, setup, 0);
+    tick(&mut engine, &mut page, 10);
+    tick(&mut engine, &mut page, 60);
+    assert_eq!(engine.read_stats().keyframes, 1);
+    // The main frame commits a navigation; the new document's ids repeat the old ones.
+    engine.handle_event("Page.frameNavigated", &json!({ "frame": { "id": "main", "url": "https://other.test/", "loaderId": "L2" } }), 100);
+    page.body = vec![(10, "p", "second site".into())];
+    engine.handle_event("Page.loadEventFired", &json!({}), 120);
+    for t in [130u64, 200, 300] {
+        tick(&mut engine, &mut page, t);
+    }
+    assert_eq!(engine.read_stats().keyframes, 2, "a keyframe for the new document");
+    let sink = engine.sink();
+    assert!(sink.events.iter().any(|e| matches!(e.payload, EventPayload::Nav(_))), "a nav event");
+    let epochs: Vec<u32> = sink.events.iter().filter_map(|e| match &e.payload { EventPayload::Kf(k) => Some(k.epoch), _ => None }).collect();
+    assert_eq!(epochs.len(), 2);
+    assert_ne!(epochs[0], epochs[1], "a new epoch");
+}
+
+/// A readiness signal (load, fonts, the first sheets read) only asks for the read that shows
+/// the document. One that arrives while that read is in flight is moot once it shows the
+/// first keyframe: the changes that follow are read as subtrees, never behind a second full
+/// read (on a large page that full read held a child frame's change past the lag bound).
+#[test]
+fn a_readiness_signal_during_the_first_read_does_not_force_another_full_read() {
+    let mut page = Page { body: vec![(10, "p", "a".into())], input_value: String::new() };
+    let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    // The page is still loading: the first read cannot show it.
+    for cmd in engine.setup_commands() {
+        if cmd.followup == Followup::ReadyState {
+            engine.handle_response(cmd.followup, Ok(&json!({ "result": { "value": "loading" } })), 0);
+        } else {
+            answer(&mut engine, &mut page, vec![cmd], 0);
+        }
+    }
+    tick(&mut engine, &mut page, 10);
+    assert!(!engine.has_keyframe(), "not loaded yet");
+    // The load event asks for the read that shows the page; a second readiness signal lands
+    // while that read is in flight.
+    engine.handle_event("Page.loadEventFired", &json!({}), 50);
+    let mut q = engine.tick(60);
+    let mut in_flight = Vec::new();
+    while let Some(cmd) = q.pop() {
+        if cmd.followup == Followup::StructureA {
+            engine.handle_event("Page.loadEventFired", &json!({}), 70);
+        }
+        in_flight.insert(0, cmd);
+    }
+    answer(&mut engine, &mut page, in_flight, 80);
+    assert!(engine.has_keyframe());
+    let full = engine.read_stats().full_reads;
+
+    page.body[0].2 = "b".into();
+    engine.handle_event("DOM.characterDataModified", &json!({ "nodeId": 1010 }), 100);
+    tick(&mut engine, &mut page, 110);
+    let stats = engine.read_stats();
+    assert_eq!(stats.full_reads, full, "no second full read: {stats:?}");
+    assert_eq!(stats.mutations, 1, "the change is read (as a subtree): {stats:?}");
+}
+
+/// A child frame's navigation changes only what its owner element shows: it is read as that
+/// subtree, never as a full read of the page (on a large page that full read held the
+/// changes behind it past the lag bound).
+#[test]
+fn a_child_frame_navigation_reads_its_owner_not_the_page() {
+    let mut page = Page { body: vec![(10, "p", "a".into()), (20, "iframe", String::new())], input_value: String::new() };
+    let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    let setup = engine.setup_commands();
+    answer(&mut engine, &mut page, setup, 0);
+    tick(&mut engine, &mut page, 10);
+    assert!(engine.has_keyframe());
+    let full = engine.read_stats().full_reads;
+    let subtree = engine.read_stats().subtree_reads;
+
+    engine.handle_event("Page.frameNavigated", &json!({ "frame": { "id": "F20", "parentId": "main", "url": "https://app.test/frame" } }), 100);
+    let cmds = engine.tick(110);
+    let reads: Vec<(String, Option<u64>)> = cmds
+        .iter()
+        .filter(|c| c.method == "DOM.describeNode" || c.method == "DOM.getDocument")
+        .map(|c| (c.method.clone(), c.params["backendNodeId"].as_u64()))
+        .collect();
+    assert_eq!(reads, vec![("DOM.describeNode".to_string(), Some(20))], "the owner's subtree only");
+    answer(&mut engine, &mut page, cmds, 110);
+    let stats = engine.read_stats();
+    assert_eq!(stats.full_reads, full, "no full read: {stats:?}");
+    assert_eq!(stats.subtree_reads, subtree + 1, "{stats:?}");
 }
