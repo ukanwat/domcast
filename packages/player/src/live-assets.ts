@@ -168,8 +168,9 @@ export class LateAssets implements AssetTracker {
   /** The document's layout waits for bytes on the way: stylesheet texts, or fonts (an
    *  @font-face whose source is still a ref, not reported missing). */
   holds(doc: Document): boolean {
-    if (this.texts.size) return true;
-    let hold = false;
+    // One rule for every ref the gate waits on (stylesheet texts, fonts): it is requested.
+    // `missing()` (the WANT list) lists them all, the gated ones first.
+    let hold = this.texts.size > 0;
     for (const sh of doc.styleSheets) {
       let rules: CSSRuleList;
       try {
