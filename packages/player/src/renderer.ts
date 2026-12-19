@@ -513,7 +513,12 @@ export class DcastRenderer {
         const src = img.getAttribute?.("src");
         // In a live stream an image whose bytes are still on the way keeps its ref (the tracker
         // shows it when they land): not a failure.
-        if (n.nodeName === "IMG" && img.decode && src && !(__LIVE__ && this.#tracker && src.startsWith("dcast:"))) waits.push(img.decode().catch(() => bad.push(id)));
+        // (Firefox's decode() right after a new src is about the picture before it, still up: the
+        // element loads the new one first.)
+        if (n.nodeName === "IMG" && img.decode && src && !(__LIVE__ && this.#tracker && src.startsWith("dcast:"))) waits.push(
+          new Promise((r) => (img.complete ? r(0) : ["load", "error"].map((e) => img.addEventListener(e, r))))
+            .then(() => img.decode()).catch(() => bad.push(id)),
+        );
       }
       if (doc.fonts) waits.push(doc.fonts.ready);
     }
