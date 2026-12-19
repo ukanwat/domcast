@@ -1178,8 +1178,13 @@ async fn stop_of_an_unfaithful_recording_exits_6() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     };
     let cdp = domcast_cdp::CdpClient::connect(page.web_socket_debugger_url.as_ref().unwrap()).await.unwrap();
-    let ready = "(async () => { if (document.readyState !== 'complete') await new Promise(r => addEventListener('load', r)); await document.fonts.ready; return document.fonts.size === 1 && [...document.fonts][0].status })()";
-    assert_eq!(cdp.eval_json(None, ready, true, std::time::Duration::from_secs(20)).await.unwrap(), "loaded");
+    // The tab may still show its first empty document: ask until the page's font is there.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let font = "document.readyState === 'complete' && [...document.fonts].map((f) => f.status).join()";
+    while cdp.eval_json(None, font, false, std::time::Duration::from_secs(5)).await.ok() != Some(Value::from("loaded")) {
+        assert!(std::time::Instant::now() < deadline, "the page never showed its font");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     cdp.close();
 
     let tmp = TempDir::new().unwrap();
