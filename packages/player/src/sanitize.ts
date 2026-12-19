@@ -254,43 +254,18 @@ export function sanitizeCss(
   // A gutter the page asks for outlives hidden scrollbars (see `barsCss` in the renderer).
   out = out.replace(/scrollbar-gutter\s*:\s*stable[^;}]*/gi, "$&;--dc-sw:auto");
 
-  // Neutralize url(...) values (quoted or unquoted)
-  out = out.replace(
-    /url\(\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|([^)'"]*))\s*\)/gi,
-    (_match, dq: string | undefined, sq: string | undefined, uq: string | undefined) => {
+  // One rule for `url(...)` values (quoted or unquoted) and bare `@import "..."` / `@import '...'`:
+  // a forbidden URI scheme is blocked, a `dcast://a/<hash>` is resolved.
+  const urls = (re: RegExp, open: string, close: string, blocked: string): void => {
+    out = out.replace(re, (match, dq?: string, sq?: string, uq?: string) => {
       const raw = (dq ?? sq ?? uq ?? "").trim();
-      const unescaped = unescapeCss(raw);
-      if (isForbiddenUri(unescaped) || isForbiddenUri(raw)) {
-        return 'url("")';
-      }
-      if (resolveUrl) {
-        const resolved = resolveUrl(raw);
-        if (resolved !== raw) {
-          return `url("${resolved.replace(/"/g, '\\"')}")`;
-        }
-      }
-      return _match;
-    },
-  );
-
-  // Neutralize bare `@import "..."` / `@import '...'` with forbidden URI schemes
-  out = out.replace(
-    /@import\s+(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)')/gi,
-    (match, dq: string | undefined, sq: string | undefined) => {
-      const raw = (dq ?? sq ?? "").trim();
-      const unescaped = unescapeCss(raw);
-      if (isForbiddenUri(unescaped) || isForbiddenUri(raw)) {
-        return '/* blocked */';
-      }
-      if (resolveUrl) {
-        const resolved = resolveUrl(raw);
-        if (resolved !== raw) {
-          return `@import "${resolved.replace(/"/g, '\\"')}"`;
-        }
-      }
-      return match;
-    },
-  );
+      if (isForbiddenUri(unescapeCss(raw)) || isForbiddenUri(raw)) return blocked;
+      const resolved = resolveUrl ? resolveUrl(raw) : raw;
+      return resolved !== raw ? `${open}"${resolved.replace(/"/g, '\\"')}"${close}` : match;
+    });
+  };
+  urls(/url\(\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|([^)'"]*))\s*\)/gi, "url(", ")", 'url("")');
+  urls(/@import\s+(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)')/gi, "@import ", "", "/* blocked */");
 
   // Neutralize legacy CSS script execution sinks
   out = out.replace(/expression\s*\(/gi, "dc-blocked(");

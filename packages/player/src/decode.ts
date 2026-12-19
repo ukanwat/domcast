@@ -40,9 +40,6 @@ export async function decodeAssetBytes(bytes: Uint8Array, enc: string | undefine
  * produces more than it declared, so a bomb fails before it allocates.
  */
 async function gunzip(gzBytes: Uint8Array, maxBytes: number, what: string): Promise<Uint8Array> {
-  if (typeof DecompressionStream === "undefined") {
-    throw new Error("DecompressionStream('gzip') is required to decode .dcast files");
-  }
   const n = gzBytes.byteLength;
   const declared = n < 18 ? -1 : new DataView(gzBytes.buffer, gzBytes.byteOffset + n - 4, 4).getUint32(0, true);
   const limit = Math.min(maxBytes, MAX_INFLATE_RATIO * n);
@@ -156,14 +153,16 @@ export async function decodeDcastBuffer(
   };
 }
 
-async function readBlob(blob: Blob): Promise<ArrayBuffer> {
-  if (typeof blob.arrayBuffer === "function") return blob.arrayBuffer();
-  return new Promise<ArrayBuffer>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result as ArrayBuffer);
-    reader.onerror = () => reject(reader.error ?? new Error("Failed to read Blob"));
-    reader.readAsArrayBuffer(blob);
-  });
+/** A Blob's bytes (jsdom's Blob has no arrayBuffer()). */
+function readBlob(blob: Blob): Promise<ArrayBuffer> {
+  return blob.arrayBuffer
+    ? blob.arrayBuffer()
+    : new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result as ArrayBuffer);
+        reader.onerror = () => reject(reader.error);
+        reader.readAsArrayBuffer(blob);
+      });
 }
 
 /**

@@ -19,9 +19,13 @@ rmSync(distDir, { recursive: true, force: true });
 // only listed if every property access to it in src/ is `this.<name>` (checked below), so no
 // DOM, public-API or recorded-data property can be renamed.
 const PRIVATE = "jumpMatch runSearch syncAttributes teardown toggleSearch".split(" ");
-// Renderer methods only player.ts calls (DcastRenderer is not exported, and none of these names is
-// part of the public API or the format): `this.` or `renderer.` accesses only.
-const RENDERER = "getDoc getViewport getCursor getCurrentMs syncPlaybackState".split(" ");
+// Renderer members and options only player.ts and live.ts use (DcastRenderer is not exported, and
+// none of these names is part of the public API, the format, the DOM or media.min.js, a separate
+// build): `this.`, `renderer.` or `opts.` accesses only.
+const RENDERER = (
+  "getDoc getViewport getCursor getCurrentMs syncPlaybackState idOf settle reindex gate gated iframe " +
+  "onViewportChange onEmitEvent onLink"
+).split(" ");
 {
   const srcDir = path.join(root, "src");
   const bad = [];
@@ -32,7 +36,7 @@ const RENDERER = "getDoc getViewport getCursor getCurrentMs syncPlaybackState".s
       .replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/g, '""');
     for (const n of [...PRIVATE, ...RENDERER, "_[a-zA-Z]\\w*"]) {
       for (const m of code.matchAll(new RegExp(`([\\w$\\])?]+)\\s*\\??\\.\\s*(${n})\\b`, "g"))) {
-        if (m[1] !== "this" && !(m[1] === "renderer" && RENDERER.includes(n))) bad.push(`${f}: ${m[0]}`);
+        if (m[1] !== "this" && !(["renderer", "opts"].includes(m[1]) && RENDERER.includes(n))) bad.push(`${f}: ${m[0]}`);
       }
     }
   }

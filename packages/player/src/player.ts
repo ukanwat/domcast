@@ -85,43 +85,23 @@ function makeSnippet(text: string, idx: number, queryLen: number): string {
   return `${prefix}${cleaned.slice(start, end)}${suffix}`;
 }
 
+/** A recorded click and a marker, as the player reports them (meta() and the events). */
+const clickOf = (ms: number, p: PtrPayload) => ({ ms, nodeId: p.id, selector: p.sel, label: p.label, x: p.x, y: p.y });
+const markerOf = (ms: number, m: { name: string; label?: string; data?: unknown }, targetId?: number) =>
+  ({ ms, name: m.name, label: m.label, targetId, data: m.data }) as PlayerMeta["markers"][number];
+
 function buildMeta(doc: DcastDocument): PlayerMeta {
   const clicks: PlayerMeta["clicks"] = [];
   const markers: PlayerMeta["markers"] = [];
   for (const [ms, code, payload] of doc.events) {
     if (code === "ptr") {
-      const p = payload as PtrPayload;
-      if (p.k === "c") {
-        clicks.push({
-          ms,
-          nodeId: p.id,
-          selector: p.sel,
-          label: p.label,
-          x: p.x,
-          y: p.y,
-        });
-      }
+      if ((payload as PtrPayload).k === "c") clicks.push(clickOf(ms, payload as PtrPayload));
     } else if (code === "mark") {
-      const m = payload as MarkPayload;
-      markers.push({
-        ms,
-        name: m.name,
-        label: m.label,
-        targetId: m.id,
-        data: m.data,
-      });
+      markers.push(markerOf(ms, payload as MarkPayload, (payload as MarkPayload).id));
     }
   }
   if (markers.length === 0 && doc.meta.markers) {
-    for (const m of doc.meta.markers) {
-      markers.push({
-        ms: m.t,
-        name: m.name,
-        label: m.label,
-        targetId: m.targetId,
-        data: m.data,
-      });
-    }
+    for (const m of doc.meta.markers) markers.push(markerOf(m.t, m, m.targetId));
   }
   return {
     durationMs: doc.meta.durationMs,
@@ -266,10 +246,7 @@ export async function mountPlayer(
   // Inner positioning stage so mountEl keeps user layout intact
   const stageEl = document.createElement("div");
   stageEl.setAttribute("data-dc-stage", "");
-  stageEl.style.position = "relative";
-  stageEl.style.width = "100%";
-  stageEl.style.height = "100%";
-  stageEl.style.overflow = "hidden";
+  stageEl.style.cssText = "position:relative;width:100%;height:100%;overflow:hidden";
   mountEl.appendChild(stageEl);
 
   let transform: TransformBox = { scale: 1, offsetX: 0, offsetY: 0 };
@@ -292,17 +269,7 @@ export async function mountPlayer(
     switch (code) {
       case "ptr": {
         const p = payload as PtrPayload;
-        if (p.k === "c") {
-          emit("click", {
-            ms,
-            nodeId: p.id,
-            selector: p.sel,
-            label: p.label,
-            x: p.x,
-            y: p.y,
-            rect: p.id !== undefined ? getRect(p.id) : null,
-          });
-        }
+        if (p.k === "c") emit("click", { ...clickOf(ms, p), rect: p.id !== undefined ? getRect(p.id) : null });
         break;
       }
       case "nav": {
@@ -312,14 +279,7 @@ export async function mountPlayer(
       }
       case "mark": {
         const m = payload as MarkPayload;
-        emit("marker", {
-          ms,
-          name: m.name,
-          label: m.label,
-          targetId: m.id,
-          selector: m.sel,
-          data: m.data,
-        });
+        emit("marker", { ...markerOf(ms, m, m.id), selector: m.sel });
         break;
       }
       case "log": {
@@ -481,30 +441,16 @@ export async function mountPlayer(
     const dt = Math.max(0, now - lastWallMs);
     lastWallMs = now;
     let nextMs = currentMs + dt * rate;
-
+    // Playback ends at the playUntil() target, or at the end unless it loops.
+    let end = false;
     if (playUntilTarget !== null && nextMs >= playUntilTarget) {
       nextMs = playUntilTarget;
-      currentMs = nextMs;
-      renderer.seek(nextMs, true);
-      emit("time", { ms: currentMs, durationMs: dur(), from });
-      runFrameHooks(currentMs);
-      pause();
-      finishPlayUntil();
-      return;
-    }
-
-    if (dur() > 0 && nextMs >= dur()) {
-      if (loop && playUntilTarget === null) {
-        nextMs = 0;
-      } else {
+      end = true;
+    } else if (dur() > 0 && nextMs >= dur()) {
+      if (loop && playUntilTarget === null) nextMs = 0;
+      else {
         nextMs = dur();
-        currentMs = nextMs;
-        renderer.seek(nextMs, true);
-        emit("time", { ms: currentMs, durationMs: dur(), from });
-        runFrameHooks(currentMs);
-        pause();
-        finishPlayUntil();
-        return;
+        end = true;
       }
     }
 
@@ -512,7 +458,10 @@ export async function mountPlayer(
     renderer.seek(nextMs, true);
     emit("time", { ms: currentMs, durationMs: dur(), from });
     runFrameHooks(currentMs);
-    rafId = requestAnimationFrame(tick);
+    if (end) {
+      pause();
+      finishPlayUntil();
+    } else rafId = requestAnimationFrame(tick);
   };
 
   const seek = async (ms: number): Promise<void> => {
@@ -534,7 +483,7 @@ export async function mountPlayer(
       renderer.seek(0, false);
     }
     playing = true;
-    lastWallMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+    lastWallMs = performance.now();
     renderer.syncPlaybackState(true, rate, currentMs);
     emitState();
     rafId = requestAnimationFrame(tick);
@@ -609,7 +558,7 @@ export async function mountPlayer(
     const m = await loadMedia(opts.mediaModule);
     if (m && !destroyed) renderer.media = m.create({ doc, assetUrls, byId: (id) => renderer.byId(id) });
     // Never drop pixels silently: without the module canvases and videos replay empty.
-    else if (!m) console.error("domcast: media.min.js not loaded; canvas, tile and media pixels will not show");
+    else if (!m) console.error("domcast: media.min.js not loaded (no pixels)");
   }
 
   // Render initial frame synchronously at t = 0
