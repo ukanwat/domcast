@@ -1,0 +1,404 @@
+/**
+ * `.dcast` v1 Wire Format & `@domcast/player` Public TypeScript Types.
+ * Strictly aligned with SCHEMA.md and CLI-AND-API.md.
+ */
+
+export interface DcastViewport {
+  w: number;
+  h: number;
+  dpr: number;
+}
+
+export interface DcastPageEntry {
+  t: number;
+  url: string;
+  title: string;
+  epoch: number;
+}
+
+export interface DcastMarkerMeta {
+  t: number;
+  name: string;
+  label?: string;
+  targetId?: number;
+  data?: unknown;
+}
+
+export interface DcastMeta {
+  createdAt: string;
+  generator: string;
+  title: string;
+  url: string;
+  viewport: DcastViewport;
+  colorScheme: "light" | "dark";
+  durationMs: number;
+  pages: DcastPageEntry[];
+  markers?: DcastMarkerMeta[];
+}
+
+export interface AssetEntry {
+  off: number;
+  len: number;
+  mime: string;
+  origUrl?: string;
+}
+
+export interface AudioTrack {
+  id: string;
+  asset: string;
+  startMs: number;
+  offsetMs?: number;
+  gain?: number;
+  kind: "mic" | "tab" | "narration";
+}
+
+export type DomNode =
+  | [id: number, tag: "#d", name: string]
+  | [id: number, tag: "#t", text: string]
+  | [id: number, tag: "#c", text: string]
+  | [id: number, tag: "#s", mode: "open" | "closed", sheets?: number[], children?: DomNode[]]
+  | [id: number, tag: "#f", frame: FrameSnapshot]
+  | [
+      id: number,
+      tag: string,
+      attrs?: Record<string, string>,
+      children?: DomNode[],
+      ns?: "svg" | "math",
+    ];
+
+export interface StyleSheetRecord {
+  id: number;
+  css: string;
+  media?: string;
+  disabled?: boolean;
+  adopted?: boolean;
+}
+
+export interface InputState {
+  id: number;
+  val?: string;
+  chk?: boolean;
+  sel?: number;
+}
+
+export interface TopLayerState {
+  id: number;
+  kind: "dialog-modal" | "popover";
+}
+
+export interface FrameSnapshot {
+  url: string;
+  title: string;
+  vp: DcastViewport;
+  colorScheme?: "light" | "dark";
+  scroll: [number, number];
+  sheets: StyleSheetRecord[];
+  adoptedSheets?: number[];
+  tree: DomNode;
+  inputs?: InputState[];
+  topLayer?: TopLayerState[];
+}
+
+export interface KfPayload {
+  epoch: number;
+  frame: FrameSnapshot;
+}
+
+export interface MutAdd {
+  p: number;
+  prev?: number | null;
+  n: DomNode;
+}
+
+export interface MutPayload {
+  epoch: number;
+  add?: MutAdd[];
+  rem?: number[];
+  txt?: Array<[number, string]>;
+  attr?: Array<[number, string, string | null]>;
+  top?: TopLayerState[];
+}
+
+export interface CssPayload {
+  epoch: number;
+  op: "add" | "replace" | "insert" | "delete" | "adopted";
+  sheetId?: number;
+  css?: string;
+  idx?: number;
+  rule?: string;
+  ownerId?: number;
+  sheetIds?: number[];
+}
+
+export interface InpPayload {
+  epoch: number;
+  id: number;
+  val?: string;
+  chk?: boolean;
+  sel?: number;
+}
+
+export interface ScrPayload {
+  epoch: number;
+  id: number;
+  x: number;
+  y: number;
+}
+
+export interface PtrPayload {
+  epoch: number;
+  k: "m" | "d" | "u" | "c";
+  x: number;
+  y: number;
+  id?: number;
+  sel?: string;
+  label?: string;
+  hover?: number[];
+  focus?: number;
+}
+
+export interface SelPayload {
+  epoch: number;
+  aId: number;
+  aOff: number;
+  fId: number;
+  fOff: number;
+}
+
+export interface CanPayload {
+  epoch: number;
+  id: number;
+  asset: string;
+  w: number;
+  h: number;
+}
+
+export interface NavPayload {
+  epoch: number;
+  url: string;
+  title: string;
+  kind: "load" | "spa";
+}
+
+export interface LogPayload {
+  lvl: "log" | "info" | "warn" | "error";
+  text: string;
+}
+
+export interface NetPayload {
+  method: string;
+  url: string;
+  status: number;
+  durMs: number;
+  reqBytes?: number;
+  resBytes?: number;
+  reqBody?: string;
+  resBody?: string;
+}
+
+export interface MarkPayload {
+  name: string;
+  label?: string;
+  id?: number;
+  sel?: string;
+  data?: unknown;
+}
+
+export type DcastEvent =
+  | [number, "kf", KfPayload]
+  | [number, "mut", MutPayload]
+  | [number, "css", CssPayload]
+  | [number, "inp", InpPayload]
+  | [number, "scr", ScrPayload]
+  | [number, "ptr", PtrPayload]
+  | [number, "sel", SelPayload]
+  | [number, "vp", DcastViewport]
+  | [number, "can", CanPayload]
+  | [number, "nav", NavPayload]
+  | [number, "log", LogPayload]
+  | [number, "net", NetPayload]
+  | [number, "mark", MarkPayload];
+
+export interface DcastDocument {
+  v: 1;
+  meta: DcastMeta;
+  assets: Record<string, AssetEntry>;
+  audio?: AudioTrack[];
+  events: DcastEvent[];
+}
+
+export interface DecodedDcast {
+  doc: DcastDocument;
+  flags: number;
+  assetUrls: Map<string, string>;
+  dispose: () => void;
+}
+
+export type PlayerSource =
+  | string
+  | URL
+  | ArrayBuffer
+  | Uint8Array
+  | Blob
+  | DcastDocument;
+
+export type FitMode = "contain" | "cover" | "none";
+
+export interface PlayerOptions {
+  src: PlayerSource;
+  fit?: FitMode;
+  copyMode?: boolean;
+  syncAnimations?: boolean;
+  autoplay?: boolean;
+  loop?: boolean;
+  rate?: number;
+  muted?: boolean;
+}
+
+export interface ScreenBox {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface RectResult extends ScreenBox {
+  visible: boolean;
+  screen: ScreenBox;
+}
+
+export interface CursorState {
+  x: number;
+  y: number;
+  screen: { x: number; y: number };
+  down: boolean;
+  clicking: boolean;
+  targetId?: number;
+  selector?: string;
+  label?: string;
+}
+
+export interface FrameContext {
+  ms: number;
+  doc: Document;
+  byId: (id: number) => Node | null;
+  query: (sel: string) => Element | null;
+  rect: (selOrId: string | number) => RectResult | null;
+  cursor: () => CursorState;
+}
+
+export interface SearchHit {
+  ms: number;
+  nodeId: number;
+  snippet: string;
+  rect: RectResult | null;
+}
+
+export interface ClickEvent {
+  ms: number;
+  nodeId?: number;
+  selector?: string;
+  label?: string;
+  x: number;
+  y: number;
+  rect: RectResult | null;
+}
+
+export interface NavigateEvent {
+  ms: number;
+  url: string;
+  title: string;
+  kind?: "load" | "spa";
+}
+
+export interface MarkerEvent {
+  ms: number;
+  name: string;
+  label?: string;
+  targetId?: number;
+  selector?: string;
+  data?: unknown;
+}
+
+export interface ConsoleEvent {
+  ms: number;
+  level: "log" | "info" | "warn" | "error";
+  text: string;
+}
+
+export interface NetworkEvent {
+  ms: number;
+  method: string;
+  url: string;
+  status: number;
+  durMs: number;
+  reqBytes?: number;
+  resBytes?: number;
+}
+
+export interface StateEvent {
+  playing: boolean;
+  ms: number;
+  rate: number;
+  copyMode: boolean;
+}
+
+export interface TimeEvent {
+  ms: number;
+  durationMs: number;
+}
+
+export interface PlayerEventMap {
+  click: ClickEvent;
+  navigate: NavigateEvent;
+  marker: MarkerEvent;
+  console: ConsoleEvent;
+  network: NetworkEvent;
+  state: StateEvent;
+  time: TimeEvent;
+}
+
+export interface PlayerMeta {
+  durationMs: number;
+  viewport: DcastViewport;
+  colorScheme: "light" | "dark";
+  title: string;
+  url: string;
+  pages: DcastPageEntry[];
+  clicks: Array<{
+    ms: number;
+    nodeId?: number;
+    selector?: string;
+    label?: string;
+    x: number;
+    y: number;
+  }>;
+  markers: Array<{
+    ms: number;
+    name: string;
+    label?: string;
+    targetId?: number;
+    data?: unknown;
+  }>;
+  hasAudio: boolean;
+}
+
+export interface DomcastPlayer {
+  seek(ms: number): Promise<void>;
+  play(): void;
+  pause(): void;
+  playUntil(ms: number): Promise<void>;
+  setRate(rate: number): void;
+  rect(selOrNodeId: string | number): RectResult | null;
+  cursor(): CursorState;
+  injectCSS(css: string): () => void;
+  onFrame(fn: (ms: number, ctx: FrameContext) => void): () => void;
+  setCopyMode(enabled: boolean): void;
+  search(query: string): SearchHit[];
+  on<K extends keyof PlayerEventMap>(
+    event: K,
+    fn: (payload: PlayerEventMap[K]) => void,
+  ): () => void;
+  meta(): PlayerMeta;
+  destroy(): void;
+}
