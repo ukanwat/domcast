@@ -10,12 +10,20 @@ pub const FORMAT_VERSION: u32 = 1;
 /// 8-byte file magic + version header: `b"DCAST\x01\x00\x00"`.
 pub const MAGIC: &[u8; 8] = b"DCAST\x01\x00\x00";
 
+/// Object fields a reader does not know (SCHEMA.md §4.3).
+pub type Extra = serde_json::Map<String, serde_json::Value>;
+
 /// Header flag: archive contains at least one audio track.
 pub const FLAG_HAS_AUDIO: u32 = 0x01;
 /// Header flag: archive contains console/network trace events.
 pub const FLAG_HAS_TRACE: u32 = 0x02;
 /// Header flag: archive has passed the zero-trust sanitizer.
 pub const FLAG_SANITIZED: u32 = 0x04;
+/// Header flags bits 16..31: "must-understand" features (SCHEMA.md §1, §4.3). v1 defines none, so
+/// a reader refuses a file with any of them set (`UNSUPPORTED_FEATURE`) rather than misplay it.
+pub const FLAGS_MUST_UNDERSTAND: u32 = 0xFFFF_0000;
+/// The must-understand bits this reader implements.
+pub const FLAGS_UNDERSTOOD: u32 = 0;
 
 /// URL scheme prefix used for internal asset references.
 pub const ASSET_URL_PREFIX: &str = "dcast://a/";
@@ -96,6 +104,9 @@ pub struct DcastDocument {
     /// Data-only annotations on the timeline (notes, chapters, callouts); never rendered.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub annotations: Vec<Annotation>,
+    /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
+    #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
+    pub extra: Extra,
 }
 
 impl DcastDocument {
@@ -111,6 +122,7 @@ impl DcastDocument {
                     label: m.label.clone(),
                     target_id: m.id,
                     data: m.data.clone(),
+                    extra: Default::default(),
                 }),
                 _ => None,
             })
@@ -129,7 +141,7 @@ impl DcastDocument {
                 at,
                 DcastEvent::new(
                     m.t,
-                    EventPayload::Mark(MarkEvent { name: m.name, label: m.label, id: m.target_id, sel: None, data: m.data }),
+                    EventPayload::Mark(MarkEvent { name: m.name, label: m.label, id: m.target_id, sel: None, data: m.data, extra: Default::default() }),
                 ),
             );
         }
@@ -175,15 +187,21 @@ pub struct DcastMeta {
     pub pages: Vec<PageEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub markers: Vec<MarkerEntry>,
+    /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
+    #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
+    pub extra: Extra,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Viewport {
     #[serde(deserialize_with = "de_u32_round")]
     pub w: u32,
     #[serde(deserialize_with = "de_u32_round")]
     pub h: u32,
     pub dpr: f64,
+    /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
+    #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
+    pub extra: Extra,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -201,6 +219,9 @@ pub struct PageEntry {
     pub url: String,
     pub title: String,
     pub epoch: u32,
+    /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
+    #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
+    pub extra: Extra,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -214,6 +235,9 @@ pub struct MarkerEntry {
     pub target_id: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<serde_json::Value>,
+    /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
+    #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
+    pub extra: Extra,
 }
 
 /// Annotation kinds a writer may use. Readers keep unknown kinds (forward compatible).
@@ -238,6 +262,9 @@ pub struct Annotation {
     pub target: Option<AnnotationTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<serde_json::Value>,
+    /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
+    #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
+    pub extra: Extra,
 }
 
 /// What an annotation points at: a node id in the epoch active at `t`, and/or a CSS selector.
@@ -247,6 +274,9 @@ pub struct AnnotationTarget {
     pub id: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sel: Option<String>,
+    /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
+    #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
+    pub extra: Extra,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,6 +290,9 @@ pub struct AssetEntry {
     /// identity, `"gzip"` = gzip. The asset's hash is always of the raw (decoded) bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enc: Option<String>,
+    /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
+    #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
+    pub extra: Extra,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,6 +338,9 @@ pub struct AudioTrack {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gain: Option<f64>,
     pub kind: AudioKind,
+    /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
+    #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
+    pub extra: Extra,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -511,6 +547,17 @@ impl Serialize for DomNode {
 
 impl<'de> Deserialize<'de> for DomNode {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // A tree is read one level per call. Natively the stack grows here whatever drives the
+        // read (a flattened frame replays its fields from a buffer, outside `serde_stacker`).
+        #[cfg(not(target_arch = "wasm32"))]
+        return stacker::maybe_grow(256 * 1024, 2 * 1024 * 1024, || Self::deserialize_level(deserializer));
+        #[cfg(target_arch = "wasm32")]
+        Self::deserialize_level(deserializer)
+    }
+}
+
+impl DomNode {
+    fn deserialize_level<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct DomNodeVisitor;
         impl<'de> Visitor<'de> for DomNodeVisitor {
             type Value = DomNode;
@@ -610,6 +657,9 @@ pub struct StyleSheetRecord {
     pub disabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adopted: Option<bool>,
+    /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
+    #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
+    pub extra: Extra,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -621,12 +671,18 @@ pub struct InputState {
     pub chk: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sel: Option<usize>,
+    /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
+    #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
+    pub extra: Extra,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TopLayerState {
     pub id: u32,
     pub kind: TopLayerKind,
+    /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
+    #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
+    pub extra: Extra,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -694,6 +750,9 @@ pub struct FrameSnapshot {
     /// that runs no script), which the page's `video` rules don't match: it carries these instead.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vstyle: Vec<(u32, String)>,
+    /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
+    #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
+    pub extra: Extra,
 }
 
 /// A CSS transition as the engine ran it: it starts from the style before a change, which a
@@ -717,6 +776,9 @@ pub struct Transition {
     /// From and to values (computed).
     pub from: String,
     pub to: String,
+    /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
+    #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
+    pub extra: Extra,
 }
 
 fn is_zero(v: &f64) -> bool {
@@ -735,7 +797,7 @@ impl DcastEvent {
         Self { t, payload }
     }
 
-    pub fn code(&self) -> &'static str {
+    pub fn code(&self) -> &str {
         self.payload.code()
     }
 }
@@ -761,6 +823,7 @@ impl Serialize for DcastEvent {
             EventPayload::Log(p) => seq.serialize_element(p)?,
             EventPayload::Net(p) => seq.serialize_element(p)?,
             EventPayload::Mark(p) => seq.serialize_element(p)?,
+            EventPayload::Unknown(p) => seq.serialize_element(&p.raw)?,
         }
         seq.end()
     }
@@ -853,15 +916,8 @@ impl<'de> Deserialize<'de> for DcastEvent {
                     "mark" => EventPayload::Mark(
                         payload(payload_val).map_err(de::Error::custom)?,
                     ),
-                    other => {
-                        return Err(de::Error::unknown_variant(
-                            other,
-                            &[
-                                "kf", "mut", "css", "inp", "scr", "ptr", "sel", "vp", "can", "tile",
-                                "media", "nav", "log", "net", "mark",
-                            ],
-                        ));
-                    }
+                    // A newer writer's event: kept as written (SCHEMA.md §4.3).
+                    _ => EventPayload::Unknown(UnknownEvent { code, raw: payload_val }),
                 };
                 Ok(DcastEvent { t, payload })
             }
@@ -870,7 +926,7 @@ impl<'de> Deserialize<'de> for DcastEvent {
     }
 }
 
-/// All 15 `.dcast` v1 event payload variants.
+/// The 15 `.dcast` v1 event payload variants, and events of codes this version does not know.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EventPayload {
     Kf(KfEvent),
@@ -888,10 +944,20 @@ pub enum EventPayload {
     Log(LogEvent),
     Net(NetEvent),
     Mark(MarkEvent),
+    /// An event code this version does not know: skipped by players and state readers, and
+    /// written back unchanged by every rewrite (SCHEMA.md §4.3).
+    Unknown(UnknownEvent),
+}
+
+/// An event of a code this version does not know, as written.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnknownEvent {
+    pub code: String,
+    pub raw: serde_json::Value,
 }
 
 impl EventPayload {
-    pub fn code(&self) -> &'static str {
+    pub fn code(&self) -> &str {
         match self {
             EventPayload::Kf(_) => "kf",
             EventPayload::Mut(_) => "mut",
@@ -908,6 +974,7 @@ impl EventPayload {
             EventPayload::Log(_) => "log",
             EventPayload::Net(_) => "net",
             EventPayload::Mark(_) => "mark",
+            EventPayload::Unknown(u) => &u.code,
         }
     }
 
@@ -927,7 +994,8 @@ impl EventPayload {
             EventPayload::Vp(_)
             | EventPayload::Log(_)
             | EventPayload::Net(_)
-            | EventPayload::Mark(_) => None,
+            | EventPayload::Mark(_)
+            | EventPayload::Unknown(_) => None,
         }
     }
 
@@ -947,7 +1015,8 @@ impl EventPayload {
             EventPayload::Vp(_)
             | EventPayload::Log(_)
             | EventPayload::Net(_)
-            | EventPayload::Mark(_) => None,
+            | EventPayload::Mark(_)
+            | EventPayload::Unknown(_) => None,
         }
     }
 }
@@ -956,6 +1025,9 @@ impl EventPayload {
 pub struct KfEvent {
     pub epoch: u32,
     pub frame: FrameSnapshot,
+    /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
+    #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
+    pub extra: Extra,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -964,6 +1036,9 @@ pub struct MutAdd {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prev: Option<u32>,
     pub n: DomNode,
+    /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
+    #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
+    pub extra: Extra,
 }
 
 /// One changed `anims` entry: `(element id, animation name, Some((start, rate)) | None)`.
@@ -996,6 +1071,9 @@ pub struct MutEvent {
     /// Changed `vstyle` entries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vstyle: Vec<(u32, String)>,
+    /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
+    #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
+    pub extra: Extra,
 }
 
 impl MutEvent {
@@ -1038,6 +1116,9 @@ pub struct CssEvent {
     pub owner_id: Option<u32>,
     #[serde(rename = "sheetIds", default, skip_serializing_if = "Option::is_none")]
     pub sheet_ids: Option<Vec<u32>>,
+    /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
+    #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
+    pub extra: Extra,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1050,6 +1131,9 @@ pub struct InpEvent {
     pub chk: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sel: Option<usize>,
+    /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
+    #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
+    pub extra: Extra,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1058,6 +1142,9 @@ pub struct ScrEvent {
     pub id: u32,
     pub x: f64,
     pub y: f64,
+    /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
+    #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
+    pub extra: Extra,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1102,6 +1189,9 @@ pub struct PtrEvent {
     /// Semantic locator of the target (clicks), for describing and re-finding it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loc: Option<Locator>,
+    /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
+    #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
+    pub extra: Extra,
 }
 
 /// Semantic locator of an action target: accessibility role and name (from the engine's
@@ -1117,6 +1207,9 @@ pub struct Locator {
     #[serde(rename = "testId", default, skip_serializing_if = "Option::is_none")]
     pub test_id: Option<String>,
     pub css: String,
+    /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
+    #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
+    pub extra: Extra,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1130,15 +1223,21 @@ pub struct SelEvent {
     pub f_id: u32,
     #[serde(rename = "fOff")]
     pub f_off: usize,
+    /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
+    #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
+    pub extra: Extra,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VpEvent {
     #[serde(deserialize_with = "de_u32_round")]
     pub w: u32,
     #[serde(deserialize_with = "de_u32_round")]
     pub h: u32,
     pub dpr: f64,
+    /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
+    #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
+    pub extra: Extra,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1150,6 +1249,9 @@ pub struct CanEvent {
     pub w: u32,
     #[serde(deserialize_with = "de_u32_round")]
     pub h: u32,
+    /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
+    #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
+    pub extra: Extra,
 }
 
 /// One frame of an element's pixel tile: the element's content box as rendered by the engine
@@ -1179,6 +1281,9 @@ pub struct TileEvent {
     /// Protected (EME) media: pixels cannot be captured; players show a placeholder.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub drm: bool,
+    /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
+    #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
+    pub extra: Extra,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1212,6 +1317,9 @@ pub struct MediaEvent {
     pub vol: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub muted: Option<bool>,
+    /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
+    #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
+    pub extra: Extra,
 }
 
 fn one() -> f64 {
@@ -1231,6 +1339,9 @@ pub struct NavEvent {
     pub url: String,
     pub title: String,
     pub kind: NavKind,
+    /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
+    #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
+    pub extra: Extra,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1246,6 +1357,9 @@ pub enum LogLevel {
 pub struct LogEvent {
     pub lvl: LogLevel,
     pub text: String,
+    /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
+    #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
+    pub extra: Extra,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1273,6 +1387,9 @@ pub struct NetEvent {
     pub req_body: Option<String>,
     #[serde(rename = "resBody", default, skip_serializing_if = "Option::is_none")]
     pub res_body: Option<String>,
+    /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
+    #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
+    pub extra: Extra,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1286,4 +1403,7 @@ pub struct MarkEvent {
     pub sel: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<serde_json::Value>,
+    /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
+    #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
+    pub extra: Extra,
 }

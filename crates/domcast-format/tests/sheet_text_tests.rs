@@ -23,12 +23,12 @@ fn archive() -> DcastArchive {
     let frame = FrameSnapshot {
         url: "https://example.com/".into(),
         title: "t".into(),
-        vp: Viewport { w: 800, h: 600, dpr: 1.0 },
+        vp: Viewport { w: 800, h: 600, dpr: 1.0, extra: Default::default() },
         color_scheme: None,
         scroll: [0.0, 0.0],
         sheets: vec![
-            StyleSheetRecord { id: 1, css: SHARED.into(), media: None, disabled: None, adopted: Some(true) },
-            StyleSheetRecord { id: 2, css: String::new(), media: None, disabled: None, adopted: Some(true) },
+            StyleSheetRecord { id: 1, css: SHARED.into(), media: None, disabled: None, adopted: Some(true), extra: Default::default() },
+            StyleSheetRecord { id: 2, css: String::new(), media: None, disabled: None, adopted: Some(true), extra: Default::default() },
         ],
         adopted_sheets: vec![1, 2],
         tree,
@@ -41,9 +41,10 @@ fn archive() -> DcastArchive {
         anims: vec![],
         trans: vec![],
         vstyle: vec![],
+        extra: Default::default(),
     };
     let css = |op, sheet_id, css: Option<&str>, rule: Option<&str>| {
-        EventPayload::Css(CssEvent { epoch: 0, op, sheet_id: Some(sheet_id), css: css.map(Into::into), idx: rule.map(|_| 0), rule: rule.map(Into::into), owner_id: None, sheet_ids: None })
+        EventPayload::Css(CssEvent { epoch: 0, op, sheet_id: Some(sheet_id), css: css.map(Into::into), idx: rule.map(|_| 0), rule: rule.map(Into::into), owner_id: None, sheet_ids: None, extra: Default::default() })
     };
     let doc = DcastDocument {
         v: 1,
@@ -52,29 +53,31 @@ fn archive() -> DcastArchive {
             generator: "test".into(),
             title: "t".into(),
             url: "https://example.com/".into(),
-            viewport: Viewport { w: 800, h: 600, dpr: 1.0 },
+            viewport: Viewport { w: 800, h: 600, dpr: 1.0, extra: Default::default() },
             color_scheme: ColorScheme::Light,
             duration_ms: 400,
             pages: vec![],
             markers: vec![],
+            extra: Default::default(),
         },
         assets: BTreeMap::new(),
         audio: vec![],
         annotations: vec![],
         events: vec![
-            DcastEvent::new(0, EventPayload::Kf(KfEvent { epoch: 0, frame })),
+            DcastEvent::new(0, EventPayload::Kf(KfEvent { epoch: 0, frame, extra: Default::default() })),
             // A style element added with its text, then its text changed.
-            DcastEvent::new(100, EventPayload::Mut(MutEvent { epoch: 0, add: vec![MutAdd { p: 2, prev: Some(5), n: el(10, "style", vec![text(11, "p{x:1}")]) }], ..Default::default() })),
-            DcastEvent::new(150, EventPayload::Mut(MutEvent { epoch: 0, add: vec![MutAdd { p: 10, prev: Some(11), n: text(12, "p{y:2}") }], ..Default::default() })),
+            DcastEvent::new(100, EventPayload::Mut(MutEvent { epoch: 0, add: vec![MutAdd { p: 2, prev: Some(5), n: el(10, "style", vec![text(11, "p{x:1}")]), extra: Default::default() }], ..Default::default() })),
+            DcastEvent::new(150, EventPayload::Mut(MutEvent { epoch: 0, add: vec![MutAdd { p: 10, prev: Some(11), n: text(12, "p{y:2}"), extra: Default::default() }], ..Default::default() })),
             DcastEvent::new(200, EventPayload::Mut(MutEvent { epoch: 0, txt: vec![(11, "p{x:3}".into()), (9, "Hello".into())], ..Default::default() })),
             DcastEvent::new(300, css(CssOp::Replace, 1, Some("a{b:c}"), None)),
             DcastEvent::new(400, css(CssOp::Insert, 1, None, Some("i{j:k}"))),
         ],
+        extra: Default::default(),
     };
     let mut a = DcastArchive::new(doc);
     // An image the shared sheet uses: a referenced asset that is not stylesheet text.
     a.assets.insert("8f8cbb7dcf46e0bc".into(), b"png".to_vec());
-    a.doc.assets.insert("8f8cbb7dcf46e0bc".into(), AssetEntry { off: 0, len: 3, mime: "image/png".into(), orig_url: None, enc: None });
+    a.doc.assets.insert("8f8cbb7dcf46e0bc".into(), AssetEntry { off: 0, len: 3, mime: "image/png".into(), orig_url: None, enc: None, extra: Default::default() });
     a
 }
 

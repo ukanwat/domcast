@@ -932,6 +932,7 @@ dependencies = [
  "serde_json",
  "serde_stacker",
  "sha2 0.10.9",
+ "stacker",
  "thiserror 2.0.21",
 ]
 

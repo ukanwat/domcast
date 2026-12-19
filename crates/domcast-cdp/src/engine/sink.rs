@@ -122,7 +122,7 @@ fn self_check(doc: &mut DcastDocument, epoch: u32, frame: FrameSnapshot) -> Self
     };
     check.ok = check.structure_match && check.text_match;
     if !check.ok {
-        doc.events.push(DcastEvent::new(end, EventPayload::Kf(KfEvent { epoch, frame })));
+        doc.events.push(DcastEvent::new(end, EventPayload::Kf(KfEvent { epoch, frame, extra: Default::default() })));
         check.corrected = true;
     }
     check
@@ -173,6 +173,7 @@ impl ArchiveSink {
             audio: Vec::new(),
             events: std::mem::take(&mut self.events),
             annotations: Vec::new(),
+            extra: Default::default(),
         };
         let final_frame = self.final_state.as_ref().map(|(_, f)| f.clone());
         let self_check = self.final_state.take().map(|(epoch, frame)| self_check(&mut doc, epoch, frame));

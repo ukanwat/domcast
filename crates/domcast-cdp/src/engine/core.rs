@@ -668,7 +668,7 @@ impl SerializeCtx for Ctx<'_> {
     }
 
     fn frame_vp(&self) -> Viewport {
-        self.vp
+        self.vp.clone()
     }
 
     fn undefined_element(&self, tag: &str) -> bool {
@@ -1171,14 +1171,15 @@ impl<S: EventSink> RecorderEngine<S> {
 
     fn vp(&self) -> Viewport {
         if !self.opts.emulate
-            && let Some(vp) = self.measured_vp
+            && let Some(vp) = &self.measured_vp
         {
-            return vp;
+            return vp.clone();
         }
         Viewport {
             w: self.opts.viewport_w,
             h: self.opts.viewport_h,
             dpr: self.opts.dpr,
+            extra: Default::default(),
         }
     }
 
@@ -1238,6 +1239,7 @@ impl<S: EventSink> RecorderEngine<S> {
                     key: f.key,
                     codec: f.codec,
                     drm: f.drm,
+                    extra: Default::default(),
                 }),
             );
         }
@@ -1293,6 +1295,7 @@ impl<S: EventSink> RecorderEngine<S> {
                 media: None,
                 disabled: s.disabled.then_some(true),
                 adopted: Some(true),
+                extra: Default::default(),
             })
             .collect();
         sheets.sort_by_key(|s| s.id);
@@ -1339,6 +1342,7 @@ impl<S: EventSink> RecorderEngine<S> {
                 self.scrollbar_w.map(|w| if w == 0 { Scrollbars::Kind(ScrollbarKind::Overlay) } else { Scrollbars::Gutter { gutter: w } })
             },
             opaque: self.opaque_ids(),
+            extra: Default::default(),
         })
     }
 
@@ -1465,7 +1469,7 @@ impl<S: EventSink> RecorderEngine<S> {
                     .collect::<Vec<_>>()
                     .join(" ");
                 let t = self.stamp(now_ms);
-                self.push(t, EventPayload::Log(LogEvent { lvl, text }));
+                self.push(t, EventPayload::Log(LogEvent { lvl, text, extra: Default::default() }));
                 Vec::new()
             }
             "Runtime.exceptionThrown" if self.opts.trace => {
@@ -1475,7 +1479,7 @@ impl<S: EventSink> RecorderEngine<S> {
                     text = str_at(&d, "/text");
                 }
                 let t = self.stamp(now_ms);
-                self.push(t, EventPayload::Log(LogEvent { lvl: LogLevel::Error, text }));
+                self.push(t, EventPayload::Log(LogEvent { lvl: LogLevel::Error, text, extra: Default::default() }));
                 Vec::new()
             }
             "Network.requestWillBeSent" => {
@@ -1522,6 +1526,7 @@ impl<S: EventSink> RecorderEngine<S> {
                             res_bytes,
                             req_body: None,
                             res_body: None,
+                            extra: Default::default(),
                         }),
                     );
                 }
@@ -1587,7 +1592,7 @@ impl<S: EventSink> RecorderEngine<S> {
                     let t = self.stamp(now_ms);
                     let title = self.mirror.title();
                     let epoch = self.epoch;
-                    self.push(t, EventPayload::Nav(NavEvent { epoch, url, title, kind: NavKind::Spa }));
+                    self.push(t, EventPayload::Nav(NavEvent { epoch, url, title, kind: NavKind::Spa, extra: Default::default() }));
                 }
                 // The DOM changes of a same-document navigation arrive as DOM events.
                 Vec::new()
@@ -1797,6 +1802,7 @@ impl<S: EventSink> RecorderEngine<S> {
                         rule: None,
                         owner_id: None,
                         sheet_ids: None,
+                        extra: Default::default(),
                     }),
                 );
             }
@@ -1862,6 +1868,7 @@ impl<S: EventSink> RecorderEngine<S> {
                             ty: None,
                             loc: None,
                             fv: None,
+                            extra: Default::default(),
                         }),
                     );
                     return Vec::new();
@@ -2033,8 +2040,9 @@ impl<S: EventSink> RecorderEngine<S> {
             label: label.clone(),
             target_id: id,
             data: data.clone(),
+            extra: Default::default(),
         });
-        self.push(t, EventPayload::Mark(MarkEvent { name, label, id, sel, data }));
+        self.push(t, EventPayload::Mark(MarkEvent { name, label, id, sel, data, extra: Default::default() }));
     }
 
     /// Reserved scrollbar gutter (layout fact; no CDP method reports it).
@@ -2478,6 +2486,7 @@ impl<S: EventSink> RecorderEngine<S> {
             r: num("r").unwrap_or(1.0),
             vol: num("vol"),
             muted: v.get("muted").and_then(|x| x.as_bool()),
+            extra: Default::default(),
         };
         if matches!(k, MediaKind::Pause | MediaKind::Seeked) {
             // The presented frame settles a moment later: read it again.
@@ -2559,6 +2568,7 @@ impl<S: EventSink> RecorderEngine<S> {
                 ty: None,
                 loc: None,
                 fv,
+                extra: Default::default(),
             }),
         );
     }
@@ -2655,6 +2665,7 @@ impl<S: EventSink> RecorderEngine<S> {
             e: String::new(),
             from: String::new(),
             to: String::new(),
+            extra: Default::default(),
         };
         let mut params = json!({ "backendNodeId": self.page_backend(node), "objectGroup": OBJECT_GROUP });
         if let Some(ctx) = self.iso_ctx {
@@ -2688,17 +2699,17 @@ impl<S: EventSink> RecorderEngine<S> {
             "input" | "textarea" => {
                 let ty = self.mirror.attr(id, "type").unwrap_or("").to_ascii_lowercase();
                 if let Some(c) = v.get("c").and_then(|c| c.as_bool()) {
-                    self.values.inputs.insert(id, InputState { id, val: None, chk: Some(c), sel: None });
+                    self.values.inputs.insert(id, InputState { id, val: None, chk: Some(c), sel: None, extra: Default::default() });
                 } else if let Some(val) = v.get("v").and_then(|s| s.as_str())
                     && ty != "hidden"
                 {
                     let val = if is_sensitive_field(&self.mirror, id) { MASK.to_string() } else { val.to_string() };
-                    self.values.inputs.insert(id, InputState { id, val: Some(val), chk: None, sel: None });
+                    self.values.inputs.insert(id, InputState { id, val: Some(val), chk: None, sel: None, extra: Default::default() });
                 }
             }
             "select" => match v.get("s").and_then(|s| s.as_i64()).filter(|s| *s >= 0) {
                 Some(i) => {
-                    self.values.inputs.insert(id, InputState { id, val: None, chk: None, sel: Some(i as usize) });
+                    self.values.inputs.insert(id, InputState { id, val: None, chk: None, sel: Some(i as usize), extra: Default::default() });
                 }
                 None => {
                     self.values.inputs.remove(&id);
@@ -2831,6 +2842,7 @@ impl<S: EventSink> RecorderEngine<S> {
                         url: frame.url.clone(),
                         title: frame.title.clone(),
                         kind: NavKind::Load,
+                        extra: Default::default(),
                     }),
                 );
             }
@@ -2839,6 +2851,7 @@ impl<S: EventSink> RecorderEngine<S> {
                 url: frame.url.clone(),
                 title: frame.title.clone(),
                 epoch: self.epoch,
+                extra: Default::default(),
             });
         }
         let epoch = self.epoch;
@@ -2854,13 +2867,13 @@ impl<S: EventSink> RecorderEngine<S> {
             vstyle: self.vstyle.clone(),
             win_scroll: self.win_scroll,
             top_layer: self.top_layer.clone(),
-            vp: frame.vp,
+            vp: frame.vp.clone(),
         });
-        self.push(t, EventPayload::Kf(KfEvent { epoch, frame }));
+        self.push(t, EventPayload::Kf(KfEvent { epoch, frame, extra: Default::default() }));
         // Element scroll offsets are not part of a frame snapshot; replay them after it.
         let scrolls: Vec<(u32, (f64, f64))> = self.values.el_scroll.iter().map(|(k, v)| (*k, *v)).collect();
         for (id, (x, y)) in scrolls {
-            self.push(t, EventPayload::Scr(ScrEvent { epoch, id, x, y }));
+            self.push(t, EventPayload::Scr(ScrEvent { epoch, id, x, y, extra: Default::default() }));
         }
         // A keyframe is the full state: canvas pixels, focus and media playback are not in the
         // tree, so they are re-stated right after it (seeking to any later time never depends on
@@ -2878,7 +2891,7 @@ impl<S: EventSink> RecorderEngine<S> {
             .collect();
         canvases.sort_by_key(|(id, _)| *id);
         for (id, (asset, w, h)) in canvases {
-            self.push(t, EventPayload::Can(domcast_format::CanEvent { epoch, id, asset, w, h }));
+            self.push(t, EventPayload::Can(domcast_format::CanEvent { epoch, id, asset, w, h, extra: Default::default() }));
         }
         if self.focus.is_some() {
             self.emit_focus(t);
@@ -3102,11 +3115,11 @@ impl<S: EventSink> RecorderEngine<S> {
             scrolls.push((0, self.win_scroll.0, self.win_scroll.1));
         }
         let vp_changed = shown.vp != vp;
-        shown.vp = vp;
+        shown.vp = vp.clone();
 
         self.last_t = self.last_t.max(t);
         if vp_changed {
-            self.push(t, EventPayload::Vp(VpEvent { w: vp.w, h: vp.h, dpr: vp.dpr }));
+            self.push(t, EventPayload::Vp(VpEvent { w: vp.w, h: vp.h, dpr: vp.dpr, extra: Default::default() }));
         }
         if !m.is_empty() {
             self.muts_since_kf += 1;
@@ -3114,12 +3127,12 @@ impl<S: EventSink> RecorderEngine<S> {
             self.push(t, EventPayload::Mut(m));
         }
         for i in inputs {
-            self.push(t, EventPayload::Inp(InpEvent { epoch, id: i.id, val: i.val, chk: i.chk, sel: i.sel }));
+            self.push(t, EventPayload::Inp(InpEvent { epoch, id: i.id, val: i.val, chk: i.chk, sel: i.sel, extra: Default::default() }));
         }
         // The offsets read are the state after the last scroll the page reported before this read.
         let st = self.read_scroll_t.take().filter(|s| *s < t).unwrap_or(t);
         for (id, x, y) in scrolls {
-            self.push(st, EventPayload::Scr(ScrEvent { epoch, id, x, y }));
+            self.push(st, EventPayload::Scr(ScrEvent { epoch, id, x, y, extra: Default::default() }));
         }
     }
 
@@ -3506,6 +3519,7 @@ impl<S: EventSink> RecorderEngine<S> {
                         } else {
                             TopLayerKind::Popover
                         },
+                        extra: Default::default(),
                     })
                     .collect();
                 if top != self.top_layer {
@@ -3792,7 +3806,7 @@ impl<S: EventSink> RecorderEngine<S> {
                         let epoch = self.epoch;
                         self.push(
                             t,
-                            EventPayload::Sel(SelEvent { epoch, a_id: anchor, a_off: ao, f_id: id.unwrap_or(0), f_off: fo }),
+                            EventPayload::Sel(SelEvent { epoch, a_id: anchor, a_off: ao, f_id: id.unwrap_or(0), f_off: fo, extra: Default::default() }),
                         );
                         Vec::new()
                     }
@@ -3836,7 +3850,7 @@ impl<S: EventSink> RecorderEngine<S> {
                 self.canvas_latest.insert(id, (key.clone(), w, h));
                 let t = self.stamp(now_ms);
                 let epoch = self.epoch;
-                self.push(t, EventPayload::Can(domcast_format::CanEvent { epoch, id, asset: key, w, h }));
+                self.push(t, EventPayload::Can(domcast_format::CanEvent { epoch, id, asset: key, w, h, extra: Default::default() }));
                 Vec::new()
             }
         }
@@ -4215,6 +4229,7 @@ impl<S: EventSink> RecorderEngine<S> {
             ty: None,
             loc: None,
             fv: self.focus_visible,
+            extra: Default::default(),
         };
         match id {
             // The target's box gives the element-relative offset (tx/ty).
@@ -4288,6 +4303,7 @@ impl<S: EventSink> RecorderEngine<S> {
             text,
             test_id: attr("data-testid").or_else(|| attr("data-test-id")).or_else(|| attr("data-test")),
             css: self.mirror.selector_for(target).unwrap_or_default(),
+            extra: Default::default(),
         }
     }
 
@@ -4344,7 +4360,7 @@ impl<S: EventSink> RecorderEngine<S> {
         let dev_w = r.pointer("/contentSize/width").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let dpr = if css_w > 0.0 && dev_w > 0.0 { dev_w / css_w } else { self.opts.dpr };
         if w > 0.0 && h > 0.0 {
-            self.measured_vp = Some(Viewport { w: w.round() as u32, h: h.round() as u32, dpr });
+            self.measured_vp = Some(Viewport { w: w.round() as u32, h: h.round() as u32, dpr, extra: Default::default() });
         }
     }
 
@@ -4440,17 +4456,17 @@ impl<S: EventSink> RecorderEngine<S> {
                 continue;
             }
             let val = if is_sensitive_field(mirror, id) { MASK.to_string() } else { val };
-            out.inputs.insert(id, InputState { id, val: Some(val), chk: None, sel: None });
+            out.inputs.insert(id, InputState { id, val: Some(val), chk: None, sel: None, extra: Default::default() });
         }
         for id in mirror.elements_by_tag("input") {
             let ty = mirror.attr(id, "type").unwrap_or("").to_ascii_lowercase();
             if matches!(ty.as_str(), "checkbox" | "radio") {
-                out.inputs.insert(id, InputState { id, val: None, chk: Some(checked.contains(&id)), sel: None });
+                out.inputs.insert(id, InputState { id, val: None, chk: Some(checked.contains(&id)), sel: None, extra: Default::default() });
             }
         }
         for select in mirror.elements_by_tag("select") {
             if let Some(i) = Self::options_of(mirror, select).iter().position(|o| selected.contains(o)) {
-                out.inputs.insert(select, InputState { id: select, val: None, chk: None, sel: Some(i) });
+                out.inputs.insert(select, InputState { id: select, val: None, chk: None, sel: Some(i), extra: Default::default() });
             }
         }
         for (id, url) in sources {
@@ -4545,7 +4561,7 @@ impl<S: EventSink> RecorderEngine<S> {
             p.t = p.t.saturating_sub(origin);
         }
         if pages.is_empty() {
-            pages.push(PageEntry { t: 0, url: url.clone(), title: title.clone(), epoch: 0 });
+            pages.push(PageEntry { t: 0, url: url.clone(), title: title.clone(), epoch: 0, extra: Default::default() });
         }
         let mut markers = std::mem::take(&mut self.markers);
         for m in &mut markers {
@@ -4561,6 +4577,7 @@ impl<S: EventSink> RecorderEngine<S> {
             duration_ms: now.saturating_sub(origin).max(self.last_emit_t),
             pages,
             markers,
+            extra: Default::default(),
         };
         let epoch = self.epoch;
         // The final state is clipped as the events were, so the self-check compares like with like.

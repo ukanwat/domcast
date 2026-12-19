@@ -132,6 +132,7 @@ fn make_sample_archive(with_pii: bool) -> DcastArchive {
             w: 1280,
             h: 800,
             dpr: 1.0,
+            extra: Default::default(),
         },
         color_scheme: Some(ColorScheme::Light),
         scroll: [0.0, 0.0],
@@ -141,6 +142,7 @@ fn make_sample_archive(with_pii: bool) -> DcastArchive {
             media: None,
             disabled: None,
             adopted: None,
+            extra: Default::default(),
         }],
         adopted_sheets: vec![],
         tree,
@@ -149,11 +151,13 @@ fn make_sample_archive(with_pii: bool) -> DcastArchive {
             val: Some("initial".into()),
             chk: None,
             sel: None,
+            extra: Default::default(),
         }],
         top_layer: vec![],
         scrollbar: None,
         scrollbars: None,
         opaque: Vec::new(),
+        extra: Default::default(),
     };
 
     let mut archive = DcastArchive::new(DcastDocument {
@@ -167,6 +171,7 @@ fn make_sample_archive(with_pii: bool) -> DcastArchive {
                 w: 1280,
                 h: 800,
                 dpr: 1.0,
+                extra: Default::default(),
             },
             color_scheme: ColorScheme::Light,
             duration_ms: 6000,
@@ -175,14 +180,16 @@ fn make_sample_archive(with_pii: bool) -> DcastArchive {
                 url: "http://example.local/dashboard".into(),
                 title: "Dashboard".into(),
                 epoch: 0,
+                extra: Default::default(),
             }],
             markers: vec![],
+            extra: Default::default(),
         },
         assets: BTreeMap::new(),
         audio: vec![],
         annotations: vec![],
         events: vec![
-            DcastEvent::new(0, EventPayload::Kf(KfEvent { epoch: 0, frame })),
+            DcastEvent::new(0, EventPayload::Kf(KfEvent { epoch: 0, frame, extra: Default::default() })),
             DcastEvent::new(
                 1000,
                 EventPayload::Mut(MutEvent {
@@ -207,6 +214,7 @@ fn make_sample_archive(with_pii: bool) -> DcastArchive {
                     ty: None,
                     loc: None,
                     fv: None,
+                    extra: Default::default(),
                 }),
             ),
             DcastEvent::new(
@@ -214,6 +222,7 @@ fn make_sample_archive(with_pii: bool) -> DcastArchive {
                 EventPayload::Log(LogEvent {
                     lvl: LogLevel::Error,
                     text: "Sample error log".into(),
+                    extra: Default::default(),
                 }),
             ),
             DcastEvent::new(
@@ -227,6 +236,7 @@ fn make_sample_archive(with_pii: bool) -> DcastArchive {
                     res_bytes: Some(18),
                     req_body: None,
                     res_body: None,
+                    extra: Default::default(),
                 }),
             ),
             DcastEvent::new(
@@ -238,6 +248,7 @@ fn make_sample_archive(with_pii: bool) -> DcastArchive {
                 }),
             ),
         ],
+        extra: Default::default(),
     });
     archive.add_asset(
         b"<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'></svg>".to_vec(),

@@ -537,6 +537,7 @@ impl Mirror {
                                 scrollbar: None,
                                 scrollbars: None,
                                 opaque: Vec::new(),
+                                extra: Default::default(),
                             }),
                         });
                     }
@@ -565,6 +566,7 @@ impl Mirror {
                             scrollbar: None,
                             scrollbars: None,
                             opaque: Vec::new(),
+                            extra: Default::default(),
                         }),
                     });
                 } else {
@@ -806,7 +808,7 @@ mod tests {
             None
         }
         fn frame_vp(&self) -> domcast_format::Viewport {
-            domcast_format::Viewport { w: 800, h: 600, dpr: 1.0 }
+            domcast_format::Viewport { w: 800, h: 600, dpr: 1.0, extra: Default::default() }
         }
     }
 

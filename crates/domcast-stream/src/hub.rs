@@ -807,12 +807,13 @@ impl Hub {
             EventPayload::Kf(KfEvent {
                 epoch,
                 frame: vd.to_frame_snapshot(),
+                extra: Default::default(),
             }),
         );
         let mut extra = Vec::new();
         for (&id, &(x, y)) in &vd.scroll_map {
             if id != 0 {
-                extra.push(DcastEvent::new(self.last_t, EventPayload::Scr(ScrEvent { epoch, id, x, y })));
+                extra.push(DcastEvent::new(self.last_t, EventPayload::Scr(ScrEvent { epoch, id, x, y, extra: Default::default() })));
             }
         }
         for (&id, (asset, w, h)) in &vd.canvas_assets {
@@ -824,6 +825,7 @@ impl Hub {
                     asset: asset.clone(),
                     w: *w,
                     h: *h,
+                    extra: Default::default(),
                 }),
             ));
         }
@@ -844,6 +846,7 @@ impl Hub {
                     tx: None,
                     ty: None,
                     loc: None,
+                    extra: Default::default(),
                 }),
             ));
         }
@@ -1087,11 +1090,11 @@ fn kf_as_diff(vd: &VirtualDom, t: u64, kf: &KfEvent) -> Option<Vec<DcastEvent>> 
     }
     for i in &new.inputs {
         if old.inputs.iter().find(|o| o.id == i.id) != Some(i) {
-            evs.push(DcastEvent::new(t, EventPayload::Inp(InpEvent { epoch, id: i.id, val: i.val.clone(), chk: i.chk, sel: i.sel })));
+            evs.push(DcastEvent::new(t, EventPayload::Inp(InpEvent { epoch, id: i.id, val: i.val.clone(), chk: i.chk, sel: i.sel, extra: Default::default() })));
         }
     }
     if old.scroll != new.scroll {
-        evs.push(DcastEvent::new(t, EventPayload::Scr(ScrEvent { epoch, id: 0, x: new.scroll[0], y: new.scroll[1] })));
+        evs.push(DcastEvent::new(t, EventPayload::Scr(ScrEvent { epoch, id: 0, x: new.scroll[0], y: new.scroll[1], extra: Default::default() })));
     }
     let mut probe = vd.clone();
     for e in &evs {
@@ -1134,7 +1137,7 @@ mod tests {
     }
 
     fn mutation(t: u64, id: u32, text: &str) -> DcastEvent {
-        let add = MutAdd { p: 2, prev: None, n: el(id, "p", &[], vec![DomNode::text(id + 1, text)]) };
+        let add = MutAdd { p: 2, prev: None, n: el(id, "p", &[], vec![DomNode::text(id + 1, text)]), extra: Default::default() };
         DcastEvent::new(t, EventPayload::Mut(MutEvent { epoch: 1, add: vec![add], ..Default::default() }))
     }
 
@@ -1375,7 +1378,7 @@ mod tests {
         hub.publish(&[kf(0, mk_frame(page(&format!("dcast://a/{img}")), vec![], vec![]))]);
         let css = format!("h1{{color:red}}/*{}*/", "x".repeat(200 * 1024));
         let css_hash = DcastArchive::asset_hash(css.as_bytes());
-        let style = MutAdd { p: 2, prev: None, n: el(20, "style", &[], vec![DomNode::text(21, css.clone())]) };
+        let style = MutAdd { p: 2, prev: None, n: el(20, "style", &[], vec![DomNode::text(21, css.clone())]), extra: Default::default() };
         let mut order: Vec<String> = Vec::new();
         let mut acked = 0usize;
         let mut frames = Vec::new();

@@ -102,4 +102,15 @@ describe("decode bounds", () => {
     const ok = await decodeDcastBuffer(file({ "000000000000000a": raw(0, 10), "000000000000000b": raw(10, 10), "000000000000000c": raw(10, 0) }, pack));
     expect(ok.assetUrls.size).toBe(3);
   });
+
+  it("refuses a file that needs a must-understand feature it does not know, and decodes unknown event codes", async () => {
+    const bytes = encodeDcast(makeDoc({ events: [[0, "zzz", { from: "the future" }]] as never }));
+    const ok = await decodeDcastBuffer(bytes);
+    expect(ok.doc.events[0][1]).toBe("zzz");
+    new DataView(bytes.buffer, bytes.byteOffset).setUint32(12, 1 << 16, true);
+    await reject(bytes, /^UNSUPPORTED_FEATURE/);
+    // Optional (non must-understand) bits are not a reason to refuse.
+    new DataView(bytes.buffer, bytes.byteOffset).setUint32(12, 1 << 15, true);
+    await decodeDcastBuffer(bytes);
+  });
 });

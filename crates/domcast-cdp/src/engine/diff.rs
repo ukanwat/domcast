@@ -211,6 +211,7 @@ fn walk(
                     last_light
                 },
                 n: c.clone(),
+                extra: Default::default(),
             });
             added.insert(cid);
         }
@@ -284,7 +285,7 @@ mod tests {
             vstyle: Vec::new(),
             url: "https://x.test/".into(),
             title: String::new(),
-            vp: Viewport { w: 800, h: 600, dpr: 1.0 },
+            vp: Viewport { w: 800, h: 600, dpr: 1.0, extra: Default::default() },
             color_scheme: None,
             scroll: [0.0, 0.0],
             sheets: Vec::new(),
@@ -295,6 +296,7 @@ mod tests {
             scrollbar: None,
             scrollbars: None,
             opaque: Vec::new(),
+            extra: Default::default(),
         }
     }
 
@@ -308,19 +310,21 @@ mod tests {
                 generator: String::new(),
                 title: String::new(),
                 url: String::new(),
-                viewport: Viewport { w: 800, h: 600, dpr: 1.0 },
+                viewport: Viewport { w: 800, h: 600, dpr: 1.0, extra: Default::default() },
                 color_scheme: Default::default(),
                 duration_ms: 10,
                 pages: Vec::new(),
                 markers: Vec::new(),
+                extra: Default::default(),
             },
             assets: Default::default(),
             audio: Vec::new(),
             events: vec![
-                DcastEvent::new(0, EventPayload::Kf(KfEvent { epoch: 0, frame: frame(a) })),
+                DcastEvent::new(0, EventPayload::Kf(KfEvent { epoch: 0, frame: frame(a), extra: Default::default() })),
                 DcastEvent::new(5, EventPayload::Mut(m.clone())),
             ],
             annotations: Vec::new(),
+            extra: Default::default(),
         };
         let got = reconstruct_at(&doc, 10).unwrap().to_frame_snapshot().tree;
         assert_eq!(serde_json::to_string(&got).unwrap(), serde_json::to_string(&b).unwrap(), "diff: {m:?}");

@@ -117,7 +117,13 @@ pub type AssetList = Vec<(String, Vec<u8>)>;
 
 /// `{ flags, doc }` of an archive as JSON, plus its assets.
 pub fn decode_doc(bytes: &[u8]) -> CoreResult<(String, AssetList)> {
-    let archive = read(bytes)?;
+    let mut archive = read(bytes)?;
+    // Stylesheet-text asset entries carrying fields this version does not know stay in the
+    // document (with no bytes) so they come back to `encode_doc` (SCHEMA.md §4.3).
+    for (key, extra) in std::mem::take(&mut archive.sheet_asset_extra) {
+        let entry = domcast_format::AssetEntry { off: 0, len: 0, mime: domcast_format::CSS_MIME.into(), orig_url: None, enc: None, extra };
+        archive.doc.assets.insert(key, entry);
+    }
     let json = json!({ "flags": archive.flags, "doc": archive.doc }).to_string();
     let mut assets: AssetList = archive.assets.into_iter().collect();
     assets.sort_by(|a, b| a.0.cmp(&b.0));
@@ -131,7 +137,13 @@ pub fn encode_doc(doc_json: &str, assets: HashMap<String, Vec<u8>>, flags: u32) 
         let code = if matches!(e, DcastError::JsonTooDeep { .. }) { e.code() } else { "INVALID_DOCUMENT" };
         CoreError::new(code, format!("Invalid document: {e}"))
     })?;
-    write(&DcastArchive { doc, assets, flags })
+    let mut doc = doc;
+    let sheet_asset_extra = doc
+        .assets
+        .extract_if(.., |k, e| e.mime == domcast_format::CSS_MIME && e.len == 0 && !e.extra.is_empty() && !assets.contains_key(k))
+        .map(|(k, e)| (k, e.extra))
+        .collect();
+    write(&DcastArchive { doc, assets, flags, sheet_asset_extra })
 }
 
 /// `domcast inspect [--fields] [--at --selector --around --depth --max-chars --raw-html] --json`.

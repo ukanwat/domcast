@@ -498,6 +498,7 @@ fn a_move_read_in_two_batches_is_never_duplicated() {
         audio: Vec::new(),
         events: sink.events.clone(),
         annotations: Vec::new(),
+        extra: Default::default(),
     };
     let violations = verify_mutation_consistency(&doc_);
     let muts: Vec<String> = sink.events.iter().filter(|e| matches!(e.payload, EventPayload::Mut(_))).map(|e| serde_json::to_string(e).unwrap()).collect();

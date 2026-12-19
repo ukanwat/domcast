@@ -174,7 +174,7 @@ pub fn semantic_diff(
         t_ms,
         url: d.url.clone(),
         title: d.title.clone(),
-        viewport: d.vp,
+        viewport: d.vp.clone(),
         color_scheme: d.color_scheme,
     };
     let (sa, sb) = (side(ta, &da), side(tb, &db));

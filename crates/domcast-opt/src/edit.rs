@@ -84,6 +84,7 @@ pub fn edit(archive: &DcastArchive, opts: &EditOpts) -> Result<DcastArchive> {
             offset_ms: None,
             gain: add.gain,
             kind: add.kind,
+            extra: Default::default(),
         });
         out.flags |= FLAG_HAS_AUDIO;
     }
@@ -110,6 +111,7 @@ fn apply_trim(archive: &mut DcastArchive, start: u64, end: u64) -> Result<()> {
                 EventPayload::Kf(KfEvent {
                     epoch: dom.epoch,
                     frame: dom.to_frame_snapshot(),
+                    extra: Default::default(),
                 }),
             )
         })
@@ -238,6 +240,7 @@ fn apply_cut(archive: &mut DcastArchive, start: u64, end: u64) -> Result<()> {
                 EventPayload::Kf(KfEvent {
                     epoch: dom.epoch,
                     frame: dom.to_frame_snapshot(),
+                    extra: Default::default(),
                 }),
             )];
             bridge.extend(carried_state(&archive.doc.events, end, dom.epoch, start));

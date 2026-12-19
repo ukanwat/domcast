@@ -145,7 +145,7 @@ Options map to `domcast opt` flags: `webpQuality`, `keyframeEvery` (ms), `subset
 
 ### Errors
 
-Failures reject with an `Error` whose `code` is the CLI's `--json` error code, for example `INVALID_DCAST` (or, for a malformed file, `ASSET_OUT_OF_BOUNDS`, `ASSET_RANGE_OVERLAP` or `JSON_TOO_DEEP`), `INVALID_SELECTOR`, `SELECTOR_NOT_FOUND`, `NO_KEYFRAME`, `INVALID_RANGE`, `INVALID_SPEC`, `INVALID_PATCH` or `EDIT_FAILED`.
+Failures reject with an `Error` whose `code` is the CLI's `--json` error code, for example `INVALID_DCAST` (or, for a malformed file, `ASSET_OUT_OF_BOUNDS`, `ASSET_RANGE_OVERLAP` or `JSON_TOO_DEEP`; for a file that needs a newer reader, `UNSUPPORTED_FEATURE`), `INVALID_SELECTOR`, `SELECTOR_NOT_FOUND`, `NO_KEYFRAME`, `INVALID_RANGE`, `INVALID_SPEC`, `INVALID_PATCH` or `EDIT_FAILED`.
 
 ```js
 try {

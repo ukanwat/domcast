@@ -55,13 +55,13 @@ fn prune(node: &mut DomNode, budget: &mut usize, adds: &mut Vec<MutAdd>, deferre
         let id = child.id();
         if *defer_rest {
             collect_ids(&child, deferred);
-            adds.push(MutAdd { p: parent, prev, n: child });
+            adds.push(MutAdd { p: parent, prev, n: child, extra: Default::default() });
             prev = Some(id);
             continue;
         }
         if inert(&child) {
             collect_ids(&child, deferred);
-            adds.push(MutAdd { p: parent, prev, n: child });
+            adds.push(MutAdd { p: parent, prev, n: child, extra: Default::default() });
             prev = Some(id);
             continue;
         }
@@ -85,7 +85,7 @@ fn prune(node: &mut DomNode, budget: &mut usize, adds: &mut Vec<MutAdd>, deferre
         } else {
             *defer_rest = true;
             collect_ids(&child, deferred);
-            adds.push(MutAdd { p: parent, prev, n: child });
+            adds.push(MutAdd { p: parent, prev, n: child, extra: Default::default() });
         }
         prev = Some(id);
     }
@@ -126,7 +126,7 @@ pub fn split_keyframe(ev: &DcastEvent) -> Vec<Vec<DcastEvent>> {
     let scroll = frame.scroll;
     let epoch = kf.epoch;
     let t = ev.t;
-    let mut frames = vec![vec![DcastEvent::new(t, EventPayload::Kf(KfEvent { epoch, frame }))]];
+    let mut frames = vec![vec![DcastEvent::new(t, EventPayload::Kf(KfEvent { epoch, frame, extra: Default::default() }))]];
     let mut batch = Vec::new();
     let mut size = 0;
     for add in adds {
@@ -140,10 +140,10 @@ pub fn split_keyframe(ev: &DcastEvent) -> Vec<Vec<DcastEvent>> {
     }
     let mut last = vec![DcastEvent::new(t, EventPayload::Mut(MutEvent { epoch, add: batch, ..Default::default() }))];
     for i in later_inputs {
-        last.push(DcastEvent::new(t, EventPayload::Inp(InpEvent { epoch, id: i.id, val: i.val, chk: i.chk, sel: i.sel })));
+        last.push(DcastEvent::new(t, EventPayload::Inp(InpEvent { epoch, id: i.id, val: i.val, chk: i.chk, sel: i.sel, extra: Default::default() })));
     }
     if scroll != [0.0, 0.0] {
-        last.push(DcastEvent::new(t, EventPayload::Scr(ScrEvent { epoch, id: 0, x: scroll[0], y: scroll[1] })));
+        last.push(DcastEvent::new(t, EventPayload::Scr(ScrEvent { epoch, id: 0, x: scroll[0], y: scroll[1], extra: Default::default() })));
     }
     frames.push(last);
     frames
@@ -189,7 +189,7 @@ mod tests {
 
     #[test]
     fn a_big_new_document_is_sent_visible_first_and_ends_equal() {
-        let mut f = frame(big_page(600), vec![], vec![InputState { id: 7, val: Some("typed".into()), chk: None, sel: None }]);
+        let mut f = frame(big_page(600), vec![], vec![InputState { id: 7, val: Some("typed".into()), chk: None, sel: None, extra: Default::default() }]);
         f.scroll = [0.0, 300.0];
         let ev = kf(0, f);
         let frames = split_keyframe(&ev);
