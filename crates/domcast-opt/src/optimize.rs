@@ -26,6 +26,9 @@ pub struct OptimizeOpts {
     pub transcode_webp: bool,
     /// Pack `data:` URLs as assets (files written before the recorder did).
     pub migrate_data_urls: bool,
+    /// Drop style rules that match no element at any recorded time (`opt --prune-css`). Not
+    /// lossless for editing: it freezes the file to its recorded states.
+    pub prune_unmatched_css: bool,
 }
 
 impl Default for OptimizeOpts {
@@ -38,6 +41,7 @@ impl Default for OptimizeOpts {
             rewrite_pseudo_states: true,
             transcode_webp: true,
             migrate_data_urls: true,
+            prune_unmatched_css: false,
         }
     }
 }
@@ -57,6 +61,7 @@ pub struct OptimizeStats {
     pub font_faces_pruned: usize,
     pub keyframes_inserted: usize,
     pub data_urls_migrated: usize,
+    pub css_rules_pruned: usize,
 }
 
 /// Optimizes a `.dcast` archive:
@@ -88,6 +93,11 @@ pub fn optimize(archive: &DcastArchive, opts: &OptimizeOpts) -> Result<(DcastArc
             (rewritten, count)
         });
         stats.font_faces_pruned = pruned;
+    }
+
+    // 1b. Rules that match nothing at any recorded time (opt-in: freezes the file).
+    if opts.prune_unmatched_css {
+        stats.css_rules_pruned = crate::unused_css::prune_unmatched_rules_in_doc(&mut out.doc);
     }
 
     // 2. Augment :hover / :focus / :active selectors for virtual cursor replay.
@@ -185,18 +195,19 @@ pub fn optimize(archive: &DcastArchive, opts: &OptimizeOpts) -> Result<(DcastArc
     Ok((out, stats))
 }
 
+/// Lossless WebP only where the browser draws the same pixels from it: an opaque PNG with no
+/// colour space other than sRGB. A JPEG decodes differently in Chrome than here (IDCT), a
+/// colour-managed PNG (iCCP/cHRM/gAMA without sRGB) loses its profile, and translucent pixels
+/// round differently through premultiplied alpha (measured: 1,312 px on a stripe.com hero).
 fn transcode_raster_to_webp(bytes: &[u8], mime: &str) -> Option<Vec<u8>> {
-    let lower = mime.to_ascii_lowercase();
-    let format = if lower == "image/png" || bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        ImageFormat::Png
-    } else if lower == "image/jpeg" || lower == "image/jpg" || bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        ImageFormat::Jpeg
-    } else {
-        // Explicitly skip SVG, GIF, WebP, fonts, audio, etc.
+    let _ = mime;
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") || !png_is_plain_srgb(bytes) {
         return None;
-    };
-
-    let img = image::load_from_memory_with_format(bytes, format).ok()?;
+    }
+    let img = image::load_from_memory_with_format(bytes, ImageFormat::Png).ok()?;
+    if img.color().has_alpha() && img.to_rgba8().pixels().any(|p| p.0[3] != 255) {
+        return None;
+    }
     let w = img.width();
     let h = img.height();
     let mut out = Cursor::new(Vec::new());
@@ -211,6 +222,23 @@ fn transcode_raster_to_webp(bytes: &[u8], mime: &str) -> Option<Vec<u8>> {
     };
     encoded.ok()?;
     Some(out.into_inner())
+}
+
+/// A PNG whose chunks name no colour space other than sRGB.
+fn png_is_plain_srgb(b: &[u8]) -> bool {
+    let (mut i, mut srgb, mut gama, mut other) = (8usize, false, false, false);
+    while i + 8 <= b.len() {
+        let len = u32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]) as usize;
+        match &b[i + 4..i + 8] {
+            b"sRGB" => srgb = true,
+            b"gAMA" => gama = true,
+            b"iCCP" | b"cHRM" | b"cICP" | b"mDCV" => other = true,
+            b"IEND" => break,
+            _ => {}
+        }
+        i = i.saturating_add(12).saturating_add(len);
+    }
+    !other && (srgb || !gama)
 }
 
 /// Collects every asset hash referenced anywhere in `doc` (DOM, CSS, canvas, audio).

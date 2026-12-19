@@ -9,6 +9,7 @@ pub mod font;
 pub mod lean;
 pub mod optimize;
 pub mod patch;
+pub mod unused_css;
 
 pub use css::{
     collect_used_font_families, prune_unused_font_faces, rewrite_css_asset_urls,

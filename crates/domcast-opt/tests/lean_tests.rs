@@ -147,3 +147,49 @@ fn opt_leaves_a_data_url_inline_when_packing_does_not_shrink() {
     assert!(out.doc.assets.is_empty(), "packed a data: URL that made the file bigger");
     assert_eq!(state(&a, 1000), state(&out, 1000));
 }
+
+fn png(w: u32, h: u32, alpha: u8) -> Vec<u8> {
+    let mut seed = 7u32;
+    let img = image::RgbaImage::from_fn(w, h, |x, _| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        // Flat runs compress well in WebP; a little noise keeps it honest.
+        image::Rgba([(x / 8 * 30) as u8, 90, (seed >> 30) as u8, alpha])
+    });
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(img).write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+    out
+}
+
+#[test]
+fn webp_only_where_the_browser_draws_the_same_pixels() {
+    // Translucent pixels round differently through premultiplied alpha: kept as PNG.
+    for (alpha, converted) in [(255u8, true), (128, false)] {
+        let mut a = archive(vec![kf(0, page("", "x"))]);
+        let h = a.add_asset(png(256, 64, alpha), "image/png", None);
+        if let EventPayload::Kf(k) = &mut a.doc.events[0].payload {
+            k.frame.tree = page(&DcastArchive::asset_url(&h), "x");
+        }
+        let (_, stats) = optimize(&a, &OptimizeOpts::default()).unwrap();
+        assert_eq!(stats.webp_converted == 1, converted, "alpha {alpha}: {stats:?}");
+    }
+}
+
+#[test]
+fn prune_css_is_opt_in_and_drops_only_rules_nothing_matches() {
+    let mut a = archive(vec![kf(0, page("", "x")), txt(100, 5, "y")]);
+    if let EventPayload::Kf(k) = &mut a.doc.events[0].payload {
+        k.frame.tree = el(0, "#doc", &[], vec![el(1, "html", &[], vec![
+            el(2, "head", &[], vec![el(6, "style", &[], vec![DomNode::Text { id: 7, text: "p{x:1}.on{x:2}.off{x:3}#off{x:4}".into() }])]),
+            el(3, "body", &[], vec![el(4, "p", &[("class", "on")], vec![DomNode::Text { id: 5, text: "x".into() }])]),
+        ])]);
+    }
+    let (default, s0) = optimize(&a, &OptimizeOpts::default()).unwrap();
+    assert_eq!(s0.css_rules_pruned, 0, "not part of the default (lossless for editing) path");
+    let opts = OptimizeOpts { prune_unmatched_css: true, ..Default::default() };
+    let (pruned, s1) = optimize(&a, &opts).unwrap();
+    assert_eq!(s1.css_rules_pruned, 2);
+    let css = |a: &DcastArchive| reconstruct_at(&a.doc, 100).unwrap().to_html(0, 64);
+    assert!(css(&default).contains(".off{x:3}"));
+    let html = css(&pruned);
+    assert!(html.contains("p{x:1}.on{x:2}") && !html.contains(".off") && !html.contains("#off"), "{html}");
+}
