@@ -523,11 +523,15 @@ impl Hub {
                     run.extend(evs);
                     continue;
                 }
-                if self.state.as_ref().is_some_and(|vd| vd.epoch == kf.epoch) {
+                let same_doc = self.state.as_ref().is_some_and(|vd| vd.epoch == kf.epoch);
+                if same_doc {
                     self.stats.kf_kept += 1;
                 }
                 self.flush_run(&mut run);
-                for (i, part) in crate::split::split_keyframe(ev).iter().enumerate() {
+                // Split (visible first) only for a new document: viewers already show this one,
+                // and a part of it would be a state the page never had.
+                let parts = if same_doc { vec![vec![ev.clone()]] } else { crate::split::split_keyframe(ev) };
+                for (i, part) in parts.iter().enumerate() {
                     self.emit(if i == 0 { frame::KF } else { frame::EVENTS }, part);
                 }
             } else {
@@ -560,10 +564,11 @@ impl Hub {
                     frames.last_mut().expect("one").extend(evs);
                     continue;
                 }
-                if self.state.as_ref().is_some_and(|vd| vd.epoch == kf.epoch) {
+                let same_doc = self.state.as_ref().is_some_and(|vd| vd.epoch == kf.epoch);
+                if same_doc {
                     self.stats.kf_kept += 1;
                 }
-                let parts = crate::split::split_keyframe(ev);
+                let parts = if same_doc { vec![vec![ev.clone()]] } else { crate::split::split_keyframe(ev) };
                 if parts.len() > 1 {
                     if frames.last().is_some_and(|f| f.is_empty()) {
                         frames.pop();
@@ -1220,6 +1225,24 @@ mod tests {
         hub.publish(&[kf(6000, f)]);
         assert_eq!(types(&drain(&c)), vec![frame::KF]);
         assert_eq!(hub.stats().kf_kept, 1);
+    }
+
+    #[test]
+    fn a_large_keyframe_is_split_for_a_new_document_but_not_for_the_one_shown() {
+        // 400 paragraphs of 300 bytes: well over the first frame's budget.
+        let big = |epoch_text: &str| {
+            let kids = (0..400u32).map(|i| el(10 + 2 * i, "p", &[], vec![DomNode::text(11 + 2 * i, epoch_text.repeat(300))])).collect();
+            el(1, "html", &[], vec![el(2, "body", &[], kids)])
+        };
+        let (mut hub, c) = joined_hub();
+        hub.publish(&[kf(0, mk_frame(big("a"), vec![], vec![]))]);
+        let first = types(&drain(&c));
+        assert!(first.len() > 2 && first[1] == frame::KF && first[2] == frame::EVENTS, "a new document: visible first, {first:?}");
+        // Same document, a change no diff can say (the title): one whole keyframe.
+        let mut f = mk_frame(big("a"), vec![], vec![]);
+        f.title = "other".into();
+        hub.publish(&[kf(5000, f)]);
+        assert_eq!(types(&drain(&c)), vec![frame::KF]);
     }
 
     #[test]

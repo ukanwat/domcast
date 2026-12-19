@@ -95,6 +95,20 @@ describe("live: a keyframe of the same document", () => {
     expect([...rd().body.children].map((e) => e.localName)).toEqual(["input", "p", "b"]);
   });
 
+  it("a page that edits its stylesheets rule by rule (a banner) is still patched; the sheets' text is replaced", async () => {
+    ws.push(frame(0x02, 2, page(0, 100, [field], { sheets: [{ id: 1, css: "p { color: red; }" }] })));
+    await tick();
+    const input = rd().querySelector("input")!;
+    ws.push(frame(0x03, 3, [[200, "css", { epoch: 0, op: "insert", sheetId: 1, idx: 0, rule: "b { color: blue; }" }]]));
+    await tick();
+    ws.push(frame(0x02, 4, page(0, 5000, [field], { sheets: [{ id: 1, css: "b { color: blue; }\np { color: green; }" }, { id: 2, css: "i { color: red; }" }] })));
+    await tick();
+    expect(rd().querySelector("input")).toBe(input);
+    const css = [...rd().querySelectorAll("style")].map((e) => e.textContent).join("\n");
+    expect(css).toContain("green");
+    expect(css).toContain("i { color: red; }");
+  });
+
   it("a new document is rebuilt", async () => {
     const input = rd().querySelector("input")!;
     ws.push(frame(0x02, 2, page(1, 5000, [field])));

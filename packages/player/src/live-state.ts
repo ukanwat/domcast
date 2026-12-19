@@ -1,4 +1,4 @@
-import type { DcastEvent, DomNode, FrameSnapshot, InputState, MutAdd, MutPayload } from "./types";
+import type { DcastEvent, DcastViewport, DomNode, FrameSnapshot, InputState, MutAdd, MutPayload, StyleSheetRecord } from "./types";
 
 /** A node of the viewer's copy of the tree: the node itself, its parent and its children's ids. */
 interface VNode {
@@ -19,16 +19,19 @@ const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.str
  * that mutations carry. A keyframe of the same document becomes the events that turn the replica
  * into it (`asEvents`), so it is updated in place: every node with the same id is the same DOM
  * node, and what the viewer does locally (focus, caret, selection, typed text, hover) stays on it.
- * Only what events cannot say (url, viewport, color scheme, stylesheets, scrollbars, a moved
- * shadow root or a doctype) makes the keyframe a rebuild. The rule is general: a keyframe is
+ * Stylesheets whose text changed become `replace`s, new ones `add`s. Only what events cannot say
+ * (url, viewport, color scheme, a removed or reordered stylesheet, scrollbars, a moved shadow
+ * root or a doctype) makes the keyframe a rebuild. The rule is general: a keyframe is
  * state, and state the replica already shows is patched, never re-created.
  */
 export class LiveState {
   #epoch = -1;
   #frame: FrameSnapshot | null = null;
   #url = "";
-  /** A CSSOM edit or viewport change since the keyframe: the replica's sheets or size moved on. */
-  #docMoved = false;
+  #vp: DcastViewport | null = null;
+  /** Sheets in order, with their text as last said (null: edited rule by rule since). */
+  #sheets: { r: StyleSheetRecord; css: string | null }[] = [];
+  #adopted = "";
   #nodes = new Map<number, VNode>();
   #inputs = new Map<number, InputState>();
   #scroll: [number, number] = [0, 0];
@@ -60,7 +63,9 @@ export class LiveState {
     this.#epoch = epoch;
     this.#frame = f;
     this.#url = f.url;
-    this.#docMoved = false;
+    this.#vp = f.vp;
+    this.#sheets = (f.sheets || []).map((r) => ({ r, css: r.css }));
+    this.#adopted = JSON.stringify(f.adoptedSheets || []);
     this.#nodes.clear();
     this.#index(f.tree, -1);
     this.#inputs = new Map((f.inputs || []).map((i) => [i.id, i]));
@@ -96,7 +101,14 @@ export class LiveState {
     } else if (code === "inp") this.#inputs.set(p.id, { id: p.id, val: p.val, chk: p.chk, sel: p.sel });
     else if (code === "scr" && p.id === 0) this.#scroll = [p.x, p.y];
     else if (code === "nav" && p.kind === "spa") this.#url = p.url;
-    else if (code === "css" || code === "vp") this.#docMoved = true;
+    else if (code === "vp") this.#vp = p;
+    else if (code === "css") {
+      const sh = this.#sheets.find((x) => x.r.id === p.sheetId);
+      if (p.op === "add" && p.sheetId !== undefined) this.#sheets.push({ r: { id: p.sheetId, css: "" }, css: p.css || "" });
+      else if (p.op === "replace" && sh) sh.css = p.css || "";
+      else if ((p.op === "insert" || p.op === "delete") && sh) sh.css = null;
+      else if (p.op === "adopted") this.#adopted = p.ownerId ? "?" : JSON.stringify(p.sheetIds || []);
+    }
   }
 
   /** The renderer's add: a node id that exists moves; `prev` null is first, unknown is last. */
@@ -121,14 +133,25 @@ export class LiveState {
   asEvents(kf: DcastEvent): DcastEvent[] | null {
     const [t, , { epoch, frame: f }] = kf as [number, "kf", { epoch: number; frame: FrameSnapshot }];
     const o = this.#frame;
+    // Stylesheets: the same ones in the same order (new ones after them) with the same flags.
+    const flags = (r: StyleSheetRecord) => [r.id, r.media, r.disabled, r.adopted];
+    const sheets = f.sheets || [];
     if (
       !o ||
       epoch !== this.#epoch ||
-      this.#docMoved ||
       f.url !== this.#url ||
-      !same([f.vp, f.colorScheme, f.sheets, f.adoptedSheets, f.scrollbar, f.scrollbars], [o.vp, o.colorScheme, o.sheets, o.adoptedSheets, o.scrollbar, o.scrollbars])
+      JSON.stringify(f.adoptedSheets || []) !== this.#adopted ||
+      sheets.length < this.#sheets.length ||
+      this.#sheets.some((x, i) => !same(flags(sheets[i]), flags({ ...x.r, id: x.r.id }))) ||
+      !same([f.vp, f.colorScheme, f.scrollbar, f.scrollbars], [this.#vp, o.colorScheme, o.scrollbar, o.scrollbars])
     )
       return null;
+    const css: DcastEvent[] = sheets.flatMap((r, i): DcastEvent[] => {
+      const known = this.#sheets[i];
+      if (!known) return r.adopted ? [] : [[t, "css", { epoch, op: "add", sheetId: r.id, css: r.css }] as DcastEvent];
+      return known.css === r.css ? [] : [[t, "css", { epoch, op: "replace", sheetId: r.id, css: r.css }] as DcastEvent];
+    });
+    if (sheets.slice(this.#sheets.length).some((r) => r.adopted)) return null;
     const m: MutPayload & { add: MutAdd[]; rem: number[]; txt: [number, string][]; attr: [number, string, string | null][] } = { epoch, add: [], rem: [], txt: [], attr: [] };
     if (f.tree[0] !== o.tree[0] || !this.#diff(f.tree, -1, m)) return null;
     if (JSON.stringify(f.topLayer || []) !== this.#top) m.top = f.topLayer || [];
@@ -141,7 +164,7 @@ export class LiveState {
     }
     m.tr = f.trans || [];
     m.vstyle = f.vstyle || [];
-    const out: DcastEvent[] = [[t, "mut", m] as DcastEvent];
+    const out: DcastEvent[] = [...css, [t, "mut", m] as DcastEvent];
     for (const i of f.inputs || []) if (!same(i, this.#inputs.get(i.id))) out.push([t, "inp", { epoch, ...i }] as DcastEvent);
     if (f.scroll[0] !== this.#scroll[0] || f.scroll[1] !== this.#scroll[1]) out.push([t, "scr", { epoch, id: 0, x: f.scroll[0], y: f.scroll[1] }] as DcastEvent);
     this.#load(epoch, f);
