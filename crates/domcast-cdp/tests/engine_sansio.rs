@@ -771,3 +771,78 @@ fn events_held_behind_an_unanswered_read_are_emitted_at_the_end() {
     assert!(sink.events.iter().any(|e| matches!(&e.payload, EventPayload::Log(l) if l.text == "held")), "the held log is emitted");
     assert!(sink.meta.is_some());
 }
+
+/// Shown page, trace on, the interaction reporter's world ready.
+fn shown_engine(page: &mut Page) -> RecorderEngine<Collect> {
+    let opts = RecordOpts { url: None, canvas_fps: 0, trace: true, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    let setup = engine.setup_commands();
+    answer(&mut engine, page, setup, 0);
+    engine.handle_event("Runtime.executionContextCreated", &json!({ "context": { "id": 7, "name": "domcast", "auxData": { "frameId": "" } } }), 5);
+    tick(&mut engine, page, 10);
+    tick(&mut engine, page, 100);
+    assert!(engine.has_keyframe());
+    engine
+}
+
+fn logged(engine: &RecorderEngine<Collect>, text: &str) -> Option<u64> {
+    engine.sink().events.iter().find(|e| matches!(&e.payload, EventPayload::Log(l) if l.text == text)).map(|e| e.t)
+}
+
+/// A reported scroll holds events only until the next read, of any kind: one whose element
+/// never resolves (gone, unreadable) must not hold the recording back. (The first scroll
+/// stamping held every later event until a read covered the scroll: shadcn's recordings
+/// stopped at 3-4 s.)
+#[test]
+fn a_reported_scroll_never_holds_events_past_the_next_read() {
+    let mut page = Page { body: vec![(10, "p", "a".into())], input_value: String::new() };
+    let mut engine = shown_engine(&mut page);
+    // An element scroll whose node is never resolved (its commands are never answered).
+    let _unanswered = engine.handle_event("Runtime.bindingCalled", &json!({ "name": "__dcIx", "payload": "{\"k\":\"s\",\"s\":3}" }), 200);
+    engine.handle_event("Runtime.consoleAPICalled", &json!({ "type": "log", "args": [{ "type": "string", "value": "after" }] }), 210);
+    for t in 1..=4 {
+        tick(&mut engine, &mut page, 210 + t * 100);
+    }
+    assert!(logged(&engine, "after").is_some(), "held behind a scroll no read covers: {:?}", engine.read_stats());
+    // A DOM change then reads as a subtree, and everything after it is emitted too.
+    page.body[0].2 = "b".into();
+    engine.handle_event("DOM.characterDataModified", &json!({ "nodeId": 1010 }), 700);
+    engine.handle_event("Runtime.consoleAPICalled", &json!({ "type": "log", "args": [{ "type": "string", "value": "later" }] }), 710);
+    tick(&mut engine, &mut page, 800);
+    tick(&mut engine, &mut page, 900);
+    assert!(logged(&engine, "later").is_some());
+}
+
+/// Answers like `answer`, with the window scrolled to `y`.
+fn answer_scrolled(engine: &mut RecorderEngine<Collect>, page: &mut Page, cmds: Vec<CdpCommand>, now: u64, y: f64) {
+    for cmd in cmds {
+        match cmd.followup {
+            Followup::Metrics | Followup::SubtreeStructureDone => {
+                let more = engine.handle_response(cmd.followup, Ok(&json!({ "cssVisualViewport": { "pageX": 0, "pageY": y } })), now);
+                answer_scrolled(engine, page, more, now, y);
+            }
+            _ => {
+                answer(engine, page, vec![cmd], now);
+            }
+        }
+    }
+}
+
+/// A window scroll's offsets are stamped when the page reported the scroll, not when they were
+/// read (later), so they come before what happened after the scroll.
+#[test]
+fn a_window_scroll_is_stamped_at_its_report() {
+    let mut page = Page { body: vec![(10, "p", "a".into())], input_value: String::new() };
+    let mut engine = shown_engine(&mut page);
+    let cmds = engine.handle_event("Runtime.bindingCalled", &json!({ "name": "__dcIx", "payload": "{\"k\":\"s\",\"s\":0}" }), 200);
+    answer_scrolled(&mut engine, &mut page, cmds, 200, 500.0);
+    engine.handle_event("Runtime.consoleAPICalled", &json!({ "type": "log", "args": [{ "type": "string", "value": "after scroll" }] }), 240);
+    for t in [260, 360] {
+        let cmds = engine.tick(t);
+        answer_scrolled(&mut engine, &mut page, cmds, t, 500.0);
+    }
+    let scr = engine.sink().events.iter().find(|e| matches!(&e.payload, EventPayload::Scr(s) if s.id == 0 && s.y == 500.0)).map(|e| e.t).expect("window scroll recorded");
+    let log = logged(&engine, "after scroll").expect("log emitted");
+    // Reported at 200, logged at 240, read at 260: stamped at its report, 40 ms before the log.
+    assert_eq!(log - scr, 40, "scroll at {scr}, log at {log}");
+}

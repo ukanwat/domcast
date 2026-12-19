@@ -2977,12 +2977,11 @@ impl<S: EventSink> RecorderEngine<S> {
             }
             // Held events go out now, unless a reported scroll is about to be read: then they go
             // out when this tick's read completes (every read emits what it held), after the
-            // scroll offsets stamped at the report. Nothing waits longer than the next read.
-            let full = self.dirty.full || (!self.shown_current() && (self.ready_kick || now_ms >= self.last_full_end + HEARTBEAT_MS));
-            if self.scroll_t.is_none() || !(full || self.shown_current()) {
+            // scroll offsets stamped at the report. If no read starts, they go out below.
+            if self.scroll_t.is_none() {
                 self.flush_held();
             }
-            if full {
+            if self.dirty.full || (!self.shown_current() && (self.ready_kick || now_ms >= self.last_full_end + HEARTBEAT_MS)) {
                 cmds.extend(self.begin_read(now_ms));
             } else if self.shown_current() && !self.dirty.is_empty() {
                 cmds.extend(self.begin_subtree(now_ms));
@@ -2990,6 +2989,11 @@ impl<S: EventSink> RecorderEngine<S> {
                 // The heartbeat: one bounded chunk per idle tick, never a whole-page read, so a
                 // subtree read waits behind at most one chunk whatever the page size.
                 cmds.extend(self.begin_heartbeat_chunk(now_ms));
+            }
+            // No read in flight: nothing will emit what is held, so it goes out now. Nothing ever
+            // waits longer than the next read.
+            if self.read.is_none() && self.subtree.is_none() {
+                self.flush_held();
             }
         }
         // Sheets that changed while they were read (or that the heartbeat re-reads): once per
