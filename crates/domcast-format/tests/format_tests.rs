@@ -796,3 +796,44 @@ fn ptr_element_offsets_are_optional_and_round_trip() {
     let again: DcastEvent = serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
     assert_eq!(again, new);
 }
+
+/// `inspect --diff` text is for people and agents: input changes read as values, never as
+/// Rust debug output.
+#[test]
+fn diff_text_formats_input_changes_without_debug_output() {
+    let d = TimelineDiff {
+        t1_ms: 0,
+        t2_ms: 1500,
+        url_before: "https://a.test/".into(),
+        url_after: "https://a.test/".into(),
+        title_before: "A".into(),
+        title_after: "A".into(),
+        dom_removed: Vec::new(),
+        dom_added: Vec::new(),
+        input_changes: vec![
+            InputDiff {
+                node_id: 7,
+                before: None,
+                after: Some(InputState { id: 7, val: Some("say \"hi\"".into()), chk: None, sel: None }),
+            },
+            InputDiff {
+                node_id: 8,
+                before: Some(InputState { id: 8, val: None, chk: Some(false), sel: None }),
+                after: Some(InputState { id: 8, val: None, chk: Some(true), sel: None }),
+            },
+            InputDiff {
+                node_id: 9,
+                before: Some(InputState { id: 9, val: None, chk: None, sel: Some(0) }),
+                after: Some(InputState { id: 9, val: None, chk: None, sel: Some(2) }),
+            },
+        ],
+        network_calls: Vec::new(),
+    };
+    let text = format_diff(&d);
+    for debug in ["Some(", "None", "InputState", "{ id"] {
+        assert!(!text.contains(debug), "{debug} in:\n{text}");
+    }
+    assert!(text.contains("input [n7]: (none) -> \"say \\\"hi\\\"\""), "{text}");
+    assert!(text.contains("input [n8]: unchecked -> checked"), "{text}");
+    assert!(text.contains("input [n9]: option #0 -> option #2"), "{text}");
+}

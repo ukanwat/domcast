@@ -951,14 +951,17 @@ pub fn inspect_summary(doc: &DcastDocument) -> TimelineSummary {
 pub fn format_summary(s: &TimelineSummary) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "{} ({})\n  duration: {:.2}s | viewport: {}x{}@{}x ({:?}) | events: {} (kf: {}) | assets: {} ({} B)\n",
+        "{} ({})\n  duration: {:.2}s | viewport: {}x{}@{}x ({}) | events: {} (kf: {}) | assets: {} ({} B)\n",
         s.title,
         s.url,
         s.duration_ms as f64 / 1000.0,
         s.viewport.w,
         s.viewport.h,
         s.viewport.dpr,
-        s.color_scheme,
+        match s.color_scheme {
+            ColorScheme::Light => "light",
+            ColorScheme::Dark => "dark",
+        },
         s.stats.events,
         s.stats.keyframes,
         s.stats.assets,
@@ -1438,6 +1441,22 @@ pub fn inspect_diff(doc: &DcastDocument, t1_ms: u64, t2_ms: u64) -> Result<Timel
     })
 }
 
+/// Human-readable input state: `"text"`, `checked` / `unchecked`, `option #2`, or `(none)`.
+fn input_text(i: Option<&InputState>) -> String {
+    let Some(i) = i else { return "(none)".into() };
+    let mut parts = Vec::new();
+    if let Some(v) = &i.val {
+        parts.push(format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")));
+    }
+    if let Some(c) = i.chk {
+        parts.push(if c { "checked".into() } else { "unchecked".into() });
+    }
+    if let Some(s) = i.sel {
+        parts.push(format!("option #{s}"));
+    }
+    if parts.is_empty() { "(empty)".into() } else { parts.join(" ") }
+}
+
 pub fn format_diff(d: &TimelineDiff) -> String {
     let mut out = String::new();
     out.push_str(&format!(
@@ -1459,8 +1478,10 @@ pub fn format_diff(d: &TimelineDiff) -> String {
     }
     for ic in &d.input_changes {
         out.push_str(&format!(
-            "input [n{}]: {:?} -> {:?}\n",
-            ic.node_id, ic.before, ic.after
+            "input [n{}]: {} -> {}\n",
+            ic.node_id,
+            input_text(ic.before.as_ref()),
+            input_text(ic.after.as_ref())
         ));
     }
     for n in &d.network_calls {

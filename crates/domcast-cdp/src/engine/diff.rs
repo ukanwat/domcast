@@ -131,6 +131,43 @@ pub(crate) fn diff_trees(prev: &DomNode, next: &DomNode, epoch: u32) -> MutEvent
     m
 }
 
+/// Merges the diff of one subtree (`prev` and `next` share their root id) into `m`, including
+/// the root's own attributes / text. Removals of all merged subtrees apply before any add, so
+/// a node moving between two diffed subtrees is detached first and re-added.
+pub(crate) fn diff_subtree_into(prev: &DomNode, next: &DomNode, m: &mut MutEvent) {
+    let part = diff_trees(prev, next, m.epoch);
+    diff_content(prev, next, m);
+    m.add.extend(part.add);
+    m.rem.extend(part.rem);
+    m.txt.extend(part.txt);
+    m.attr.extend(part.attr);
+}
+
+/// The node with `id` in a `.dcast` tree (not descending into `#f` frame documents).
+pub(crate) fn find(root: &DomNode, id: u32) -> Option<&DomNode> {
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if n.id() == id {
+            return Some(n);
+        }
+        stack.extend(children(n));
+    }
+    None
+}
+
+pub(crate) fn find_mut(root: &mut DomNode, id: u32) -> Option<&mut DomNode> {
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if n.id() == id {
+            return Some(n);
+        }
+        if let DomNode::Element { children, .. } | DomNode::ShadowRoot { children, .. } = n {
+            stack.extend(children.iter_mut());
+        }
+    }
+    None
+}
+
 fn walk(
     node: &DomNode,
     p: &HashMap<u32, Flat>,
@@ -209,7 +246,7 @@ fn diff_content(old: &DomNode, new: &DomNode, m: &mut MutEvent) {
     }
 }
 
-fn diff_attrs(id: u32, a: &BTreeMap<String, String>, b: &BTreeMap<String, String>, m: &mut MutEvent) {
+pub(crate) fn diff_attrs(id: u32, a: &BTreeMap<String, String>, b: &BTreeMap<String, String>, m: &mut MutEvent) {
     for (k, v) in b {
         if a.get(k) != Some(v) {
             m.attr.push((id, k.clone(), Some(v.clone())));

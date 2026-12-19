@@ -103,5 +103,13 @@ pub(crate) const VERIFY_SHEET_FN: &str = concat!(
      return {ok:false,t:ser(rules),b:baseOf(this,s)};}catch(e){return {ok:true}}}"
 );
 
+/// `callFunctionOn` body reading one node's live values with the isolated world's native
+/// getters: `{v}` value, `{c}` checked, `{s}` selectedIndex, `{src}` currentSrc, `{x, y}`
+/// scroll offsets. The per-node counterpart of `DOMSnapshot`'s value arrays, for subtree reads.
+pub(crate) const READ_VALUE_FN: &str = "function(){const o={x:this.scrollLeft||0,y:this.scrollTop||0};const t=this.localName;\
+ if(t==='input'){const ty=(this.type||'').toLowerCase();if(ty==='checkbox'||ty==='radio')o.c=!!this.checked;else o.v=String(this.value)}\
+ else if(t==='textarea')o.v=String(this.value);else if(t==='select')o.s=this.selectedIndex;\
+ else if(t==='img'||t==='video'||t==='audio')o.src=this.currentSrc||'';return o}";
+
 /// `callFunctionOn` body reading canvas pixels (fails for tainted canvases).
 pub(crate) const READ_CANVAS_FN: &str = "function(){try{if(!this.width||!this.height)return null;return {d:this.toDataURL('image/webp',0.85),w:this.width,h:this.height}}catch(e){return null}}";

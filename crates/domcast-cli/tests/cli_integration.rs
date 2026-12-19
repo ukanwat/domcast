@@ -459,6 +459,16 @@ fn opt_patch_pii_gate_edit_concat_inspect_export_verify_skill() {
     bad_arch.write_file(&bad).unwrap();
     let out = run(&["verify", bad.to_str().unwrap(), "--json"]);
     assert_eq!(out.status.code(), Some(6));
+    // Exactly one JSON document: the result and the error together.
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let docs: Vec<serde_json::Value> = serde_json::Deserializer::from_str(&stdout)
+        .into_iter::<serde_json::Value>()
+        .collect::<Result<_, _>>()
+        .expect("stdout is JSON");
+    assert_eq!(docs.len(), 1, "{stdout}");
+    assert_eq!(docs[0]["ok"], false);
+    assert_eq!(docs[0]["error"]["code"], "VERIFY_FAILED");
+    assert_eq!(docs[0]["sanitized"], false, "the verify result is in the same document");
 
     // 10. skill show & skill install --dir
     let out = run(&["skill", "show"]);

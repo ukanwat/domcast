@@ -846,24 +846,39 @@ async fn cmd_rec(
     let summary = inspect_summary(&archive.doc);
     let duration_ms = archive.doc.meta.duration_ms.max(summary.duration_ms);
 
+    // Saved either way; a recording that drifted from the page or coalesced states away
+    // beyond the lag bound is reported as a failure, never as ok.
+    let faithful = report.self_check.as_ref().is_some_and(|c| c.ok) && capture_faithful(&report.reads);
+    let result = json!({
+        "ok": faithful,
+        "file": out_path.display().to_string(),
+        "bytes": bytes,
+        "duration_ms": duration_ms,
+        "pages": summary.pages.len(),
+        "clicks": summary.clicks.len(),
+        "markers": summary.markers.len(),
+        "assets": summary.stats.assets,
+        "self_check": report.self_check,
+        "capture": report.reads,
+        "unresolved_refs": report.unresolved.len(),
+    });
+    if !faithful {
+        return Err(CliError::policy(
+            "CAPTURE_NOT_FAITHFUL",
+            format!(
+                "saved {}, but the recording is not faithful to the page (self_check ok={}, late_reads={} over {} ms, drift={})",
+                out_path.display(),
+                report.self_check.as_ref().is_some_and(|c| c.ok),
+                report.reads.late_reads,
+                report.reads.lag_bound_ms,
+                report.reads.drift
+            ),
+            "The page changed faster than it could be read, or a change was missed; see `capture` and report the URL.",
+        )
+        .with_result(result));
+    }
     if json_mode {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "ok": true,
-                "file": out_path.display().to_string(),
-                "bytes": bytes,
-                "duration_ms": duration_ms,
-                "pages": summary.pages.len(),
-                "clicks": summary.clicks.len(),
-                "markers": summary.markers.len(),
-                "assets": summary.stats.assets,
-                "self_check": report.self_check,
-                "capture": report.reads,
-                "unresolved_refs": report.unresolved.len(),
-            }))
-            .unwrap()
-        );
+        println!("{}", serde_json::to_string_pretty(&result).unwrap());
     } else {
         println!(
             "saved {} ({} bytes, {:.2}s, {} pages, {} assets)",
@@ -1538,9 +1553,9 @@ fn cmd_inspect(args: InspectArgs, json_mode: bool) -> Result<(), CliError> {
         } else {
             for l in logs {
                 println!(
-                    "@{:.2}s [{:?}] {}",
+                    "@{:.2}s [{}] {}",
                     l["t_ms"].as_u64().unwrap_or(0) as f64 / 1000.0,
-                    l["level"],
+                    l["level"].as_str().unwrap_or("log"),
                     l["text"].as_str().unwrap_or("")
                 );
             }
@@ -1943,6 +1958,11 @@ async fn cmd_play(args: PlayArgs) -> Result<(), CliError> {
     play::run_play_server(args.input, args.wrapper, args.port, args.open, args.watch).await
 }
 
+/// No state was coalesced away beyond the lag bound and the event-driven reads missed nothing.
+fn capture_faithful(reads: &domcast_cdp::engine::ReadStats) -> bool {
+    reads.late_reads == 0 && reads.drift == 0
+}
+
 /// Stop failures: no captured state is its own error (exit 5) rather than an empty file.
 fn recorder_stop_error(e: domcast_cdp::RecorderError) -> CliError {
     match e {
@@ -1979,20 +1999,19 @@ async fn cmd_verify_live(args: VerifyArgs, json_mode: bool) -> Result<(), CliErr
     let (archive, report) = recorder.stop_with_report().await.map_err(recorder_stop_error)?;
     let violations = verify_invariants(&archive);
     let replay_ok = report.self_check.as_ref().is_some_and(|c| c.ok);
-    let ok = replay_ok && violations.is_empty();
+    let ok = replay_ok && capture_faithful(&report.reads) && violations.is_empty();
+    let result = json!({
+        "ok": ok,
+        "url": archive.doc.meta.url,
+        "self_check": report.self_check,
+        "capture": report.reads,
+        "unresolved_refs": report.unresolved.len(),
+        "violations": violations,
+    });
     if json_mode {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "ok": ok,
-                "url": archive.doc.meta.url,
-                "self_check": report.self_check,
-                "capture": report.reads,
-                "unresolved_refs": report.unresolved.len(),
-                "violations": violations,
-            }))
-            .unwrap()
-        );
+        if ok {
+            println!("{}", serde_json::to_string_pretty(&result).unwrap());
+        }
     } else if let Some(c) = &report.self_check {
         println!(
             "verify --live {}: replay {} ({} / {} nodes, structure {}, text {}), {} state reads avg {:.1} ms max {} ms",
@@ -2011,12 +2030,15 @@ async fn cmd_verify_live(args: VerifyArgs, json_mode: bool) -> Result<(), CliErr
         return Err(CliError::policy(
             "LIVE_REPLAY_DRIFT",
             format!(
-                "replay does not reproduce the final page state (self_check={:?}, violations={})",
+                "the recording is not faithful to the page (self_check={:?}, late_reads={}, drift={}, violations={})",
                 report.self_check,
+                report.reads.late_reads,
+                report.reads.drift,
                 violations.len()
             ),
             "Report the URL: the recorder's state diff or the reconstructor disagree.",
-        ));
+        )
+        .with_result(result));
     }
     Ok(())
 }
@@ -2051,18 +2073,17 @@ async fn cmd_verify(args: VerifyArgs, json_mode: bool) -> Result<(), CliError> {
 
     let browser_ok = browser_report.as_ref().map(|r| r.passed).unwrap_or(true);
     let ok = violations.is_empty() && sanitized && browser_ok;
+    let result = json!({
+        "ok": ok,
+        "sanitized": sanitized,
+        "violations": violations,
+        "browser": browser_report,
+    });
 
     if json_mode {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "ok": ok,
-                "sanitized": sanitized,
-                "violations": violations,
-                "browser": browser_report,
-            }))
-            .unwrap()
-        );
+        if ok {
+            println!("{}", serde_json::to_string_pretty(&result).unwrap());
+        }
     } else {
         println!(
             "verify {}: sanitized={} violations={} {}",
@@ -2096,7 +2117,8 @@ async fn cmd_verify(args: VerifyArgs, json_mode: bool) -> Result<(), CliError> {
                 violations.len()
             ),
             "Fix the reported invariant or browser replay issues and re-run `domcast verify`.",
-        ));
+        )
+        .with_result(result));
     }
     Ok(())
 }

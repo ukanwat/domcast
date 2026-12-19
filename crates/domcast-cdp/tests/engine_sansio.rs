@@ -30,8 +30,6 @@ impl EventSink for Collect {
 struct Page {
     body: Vec<(u64, &'static str, String)>,
     input_value: String,
-    /// Applied right after the next `StructureA` answer (a DOM change racing the read).
-    race: Option<Vec<(u64, &'static str, String)>>,
 }
 
 impl Page {
@@ -65,6 +63,14 @@ impl Page {
     }
 }
 
+/// The node with `backendNodeId == id` in a CDP node tree.
+fn find_node(v: &Value, id: u64) -> Option<Value> {
+    if v.get("backendNodeId").and_then(|b| b.as_u64()) == Some(id) {
+        return Some(v.clone());
+    }
+    v.get("children")?.as_array()?.iter().find_map(|c| find_node(c, id))
+}
+
 /// Answers the engine's commands like a tiny browser; returns how many state reads ran.
 fn answer(engine: &mut RecorderEngine<Collect>, page: &mut Page, cmds: Vec<CdpCommand>, now: u64) -> usize {
     let mut queue = cmds;
@@ -73,18 +79,24 @@ fn answer(engine: &mut RecorderEngine<Collect>, page: &mut Page, cmds: Vec<CdpCo
         let cmd = queue.remove(0);
         let result: Option<Value> = match cmd.followup {
             Followup::StructureA => {
-                let d = page.document();
-                if let Some(body) = page.race.take() {
-                    page.body = body;
-                }
-                Some(d)
-            }
-            Followup::StructureB => {
                 reads += 1;
                 Some(page.document())
             }
             Followup::Values => Some(page.snapshot()),
-            Followup::Metrics => Some(json!({ "cssVisualViewport": { "pageX": 0, "pageY": 120 } })),
+            Followup::Metrics | Followup::SubtreeStructureDone => Some(json!({ "cssVisualViewport": { "pageX": 0, "pageY": 120 } })),
+            Followup::Subtree { root } => {
+                reads += 1;
+                find_node(&page.document()["root"], u64::from(root)).map(|n| json!({ "node": n }))
+            }
+            Followup::NodeContent { id } => find_node(&page.document()["root"], u64::from(id)).map(|mut n| {
+                n.as_object_mut().unwrap().remove("children");
+                json!({ "node": n })
+            }),
+            Followup::Take { .. } => Some(json!({ "result": { "objectId": "handle-20" } })),
+            Followup::Node { .. } => Some(json!({ "node": { "backendNodeId": 20 } })),
+            Followup::ValueObject { id } => Some(json!({ "object": { "objectId": format!("node-{id}") } })),
+            Followup::ValueRead { .. } => Some(json!({ "result": { "value": { "v": page.input_value, "x": 0, "y": 0 } } })),
+            Followup::SubtreeDone | Followup::Scrollbar => Some(json!({ "result": { "value": 0 } })),
             Followup::ReadyState => Some(json!({ "result": { "value": "complete" } })),
             Followup::Fonts => Some(json!({ "result": { "value": "loaded" } })),
             Followup::ResponseBody { .. } => Some(json!({ "body": "iVBORw0KGgo=", "base64Encoded": true })),
@@ -111,32 +123,48 @@ fn state_reads_stream_kf_diffs_and_self_check() {
     let mut page = Page {
         body: vec![(10, "p", "hello".into()), (20, "input", String::new())],
         input_value: String::new(),
-        race: None,
     };
     let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
     let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
     let setup = engine.setup_commands();
     answer(&mut engine, &mut page, setup, 0);
+    // The interaction reporter's isolated world (value reads run there).
+    engine.handle_event(
+        "Runtime.executionContextCreated",
+        &json!({ "context": { "id": 7, "name": "domcast", "auxData": { "frameId": "" } } }),
+        5,
+    );
     tick(&mut engine, &mut page, 10); // fonts become ready
     assert_eq!(tick(&mut engine, &mut page, 100), 1, "first state read");
     assert!(engine.has_keyframe(), "ready page: first state read is the keyframe");
 
-    // App changes: text edit, a new subtree, a typed value. Only a trigger reaches the engine.
+    // App changes: text edit, a new subtree, a typed value. Events say where; the engine
+    // re-reads just there.
+    let full_before = engine.read_stats().full_reads;
     page.body[0].2 = "hello world".into();
     page.body.push((30, "section", "new".into()));
     page.input_value = "typed".into();
     engine.handle_event("DOM.characterDataModified", &json!({ "nodeId": 1010 }), 150);
-    assert_eq!(tick(&mut engine, &mut page, 200), 1);
+    let inserted = json!({ "parentNodeId": 6, "previousNodeId": 20, "node": { "nodeId": 30, "backendNodeId": 30, "nodeType": 1, "localName": "section", "childNodeCount": 1 } });
+    let pushes = engine.handle_event("DOM.childNodeInserted", &inserted, 150);
+    assert!(pushes.iter().any(|c| c.method == "DOM.requestChildNodes"), "new node's children get pushed");
+    let typed = engine.handle_event("Runtime.bindingCalled", &json!({ "name": "__dcIx", "payload": "{\"k\":\"i\",\"s\":1}" }), 160);
+    answer(&mut engine, &mut page, typed, 160);
+    assert_eq!(tick(&mut engine, &mut page, 200), 1, "one subtree read (body), not a full read");
+    assert_eq!(engine.read_stats().subtree_reads, 1);
+    assert_eq!(engine.read_stats().full_reads, full_before);
 
-    // A change lands *between* the two structure reads: the read is retried, not accepted.
-    page.race = Some(vec![(10, "p", "raced".into()), (20, "input", String::new())]);
-    engine.handle_event("DOM.childNodeRemoved", &json!({}), 300);
-    assert_eq!(tick(&mut engine, &mut page, 400), 2, "inconsistent read retried once");
-    assert_eq!(engine.read_stats().retries, 1);
+    // A change racing a read is reported by its DOM event and read as a subtree right after.
+    page.body[0].2 = "raced".into();
+    engine.handle_event("DOM.characterDataModified", &json!({ "nodeId": 1010 }), 300);
+    tick(&mut engine, &mut page, 400);
+    assert_eq!(engine.read_stats().subtree_reads, 2, "a text change reads just that node");
 
-    // A change with no CDP event at all is still caught by the heartbeat read.
+    // A change with no CDP event at all is still caught by the heartbeat read, and reported
+    // as drift (the event-driven path missed it).
     page.body[0].2 = "silent".into();
     assert_eq!(tick(&mut engine, &mut page, 1500), 1, "heartbeat read");
+    assert_eq!(engine.read_stats().drift, 1);
 
     let fin = engine.finalize_commands();
     answer(&mut engine, &mut page, fin, 1600);
@@ -149,6 +177,9 @@ fn state_reads_stream_kf_diffs_and_self_check() {
     let muts: Vec<_> = sink.events.iter().filter_map(|e| match &e.payload { EventPayload::Mut(m) => Some(m.clone()), _ => None }).collect();
     assert!(muts[0].txt.contains(&(1010, "hello world".to_string())), "{muts:?}");
     assert!(muts[0].add.iter().any(|a| a.n.id() == 30));
+    assert!(muts.iter().any(|m| m.txt.contains(&(1010, "raced".to_string()))));
+    let first_mut_t = sink.events.iter().find(|e| matches!(e.payload, EventPayload::Mut(_))).unwrap().t;
+    assert_eq!(first_mut_t, engine.timeline_ms(200), "stamped at the read's start");
     assert!(muts.iter().any(|m| m.txt.contains(&(1010, "silent".to_string()))));
     assert!(sink.events.iter().any(|e| matches!(&e.payload, EventPayload::Inp(i) if i.id == 20 && i.val.as_deref() == Some("typed"))));
     assert!(sink.events.iter().any(|e| matches!(&e.payload, EventPayload::Scr(s) if s.id == 0 && s.y == 120.0)) || {
@@ -163,7 +194,7 @@ fn state_reads_stream_kf_diffs_and_self_check() {
 
 #[test]
 fn archive_sink_self_check_replays_to_final_state() {
-    let mut page = Page { body: vec![(10, "p", "a".into())], input_value: String::new(), race: None };
+    let mut page = Page { body: vec![(10, "p", "a".into())], input_value: String::new() };
     let opts = RecordOpts { url: None, canvas_fps: 0, ..Default::default() };
     let mut engine = RecorderEngine::new(opts, "2026-12-21T00:00:00Z");
     let run = |engine: &mut RecorderEngine, cmds: Vec<CdpCommand>, page: &mut Page, now: u64| {
@@ -172,7 +203,7 @@ fn archive_sink_self_check_replays_to_final_state() {
         while !q.is_empty() {
             let cmd = q.remove(0);
             let r = match cmd.followup {
-                Followup::StructureA | Followup::StructureB => Some(page.document()),
+                Followup::StructureA => Some(page.document()),
                 Followup::Values => Some(page.snapshot()),
                 Followup::ReadyState => Some(json!({ "result": { "value": "complete" } })),
                 Followup::Fonts => Some(json!({ "result": { "value": "loaded" } })),
