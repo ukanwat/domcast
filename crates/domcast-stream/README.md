@@ -8,6 +8,8 @@ domcast rec https://example.com --stream 0.0.0.0:4174 --token T --control-token 
 domcast play 'ws://127.0.0.1:4174/?t=T'                       # local viewer page
 ```
 
+`domcast live <url> [--port 8787] [--host 127.0.0.1]` runs a headless browser that you drive from a normal tab. It prints `http://127.0.0.1:8788/#t=TOKEN`; open that URL. The page has a URL bar, back/forward/reload, the player in control mode sized to the window, and a latency/bandwidth readout. The control token is random and travels in the URL fragment. The process exits after 10 min with no viewer or at a 120 min deadline. Behind a preview proxy, run it with `--host 0.0.0.0` and give the page the stream's public URL: `#t=TOKEN&ws=wss://…`.
+
 In a page: `import "@domcast/player/live"`, then `createPlayer(el, { src: "ws://…" })` or `<domcast-player src="ws://…">`. `player-live.min.js` is the standalone bundle.
 
 ## Pipeline
@@ -39,6 +41,8 @@ Every frame is `[u8 type][u32 seq LE][payload]`. A JSON payload is gzipped when 
 | `0x20 INPUT` | C→S | `[{k:"mouse"\|"wheel"\|"key"\|"text", …}]`, sent only by the controller |
 | `0x21 CONTROL_REQUEST` / `0x23 CONTROL_RELEASE` | C→S | `{}` |
 | `0x22 CONTROL_GRANT` | S→C | `{holder, you}`, sent to every viewer whenever control changes |
+| `0x24 NAV` | C→S | `{op: navigate\|back\|forward\|reload, url?}`, controller only; http(s) only; recorded as a `control` mark |
+| `0x25 VIEWPORT` | C→S | `{w, h}`, controller only; the engine resizes the page and records a `vp` event |
 
 ## Join, resume, backpressure
 
