@@ -1,0 +1,34 @@
+---
+title: Limits and FAQ
+description: What domcast can't do, and answers to common questions.
+---
+
+## Limits
+
+- **Recording is Chromium-only.** domcast reads pages through the Chrome DevTools protocol, so it records
+  in Chrome, Chromium, or anything that exposes CDP. Playback is plain browser JavaScript.
+  {/* TODO(verify): test playback in Firefox and Safari and say so here. */}
+- **DRM video can't be captured.** Canvas is stored as image snapshots, not DOM.
+  {/* TODO(merge): video tiles for canvas / WebGL / MSE video land from w3-tiles. */}
+- **A replay is a document, not the app.** Page scripts don't run, so you can't click into a recording
+  and keep using it.
+- **Only what loaded is in the file.** An image the page never fetched (say, lazy-loaded below the fold)
+  isn't in the recording.
+
+## FAQ
+
+**How is this different from a screen recording?** A video stores pixels. A `.dcast` stores the page,
+so text stays text: you can select it, search it, query which element was clicked, and change it after
+the fact. When you do need pixels, `domcast export` renders GIF, MP4 or WebM from the recording.
+
+**How is it different from rrweb?** rrweb runs a script inside the page that serialises the DOM, which
+is the right design for recording your own users in production. domcast records from outside the page
+through Chrome's DevTools protocol: it reads state from the engine, stores the bytes the page loaded, and
+needs nothing added to the page.
+
+**Is it safe to open someone else's recording?** The player strips scripts, event handlers and
+dangerous URLs, and mounts the document in a sandboxed iframe with a CSP that blocks network access.
+`domcast verify` checks a file for the same things.
+
+**Can I record pages that need a login?** Yes. Attach to a browser you're already signed into with
+`domcast rec --cdp 9222`. Check the result with `inspect --search` and `patch --verify-no-pii` before sharing.

@@ -1,0 +1,37 @@
+---
+title: "@domcast/core"
+description: The CLI's own Rust code compiled to WebAssembly, for Node and the browser.
+---
+
+{/* TODO(merge): this package lands from the w25-core / w3-wasm-engine branches. The text below follows
+packages/core/README.md on those branches; re-check names and sizes after merging. */}
+
+:::caution[Not on the main branch yet]
+`@domcast/core` is being merged. This page describes it as it stands on its branch.
+:::
+
+`@domcast/core` decodes, inspects, searches, diffs, patches, redacts, edits, concatenates, verifies and
+optimises `.dcast` recordings in Node or the browser. It isn't a port: it's `domcast-format` and
+`domcast-opt` compiled to WebAssembly, and its tests run every operation through both the CLI and the
+package and require identical output.
+
+```js
+import { readFile, writeFile } from "node:fs/promises";
+import { inspect, search, patch, redactPii, verifyNoPii, trim } from "@domcast/core";
+
+const rec = await readFile("checkout.dcast");
+await inspect(rec);                                   // = domcast inspect checkout.dcast --json
+await inspect(rec, { at: 4200, selector: "form" });   // = --at 4.2s --selector form
+await search(rec, "payment failed");                  // = --search "payment failed"
+
+const { bytes } = await patch(rec, [{ op: "replace", match: "re:/acme-internal/i", with: "example" }]);
+const clean = await redactPii(bytes);
+console.log((await verifyNoPii(clean.bytes)).ok);
+await writeFile("checkout.share.dcast", (await trim(clean.bytes, { start: 1000, end: 9000 })).bytes);
+```
+
+Functions are async and take `.dcast` bytes. Anything that changes a recording returns
+`{ bytes, report }`, where `report` is the JSON the CLI prints. Times are milliseconds.
+
+The optimiser is a separate import (`@domcast/core/opt`) because it brings in the image and font
+code; nothing loads until first use.

@@ -98,7 +98,7 @@ domcast patch proof-raw.dcast -o proof.dcast --redact ".api-key,[data-pii]" --ve
 ```
 Optionally export an offline `.html` file or Markdown guide for PR comments:
 ```bash
-domcast export proof.dcast -o proof.html --template minimal
+domcast export proof.dcast -o proof.html
 domcast export proof.dcast -o proof.md --to guide --crop-pad 48
 ```
 

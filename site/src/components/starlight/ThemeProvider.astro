@@ -1,0 +1,12 @@
+{/* Starlight's ThemeProvider with its localStorage key renamed to domcast:theme. */}
+{/* This is intentionally inlined to avoid FOUC. */}
+<script is:inline>
+	(() => {
+		const storedTheme =
+			typeof localStorage !== 'undefined' && localStorage.getItem('domcast:theme');
+		const theme =
+			storedTheme ||
+			(window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+		document.documentElement.dataset.theme = theme === 'light' ? 'light' : 'dark';
+	})();
+</script>

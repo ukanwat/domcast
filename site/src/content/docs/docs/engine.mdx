@@ -1,0 +1,33 @@
+---
+title: "@domcast/engine"
+description: The CDP recording engine compiled to WebAssembly. Any CDP connection in, a .dcast out.
+---
+
+{/* TODO(merge): lands from w3-wasm-engine (crates/domcast-cdp-wasm, packages/engine). Re-check after merging. */}
+
+:::caution[Not on the main branch yet]
+`@domcast/engine` is being merged. This page describes it as it stands on its branch.
+:::
+
+`@domcast/engine` is the recorder `domcast rec` uses, compiled to WebAssembly. Give it any CDP
+connection to a page and it produces the same `.dcast` the CLI would. `@domcast/playwright` and the
+Chrome extension both record through it.
+
+```js
+import { record } from "@domcast/engine";
+
+const rec = await record({
+  send: (sessionId, method, params) => cdp.send(method, params, sessionId),
+  subscribe: (listener) => cdp.onEvent((method, params, sessionId) => listener(method, params, sessionId)),
+}, { trace: false });
+await rec.mark("checkout");
+const { bytes, report } = await rec.stop(); // report.selfCheck: replay vs final state
+```
+
+| Host | Transport |
+|---|---|
+| `@domcast/playwright` | `page.context().newCDPSession(page)` |
+| Chrome extension | `chrome.debugger` |
+| your own | anything that can send CDP commands and deliver events |
+
+Nothing in the package reads or serialises the DOM or CSS in page JavaScript; it asks the browser.

@@ -1,0 +1,136 @@
+{
+  "title": "todos",
+  "url": "http://127.0.0.1:8731/",
+  "generator": "domcast/1.0.0",
+  "duration_ms": 11631,
+  "viewport": {
+    "w": 1000,
+    "h": 640,
+    "dpr": 1.0
+  },
+  "color_scheme": "light",
+  "pages": [
+    {
+      "t": 0,
+      "url": "http://127.0.0.1:8731/",
+      "title": "todos",
+      "epoch": 0
+    }
+  ],
+  "clicks": [
+    {
+      "t_ms": 1505,
+      "node_id": 3,
+      "selector": "#new",
+      "label": "What needs doing?",
+      "x": 467.0,
+      "y": 181.0,
+      "loc": {
+        "role": "textbox",
+        "name": "What needs doing?",
+        "label": "What needs doing?",
+        "css": "#new"
+      }
+    },
+    {
+      "t_ms": 3316,
+      "node_id": 40,
+      "selector": "#add > button",
+      "label": "Add",
+      "x": 718.0,
+      "y": 181.0,
+      "loc": {
+        "role": "button",
+        "name": "Add",
+        "css": "#add > button"
+      }
+    },
+    {
+      "t_ms": 4248,
+      "node_id": 3,
+      "selector": "#new",
+      "label": "What needs doing?",
+      "x": 467.0,
+      "y": 181.0,
+      "loc": {
+        "role": "textbox",
+        "name": "What needs doing?",
+        "label": "What needs doing?",
+        "css": "#new"
+      }
+    },
+    {
+      "t_ms": 5614,
+      "node_id": 9,
+      "selector": "html",
+      "label": "todos todos A tiny local app, recorded with domcast. Add Write the format spec …",
+      "x": 0.0,
+      "y": 0.0,
+      "loc": {
+        "role": "RootWebArea",
+        "name": "todos",
+        "css": ""
+      }
+    },
+    {
+      "t_ms": 6648,
+      "node_id": null,
+      "selector": null,
+      "label": null,
+      "x": 495.0,
+      "y": 288.0
+    },
+    {
+      "t_ms": 6648,
+      "node_id": null,
+      "selector": null,
+      "label": null,
+      "x": 495.0,
+      "y": 288.0
+    },
+    {
+      "t_ms": 7782,
+      "node_id": 22,
+      "selector": "body",
+      "label": "todos A tiny local app, recorded with domcast. Add Write the format spec docs R…",
+      "x": 664.0,
+      "y": 430.0,
+      "loc": {
+        "role": "RootWebArea",
+        "name": "todos",
+        "css": ""
+      }
+    },
+    {
+      "t_ms": 9181,
+      "node_id": 67,
+      "selector": "main > div > footer > span:nth-of-type(2) > a:nth-of-type(3)",
+      "label": "Done",
+      "x": 721.0,
+      "y": 332.0,
+      "loc": {
+        "role": "link",
+        "name": "Done",
+        "css": "main > div > footer > span:nth-of-type(2) > a:nth-of-type(3)"
+      }
+    },
+    {
+      "t_ms": 10522,
+      "node_id": null,
+      "selector": null,
+      "label": null,
+      "x": 616.0,
+      "y": 332.0
+    }
+  ],
+  "console_errors": [],
+  "failed_network": [],
+  "markers": [],
+  "stats": {
+    "events": 252,
+    "keyframes": 5,
+    "assets": 0,
+    "total_asset_bytes": 0,
+    "audio_tracks": 0
+  }
+}

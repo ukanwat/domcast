@@ -1,0 +1,52 @@
+---
+title: Player
+description: "@domcast/player: the <domcast-player> element and the headless JS API."
+---
+
+`@domcast/player` plays `.dcast` files in the browser. It has no dependencies; the standalone
+bundle (`player.min.js`) is under 15 KB gzipped and the build fails if it grows past that. The
+recording is mounted in a sandboxed iframe with a strict CSP: scripts from the recording don't
+run and it can't make network requests.
+
+## Element
+
+```html
+<script src="player.min.js"></script>
+<domcast-player src="demo.dcast" controls copy-mode search autoplay loop></domcast-player>
+```
+
+Attributes: `src`, `controls`, `copy-mode`, `search`, `fit` (`contain` | `cover` | `none`),
+`autoplay`, `loop`, `rate`. The element fires `load` (with `meta()` as `detail`) and exposes the
+API below as `element.player`.
+
+## API
+
+```ts
+import { createPlayer } from "@domcast/player";
+
+const player = await createPlayer(el, { src: "demo.dcast", fit: "contain", copyMode: true });
+await player.seek(4200);
+await player.playUntil(8500);
+player.play(); player.pause(); player.setRate(1.5);
+
+player.search("review");          // [{ ms, nodeId, snippet, rect }]
+player.rect("#create-btn");       // { x, y, w, h, visible, screen } | null
+player.cursor();                  // { x, y, screen, down, clicking, targetId?, selector? }
+const undo = player.injectCSS(".card { outline: 2px solid red }");
+const off = player.onFrame((ms, ctx) => { /* ctx: { ms, doc, byId, query, rect, cursor } */ });
+player.on("click", (e) => {});    // also: navigate, marker, console, network, state, time
+player.meta();                    // { durationMs, viewport, pages, clicks, markers, hasAudio, … }
+player.setCopyMode(true);
+player.destroy();
+```
+
+`src` takes a URL, `ArrayBuffer`, `Uint8Array`, `Blob` or an already-decoded document. Full types:
+[packages/player/src/types.ts](https://github.com/ukanwat/domcast/blob/main/packages/player/src/types.ts).
+
+## Extras
+
+The repo also has small adapters built on this API: `@domcast/react` (a `useDomcast` hook),
+`@domcast/remotion` (a `<Domcast>` component that follows Remotion's frame clock) and
+`@domcast/playwright` (record from a Playwright test).
+
+{/* TODO(merge): live sources (`src="ws://…"`, `player.liveStats()`) land with w25-stream; document here after merging. */}

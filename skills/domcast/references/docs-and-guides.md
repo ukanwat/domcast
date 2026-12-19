@@ -18,21 +18,18 @@ One-line Web Component for docs, READMEs, and blog posts:
 Pack a `.dcast` recording and the minified ≤15 KB player into a single self-contained `.html` file you can drop on GitHub Pages, S3, email, or a static site:
 
 ```bash
-# Default minimal skin
-domcast export clean.dcast -o demo.html --template minimal
+# Default player skin
+domcast export clean.dcast -o demo.html
 
-# Built-in tour starter
-domcast export clean.dcast -o tour.html --template tour
-
-# Custom HTML wrapper (e.g. your own brand chrome or scroll hero)
-domcast export clean.dcast -o branded.html --template ./my-wrapper.html
+# Custom HTML wrapper (e.g. your own page chrome or scroll hero)
+domcast export clean.dcast -o branded.html --wrapper ./my-wrapper.html
 ```
 
 Always sanitize first so the published bundle contains no PII or secrets (`--verify-no-pii` exits `6` if anything leaks):
 ```bash
 domcast patch raw.dcast -o clean.dcast --spec patches.json --verify-no-pii
 domcast opt clean.dcast -o opt.dcast
-domcast export opt.dcast -o demo.html --template minimal
+domcast export opt.dcast -o demo.html
 ```
 
 ### Freeze One Moment as a Static Page
@@ -122,4 +119,4 @@ Before shipping a `.dcast` file into docs or a landing page, audit byte breakdow
 ```bash
 domcast inspect opt.dcast --assets --json
 ```
-If fonts dominate, confirm you did not pass `--no-subset-fonts` to `domcast opt`. If raster images dominate, lower `--webp-quality` (default `82`).
+If fonts dominate, confirm you did not pass `--no-fonts` to `domcast opt`. If raster images dominate, lower `--webp-quality` (default `82`).

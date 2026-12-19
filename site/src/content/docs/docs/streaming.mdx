@@ -1,0 +1,32 @@
+---
+title: Live streaming and takeover
+description: The same events as a file, sent as they're produced. Watch a browser live and take over.
+---
+
+{/* TODO(merge): lands from w25-stream / w4-stream-feel (crates/domcast-stream, `rec --stream`, `domcast live`). Re-check flags against --help after merging. */}
+
+:::caution[Not on the main branch yet]
+Streaming is being merged. Flags below are from the streaming branch's `--help`.
+:::
+
+A stream is the file's event sequence sent over a WebSocket as it's produced, so a saved stream is
+a normal recording and the same player shows both. It's built on top of the recorder, without a
+second capture path.
+
+```sh
+domcast rec https://example.com --stream                       # 127.0.0.1:4174, no file
+domcast rec https://example.com --stream 0.0.0.0:4174 --token T -o run.dcast
+domcast play "ws://host:4174/?t=T"                              # watch it
+domcast live                                                    # drive a headless browser from a tab
+```
+
+- **Late join and resume.** A viewer that connects mid-session gets the latest keyframe and the
+  assets it needs, then the live tail. A slow viewer gets the newest state rather than a growing queue.
+- **Takeover.** With `--control-token`, one viewer at a time can take control: pointer, keyboard,
+  wheel, text, navigation and viewport size are sent back and applied through Chrome's own input
+  domains. Viewers without the control token only watch.
+- **Redaction before it leaves the machine.** `--redact rules.json` (the same rules as `patch --spec`)
+  is applied in the stream and to the file.
+
+The branch's first long-distance run (Frankfurt to India, about 160 ms round trip) measured
+p50 74 ms / p95 86 ms latency on a steady page.

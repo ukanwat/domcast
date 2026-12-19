@@ -1,0 +1,22 @@
+---
+title: Native viewer
+description: Open .dcast files in a native window, using the OS webview.
+---
+
+{/* TODO(merge): lands from w2-viewer (crates/domcast-viewer). Wire-up through `domcast play` and file associations to be confirmed after merging. */}
+
+:::caution[Not on the main branch yet]
+The viewer is being merged. Today, `domcast play` starts a local preview server instead.
+:::
+
+`domcast-viewer` opens recordings in a native window. It runs the same player on the operating
+system's webview (WKWebView on macOS, WebView2 on Windows, WebKitGTK on Linux) through `wry` and `tao`,
+the libraries under Tauri. No Electron, no bundled browser, no local server, no network.
+
+```sh
+domcast-viewer demo.dcast
+domcast-viewer a.dcast b.dcast --start 1500 --autoplay --loop
+```
+
+With no files it shows an empty window that accepts drag-and-drop and Cmd/Ctrl+O, which is what a
+file association opens.

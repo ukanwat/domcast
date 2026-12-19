@@ -55,7 +55,7 @@ Config precedence: CLI flags > `DOMCAST_*` env vars > `~/.config/domcast/config.
 ### Capture
 ```bash
 # Launch Chrome and record (Ctrl+C stops & optimizes)
-domcast rec demo.dcast https://myapp.com --size 1280x800 [--audio mic|tab] [--trace] [--redact-preset pii]
+domcast rec demo.dcast https://myapp.com --viewport 1280x800 [--trace] [--audio voice.ogg] [--duration 30s] [--headed]
 
 # Attach to existing Chrome / BrowserOS / Playwright CDP endpoint
 domcast rec demo.dcast --cdp 9222
@@ -73,7 +73,7 @@ domcast stop [--session s1] [--json]
 ### Transform (Immutable by default; use `-o`, `--in-place`, `--dry-run`, `--force`)
 ```bash
 # Optimize: SHA-256 dedup, WebP transcode, unused CSS/font pruning, font subsetting
-domcast opt raw.dcast -o demo.dcast [--webp-quality 82] [--keyframe-every 5s] [--no-subset-fonts]
+domcast opt raw.dcast -o demo.dcast [--webp-quality 82] [--keyframe-every 5s] [--no-fonts]
 
 # Rewrite/redact DOM, inputs, and traces permanently
 domcast patch raw.dcast -o clean.dcast \
@@ -81,7 +81,7 @@ domcast patch raw.dcast -o clean.dcast \
   --replace "re:/sk-[A-Za-z0-9]{20,}/=sk-demo-redacted" \
   --redact ".api-key,[data-pii]" \
   --remove ".intercom-launcher,.cookie-banner" \
-  --set ".pricing-card@data-featured=true" \
+  --set-attr ".pricing-card@data-featured=true" \
   [--from 2.0s --to 6.5s] \
   [--spec patches.json] \
   [--verify-no-pii]
@@ -118,8 +118,8 @@ domcast annotate demo.dcast rm a1 --in-place
 
 ### Export, Preview & Skill
 ```bash
-domcast export demo.dcast -o demo.html [--template minimal|tour|./my-wrapper.html]
-domcast export demo.dcast -o launch.mp4 [--fps 60] [--scale 2] [--wrapper ./my-scene.html]
+domcast export demo.dcast -o demo.html [--wrapper ./my-wrapper.html] [--title "Demo"] [--autoplay] [--loop]
+domcast export demo.dcast -o launch.mp4 [--fps 60] [--dpr 2] [--wrapper ./my-scene.html]
 domcast export demo.dcast -o guide.md [--crop-pad 48]
 # Freeze one moment as a static, offline, script-free page (selectable text, opens anywhere)
 domcast export demo.dcast --at 3.2s -o page.html --json
@@ -129,7 +129,7 @@ domcast export demo.dcast --at 3.2s -o mobile.html --viewport 390x844 --theme da
 
 domcast play demo.dcast [--wrapper ./my-scene.html] [--port 4173]
 
-domcast skill install [--target claude|codex|cursor|all]
+domcast skill install [--agent claude|codex|cursor|agy|all] [--dir <path>]
 domcast skill show
 ```
 
