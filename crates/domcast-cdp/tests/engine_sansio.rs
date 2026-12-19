@@ -680,3 +680,94 @@ fn a_child_frame_navigation_reads_its_owner_not_the_page() {
     assert_eq!(stats.full_reads, full, "no full read: {stats:?}");
     assert_eq!(stats.subtree_reads, subtree + 1, "{stats:?}");
 }
+
+/// Answers like `answer`, except that the page never becomes ready (it stays `loading` and its
+/// fonts never settle) and the window is scrolled to `scroll_y` once it is `Some`.
+fn answer_never_ready(engine: &mut RecorderEngine<Collect>, page: &mut Page, cmds: Vec<CdpCommand>, now: u64, scroll_y: Option<f64>) {
+    for cmd in cmds {
+        match cmd.followup {
+            Followup::Metrics | Followup::SubtreeStructureDone if scroll_y.is_some() => {
+                let more = engine.handle_response(cmd.followup, Ok(&json!({ "cssVisualViewport": { "pageX": 0, "pageY": scroll_y } })), now);
+                answer_never_ready(engine, page, more, now, scroll_y);
+            }
+            Followup::ReadyState => {
+                engine.handle_response(cmd.followup, Ok(&json!({ "result": { "value": "loading" } })), now);
+            }
+            Followup::Fonts => {
+                engine.handle_response(cmd.followup, Ok(&json!({ "result": { "value": "loading" } })), now);
+            }
+            _ => {
+                answer(engine, page, vec![cmd], now);
+            }
+        }
+    }
+}
+
+/// A page whose readiness never completes (no load event, fonts never settle) is still shown,
+/// once the readiness timeout passes, and from then on its mutations, scrolls and console
+/// output are recorded: nothing waits for a signal that never comes.
+#[test]
+fn a_page_that_never_becomes_ready_is_still_shown_and_recorded() {
+    let mut page = Page { body: vec![(10, "p", "a".into())], input_value: String::new() };
+    let opts = RecordOpts { url: None, canvas_fps: 0, trace: true, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    let setup = engine.setup_commands();
+    answer_never_ready(&mut engine, &mut page, setup, 0, None);
+    let mut now = 0;
+    while !engine.has_keyframe() {
+        now += 100;
+        assert!(now <= 20_000, "never shown: {:?}", engine.read_stats());
+        let cmds = engine.tick(now);
+        answer_never_ready(&mut engine, &mut page, cmds, now, None);
+    }
+
+    // After the first keyframe: a mutation, a console message and a window scroll.
+    page.body[0].2 = "b".into();
+    engine.handle_event("DOM.characterDataModified", &json!({ "nodeId": 1010 }), now + 10);
+    engine.handle_event("Runtime.consoleAPICalled", &json!({ "type": "log", "args": [{ "type": "string", "value": "hello" }] }), now + 20);
+    let cmds = engine.handle_event("Runtime.bindingCalled", &json!({ "name": "__dcIx", "payload": "{\"k\":\"s\",\"s\":0}" }), now + 30);
+    answer_never_ready(&mut engine, &mut page, cmds, now + 30, Some(500.0));
+    for t in 1..=10 {
+        let cmds = engine.tick(now + 30 + t * 50);
+        answer_never_ready(&mut engine, &mut page, cmds, now + 30 + t * 50, Some(500.0));
+    }
+    let stats = engine.read_stats().clone();
+    assert!(stats.subtree_reads > 0, "changes are read as subtrees once shown: {stats:?}");
+    let end = now + 1000;
+    let fin = engine.finalize_commands(end);
+    answer_never_ready(&mut engine, &mut page, fin, end, Some(500.0));
+    engine.end(end);
+
+    let sink = engine.sink();
+    let has = |f: &dyn Fn(&EventPayload) -> bool| sink.events.iter().any(|e| f(&e.payload));
+    assert!(has(&|p| matches!(p, EventPayload::Mut(m) if m.txt.contains(&(1010, "b".to_string())))), "the mutation");
+    assert!(has(&|p| matches!(p, EventPayload::Log(l) if l.text == "hello")), "the console message");
+    assert!(has(&|p| matches!(p, EventPayload::Scr(s) if s.id == 0 && s.y == 500.0)), "the scroll");
+}
+
+/// Events held behind a read are emitted even if the recording ends before that read answers
+/// (the browser went away, the host stopped): held events are never dropped.
+#[test]
+fn events_held_behind_an_unanswered_read_are_emitted_at_the_end() {
+    let mut page = Page { body: vec![(10, "p", "a".into())], input_value: String::new() };
+    let opts = RecordOpts { url: None, canvas_fps: 0, trace: true, ..Default::default() };
+    let mut engine = RecorderEngine::with_sink(opts, "2026-12-21T00:00:00Z", Collect::default());
+    let setup = engine.setup_commands();
+    answer(&mut engine, &mut page, setup, 0);
+    tick(&mut engine, &mut page, 10);
+    assert!(engine.has_keyframe());
+
+    // A full read starts (events were lost: resync) and is never answered; a console message
+    // arrives meanwhile.
+    engine.handle_event("Domcast.resync", &json!({}), 100);
+    let unanswered = engine.tick(110);
+    assert!(engine.read_in_flight(), "{:?}", unanswered.iter().map(|c| &c.method).collect::<Vec<_>>());
+    engine.handle_event("Runtime.consoleAPICalled", &json!({ "type": "log", "args": [{ "type": "string", "value": "held" }] }), 120);
+    // The final read is never answered either.
+    let _ = engine.finalize_commands(200);
+    engine.end(200);
+
+    let sink = engine.sink();
+    assert!(sink.events.iter().any(|e| matches!(&e.payload, EventPayload::Log(l) if l.text == "held")), "the held log is emitted");
+    assert!(sink.meta.is_some());
+}

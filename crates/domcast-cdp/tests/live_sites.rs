@@ -349,8 +349,15 @@ struct SiteResult {
     browser: String,
     self_check: String,
     reads: String,
+    /// Events, not only the end state: every console mark, the live scroll offset, and
+    /// changes read as subtrees once the document is shown.
+    events: String,
+    events_ok: bool,
     side_png: PathBuf,
 }
+
+/// Wheel steps of the scroll action (100 px each), each followed by a console mark.
+const SCROLL_STEPS: usize = 5;
 
 async fn run_site(site: &Site, out: &Path) -> SiteResult {
     let recorder = CdpRecorder::start(RecordOpts {
@@ -359,6 +366,7 @@ async fn run_site(site: &Site, out: &Path) -> SiteResult {
         viewport_h: H,
         color_scheme: site.scheme,
         canvas_fps: 2,
+        trace: true,
         ..Default::default()
     })
     .await
@@ -405,14 +413,27 @@ async fn run_site(site: &Site, out: &Path) -> SiteResult {
         }
         tokio::time::sleep(Duration::from_millis(2500)).await;
     } else {
-        user.call(
-            "Input.dispatchMouseEvent",
-            json!({ "type": "mouseWheel", "x": W / 2, "y": H / 2, "deltaX": 0, "deltaY": 500 }),
-        )
-        .await
-        .unwrap();
+        // Scroll in wheel steps, as a person does, marking each step in the console from this
+        // second client (as the replay-fidelity driver does).
+        for i in 0..SCROLL_STEPS {
+            user.call(
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mouseWheel", "x": W / 2, "y": H / 2, "deltaX": 0, "deltaY": 100 }),
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            user.call("Runtime.evaluate", json!({ "expression": format!("console.log('DCSYNC {i}')") })).await.unwrap();
+        }
         tokio::time::sleep(Duration::from_millis(3000)).await;
     }
+    let marks_sent = if site.action == "cmdk" { 0 } else { SCROLL_STEPS };
+    let live_scroll_y = user
+        .call("Runtime.evaluate", json!({ "expression": "window.scrollY", "returnByValue": true }))
+        .await
+        .ok()
+        .and_then(|v| v["result"]["value"].as_f64())
+        .unwrap_or(0.0);
 
     // Freeze the page (no script, no animation progress), so the live screenshot and the
     // recorder's final state read show the identical instant.
@@ -506,6 +527,31 @@ html, body {{ margin: 0; padding: 0; width: {W}px; height: {H}px; overflow: hidd
     .unwrap();
     let check = report.self_check.as_ref();
     let r = &report.reads;
+    // The marks, in order, and the window scroll offset the recording ends at.
+    let marks: Vec<String> = archive
+        .doc
+        .events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            domcast_format::EventPayload::Log(l) if l.text.starts_with("DCSYNC ") => Some(l.text.clone()),
+            _ => None,
+        })
+        .collect();
+    let marks_ok = marks == (0..marks_sent).map(|i| format!("DCSYNC {i}")).collect::<Vec<_>>();
+    let mut rec_y = 0.0;
+    let mut scr = 0;
+    for e in &archive.doc.events {
+        match &e.payload {
+            domcast_format::EventPayload::Kf(k) => rec_y = k.frame.scroll[1],
+            domcast_format::EventPayload::Scr(s) if s.id == 0 => {
+                rec_y = s.y;
+                scr += 1;
+            }
+            _ => {}
+        }
+    }
+    let scroll_ok = (rec_y - live_scroll_y).abs() <= 1.0 && (live_scroll_y == 0.0 || scr > 0);
+    let shown_ok = r.subtree_reads > 0;
     SiteResult {
         name: site.name.clone(),
         live_elements: truth.elements(),
@@ -546,6 +592,12 @@ html, body {{ margin: 0; padding: 0; width: {W}px; height: {H}px; overflow: hidd
             r.late_reads,
             r.drift
         ),
+        events: format!(
+            "marks {}/{marks_sent}, window scroll {scr} events, ends at {rec_y} (live {live_scroll_y}), {} subtree reads",
+            marks.len(),
+            r.subtree_reads
+        ),
+        events_ok: marks_ok && scroll_ok && shown_ok,
         side_png,
     }
 }
@@ -559,14 +611,14 @@ async fn live_site_fidelity() {
     let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fidelity");
     std::fs::create_dir_all(&out).unwrap();
     let mut rows = vec![
-        "| site | final-state elements | replay elements | element ratio | word ratio (end) | t=0 vs first kf | t=0 vs final (info) | SSIM live/end | self-check | state reads | verify --browser | side-by-side |".to_string(),
-        "|---|---|---|---|---|---|---|---|---|---|---|---|".to_string(),
+        "| site | final-state elements | replay elements | element ratio | word ratio (end) | t=0 vs first kf | t=0 vs final (info) | SSIM live/end | self-check | state reads | verify --browser | side-by-side | events |".to_string(),
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|".to_string(),
     ];
     let mut failures = Vec::new();
     for site in sites() {
         let r = run_site(&site, &out).await;
         let row = format!(
-            "| {} | {} | {} | {:.4} | {:.4} | {:.4} | {:.3} | {:.3} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {:.4} | {:.4} | {:.4} | {:.3} | {:.3} | {} | {} | {} | {} | {} |",
             r.name,
             r.live_elements,
             r.replay_elements,
@@ -578,11 +630,12 @@ async fn live_site_fidelity() {
             r.self_check,
             r.reads,
             r.browser,
-            r.side_png.display()
+            r.side_png.display(),
+            r.events
         );
         eprintln!("{row}");
         rows.push(row);
-        if r.element_ratio < 1.0 || r.word_ratio < 1.0 || r.t0_kf_ratio < 1.0 || !r.self_check.starts_with("ok") || !r.faithful || r.browser != "ok" {
+        if r.element_ratio < 1.0 || r.word_ratio < 1.0 || r.t0_kf_ratio < 1.0 || !r.self_check.starts_with("ok") || !r.faithful || r.browser != "ok" || !r.events_ok {
             failures.push(r.name.clone());
         }
     }
