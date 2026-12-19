@@ -539,6 +539,7 @@ pub(crate) mod tests {
             trans: Vec::new(),
             vstyle: Vec::new(),
             fonts: None,
+            webfonts: Vec::new(),
             extra: Default::default(),
         }
     }

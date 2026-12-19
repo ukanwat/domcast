@@ -37,7 +37,7 @@ pub struct BrowserVerifyReport {
     #[serde(default)]
     pub tile_regions: Vec<TileRegionCheck>,
     /// Recorded state the replay must show at sampled instants, reached both by playback and by
-    /// a fresh seek: scroll offsets, `content-visibility: auto` box sizes, and the same DOM on
+    /// a fresh seek: scroll offsets, `content-visibility: auto` box sizes, the web fonts the browser loaded, and the same DOM on
     /// both paths. A mismatch means the replay shows something other than what was on screen.
     #[serde(default)]
     pub state_checks: Vec<StateCheck>,
@@ -71,7 +71,7 @@ fn state_samples(archive: &DcastArchive) -> Vec<serde_json::Value> {
                 .map(|(id, (x, y))| json!([id, x, y]))
                 .collect();
             let sizes: Vec<_> = dom.sizes.iter().filter(|(id, _)| dom.nodes.contains_key(id)).map(|(id, (w, h))| json!([id, w, h])).collect();
-            Some(json!({ "t": t, "scroll": dom.scroll, "el": el, "sizes": sizes }))
+            Some(json!({ "t": t, "scroll": dom.scroll, "el": el, "sizes": sizes, "webfonts": dom.webfonts }))
         })
         .collect()
 }
@@ -103,7 +103,9 @@ const STATE_JS: &str = r#"async (samples, dur) => {
     // the tile pixel check's job).
     return out.join('\n').replace(/blob:[^"')\s]*/g, 'blob:');
   };
-  const read = (s) => {
+  // Every document of the replay (frames included).
+  const docs = (w) => [w.document, ...Array.from({ length: w.length }, (_, i) => docs(w[i])).flat()];
+  const read = async (s) => {
     const w = F().contentWindow, bad = [];
     const near = (a, b) => Math.abs(a - b) <= 1;
     if (!near(w.scrollX, s.scroll[0]) || !near(w.scrollY, s.scroll[1]))
@@ -123,6 +125,14 @@ const STATE_JS: &str = r#"async (samples, dur) => {
     // layout depends on what the viewer renders (older recordings: record again).
     const d = F().contentDocument, cv = [...d.querySelectorAll('*')].filter((e) => w.getComputedStyle(e).contentVisibility === 'auto').length;
     if (cv > s.sizes.length) bad.push(`${cv - s.sizes.length} content-visibility: auto element(s) without a recorded box (recorded before sizes were recorded? record again)`);
+    // A web font the recorded browser drew with must load here too: without it the text falls
+    // back to another font, which no failed load tells (its @font-face rule may be gone).
+    const faces = docs(w).flatMap((x) => [...x.fonts]);
+    for (const name of s.webfonts) {
+      const of = faces.filter((f) => f.family.replace(/^(["'])(.*)\1$/, '$2') === name);
+      await Promise.allSettled(of.map((f) => f.load()));
+      if (!of.some((f) => f.status === 'loaded')) bad.push(`web font "${name}" was loaded when recorded, and the replay ${of.length ? 'cannot load it' : 'has no @font-face of it'}`);
+    }
     return { bad, dom: dom() };
   };
   const settle = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
@@ -130,12 +140,12 @@ const STATE_JS: &str = r#"async (samples, dur) => {
   await window.__dcSeek(0);
   p.setRate(16);
   const played = [];
-  for (const s of samples) { await p.playUntil(s.t); await settle(); played.push(read(s)); }
+  for (const s of samples) { await p.playUntil(s.t); await settle(); played.push(await read(s)); }
   p.setRate(1);
   for (let i = 0; i < samples.length; i++) {
     const s = samples[i];
     await window.__dcSeek(dur); await window.__dcSeek(s.t); await settle();
-    const seek = read(s);
+    const seek = await read(s);
     if (seek.dom !== played[i].dom) seek.bad.push('playback and seek reach different DOM at this time');
     out.push({ t: s.t, path: 'play', mismatches: played[i].bad });
     out.push({ t: s.t, path: 'seek', mismatches: seek.bad });

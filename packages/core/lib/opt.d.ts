@@ -29,7 +29,6 @@ export interface OptimizeStats {
   webp_bytes_saved: number;
   fonts_subsetted: number;
   font_bytes_saved: number;
-  font_faces_pruned: number;
   keyframes_inserted: number;
 }
 

@@ -284,6 +284,7 @@ mod tests {
             trans: Vec::new(),
             vstyle: Vec::new(),
             fonts: None,
+            webfonts: Vec::new(),
             url: "https://x.test/".into(),
             title: String::new(),
             vp: Viewport { w: 800, h: 600, dpr: 1.0, extra: Default::default() },

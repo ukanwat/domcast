@@ -757,6 +757,10 @@ pub struct FrameSnapshot {
     /// keywords as `"dc-<generic>"`) to the font files the engine used, as packed assets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fonts: Option<String>,
+    /// The web font families (sorted) loaded in the recorded page, frames of its origin included:
+    /// a replay without one of them is not what was on screen.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub webfonts: Vec<String>,
     /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
     #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
     pub extra: Extra,
@@ -1093,6 +1097,9 @@ pub struct MutEvent {
     /// The same for nested frames: `[id, fonts]`, by the frame's `#f` node (at any depth).
     #[serde(default, rename = "frameFonts", skip_serializing_if = "Vec::is_empty")]
     pub frame_fonts: Vec<(u32, String)>,
+    /// The frame's `webfonts`, restated whole when they change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webfonts: Option<Vec<String>>,
     /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
     #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
     pub extra: Extra,
@@ -1111,6 +1118,7 @@ impl MutEvent {
             && self.vstyle.is_empty()
             && self.fonts.is_none()
             && self.frame_fonts.is_empty()
+            && self.webfonts.is_none()
     }
 }
 

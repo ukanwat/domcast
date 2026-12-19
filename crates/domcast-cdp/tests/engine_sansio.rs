@@ -136,7 +136,7 @@ fn answer(engine: &mut RecorderEngine<Collect>, page: &mut Page, cmds: Vec<CdpCo
             Followup::Node { .. } => Some(json!({ "node": { "backendNodeId": 20 + BACKEND_SHIFT.with(|s| s.get()) } })),
             Followup::ValueObject { id } => Some(json!({ "object": { "objectId": format!("node-{id}") } })),
             Followup::ValueRead { .. } => Some(json!({ "result": { "value": { "v": page.input_value, "x": 0, "y": 0 } } })),
-            Followup::SubtreeDone | Followup::Scrollbar => Some(json!({ "result": { "value": 0 } })),
+            Followup::SubtreeDone | Followup::Scrollbar => Some(json!({ "result": { "value": { "w": 0, "fonts": [] } } })),
             Followup::Painted => Some(json!({ "result": { "value": true } })),
             Followup::FrameTree => Some(json!({ "frameTree": { "frame": { "id": "top" } } })),
             Followup::ResponseBody { .. } => Some(json!({ "body": "iVBORw0KGgo=", "base64Encoded": true })),
@@ -457,7 +457,7 @@ fn a_move_read_in_two_batches_is_never_duplicated() {
                 Followup::Values => Some(json!({ "strings": [], "documents": [] })),
                 Followup::Metrics | Followup::SubtreeStructureDone => Some(json!({})),
                 Followup::Painted => Some(json!({ "result": { "value": true } })),
-                Followup::SubtreeDone | Followup::Scrollbar => Some(json!({ "result": { "value": 0 } })),
+                Followup::SubtreeDone | Followup::Scrollbar => Some(json!({ "result": { "value": { "w": 0, "fonts": [] } } })),
                 Followup::Subtree { .. } => cmd.params["backendNodeId"].as_u64().and_then(|b| find_node(&d["root"], b)).map(|n| json!({ "node": n })),
                 _ => None,
             };
@@ -544,7 +544,7 @@ fn drift_is_decided_by_event_order_not_time() {
                 Followup::Subtree { .. } => cmd.params["backendNodeId"].as_u64().and_then(|b| find_node(&page.document()["root"], b)).map(|n| json!({ "node": n })),
                 Followup::Values => Some(page.snapshot()),
                 Followup::Metrics | Followup::SubtreeStructureDone => Some(json!({})),
-                Followup::SubtreeDone => Some(json!({ "result": { "value": 0 } })),
+                Followup::SubtreeDone => Some(json!({ "result": { "value": { "w": 0, "fonts": [] } } })),
                 _ => None,
             };
             let more = match &r {
@@ -603,7 +603,7 @@ fn a_continuously_changing_sheet_never_starves_the_state_read() {
                     engine.handle_response(cmd.followup, Ok(&node), now)
                 }
                 Followup::SubtreeStructureDone => engine.handle_response(cmd.followup, Ok(&json!({})), now),
-                Followup::SubtreeDone => engine.handle_response(cmd.followup, Ok(&json!({ "result": { "value": 0 } })), now),
+                Followup::SubtreeDone => engine.handle_response(cmd.followup, Ok(&json!({ "result": { "value": { "w": 0, "fonts": [] } } })), now),
                 Followup::Values => engine.handle_response(cmd.followup, Ok(&page.snapshot()), now),
                 Followup::SheetSource { .. } => engine.handle_response(cmd.followup, Ok(&json!({ "text": format!("p{{color:#{:06x}}}", now) })), now),
                 f => engine.handle_response(f, Err(()), now),
@@ -1307,7 +1307,7 @@ fn a_held_keyframe_starts_the_capture_of_its_pixel_elements() {
             Followup::Values => engine.handle_response(c.followup, Ok(&page.snapshot()), 10),
             Followup::Metrics => engine.handle_response(c.followup, Ok(&json!({ "cssVisualViewport": { "pageX": 0, "pageY": 0 } })), 10),
             Followup::Painted => engine.handle_response(c.followup, Ok(&json!({ "result": { "value": true } })), 10),
-            Followup::Scrollbar => engine.handle_response(c.followup, Ok(&json!({ "result": { "value": 0 } })), 10),
+            Followup::Scrollbar => engine.handle_response(c.followup, Ok(&json!({ "result": { "value": { "w": 0, "fonts": [] } } })), 10),
             f => engine.handle_response(f, Err(()), 10),
         };
         for (i, m) in more.into_iter().enumerate() {

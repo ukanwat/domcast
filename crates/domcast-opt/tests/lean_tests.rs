@@ -31,6 +31,7 @@ fn kf(t: u64, tree: DomNode) -> DcastEvent {
         trans: vec![],
         vstyle: vec![],
         fonts: None,
+        webfonts: Vec::new(),
         extra: Default::default(),
     };
     DcastEvent::new(t, EventPayload::Kf(KfEvent { epoch: 0, frame, extra: Default::default() }))

@@ -127,6 +127,7 @@ fn make_sample_archive(with_pii: bool) -> DcastArchive {
         trans: Vec::new(),
         vstyle: Vec::new(),
         fonts: None,
+        webfonts: Vec::new(),
         url: "http://example.local/dashboard".into(),
         title: "Dashboard".into(),
         vp: Viewport {

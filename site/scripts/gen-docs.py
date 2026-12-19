@@ -301,7 +301,7 @@ domcast live --experimental --host 0.0.0.0 --allow-origin https://8788-<id>.prev
     "verify": dict(
         title="verify: check a recording",
         intro="""Checks a file's structure and sanitization (no scripts or event handlers survive).
-`--browser` also replays it in headless Chrome and reports broken images, failed fonts, console
+`--browser` also replays it in headless Chrome and reports broken images, failed fonts, web fonts the page had and the replay lacks, console
 errors and seek time, and checks that every pixel tile (canvas, WebGL, MSE video) shows its
 recorded pixels. `--player <player.min.js>` replays with the bundle you ship (and the
 `media.min.js` next to it) instead of the built-in one. `--live <url>` records a page for `--duration` and checks that replaying the

@@ -4,7 +4,7 @@
 
 #[cfg(feature = "harfbuzz")]
 mod aat;
-pub mod css;
+pub mod chars;
 pub mod data_urls;
 pub mod edit;
 pub mod font;
@@ -17,14 +17,14 @@ pub mod normalize;
 mod rewrite;
 mod strings;
 
-pub use css::{collect_used_font_families, prune_unused_font_faces, rewrite_css_asset_urls};
+pub use chars::{Chars, add_css};
 pub use edit::{AudioAddition, EditOpts, compress_idle_opts, concat, edit};
 pub use data_urls::{DataUrls, decode_data_url, is_data_url};
 pub use lean::{Lean, SIZE_TRANSFORMS, migrate_data_urls, optimize_no_bigger};
 pub use strings::is_text_mime;
 pub use font::{collect_used_codepoints, is_font_asset, subset_font, subset_font_for, Features};
 pub use optimize::{
-    OptimizeOpts, OptimizeStats, collect_referenced_assets, optimize, rebalance_keyframes,
+    OptimizeOpts, OptimizeStats, optimize, rebalance_keyframes,
 };
 pub use patch::{
     LivePatch, PII_PRESET, PatchOp, PatchOpts, PatchReport, PatchSpec, PiiFinding, PiiKind, patch,

@@ -411,10 +411,42 @@ impl DcastArchive {
         stats
     }
 
+    /// Removes the assets the timeline does not reference (which `encode` leaves out anyway);
+    /// returns how many.
+    pub fn drop_unreferenced(&mut self) -> Result<usize> {
+        // The table lists every asset: being in it is not a reference.
+        let mut table = std::mem::take(&mut self.doc.assets);
+        let kept = referenced_closure(&self.doc, &table, &self.assets, &BTreeMap::new());
+        let before = table.len();
+        if let Ok(kept) = &kept {
+            table.retain(|k, _| kept.contains(k));
+        }
+        self.doc.assets = table;
+        let kept = kept?;
+        self.assets.retain(|k, _| kept.contains(k));
+        Ok(before - self.doc.assets.len())
+    }
+
     /// Total raw byte size of all binary assets in memory.
     pub fn total_asset_bytes(&self) -> usize {
         self.assets.values().map(|v| v.len()).sum()
     }
+}
+
+/// What in a text can name an asset: every run of exactly 16 or 64 lowercase hex digits.
+pub fn asset_keys(text: &[u8]) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        while i < text.len() {
+            let run = text[i..].iter().take_while(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)).count();
+            let at = i;
+            i += run.max(1);
+            if run == 16 || run == 64 {
+                return Some(at..at + run);
+            }
+        }
+        None
+    })
 }
 
 /// A file holds exactly the closure of what its timeline references (SCHEMA.md §2): the
@@ -430,16 +462,11 @@ fn referenced_closure(
     let mut kept = std::collections::HashSet::new();
     let mut todo: Vec<String> = Vec::new();
     let scan = |bytes: &[u8], kept: &mut std::collections::HashSet<String>, todo: &mut Vec<String>| {
-        let mut i = 0;
-        while i < bytes.len() {
-            let run = bytes[i..].iter().take_while(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)).count();
-            if run == 16 || run == 64 {
-                let key = String::from_utf8_lossy(&bytes[i..i + run]).into_owned();
-                if table.contains_key(&key) && kept.insert(key.clone()) {
-                    todo.push(key);
-                }
+        for r in asset_keys(bytes) {
+            let key = String::from_utf8_lossy(&bytes[r]).into_owned();
+            if table.contains_key(&key) && kept.insert(key.clone()) {
+                todo.push(key);
             }
-            i += run.max(1);
         }
     };
     scan(&serde_json::to_vec(doc)?, &mut kept, &mut todo);

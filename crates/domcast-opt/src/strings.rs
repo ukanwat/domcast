@@ -108,6 +108,15 @@ pub(crate) fn rewrite_document_strings(doc: &mut DcastDocument, f: &mut dyn FnMu
     r
 }
 
+/// Calls `f` on every string of an event's payload.
+pub(crate) fn each_event_string(ev: &DcastEvent, f: &mut dyn FnMut(&str)) {
+    if let Ok(v) = value_of(ev)
+        && let Some(p) = v.get(2)
+    {
+        each_string(p, &mut String::new(), None, &mut |_, _, s| f(s));
+    }
+}
+
 /// Called with (time, node id, location, string).
 pub(crate) type StringVisitor<'a> = dyn FnMut(u64, Option<u32>, &str, &str) + 'a;
 
