@@ -373,6 +373,7 @@ struct Shown {
     inputs: BTreeMap<u32, InputState>,
     el_scroll: BTreeMap<u32, (f64, f64)>,
     sizes: BTreeMap<u32, (f64, f64)>,
+    anims: BTreeMap<(u32, String), (f64, f64)>,
     win_scroll: (f64, f64),
     top_layer: Vec<TopLayerState>,
     vp: Viewport,
@@ -463,6 +464,10 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     /// Latest accepted state.
     mirror: Mirror,
     values: Values,
+    /// Running CSS animations by (element, name): (start in recording ms, rate), from
+    /// the engine's Animation domain; rate 0 = paused at `start` ms. Keys by animation id.
+    anims: BTreeMap<(u32, String), (f64, f64)>,
+    anim_keys: HashMap<String, (u32, String)>,
     win_scroll: (f64, f64),
     measured_vp: Option<Viewport>,
     /// Vertical scrollbar width in the page layout (0 = overlay/hidden).
@@ -643,6 +648,8 @@ impl<S: EventSink> RecorderEngine<S> {
             markers: Vec::new(),
             mirror: Mirror::default(),
             values: Values::default(),
+            anims: BTreeMap::new(),
+            anim_keys: HashMap::new(),
             win_scroll: (0.0, 0.0),
             measured_vp: None,
             scrollbar_w: None,
@@ -753,6 +760,8 @@ impl<S: EventSink> RecorderEngine<S> {
             CdpCommand::new("DOM.enable", json!({ "includeWhitespace": "all" }), Followup::Ignore)
                 .required(),
             CdpCommand::new("CSS.enable", json!({}), Followup::Ignore).required(),
+            // Animation timing is engine state the DOM doesn't carry (see `FrameSnapshot::anims`).
+            CdpCommand::new("Animation.enable", json!({}), Followup::Ignore),
         ];
         if o.emulate {
             let scheme = match o.color_scheme {
@@ -1186,6 +1195,12 @@ impl<S: EventSink> RecorderEngine<S> {
             .collect();
         Some(FrameSnapshot {
             sizes: self.values.sizes.iter().map(|(id, (w, h))| (*id, *w, *h)).collect(),
+            anims: self
+                .anims
+                .iter()
+                .filter(|((id, _), _)| self.mirror.nodes.contains_key(id))
+                .map(|((id, n), (t, r))| (*id, n.clone(), *t, *r))
+                .collect(),
             url: self.mirror.document_url(),
             title: self.mirror.title(),
             vp: self.vp(),
@@ -1232,6 +1247,18 @@ impl<S: EventSink> RecorderEngine<S> {
                 Vec::new()
             }
             m if m.starts_with("DOM.") => self.on_dom_event(m, p, now_ms),
+            "Animation.animationStarted" | "Animation.animationUpdated" => {
+                self.on_animation(p.get("animation").unwrap_or(&Value::Null), now_ms);
+                Vec::new()
+            }
+            "Animation.animationCanceled" => {
+                if let Some(key) = p.get("id").and_then(|i| i.as_str()).and_then(|i| self.anim_keys.remove(i)) {
+                    self.anims.remove(&key);
+                    self.dirty.other = true;
+                    self.dirty.since.get_or_insert(now_ms);
+                }
+                Vec::new()
+            }
             "CSS.styleSheetAdded" => {
                 let h = p.get("header").cloned().unwrap_or(Value::Null);
                 if h.get("origin").and_then(|o| o.as_str()) != Some("regular") {
@@ -2329,12 +2356,46 @@ impl<S: EventSink> RecorderEngine<S> {
         }
     }
 
+    /// A CSS animation the engine started or changed (`Animation.Animation`): its timing as state,
+    /// keyed by its element and name. Script-made animations (`WebAnimation`) have no counterpart
+    /// in a replay, which runs no script.
+    fn on_animation(&mut self, a: &Value, now_ms: u64) {
+        let kind = a.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        let (Some(aid), Some(node)) = (a.get("id").and_then(|i| i.as_str()), a.pointer("/source/backendNodeId").and_then(|n| n.as_u64())) else {
+            return;
+        };
+        // Transitions are not replayed (they start from the style before a change, history a seek
+        // never has: the replay shows each change's end state), so only CSS animations are state.
+        if kind != "CSSAnimation" {
+            return;
+        }
+        let name = a.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+        let ct = a.get("currentTime").and_then(|c| c.as_f64());
+        let rate = a.get("playbackRate").and_then(|r| r.as_f64()).unwrap_or(1.0);
+        let paused = a.get("pausedState").and_then(|p| p.as_bool()).unwrap_or(false)
+            || a.get("playState").and_then(|p| p.as_str()) == Some("paused");
+        let ms = |v: f64| (v * 10.0).round() / 10.0;
+        let state = if paused || rate == 0.0 {
+            (ms(ct.unwrap_or(0.0)), 0.0)
+        } else {
+            (ms(now_ms as f64 - ct.unwrap_or(0.0) / rate), rate)
+        };
+        let key = (node as u32, name);
+        self.anim_keys.insert(aid.to_string(), key.clone());
+        if self.anims.get(&key) != Some(&state) {
+            self.anims.insert(key, state);
+            self.dirty.other = true;
+            self.dirty.since.get_or_insert(now_ms);
+        }
+    }
+
     fn forget_values(&mut self, id: u32) {
         self.values.inputs.remove(&id);
         self.values.current_src.remove(&id);
         self.values.media_src.remove(&id);
         self.values.el_scroll.remove(&id);
         self.values.sizes.remove(&id);
+        self.anims.retain(|(n, _), _| *n != id);
         self.canvas_hash.remove(&id);
         self.canvas_latest.remove(&id);
         self.media.remove(&id);
@@ -2510,6 +2571,7 @@ impl<S: EventSink> RecorderEngine<S> {
             inputs: self.values.inputs.clone(),
             el_scroll: self.values.el_scroll.clone(),
             sizes: self.values.sizes.clone(),
+            anims: self.anims.clone(),
             win_scroll: self.win_scroll,
             top_layer: self.top_layer.clone(),
             vp: frame.vp,
@@ -2716,6 +2778,17 @@ impl<S: EventSink> RecorderEngine<S> {
             }
         }
         shown.sizes = self.values.sizes.clone();
+        for (key, v) in &self.anims {
+            if shown.anims.get(key) != Some(v) && self.mirror.nodes.contains_key(&key.0) {
+                m.anim.push((key.0, key.1.clone(), Some(*v)));
+            }
+        }
+        for key in shown.anims.keys() {
+            if !self.anims.contains_key(key) && self.mirror.nodes.contains_key(&key.0) {
+                m.anim.push((key.0, key.1.clone(), None));
+            }
+        }
+        shown.anims = self.anims.iter().filter(|((id, _), _)| self.mirror.nodes.contains_key(id)).map(|(k, v)| (k.clone(), *v)).collect();
         let mut scrolls: Vec<(u32, f64, f64)> = self
             .values
             .el_scroll

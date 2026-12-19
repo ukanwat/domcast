@@ -101,6 +101,8 @@ export interface FrameSnapshot {
   scrollbar?: number;
   /** Box size `[id, w, h]` (CSS px, border box) of each `content-visibility: auto` element, as laid out live. */
   sizes?: [number, number, number][];
+  /** CSS animations/transitions `[id, name, start, rate]` (rate 0: paused, `start` = its current time). */
+  anims?: [number, string, number, number][];
 }
 
 export interface KfPayload {
@@ -123,6 +125,8 @@ export interface MutPayload {
   top?: TopLayerState[];
   /** Changed `sizes`: `[id, [w, h]]`, or `[id, null]` when no longer recorded. */
   size?: [number, [number, number] | null][];
+  /** Changed `anims`: `[id, name, [start, rate]]`, or `[id, name, null]` once it no longer runs. */
+  anim?: [number, string, [number, number] | null][];
 }
 
 export interface CssPayload {

@@ -18,14 +18,14 @@ rmSync(distDir, { recursive: true, force: true });
 // in src/ is `this.<name>` (checked below), so no DOM, public-API or recorded-data property
 // (e.g. `muted`, `load`, `viewport`, `colorScheme`, `copyMode`, `assetUrls`) can be renamed.
 const PRIVATE = (
-  "animStartMs applyAdoptedSheets applyCss applyDoctype applyEvent applyInputState applyKeyframe " +
+  "animStartMs animPaused applyAdoptedSheets applyCss applyDoctype applyEvent applyInputState applyKeyframe " +
   "applyMut applyPtr applyState applySelection applyTopLayer audioEntries audioInitialized " +
   "baseStyleEl buildNode chain createSheetStyleEl " +
   "currentEventIdx currentKfIdx currentMs cursorState dcast docUrl ensureSafeHead frameDocs initAudio " +
   "injectedCss injectedSeq injectedStyleEls jumpMatch kfIndices mountInjectedStyle nodeMap nodeToId " +
   "onClick populateHtmlNode registerNode renderFrameIntoDocument resetEpochState " +
   "resolveUrl rootGutter runSearch scrubAnimations setActive setState setViewport sheetCssText " +
-  "scrollState sizeState sheetMap stateEls syncAttributes syncAudio teardown toggleSearch topLayerIds unregisterSubtree " +
+  "scrollState sizeState animState sheetMap stateEls syncAttributes syncAudio teardown toggleSearch topLayerIds unregisterSubtree " +
   "updateBaseStyle syncTracks detachExisting vpChanged emitEvent linkClicked"
 ).split(" ");
 {

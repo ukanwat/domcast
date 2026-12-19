@@ -641,6 +641,12 @@ pub struct FrameSnapshot {
     /// what it last rendered at (or its placeholder): engine state no DOM carries. Replays reserve it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sizes: Vec<(u32, f64, f64)>,
+    /// CSS animations running in this document's tree, from the engine: `[id, name, start, rate]`,
+    /// `name` the animation name, `start`
+    /// its start in recording ms, `rate` its playback rate; rate 0 = paused, `start` then its current
+    /// time (ms). A replay times each one from this, never from when it happened to start there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anims: Vec<(u32, String, f64, f64)>,
 }
 
 /// A single timeline event serialized as `[t_ms, code, payload]`.
@@ -877,6 +883,9 @@ pub struct MutAdd {
     pub n: DomNode,
 }
 
+/// One changed `anims` entry: `(element id, animation name, Some((start, rate)) | None)`.
+pub type AnimChange = (u32, String, Option<(f64, f64)>);
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct MutEvent {
     pub epoch: u32,
@@ -894,6 +903,10 @@ pub struct MutEvent {
     /// element is no longer `content-visibility: auto`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub size: Vec<(u32, Option<(f64, f64)>)>,
+    /// Changed `anims` (see `FrameSnapshot::anims`): `[id, name, [start, rate]]`, or
+    /// `[id, name, null]` once it no longer runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anim: Vec<AnimChange>,
 }
 
 impl MutEvent {
@@ -904,6 +917,7 @@ impl MutEvent {
             && self.attr.is_empty()
             && self.top.is_none()
             && self.size.is_empty()
+            && self.anim.is_empty()
     }
 }
 

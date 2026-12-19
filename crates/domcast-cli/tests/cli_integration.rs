@@ -123,6 +123,7 @@ fn make_sample_archive(with_pii: bool) -> DcastArchive {
 
     let frame = FrameSnapshot {
         sizes: Vec::new(),
+        anims: Vec::new(),
         url: "http://example.local/dashboard".into(),
         title: "Dashboard".into(),
         vp: Viewport {

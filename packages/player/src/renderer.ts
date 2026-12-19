@@ -79,7 +79,9 @@ function baseCss(select: string, gutter: number | undefined): string {
   return (
     // Scroll offsets are recorded state (`scroll`, `scr`): the replay never moves them by itself,
     // so no scroll anchoring (the live page's anchoring is already in the recorded offsets).
-    `*{overflow-anchor:none!important}html,body{user-select:${select};-webkit-user-select:${select};}` +
+    // CSS transitions are history (they start from the style before a change, which a seek never
+    // had): a replay starts none, so every path shows a change's end state.
+    `*{overflow-anchor:none!important}*,::before,::after{transition:none!important}html,body{user-select:${select};-webkit-user-select:${select};}` +
     // Without scripts a <canvas> renders as its fallback content (an empty inline box). Lay it out
     // like the live replaced canvas: natural size and ratio from its width/height attributes
     // (author CSS still wins), baseline at its bottom, fallback content invisible, and no new
@@ -197,6 +199,8 @@ export class DcastRenderer {
   private scrollState = new Map<number, [number, number]>();
   /** Recorded box size of each `content-visibility: auto` element (its skipped size is engine state). */
   private sizeState = new Map<number, number[] | null>();
+  /** Recorded timing (start, rate) of each CSS animation/transition, by "element-id name". */
+  private animState = new Map<string, number[] | null>();
   private docUrl = new WeakMap<Document, string>();
   private readonly linkClicked?: RendererOptions["onLink"];
 
@@ -205,6 +209,8 @@ export class DcastRenderer {
   private injectedStyleEls = new Map<number, HTMLStyleElement>();
 
   private animStartMs = new WeakMap<Animation, number>();
+  /** Animations the player paused (not the page). */
+  private animPaused = new WeakSet<Animation>();
   private audioEntries: AudioEntry[] = [];
   /** Pixel tiles + synced media (`media.min.js`), set once loaded. */
   media: MediaExt | null = null;
@@ -504,6 +510,7 @@ export class DcastRenderer {
     this.stateEls.clear();
     this.scrollState.clear();
     this.sizeState.clear();
+    this.animState.clear();
     this.injectedStyleEls.clear();
   }
 
@@ -689,6 +696,7 @@ export class DcastRenderer {
     // Scroll position: state, applied once the whole frame (and every event up to t) is in place
     if (frame.scroll && tree) this.scrollState.set(isRoot ? 0 : tree[0], frame.scroll);
     for (const [id, w, h] of frame.sizes || []) this.sizeState.set(id, [w, h]);
+    for (const [id, n, t, r] of frame.anims || []) this.animState.set(id + " " + n, [t, r]);
 
     // Re-attach user injected CSS at end of <head> so it always wins cascade
     if (isRoot) {
@@ -1179,6 +1187,7 @@ export class DcastRenderer {
     }
 
     for (const [id, wh] of m.size || []) this.sizeState.set(id, wh);
+    for (const [id, n, tr] of m.anim || []) this.animState.set(id + " " + n, tr);
   }
 
   private applyCss(c: CssPayload): void {
@@ -1458,19 +1467,29 @@ export class DcastRenderer {
       return;
     }
     for (const anim of anims) {
-      let start = this.animStartMs.get(anim);
+      // Timing from the recording (the engine's start time and rate, `anims`), so every path
+      // (playback, a seek, a rebuild) shows the same frame of it as live. An animation the page
+      // paused itself (`animation-play-state`) and the recording doesn't time stays as it is.
+      // Others (older recordings, injected CSS) run from when the replay first saw them.
+      const el = (anim.effect as KeyframeEffect | null)?.target;
+      const rec = el && this.animState.get(this.nodeToId.get(el) + " " + (anim as CSSAnimation).animationName);
+      if (!rec && anim.playState === "paused" && !this.animPaused.has(anim)) continue;
+      let start = rec ? rec[0] : this.animStartMs.get(anim);
+      const rate = rec ? rec[1] : 1;
       if (start === undefined) {
         start = ms;
         this.animStartMs.set(anim, start);
       }
       try {
-        if (this.playing) {
-          anim.playbackRate = this.rate;
+        if (this.playing && rate) {
+          anim.playbackRate = this.rate * rate;
           if (anim.playState === "paused") anim.play();
+          this.animPaused.delete(anim);
         } else {
           anim.pause();
+          this.animPaused.add(anim);
         }
-        anim.currentTime = Math.max(0, ms - start);
+        anim.currentTime = rate ? Math.max(0, (ms - start) * rate) : start;
       } catch {
         // Ignore non-scrubbable animations
       }
