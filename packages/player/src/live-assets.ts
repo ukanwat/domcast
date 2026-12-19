@@ -181,9 +181,22 @@ export class LateAssets implements AssetTracker {
       } catch {
         continue;
       }
-      for (const r of rules) {
+      for (let i = 0; i < rules.length; i++) {
+        const r = rules[i];
         if (r.constructor.name !== "CSSFontFaceRule") continue;
-        for (const m of (r as CSSFontFaceRule).style.getPropertyValue("src").matchAll(REF)) {
+        const src = (r as CSSFontFaceRule).style.getPropertyValue("src");
+        // From the state, not from arrival events: a ref whose bytes are here (they landed while
+        // nothing was waiting, e.g. across a new document) is pointed at them now.
+        if ([...src.matchAll(REF)].some((m) => this.assetUrls.has(m[0].slice(10)))) {
+          const text = r.cssText.replace(REF, (m) => this.assetUrls.get(m.slice(10)) ?? m);
+          try {
+            sh.deleteRule(i);
+            sh.insertRule(text, i);
+          } catch {
+            /* keeps its old text */
+          }
+        }
+        for (const m of (rules[i] as CSSFontFaceRule).style.getPropertyValue("src").matchAll(REF)) {
           const h = m[0].slice(10);
           if (this.gone.has(h)) continue;
           hold = true;
@@ -197,6 +210,11 @@ export class LateAssets implements AssetTracker {
 
   /** Refs the gate waits on that no write is waiting for (asked for with WANT). */
   private unasked = new Set<string>();
+
+  /** Assets a held frame needs before it is applied: asked for (WANT) like gated refs. */
+  need(hashes: Iterable<string>): void {
+    for (const h of hashes) if (!this.gone.has(h)) this.unasked.add(h);
+  }
 
   /** Diagnostics: a write waits for this asset. */
   isWaited(hash: string): boolean {

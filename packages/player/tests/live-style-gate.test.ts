@@ -96,11 +96,12 @@ describe("live: stylesheets are render-blocking", () => {
     const watch = (): void => {
       if (!watching) return;
       frames++;
-      if (shown() && !styleText().includes("h1{color")) unstyled++;
+      if (shown() && iframe.contentDocument?.getElementById("title") && !styleText().includes("h1{color")) unstyled++;
       requestAnimationFrame(watch);
     };
     requestAnimationFrame(watch);
-    expect(shown()).toBe(false);
+    const hasPage = (): boolean => !!iframe.contentDocument?.getElementById("title");
+    expect(shown() && hasPage()).toBe(false);
     // WANT asks for the stylesheet first.
     await tick(40);
     const want = ws.sent.filter((b) => b[0] === 0x12).map((b) => JSON.parse(new TextDecoder().decode(b.subarray(5))).want);
@@ -111,7 +112,7 @@ describe("live: stylesheets are render-blocking", () => {
     for (let off = 0; off < css.length; off += 2048) {
       ws.push(assetChunk(hash, "text/css", css.length, off, css.subarray(off, off + 2048)));
       await tick(20);
-      if (off + 2048 < css.length) expect(shown()).toBe(false);
+      if (off + 2048 < css.length) expect(shown() && hasPage()).toBe(false);
     }
     const took = performance.now() - started;
     await tick(60);
@@ -141,12 +142,12 @@ describe("live: stylesheets are render-blocking", () => {
     const ws = FakeSocket.last!;
     ws.push(frame(0x01, 0, json({ v: 1, serverTime: Date.now(), seqHead: 1, t0: Date.now(), clientId: 1, canControl: false, meta: null })));
     ws.push(frame(0x02, 1, json(kf)));
+    // The server: that asset cannot be supplied. (Until then the page's frame is held.)
+    await tick(100);
+    ws.push(frame(0x14, 1, json({ missing: [hash] })));
     const player = await opening;
     const iframe = mount.querySelector("iframe")!;
     const shown = (): boolean => mount.style.visibility !== "hidden" && iframe.style.visibility !== "hidden";
-    expect(shown()).toBe(false);
-    // The server: that asset cannot be supplied.
-    ws.push(frame(0x14, 1, json({ missing: [hash] })));
     await tick(40);
     expect(shown()).toBe(true);
     expect(iframe.contentDocument!.getElementById("title")?.textContent).toBe("Shown");

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { decodeDcastBuffer } from "../src/decode";
 import { LateAssets } from "../src/live-assets";
 import { mountPlayer } from "../src/player";
@@ -222,5 +222,19 @@ describe("stylesheet text as text/css assets", () => {
     await new Promise((r) => setTimeout(r, 50));
     expect(styleText()).toContain("blob:late-font");
     expect(tracker.missing()).toEqual([]);
+  });
+
+  it("a font whose bytes are here though nothing waited (a new document came between) does not hold the gate", () => {
+    const font = "00000000000000f2";
+    const d = document;
+    const st = d.createElement("style");
+    st.textContent = `@font-face{font-family:X;src:url(dcast://a/${font})}`;
+    d.head.append(st);
+    onTestFinished(() => st.remove());
+    const urls = new Map<string, string>([[font, "blob:here"]]);
+    const t = new LateAssets(urls);
+    expect(t.holds(d)).toBe(false);
+    expect([...st.sheet!.cssRules].map((r) => r.cssText).join("")).toContain("blob:here");
+    expect(t.missing()).toEqual([]);
   });
 });

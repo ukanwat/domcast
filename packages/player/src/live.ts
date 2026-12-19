@@ -241,10 +241,16 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   const arrivedLog: string[] = [];
   const addAsset = async (hash: string, blob: Blob, bytes?: Uint8Array): Promise<void> => {
     arrivedLog.push(`${hash}:${blob.type}:${assetUrls.has(hash) ? "dup" : "new"}`);
-    if (assetUrls.has(hash)) return;
+    if (assetUrls.has(hash)) {
+      // Sent again because we asked (WANT): whatever waits for it is redone.
+      assets.arrived(hash);
+      if (gated()) requestAnimationFrame(() => requestAnimationFrame(styleGate));
+      return;
+    }
     assetUrls.set(hash, URL.createObjectURL(blob));
     if (blob.type.startsWith("text/css")) cssTexts.set(hash, bytes ? new TextDecoder().decode(bytes) : await blob.text());
     assets.arrived(hash);
+    landed();
     if (gated()) requestAnimationFrame(() => requestAnimationFrame(styleGate));
   };
 
@@ -268,6 +274,40 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
     // Whatever the gate waits on is asked for (the server may not have sent it with the frame).
     if (gated() && !wantRaf) wantRaf = requestAnimationFrame(askWant);
   };
+
+  // A frame is applied together with its render-blocking closure: the stylesheet texts it
+  // sets and the fonts they use. Until those are here (or MISSING) it is held, and the frames
+  // after it with it, in order: the replica never shows a state the page never showed. The
+  // current state stays as it is meanwhile (local echo keeps working); assets come on their
+  // own chain.
+  let assetChain: Promise<void> = Promise.resolve();
+  const arrivals: Array<() => void> = [];
+  const landed = (): void => {
+    for (const w of arrivals.splice(0)) w();
+  };
+  const SHEET_REF = /"(?:css"\s*:\s*|#t",)"dcast:\/\/a\/([0-9a-f]{16,64})"/g;
+  const FONT_FACE = /@font-face\s*\{[^}]*\}/g;
+  const closure = async (text: string): Promise<void> => {
+    const sheets = [...new Set([...text.matchAll(SHEET_REF)].map((m) => m[1]))];
+    if (!sheets.length) return;
+    for (;;) {
+      const lacking: string[] = [];
+      for (const h of sheets) {
+        if (assets.isGone(h)) continue;
+        const css = cssTexts.get(h);
+        if (css === undefined) {
+          lacking.push(h);
+          continue;
+        }
+        for (const face of css.matchAll(FONT_FACE)) for (const m of face[0].matchAll(REF_ANY)) if (!assetUrls.has(m[1]) && !assets.isGone(m[1])) lacking.push(m[1]);
+      }
+      if (!lacking.length) return;
+      assets.need(lacking);
+      if (!wantRaf) wantRaf = requestAnimationFrame(askWant);
+      await new Promise<void>((r) => arrivals.push(r));
+    }
+  };
+  const REF_ANY = /dcast:\/\/a\/([0-9a-f]{16,64})/g;
 
   // Assets the server skipped because we announced them: load from the cache before applying.
   const ensureAssets = async (text: string, evs: DcastEvent[]): Promise<void> => {
@@ -547,6 +587,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       case EVENTS: {
         const evs: DcastEvent[] = type === KF ? [v] : v;
         await ensureAssets(text, evs);
+        await closure(text);
         if (t0 === null && type === KF) t0 = wallNow() + offset - evs[0][0];
         append(evs, seq, b.length, type === EVENTS && seq > joinSeq);
         if (t0 !== null) {
@@ -596,6 +637,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       }
       case MISSING:
         for (const h of v.missing ?? []) assets.unavailable(h);
+        landed();
         if (gated()) styleGate();
         break;
       case NAV_RESULT:
@@ -656,7 +698,9 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         chain = chain.then(() => onFrame(whole, arrived)).catch(() => {});
         return;
       }
-      chain = chain.then(() => onFrame(data, arrived)).catch(() => {});
+      // Assets (and MISSING) never wait behind a frame held for its closure.
+      if (b[0] === ASSET || b[0] === MISSING) assetChain = assetChain.then(() => onFrame(data, arrived)).catch(() => {});
+      else chain = chain.then(() => onFrame(data, arrived)).catch(() => {});
     };
     s.onclose = () => {
       connected = false;
