@@ -317,3 +317,95 @@ impl Subtree for VirtualDom {
     }
 }
 
+
+#[test]
+fn a_redacted_element_keeps_its_box_and_loses_every_other_attribute() {
+    let mut a = doc(
+        json!([[10, "div", {"class": "card secret", "id": "c1", "data-user": "user-42", "title": "Alice title",
+                            "style": "width:300px;background-image:url(\"dcast://a/aaaaaaaaaaaaaaaa\")"}, [
+            [11, "a", {"href": "/user/123?token=tok-SECRET", "aria-label": "aria-SECRET", "class": "link"}, [[12, "#t", "profile"]]],
+            [13, "img", {"src": "dcast://a/aaaaaaaaaaaaaaaa", "srcset": "dcast://a/aaaaaaaaaaaaaaaa 2x", "alt": "alt-SECRET", "width": "40", "height": "40"}, []],
+            [14, "video", {"poster": "https://cdn.test/poster-SECRET.png", "data-track": "trk-SECRET"}, []]
+        ]], [20, "p", {"data-user": "public-user"}, [[21, "#t", "outside"]]]]),
+        json!([
+            [100, "mut", {"epoch": 0, "attr": [[11, "href", "/user/123?token=tok-LATER"], [11, "class", "link active"]]}],
+            [200, "mut", {"epoch": 0, "add": [{"p": 10, "prev": 14, "n": [30, "a", {"href": "mailto:late-SECRET@x.io", "data-x": "x-SECRET"}, [[31, "#t", "late"]]]}]}]
+        ]),
+    );
+    patch(&mut a, &redact(".secret"), &PatchOpts::default()).unwrap();
+    let json = serde_json::to_string(&a.doc).unwrap();
+    for leak in ["SECRET", "LATER", "user-42", "Alice", "token", "srcset", "dcast://a/", "poster", "href", "data-track"] {
+        assert!(!json.contains(leak), "{leak} leaked: {json}");
+    }
+    let dom = reconstruct_at(&a.doc, 1000).unwrap();
+    let VNode::Element { attrs, .. } = &dom.nodes[&10] else { panic!() };
+    // Layout survives; images it painted do not.
+    assert_eq!(attrs.get("id").map(String::as_str), Some("c1"));
+    assert_eq!(attrs.get("class").map(String::as_str), Some("card secret"));
+    assert_eq!(attrs.get("style").map(String::as_str), Some("width:300px;background-image:none"));
+    let VNode::Element { attrs, .. } = &dom.nodes[&13] else { panic!() };
+    assert_eq!(attrs.keys().collect::<Vec<_>>(), ["height", "width"]);
+    let VNode::Element { attrs, .. } = &dom.nodes[&11] else { panic!() };
+    assert_eq!(attrs.get("class").map(String::as_str), Some("link active"), "layout changes still apply");
+    // Outside the redacted element nothing changes.
+    let VNode::Element { attrs, .. } = &dom.nodes[&20] else { panic!() };
+    assert_eq!(attrs.get("data-user").map(String::as_str), Some("public-user"));
+}
+
+#[test]
+fn asset_bytes_only_redacted_nodes_used_are_not_in_the_output_file() {
+    let secret_bytes = b"SECRET-IMAGE-BYTES-0123456789".to_vec();
+    let public_bytes = b"PUBLIC-IMAGE-BYTES-9876543210".to_vec();
+    let mut a = doc(
+        json!([
+            [10, "div", {"class": "secret", "style": "background:url(dcast://a/1111111111111111)"}, [
+                [11, "img", {"src": "dcast://a/1111111111111111"}, []],
+                [12, "canvas", {"width": "10", "height": "10"}, []]
+            ]],
+            [20, "img", {"src": "dcast://a/2222222222222222"}, []]
+        ]),
+        json!([[100, "can", {"epoch": 0, "id": 12, "asset": "3333333333333333", "w": 10, "h": 10}]]),
+    );
+    for (hash, bytes) in [("1111111111111111", &secret_bytes), ("2222222222222222", &public_bytes), ("3333333333333333", &secret_bytes)] {
+        a.assets.insert(hash.into(), bytes.clone());
+        a.doc.assets.insert(hash.into(), domcast_format::AssetEntry { off: 0, len: 0, mime: "image/png".into(), orig_url: None });
+    }
+    a.rebuild_asset_offsets().unwrap();
+    patch(&mut a, &redact(".secret"), &PatchOpts::default()).unwrap();
+    let packed = a.encode().unwrap();
+    let back = DcastArchive::decode(&packed).unwrap();
+    assert_eq!(back.doc.assets.keys().collect::<Vec<_>>(), ["2222222222222222"]);
+    let contains = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+    assert!(!contains(&packed, &secret_bytes), "redacted image bytes are still packed");
+    assert!(contains(&packed, &public_bytes));
+    assert!(!back.doc.events.iter().any(|e| matches!(e.payload, domcast_format::EventPayload::Can(_))));
+}
+
+#[test]
+fn a_range_includes_the_state_at_its_start() {
+    // The secret is on screen from 0 and removed at 3000; the range starts at 2000, before any
+    // event inside it. The state at 2000 shows the secret, so it must be redacted.
+    let mut a = doc(
+        json!([[10, "p", {"class": "secret"}, [[11, "#t", "on screen"]]]]),
+        json!([[3000, "mut", {"epoch": 0, "rem": [10]}]]),
+    );
+    let spec = PatchSpec {
+        ops: vec![PatchOp::Redact { selector: Some(".secret".into()), pattern: None, placeholder: Some(PH.into()), blur_class: None, range: Some([2000, 4000]) }],
+    };
+    patch(&mut a, &spec, &PatchOpts::default()).unwrap();
+    assert_eq!(reconstruct_at(&a.doc, 2500).unwrap().text_content(10), PH);
+}
+
+#[test]
+fn unsupported_selector_features_are_errors_not_silent_misses() {
+    for s in ["li + li", "li ~ li", "li:first-child", "li:last-child", "li:only-child", "p:empty", "li:nth-child(2)",
+              "li:nth-of-type(1)", "ul:has(li)", "li:not(.done)", "li::before", "a:hover"] {
+        let mut a = doc(json!([]), json!([]));
+        assert!(patch(&mut a, &redact(s), &PatchOpts::default()).is_err(), "{s} must be rejected");
+    }
+    // An escaped colon is a literal one (Tailwind-style classes).
+    let mut a = doc(json!([[10, "div", {"class": "md:flex"}, [[11, "#t", "x"]]]]), json!([]));
+    patch(&mut a, &redact(r".md\:flex"), &PatchOpts::default()).unwrap();
+    assert_eq!(reconstruct_at(&a.doc, 0).unwrap().text_content(10), PH);
+    assert!(domcast_format::SelectorList::parse("[xlink:href]").is_ok());
+}

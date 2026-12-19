@@ -99,6 +99,10 @@ domcast edit demo.dcast -o tight.dcast \
 domcast concat part1.dcast part2.dcast -o full.dcast
 ```
 
+Selectors support tag, `#id`, `.class` (escape a literal colon as `\:`), `[attr]`,
+`[attr=v]`, `^=`, `$=`, `*=`, `~=`, descendant and `>` combinators, and lists. Anything else
+(sibling combinators, pseudo-classes) is an error (exit 2), never a silent zero-match.
+
 **Selector rules apply to the page's state at every moment.** `patch` replays the timeline with
 the reconstructor and evaluates each selector after every keyframe and every mutation batch. An
 element that matches at any moment (inside `--range`/`--from`/`--to`, if given) is in scope, and so is
@@ -106,8 +110,13 @@ every node that is ever inside it. Every place such a node's content is carried 
 keyframe trees, nodes added later by mutations, later text and attribute changes, form values,
 and click labels/locators. That covers nodes that appear after the first keyframe, text that
 changes inside them, and elements that only start matching after an attribute change.
-`--redact`/`--blur`/`--set-text` replace text nodes and text-bearing attributes (`value`,
-`title`, `alt`, `placeholder`, `label`, `aria-label`, …) with the placeholder. Redaction is
+A redacted element keeps its box and loses its content: inside it (`--redact`/`--blur`/
+`--set-text`), text becomes the placeholder and every attribute is dropped except a layout-only
+allowlist (`class`, `style`, `id`, `width`, `height`, `role`, `type`, `hidden`, `dir`, `lang`,
+`colspan`, `rowspan`, and domcast's `data-dc-*`), so links, `data-*`, `srcset`, `title`, ARIA text
+and media sources go. `url(...)` in inline styles becomes `none`, canvas/video bitmaps are dropped,
+and iframe documents inside are redacted whole. Asset bytes that nothing references any more are
+left out of the output file. Redaction is
 permanent: an element that matches during the range is erased everywhere it appears in the file.
 `--remove` drops matching elements and everything later added inside them. `--set-attr`
 sets the attribute on every representation of a matching element. Text rules without a selector

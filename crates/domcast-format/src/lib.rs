@@ -36,7 +36,7 @@ pub use semdiff::{
     AssetDiff, AssetRef, ChangeOp, DiffSide, DiffSummary, DomChange, SemanticDiff, SheetRef,
     StyleDiff, format_semantic_diff, semantic_diff, truncate_changes,
 };
-pub use selector::{AttrMatcher, AttrOp, Combinator, ComplexSelector, CompoundSelector, ElementView, SelectorList};
+pub use selector::{MatchDependency, AttrMatcher, AttrOp, Combinator, ComplexSelector, CompoundSelector, ElementView, SelectorList};
 pub use state::{
     ClickSummary, ConsoleErrorSummary, CursorState, FailedNetSummary, InputDiff, InspectAtOpts,
     InspectAtResult, InvariantViolation, SearchHit, SizeStats, TimelineDiff, TimelineSummary,

@@ -1,3 +1,4 @@
+use crate::optimize::collect_referenced_assets;
 use crate::rewrite::{Hit, Rewriter, Scope, in_range, rewrite_timeline};
 use domcast_format::{
     DcastArchive, DcastDocument, DcastError, DomNode, EventPayload, PtrEvent, Result,
@@ -182,6 +183,10 @@ pub fn patch(
         });
     }
     let report = apply_patch_inner(archive, spec)?;
+    // Bytes only redacted or removed nodes used must not ship in the output.
+    let referenced = collect_referenced_assets(&archive.doc);
+    archive.doc.assets.retain(|k, _| referenced.contains(k));
+    archive.assets.retain(|k, _| referenced.contains(k));
     archive.rebuild_asset_offsets()?;
     Ok(PatchReport {
         applied: true,
@@ -353,23 +358,27 @@ fn replace_outside_dom(doc: &mut DcastDocument, rw: &mut ReplaceRw, range: Optio
     }
 }
 
-/// Attributes that carry text a user reads or a screen reader announces; redaction erases them
-/// on every node inside a redacted element.
-const TEXT_ATTRS: &[&str] = &[
-    "value",
-    "title",
-    "alt",
-    "placeholder",
-    "label",
-    "aria-label",
-    "aria-description",
-    "aria-valuetext",
-    "aria-placeholder",
-    "aria-roledescription",
+/// Attributes a redacted element keeps: the ones that only shape its box. A redacted element
+/// keeps its box and loses its content, so every other attribute (links, `data-*`, `srcset`,
+/// `title`, ARIA text, media sources, …) is dropped, with no list of "sensitive" ones to keep
+/// up to date. `data-dc-*` is domcast's own replay plumbing.
+const LAYOUT_ATTRS: &[&str] = &[
+    "class", "style", "id", "width", "height", "role", "type", "hidden", "dir", "lang", "colspan",
+    "rowspan",
 ];
 
-fn is_text_attr(name: &str) -> bool {
-    TEXT_ATTRS.iter().any(|a| a.eq_ignore_ascii_case(name))
+fn is_layout_attr(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    LAYOUT_ATTRS.contains(&lower.as_str()) || lower.starts_with("data-dc-")
+}
+
+static CSS_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)url\(\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^)'"]*)\s*\)"#).unwrap()
+});
+
+/// Inline style of a redacted element: images it paints (`background-image`, masks, …) are blanked.
+fn blank_css_urls(style: &str) -> String {
+    CSS_URL_RE.replace_all(style, "none").into_owned()
 }
 
 struct RedactRw<'a> {
@@ -395,10 +404,9 @@ impl RedactRw<'_> {
 impl Rewriter for RedactRw<'_> {
     fn element(&mut self, hit: Hit, _tag: &str, attrs: &mut BTreeMap<String, String>) -> bool {
         if hit.inside {
-            for (k, v) in attrs.iter_mut() {
-                if is_text_attr(k) {
-                    *v = self.placeholder.to_string();
-                }
+            attrs.retain(|k, _| is_layout_attr(k));
+            if let Some(st) = attrs.get_mut("style") {
+                *st = blank_css_urls(st);
             }
         }
         if hit.matched && self.blur_class.is_some() {
@@ -414,13 +422,28 @@ impl Rewriter for RedactRw<'_> {
         }
     }
 
-    fn attr_change(&mut self, hit: Hit, name: &str, val: &mut Option<String>) {
-        let Some(v) = val.as_mut() else { return };
-        if hit.inside && is_text_attr(name) {
-            *v = self.placeholder.to_string();
+    fn attr_change(&mut self, hit: Hit, name: &str, val: &mut Option<String>) -> bool {
+        // The attribute never exists on a redacted node, so the change does not either.
+        if hit.inside && !is_layout_attr(name) {
+            return false;
+        }
+        let Some(v) = val.as_mut() else { return true };
+        if hit.inside && name.eq_ignore_ascii_case("style") {
+            *v = blank_css_urls(v);
         }
         if hit.matched && name.eq_ignore_ascii_case("class") {
             *v = self.with_blur(v);
+        }
+        true
+    }
+
+    fn canvas(&mut self, hit: Hit) -> bool {
+        !hit.inside
+    }
+
+    fn frame_sheet(&mut self, hit: Hit, css: &mut String) {
+        if hit.inside {
+            *css = blank_css_urls(css);
         }
     }
 
@@ -477,12 +500,13 @@ impl Rewriter for ReplaceRw<'_> {
         }
     }
 
-    fn attr_change(&mut self, hit: Hit, _name: &str, val: &mut Option<String>) {
+    fn attr_change(&mut self, hit: Hit, _name: &str, val: &mut Option<String>) -> bool {
         if hit.inside
             && let Some(v) = val.as_mut()
         {
             self.apply(v);
         }
+        true
     }
 
     fn input_value(&mut self, hit: Hit, val: &mut Option<String>) {
@@ -537,10 +561,11 @@ impl Rewriter for SetRw<'_> {
         true
     }
 
-    fn attr_change(&mut self, hit: Hit, name: &str, val: &mut Option<String>) {
+    fn attr_change(&mut self, hit: Hit, name: &str, val: &mut Option<String>) -> bool {
         if hit.matched && name == self.attr {
             *val = self.value.map(str::to_string);
         }
+        true
     }
 }
 
