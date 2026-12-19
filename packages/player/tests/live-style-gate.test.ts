@@ -125,6 +125,39 @@ describe("live: stylesheets are render-blocking", () => {
     player.destroy();
   }, 20000);
 
+  it("a frame held for its stylesheet is dropped when a newer keyframe arrives (the old page's load is abandoned)", async () => {
+    const hash = "00000000000000e7";
+    const page = (epoch: number, title: string, head: unknown[]) => [0, "kf", {
+      epoch,
+      frame: makeFrame({
+        sheets: [],
+        tree: [0, "#doc", {}, [[1, "#d", "html"], [2, "html", {}, [
+          [3, "head", {}, head],
+          [4, "body", {}, [[6, "h1", { id: "title" }, [[7, "#t", title]]]]],
+        ]]]],
+      }),
+    }];
+    const opening = createLivePlayer(mount, { src: "ws://test", cache: false });
+    await tick(5);
+    const ws = FakeSocket.last!;
+    ws.push(frame(0x01, 0, json({ v: 1, serverTime: Date.now(), seqHead: 1, t0: Date.now(), clientId: 1, canControl: false, meta: null })));
+    // The old page: held for a stylesheet that is not coming soon.
+    ws.push(frame(0x02, 1, json(page(0, "Old", [[10, "style", {}, [[11, "#t", `dcast://a/${hash}`]]]]))));
+    await tick(50);
+    // A navigation: the new document's keyframe, with nothing to wait for.
+    ws.push(frame(0x02, 2, json(page(1, "New", []))));
+    const player = await opening;
+    const iframe = mount.querySelector("iframe")!;
+    await tick(60);
+    expect(iframe.contentDocument!.getElementById("title")?.textContent).toBe("New");
+    expect(mount.style.visibility !== "hidden" && iframe.style.visibility !== "hidden").toBe(true);
+    // The old page's stylesheet landing later changes nothing.
+    ws.push(assetChunk(hash, "text/css", 9, 0, new TextEncoder().encode("h1{a:b}  ")));
+    await tick(40);
+    expect(iframe.contentDocument!.getElementById("title")?.textContent).toBe("New");
+    player.destroy();
+  });
+
   it("a stylesheet the server cannot supply never blocks the page: it shows without it", async () => {
     const hash = "00000000000000d6";
     const kf = [0, "kf", {

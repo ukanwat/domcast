@@ -304,12 +304,23 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
   const landed = (): void => {
     for (const w of arrivals.splice(0)) w();
   };
+  const newKf = (seq: number): void => {
+    if (seq > latestKf) {
+      latestKf = seq;
+      landed();
+    }
+  };
   const SHEET_REF = /"(?:css"\s*:\s*|#t",)"dcast:\/\/a\/([0-9a-f]{16,64})"/g;
   const FONT_FACE = /@font-face\s*\{[^}]*\}/g;
-  const closure = async (text: string): Promise<void> => {
+  // The newest keyframe received: a frame before it is superseded (the keyframe is the whole
+  // state), so a frame held for its closure stops waiting when one arrives, as a browser
+  // abandons the old page's loads on a navigation.
+  let latestKf = -1;
+  const closure = async (text: string, superseded: () => boolean): Promise<void> => {
     const sheets = [...new Set([...text.matchAll(SHEET_REF)].map((m) => m[1]))];
     if (!sheets.length) return;
     for (;;) {
+      if (superseded()) return;
       const lacking: string[] = [];
       for (const h of sheets) {
         if (assets.isGone(h)) continue;
@@ -610,7 +621,9 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
       case EVENTS: {
         const evs: DcastEvent[] = type === KF ? [v] : v;
         await ensureAssets(text, evs);
-        await closure(text);
+        const superseded = (): boolean => seq < latestKf;
+        await closure(text, superseded);
+        if (superseded()) break;
         if (t0 === null && type === KF) t0 = wallNow() + offset - evs[0][0];
         append(evs, seq, b.length, type === EVENTS && seq > joinSeq);
         if (t0 !== null) {
@@ -723,6 +736,7 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         if (p.got < total) return;
         parts.delete(seq);
         const whole = p.buf.buffer as ArrayBuffer;
+        if (p.buf[0] === KF) newKf(seq);
         chain = chain.then(() => onFrame(whole, arrived)).catch(() => {});
         return;
       }
@@ -738,7 +752,10 @@ export async function createLivePlayer(mountEl: HTMLElement, opts: LiveOptions):
         };
         assetChain = assetChain.then(() => onFrame(data, arrived)).then(done, done);
       } else if (b[0] === MISSING) assetChain = assetChain.then(() => onFrame(data, arrived)).catch(() => {});
-      else chain = chain.then(() => onFrame(data, arrived)).catch(() => {});
+      else {
+        if (b[0] === KF) newKf(b[1] | (b[2] << 8) | (b[3] << 16) | (b[4] << 24));
+        chain = chain.then(() => onFrame(data, arrived)).catch(() => {});
+      }
     };
     s.onclose = () => {
       connected = false;
