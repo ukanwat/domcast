@@ -159,8 +159,8 @@ describe("createPlayer headless imperative API", () => {
     });
 
     const player = await createPlayer(mount, { src: doc });
-    const iframe = mount.querySelector("iframe")!;
-    const idoc = iframe.contentDocument!;
+    let iframe = mount.querySelector("iframe")!;
+    let idoc = iframe.contentDocument!;
 
     // meta()
     const meta = player.meta();
@@ -177,6 +177,10 @@ describe("createPlayer headless imperative API", () => {
     expect(idoc.head.querySelector("style[data-dc-inject]")?.textContent?.toLowerCase()).not.toContain("javascript:");
 
     await player.seek(2500);
+    // (The new keyframe's document is in a new iframe.)
+    iframe = mount.querySelector("iframe:last-of-type")!;
+    idoc = iframe.contentDocument!;
+    expect(mount.querySelectorAll("iframe").length).toBe(1);
     expect(idoc.head.querySelector("style[data-dc-inject]")).not.toBeNull();
     disposeCss();
     expect(idoc.head.querySelector("style[data-dc-inject]")).toBeNull();
@@ -188,6 +192,8 @@ describe("createPlayer headless imperative API", () => {
       expect(ctx.query("#cta")?.textContent).toBe("Deploy");
     });
     await player.seek(400);
+    iframe = mount.querySelector("iframe:last-of-type")!;
+    idoc = iframe.contentDocument!;
     expect(seen).toEqual([400]);
     disposeHook();
     await player.seek(500);

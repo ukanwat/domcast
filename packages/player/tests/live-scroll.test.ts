@@ -62,8 +62,23 @@ describe("live: wheel scrolling is local-first", () => {
   let seq = 1;
   let t = 0;
   let epoch = 0;
-  const rd = (): Document => mount.querySelector("iframe")!.contentDocument!;
+  const rd = (): Document => [...mount.querySelectorAll("iframe")].pop()!.contentDocument!;
   const root = (): HTMLElement => rd().documentElement;
+
+  /** The browser's scrolling, for the replica's current document (jsdom lays nothing out). A new
+   *  document is built in a new iframe: its window needs this too. */
+  const browserScrolling = (): void => {
+    const win = rd().defaultView as Window & typeof globalThis;
+    const at = new WeakMap<Element, [number, number]>();
+    const get = (el: Element): [number, number] => at.get(el) ?? [0, 0];
+    Object.defineProperty(win.Element.prototype, "scrollTop", { configurable: true, get() { return get(this)[1]; }, set(v: number) { at.set(this, [get(this)[0], Math.max(0, v)]); } });
+    Object.defineProperty(win.Element.prototype, "scrollLeft", { configurable: true, get() { return get(this)[0]; }, set(v: number) { at.set(this, [Math.max(0, v), get(this)[1]]); } });
+    win.Element.prototype.scrollTo = function (this: Element, o?: ScrollToOptions | number) {
+      if (typeof o === "object") at.set(this, [Math.max(0, o.left ?? get(this)[0]), Math.max(0, o.top ?? get(this)[1])]);
+    } as Element["scrollTo"];
+    Object.defineProperty(win.Document.prototype, "scrollingElement", { configurable: true, get() { return this.documentElement; } });
+    if (!("onscrollend" in win)) Object.defineProperty(win, "onscrollend", { configurable: true, value: null, writable: true });
+  };
 
   beforeEach(async () => {
     blobMock = installBlobUrlMocks();
@@ -81,17 +96,7 @@ describe("live: wheel scrolling is local-first", () => {
     player = await opening;
     ws.push(frame(0x22, 1, { you: true, holder: 1 }));
     await tick();
-    // The browser's scrolling, for the replica's document (jsdom lays nothing out).
-    const win = rd().defaultView as Window & typeof globalThis;
-    const at = new WeakMap<Element, [number, number]>();
-    const get = (el: Element): [number, number] => at.get(el) ?? [0, 0];
-    Object.defineProperty(win.Element.prototype, "scrollTop", { configurable: true, get() { return get(this)[1]; }, set(v: number) { at.set(this, [get(this)[0], Math.max(0, v)]); } });
-    Object.defineProperty(win.Element.prototype, "scrollLeft", { configurable: true, get() { return get(this)[0]; }, set(v: number) { at.set(this, [Math.max(0, v), get(this)[1]]); } });
-    win.Element.prototype.scrollTo = function (this: Element, o?: ScrollToOptions | number) {
-      if (typeof o === "object") at.set(this, [Math.max(0, o.left ?? get(this)[0]), Math.max(0, o.top ?? get(this)[1])]);
-    } as Element["scrollTo"];
-    Object.defineProperty(win.Document.prototype, "scrollingElement", { configurable: true, get() { return this.documentElement; } });
-    if (!("onscrollend" in win)) Object.defineProperty(win, "onscrollend", { configurable: true, value: null, writable: true });
+    browserScrolling();
   });
   afterEach(() => {
     player.destroy();
@@ -156,6 +161,7 @@ describe("live: wheel scrolling is local-first", () => {
     (kf[2].frame.tree[3] as unknown[][])[1][3] = [[3, "head", {}, []], [4, "body", {}, [[10, "iframe", { id: "ex" }, [[11, "#f", nested]]]]]];
     ws.push(frame(0x02, ++seq, kf));
     await tick(20);
+    browserScrolling();
     const sub = (rd().getElementById("ex") as HTMLIFrameElement).contentDocument!;
     expect(sub.body.textContent).toBe("example");
     const win = sub.defaultView as Window & typeof globalThis;

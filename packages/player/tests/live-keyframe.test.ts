@@ -161,7 +161,14 @@ describe("live: a keyframe of the same document", () => {
     const down = new MouseEvent("mousedown", { bubbles: true, cancelable: true, composed: true, buttons: 1 });
     sel.dispatchEvent(down);
     expect(down.defaultPrevented).toBe(false); // the native picker opens
-    expect(sentInputs().slice(before).filter((i) => i.k === "mouse" && i.t === "mousePressed")).toEqual([]); // the page's (invisible) picker does not
+    // The press goes to the page too (with its release: the viewer's picker may take the
+    // release), aimed at the select: focus follows it, so keys reach the page's select. (The
+    // server closes the page's own, invisible, picker.)
+    expect(sentInputs().slice(before).filter((i) => i.k === "mouse").map((i) => [i.t, i.buttons])).toEqual([["mousePressed", 1], ["mouseReleased", 0]]);
+    const key = new KeyboardEvent("keydown", { key: "ArrowDown", code: "ArrowDown", keyCode: 40, bubbles: true, cancelable: true, composed: true });
+    sel.dispatchEvent(key);
+    expect(key.defaultPrevented).toBe(true);
+    expect(sentInputs().at(-1)).toMatchObject({ k: "key", key: "ArrowDown" });
     sel.selectedIndex = 1;
     sel.dispatchEvent(new Event("change", { bubbles: true }));
     const choice = sentInputs().find((i) => i.k === "choice")!;
@@ -180,6 +187,30 @@ describe("live: a keyframe of the same document", () => {
     multi.dispatchEvent(press);
     expect(press.defaultPrevented).toBe(true);
     expect(sentInputs().some((i) => i.k === "mouse" && i.t === "mousePressed")).toBe(true);
+  });
+
+  it("a colour or date input's picker is the viewer's; the value chosen goes to the page", async () => {
+    ws.push(frame(0x02, 2, page(0, 100, [[30, "input", { type: "date" }, []], [31, "input", { type: "color" }, []], [32, "input", { type: "text", list: "dl" }, []]])));
+    await tick();
+    const [date, color, text] = [...rd().querySelectorAll("input")];
+    const before = sentInputs().length;
+    const down = new MouseEvent("mousedown", { bubbles: true, cancelable: true, composed: true, buttons: 1 });
+    date.dispatchEvent(down);
+    expect(down.defaultPrevented).toBe(false); // the viewer's own calendar opens
+    expect(sentInputs().slice(before).filter((i) => i.k === "mouse").map((i) => i.t)).toEqual(["mousePressed", "mouseReleased"]);
+    date.value = "2026-12-23";
+    date.dispatchEvent(new Event("change", { bubbles: true }));
+    expect(sentInputs().at(-1)).toEqual({ k: "value", id: 30, v: "2026-12-23" });
+    color.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, composed: true, buttons: 1 }));
+    color.value = "#ff0000";
+    color.dispatchEvent(new Event("change", { bubbles: true }));
+    expect(sentInputs().at(-1)).toEqual({ k: "value", id: 31, v: "#ff0000" });
+    // A <datalist> suggestion chosen in the viewer's list: the page gets the text (no key typed it).
+    text.focus();
+    text.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, cancelable: true, composed: true, inputType: "insertReplacementText" }));
+    text.value = "banana";
+    text.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType: "insertReplacementText" }));
+    expect(sentInputs().slice(-3).map((i) => i.commands ?? i.text ?? i.t)).toEqual([["selectAll"], "keyUp", "banana"]);
   });
 
   it("the page's JS dialog is drawn by the viewer; the answer goes to the page", async () => {

@@ -17,8 +17,9 @@ out.write("DCAST\x01\x00\x00","latin1");out.writeUInt32LE(gz.length,8);out.write
 fs.writeFileSync(path.join(tmp,"page.html"),`<!doctype html><div id=m style="width:800px;height:400px"></div><script>${fs.readFileSync(P,"utf8").replace(/<\/script/g,"<\\/script")}</script><script>
 (async()=>{const b=Uint8Array.from(atob("${out.toString("base64")}"),c=>c.charCodeAt(0));
 const p=await window.domcast.createPlayer(document.getElementById("m"),{src:b});
-const f=document.querySelector("#m iframe");const col=id=>f.contentWindow.getComputedStyle(f.contentDocument.getElementById(id)).color;
-const r={};await p.seek(0);r.h1_t0=col("t");const sh=f.contentDocument.getElementById("host").shadowRoot;r.shadow_t0=sh?f.contentWindow.getComputedStyle(sh.getElementById("in")).color:"no shadow root";r.dialog_modal=String(f.contentDocument.getElementById("dlg").matches(":modal"));r.btn_t0=col("b");await p.seek(1500);r.btn_t1500=col("b");await p.seek(2500);r.btn_t2500=col("b");
+// (A rebuild from a keyframe is a new document in a new iframe: the current one, each time.)
+const F=()=>document.querySelector("#m iframe:last-of-type");const col=id=>F().contentWindow.getComputedStyle(F().contentDocument.getElementById(id)).color;
+const r={};await p.seek(0);r.h1_t0=col("t");const sh=F().contentDocument.getElementById("host").shadowRoot;r.shadow_t0=sh?F().contentWindow.getComputedStyle(sh.getElementById("in")).color:"no shadow root";r.dialog_modal=String(F().contentDocument.getElementById("dlg").matches(":modal"));r.btn_t0=col("b");await p.seek(1500);r.btn_t1500=col("b");await p.seek(2500);r.btn_t2500=col("b");
 await p.seek(1500);r.btn_back1500=col("b");document.title="RESULT "+JSON.stringify(r);})().catch(e=>document.title="ERR "+e);
 </script>`);
 const chrome=process.env.CHROME||"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";

@@ -180,6 +180,9 @@ pub enum Input {
     /// The viewer scrolled scroller `id` (0: the document) to `x`, `y` natively without a wheel
     /// (a scrollbar drag, autoscroll): the user's action as state (see [`scroll_to`]).
     Scroll { id: u32, x: f64, y: f64 },
+    /// The viewer set `<input>` `id` (date, time, month, week, datetime-local, color) to `v` in
+    /// its own native picker: the browser draws those pickers, never the page (see [`set_value`]).
+    Value { id: u32, v: String },
     /// The viewer answered the page's JS dialog (alert/confirm/prompt/beforeunload).
     Dialog {
         accept: bool,
@@ -257,6 +260,7 @@ impl Input {
             }
             Input::Choice { .. } => return Err("a choice is a key sequence (see choose)".into()),
             Input::Scroll { .. } => return Err("a scroll is state (see scroll_to)".into()),
+            Input::Value { .. } => return Err("a value is a key sequence (see set_value)".into()),
         })
     }
 }
@@ -347,6 +351,110 @@ pub async fn scroll_to(ctl: &dyn PageControl, id: u32, x: f64, y: f64) -> bool {
         json!({ "objectId": obj, "functionDeclaration": SCROLL_TO, "arguments": args })
     };
     ctl.cdp("Runtime.callFunctionOn", call).await.is_ok()
+}
+
+/// What to type in each field of a date/time `<input>` (fields in the order the browser lays
+/// them out, e.g. `month day year`) for the value `v` (the input's `value` format); `""` for a
+/// field to clear. The hour is 12-hour when the browser shows an AM/PM field.
+pub fn field_keys(v: &str, fields: &[String]) -> Vec<String> {
+    let (date, time) = v.split_once('T').unwrap_or(if v.contains(':') { ("", v) } else { (v, "") });
+    let d: Vec<&str> = date.split('-').collect();
+    let t: Vec<&str> = time.split([':', '.']).collect();
+    let h: Option<u32> = t.first().and_then(|h| h.parse().ok());
+    let twelve = fields.iter().any(|f| f == "ampm");
+    let part = |f: &str| -> Option<String> {
+        Some(match f {
+            "year" => d.first()?.to_string(),
+            "month" => d.get(1)?.to_string(),
+            "day" => d.get(2)?.to_string(),
+            "week" => d.get(1)?.trim_start_matches('W').to_string(),
+            "hour" if twelve => format!("{:02}", (h? + 11) % 12 + 1),
+            "hour" => format!("{:02}", h?),
+            "ampm" => (if h? >= 12 { "P" } else { "A" }).to_string(),
+            "minute" => t.get(1)?.to_string(),
+            "second" => t.get(2)?.to_string(),
+            "millisecond" => t.get(3)?.to_string(),
+            _ => return None,
+        })
+    };
+    fields.iter().map(|f| if v.is_empty() { String::new() } else { part(f).unwrap_or_default() }).collect()
+}
+
+/// Sets `<input>` `id` to `v` as a user does: each field of a date/time input is focused and
+/// typed (trusted keys: the page gets trusted `input`/`change` events), in the browser's own
+/// field order (its UA shadow tree, the engine's truth). A colour has no keyboard entry: its
+/// value is set and `input`/`change` are dispatched (not trusted; the only way in).
+pub async fn set_value(ctl: &dyn PageControl, id: u32, v: &str) -> bool {
+    let Some(id) = ctl.page_backend(id) else { return false };
+    let Ok(node) = ctl.cdp("DOM.describeNode", json!({ "backendNodeId": id, "depth": -1, "pierce": true })).await else { return false };
+    let attr = |n: &Value, name: &str| -> Option<String> {
+        let a = n.get("attributes")?.as_array()?;
+        a.chunks(2).find(|c| c[0] == name).and_then(|c| c[1].as_str()).map(|s| s.to_ascii_lowercase())
+    };
+    let node = &node["node"];
+    if node["localName"] != "input" {
+        return false;
+    }
+    let ty = attr(node, "type").unwrap_or_default();
+    if ty == "color" {
+        const SET: &str = "function(v){this.value=v;this.dispatchEvent(new Event('input',{bubbles:true}));this.dispatchEvent(new Event('change',{bubbles:true}));}";
+        let Some(obj) = ctl.cdp("DOM.resolveNode", json!({ "backendNodeId": id, "objectGroup": "domcast" })).await.ok().and_then(|r| r.pointer("/object/objectId").and_then(|o| o.as_str()).map(String::from)) else {
+            return false;
+        };
+        return ctl.cdp("Runtime.callFunctionOn", json!({ "objectId": obj, "functionDeclaration": SET, "arguments": [{ "value": v }] })).await.is_ok();
+    }
+    let mut fields: Vec<(String, u64)> = Vec::new();
+    fn walk(n: &Value, out: &mut Vec<(String, u64)>) {
+        if let Some(a) = n.get("attributes").and_then(|a| a.as_array()) {
+            for c in a.chunks(2) {
+                if c[0] == "pseudo"
+                    && let Some(f) = c[1].as_str().and_then(|p| p.strip_prefix("-webkit-datetime-edit-")).and_then(|p| p.strip_suffix("-field"))
+                    && f != "fields-wrapper"
+                    && let Some(b) = n.get("backendNodeId").and_then(|b| b.as_u64())
+                {
+                    out.push((f.to_string(), b));
+                }
+            }
+        }
+        for k in ["shadowRoots", "children"] {
+            for c in n.get(k).and_then(|c| c.as_array()).into_iter().flatten() {
+                walk(c, out);
+            }
+        }
+    }
+    walk(node, &mut fields);
+    if fields.is_empty() {
+        return false;
+    }
+    let names: Vec<String> = fields.iter().map(|f| f.0.clone()).collect();
+    for ((_, b), text) in fields.iter().zip(field_keys(v, &names)) {
+        let _ = ctl.cdp("DOM.focus", json!({ "backendNodeId": b })).await;
+        if text.is_empty() {
+            for t in ["rawKeyDown", "keyUp"] {
+                let _ = ctl.cdp("Input.dispatchKeyEvent", json!({ "type": t, "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8 })).await;
+            }
+        }
+        for ch in text.chars() {
+            let k = ch.to_string();
+            let _ = ctl.cdp("Input.dispatchKeyEvent", json!({ "type": "keyDown", "key": k, "text": k, "unmodifiedText": k })).await;
+            let _ = ctl.cdp("Input.dispatchKeyEvent", json!({ "type": "keyUp", "key": k })).await;
+        }
+    }
+    true
+}
+
+/// A press on a `<select>`, colour or date input opens the browser's own picker on the page,
+/// which a viewer never sees (it draws its own): close it, so the element keeps the focus and
+/// the keyboard as in a browser whose picker the user dismissed. Escape goes to the open picker,
+/// not the page, and is sent only while one is open (`:open`).
+pub async fn close_picker(ctl: &dyn PageControl) {
+    const OPEN: &str = "(()=>{let a=document.activeElement;while(a&&a.shadowRoot&&a.shadowRoot.activeElement)a=a.shadowRoot.activeElement;try{return !!a&&a.matches(':open')}catch(e){return false}})()";
+    let open = ctl.cdp("Runtime.evaluate", json!({ "expression": OPEN, "returnByValue": true })).await.ok().and_then(|r| r.pointer("/result/value").and_then(|v| v.as_bool()));
+    if open == Some(true) {
+        for t in ["rawKeyDown", "keyUp"] {
+            let _ = ctl.cdp("Input.dispatchKeyEvent", json!({ "type": t, "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27 })).await;
+        }
+    }
 }
 
 /// Navigation by the controller: `{op, url?, s?}` (`s`: the viewer's seq for it).
@@ -779,6 +887,20 @@ mod choice_tests {
         assert!(!scroll_to(&page, 0, 0.0, 120.0).await);
         assert!(!scroll_to(&page, 7, f64::NAN, 1.0).await);
         assert!(page.sent.into_inner().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_date_value_is_typed_field_by_field_in_the_browsers_order() {
+        let f = |v: &str, fs: &str| field_keys(v, &fs.split(' ').map(String::from).collect::<Vec<_>>());
+        assert_eq!(f("2026-03-07", "month day year"), ["03", "07", "2026"]);
+        assert_eq!(f("2026-03-07", "day month year"), ["07", "03", "2026"]);
+        assert_eq!(f("21:30", "hour minute ampm"), ["09", "30", "P"]);
+        assert_eq!(f("00:05", "hour minute ampm"), ["12", "05", "A"]);
+        assert_eq!(f("21:30", "hour minute"), ["21", "30"]);
+        assert_eq!(f("2026-W05", "week year"), ["05", "2026"]);
+        assert_eq!(f("2026-03", "month year"), ["03", "2026"]);
+        assert_eq!(f("2026-11-07T09:30", "month day year hour minute ampm"), ["11", "07", "2026", "09", "30", "A"]);
+        assert_eq!(f("", "month day year"), ["", "", ""], "a cleared value clears every field");
     }
 
     #[test]

@@ -219,7 +219,8 @@ pub enum Followup {
     SheetVerify { sheet: String, source: String },
     /// CSSOM text of a mutated sheet.
     SheetRules { sheet: String },
-    ResponseBody { url: String, mime: Option<String>, res_type: String },
+    /// `also`: the URLs the request was redirected from (the same bytes, see `redirected_from`).
+    ResponseBody { url: String, also: Vec<String>, mime: Option<String>, res_type: String },
     /// Resource sweep of the page (`session: None`) or of a child frame session.
     ResourceTree { session: Option<String> },
     ResourceContent { url: String, mime: String, res_type: String },
@@ -688,6 +689,9 @@ pub struct RecorderEngine<S: EventSink = ArchiveSink> {
     /// URLs whose latest response was an error (the resource tree still lists their bodies).
     unsuccessful: HashSet<String>,
     pending_requests: HashMap<String, (String, Option<String>, String)>,
+    /// The URLs a request was redirected from, by request: the page's URL for a resource is
+    /// the one it asked for, so its bytes are kept under every URL of the chain.
+    redirected_from: HashMap<String, Vec<String>>,
     net: HashMap<String, NetPending>,
 }
 
@@ -846,6 +850,7 @@ impl<S: EventSink> RecorderEngine<S> {
             need_get_document: true,
             ids_from_read: false,
             pending_requests: HashMap::new(),
+            redirected_from: HashMap::new(),
             net: HashMap::new(),
         }
     }
@@ -1610,6 +1615,7 @@ impl<S: EventSink> RecorderEngine<S> {
                 Vec::new()
             }
             "Network.requestWillBeSent" => {
+                self.note_redirect(String::new(), p);
                 if self.opts.trace {
                     self.net.insert(
                         str_at(p, "/requestId"),
@@ -1657,6 +1663,7 @@ impl<S: EventSink> RecorderEngine<S> {
                         }),
                     );
                 }
+                let also = self.redirected_from.remove(&req_id).unwrap_or_default();
                 match self.pending_requests.remove(&req_id) {
                     Some((url, mime, res_type))
                         if method == "Network.loadingFinished" && !is_non_asset_type(&res_type) =>
@@ -1664,7 +1671,7 @@ impl<S: EventSink> RecorderEngine<S> {
                         vec![CdpCommand::new(
                             "Network.getResponseBody",
                             json!({ "requestId": req_id }),
-                            Followup::ResponseBody { url, mime, res_type },
+                            Followup::ResponseBody { url, also, mime, res_type },
                         )]
                     }
                     _ => Vec::new(),
@@ -4007,8 +4014,11 @@ impl<S: EventSink> RecorderEngine<S> {
                     None => self.sheet_text_done(&sheet, None, now_ms),
                 }
             }
-            Followup::ResponseBody { url, mime, res_type } => {
+            Followup::ResponseBody { url, also, mime, res_type } => {
                 if let Ok(r) = result {
+                    for from in also {
+                        self.store_body(r, "body", from, mime.as_deref(), &res_type);
+                    }
                     self.store_body(r, "body", url, mime.as_deref(), &res_type);
                 }
                 Vec::new()
@@ -4581,14 +4591,19 @@ impl<S: EventSink> RecorderEngine<S> {
                 }
                 Vec::new()
             }
+            "Network.requestWillBeSent" => {
+                self.note_redirect(format!("{session}|"), p);
+                Vec::new()
+            }
             "Network.loadingFinished" | "Network.loadingFailed" => {
                 let raw_req = str_at(p, "/requestId");
+                let also = self.redirected_from.remove(&format!("{session}|{raw_req}")).unwrap_or_default();
                 match self.pending_requests.remove(&format!("{session}|{raw_req}")) {
                     Some((url, mime, res_type)) if method == "Network.loadingFinished" && !is_non_asset_type(&res_type) => {
                         vec![CdpCommand::new(
                             "Network.getResponseBody",
                             json!({ "requestId": raw_req }),
-                            Followup::ResponseBody { url, mime, res_type },
+                            Followup::ResponseBody { url, also, mime, res_type },
                         )
                         .on(Some(session))]
                     }
@@ -4927,6 +4942,14 @@ impl<S: EventSink> RecorderEngine<S> {
             }
         }
         out
+    }
+
+    /// A request (key `prefix` + its id) was redirected: the URL it left is one of its URLs.
+    fn note_redirect(&mut self, prefix: String, p: &Value) {
+        let from = str_at(p, "/redirectResponse/url");
+        if is_http(&from) {
+            self.redirected_from.entry(prefix + &str_at(p, "/requestId")).or_default().push(from);
+        }
     }
 
     fn store_body(&mut self, res: &Value, key: &str, url: String, mime: Option<&str>, _res_type: &str) {

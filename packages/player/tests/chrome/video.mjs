@@ -34,11 +34,12 @@ const tenth = (img, want) => { const c = document.createElement("canvas"); c.wid
   h = (h * 60 + 360) % 360; let best = 0, e = 999;
   for (let k = want - 3; k <= want + 3; k++) { const q = Math.abs((k * 37) % 360 - h), f = Math.min(q, 360 - q); if (f < e) { e = f; best = k; } } return best; };
 window.ready=(async()=>{const p=await window.domcast.createPlayer(document.getElementById("m"),{src:"/f.dcast"});
-const d=document.querySelector("#m iframe").contentDocument;const r={};
-await p.seek(2086);const img=d.querySelector("img[data-dc-video]");const cs=d.defaultView.getComputedStyle(img);
-r.videos=d.querySelectorAll("video").length;r.fit=cs.objectFit;r.radius=cs.borderTopLeftRadius;r.width=cs.width;r.seek=tenth(img,20);
+// The current replay document (a rebuild from a keyframe is a new document in a new iframe).
+const d=()=>[...document.querySelectorAll("#m iframe")].pop().contentDocument;const r={};
+await p.seek(2086);const img=d().querySelector("img[data-dc-video]");const cs=d().defaultView.getComputedStyle(img);
+r.videos=d().querySelectorAll("video").length;r.fit=cs.objectFit;r.radius=cs.borderTopLeftRadius;r.width=cs.width;r.seek=tenth(img,20);
 // Seeking back rebuilds the document: the image is a new element.
-await p.seek(1000);await p.playUntil(2832);await p.seek(2832);r.play=tenth(d.querySelector("img[data-dc-video]"),28);return r})();</script>`;
+await p.seek(1000);await p.playUntil(2832);await p.seek(2832);r.play=tenth(d().querySelector("img[data-dc-video]"),28);return r})();</script>`;
 const server = http.createServer((q, r) => {
   if (q.url === "/") return r.writeHead(200, { "content-type": "text/html" }).end(page);
   if (q.url === "/f.dcast") return r.end(fs.readFileSync(file));

@@ -2,6 +2,57 @@ import type { AssetTracker } from "./types";
 
 const REF = /dcast:\/\/a\/[0-9a-f]{16,64}/g;
 
+/** `family|style|weight` of the text in the viewport (a sample of points on a grid: what the
+ *  page shows first), with that text's characters. */
+function visibleFonts(doc: Document): Map<string, string> {
+  const out = new Map<string, string>();
+  const w = doc.documentElement.clientWidth;
+  const h = doc.documentElement.clientHeight;
+  const seen = new Set<Element>();
+  for (let y = 4; y < h; y += 24) {
+    for (let x = 4; x < w; x += 24) {
+      const el = doc.elementFromPoint?.(x, y);
+      if (!el || seen.has(el)) continue;
+      seen.add(el);
+      if (![...el.childNodes].some((n) => n.nodeType === 3 && n.nodeValue!.trim())) continue;
+      const cs = doc.defaultView!.getComputedStyle(el);
+      const text = el.textContent!.slice(0, 200);
+      for (const f of cs.fontFamily.split(",")) {
+        const k = `${unquote(f)}|${cs.fontStyle === "normal" ? "normal" : "italic"}|${parseInt(cs.fontWeight) || 400}`;
+        out.set(k, (out.get(k) ?? "") + text);
+      }
+    }
+  }
+  return out;
+}
+
+const unquote = (f: string): string => f.trim().replace(/^["']|["']$/g, "").toLowerCase();
+
+/** Whether visible text (`used`, see visibleFonts) is drawn with this face: its family, its style
+ *  (normal or not), a weight in its range, and a character in its `unicode-range` (a browser
+ *  loads only the subsets of a family that the text's characters need). */
+const shownBy = (used: Map<string, string>) => (r: CSSFontFaceRule): boolean => {
+  const st = r.style;
+  const fam = unquote(st.getPropertyValue("font-family"));
+  const style = /italic|oblique/.test(st.getPropertyValue("font-style")) ? "italic" : "normal";
+  const ws = st.getPropertyValue("font-weight").replace(/normal/g, "400").replace(/bold/g, "700").split(/\s+/).map(Number).filter((n) => n > 0);
+  const [lo, hi] = ws.length ? [ws[0], ws[ws.length - 1]] : [1, 1000];
+  const ranges = [...st.getPropertyValue("unicode-range").matchAll(/U\+([0-9a-f?]+)(?:-([0-9a-f]+))?/gi)].map((m) => [
+    parseInt(m[1].replace(/\?/g, "0"), 16),
+    parseInt(m[2] ?? m[1].replace(/\?/g, "f"), 16),
+  ]);
+  for (const [u, text] of used) {
+    const [f, s, wt] = u.split("|");
+    if (f !== fam || s !== style || +wt < lo - 100 || +wt > hi + 100) continue;
+    if (!ranges.length) return true;
+    for (const ch of text) {
+      const c = ch.codePointAt(0)!;
+      if (ranges.some(([a, b]) => c >= a && c <= b)) return true;
+    }
+  }
+  return false;
+};
+
 /**
  * Assets that land after the state that uses them (live streams). A write that used assets not
  * here yet is indexed by their hashes; when one lands, the writes waiting for it run again,
@@ -168,12 +219,14 @@ export class LateAssets implements AssetTracker {
     return this.gone.has(hash);
   }
 
-  /** The document's layout waits for bytes on the way: stylesheet texts, or fonts (an
-   *  @font-face whose source is still a ref, not reported missing). */
+  /** The document's first paint waits for bytes on the way, as the page's did: its stylesheet
+   *  texts (render-blocking), and the fonts of the text it shows (an @font-face whose source is
+   *  still a ref, not reported missing, of a family, weight and style that text in the
+   *  viewport uses). A face no visible text uses fills in later, as a browser swaps fonts in. */
   holds(doc: Document): boolean {
-    // One rule for every ref the gate waits on (stylesheet texts, fonts): it is requested.
-    // `missing()` (the WANT list) lists them all, the gated ones first.
-    let hold = this.texts.size > 0;
+    // Every ref the gate could wait on is requested (`missing()`, the WANT list).
+    const texts = this.texts.size > 0;
+    const faces: CSSFontFaceRule[] = [];
     for (const sh of doc.styleSheets) {
       let rules: CSSRuleList;
       try {
@@ -199,13 +252,14 @@ export class LateAssets implements AssetTracker {
         for (const m of (rules[i] as CSSFontFaceRule).style.getPropertyValue("src").matchAll(REF)) {
           const h = m[0].slice(10);
           if (this.gone.has(h)) continue;
-          hold = true;
-          // Every ref the gate waits on is requested: one nothing is bringing is asked for.
+          if (faces.at(-1) !== rules[i]) faces.push(rules[i] as CSSFontFaceRule);
+          // One nothing is bringing is asked for.
           if (!this.waiting.has(h)) this.unasked.add(h);
         }
       }
     }
-    return hold;
+    // (Layout before the stylesheets are in is not the page's: the fonts are judged after.)
+    return texts || (faces.length > 0 && faces.some(shownBy(visibleFonts(doc))));
   }
 
   /** Refs the gate waits on that no write is waiting for (asked for with WANT). */

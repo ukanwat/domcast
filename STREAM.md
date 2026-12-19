@@ -229,19 +229,24 @@ Hover, menu, typing, backspace and scroll use 15 reps; navigation uses 8, with 1
   - 1 MB/s: 12 of 12 lost → p50 193, max 437; all images in 19.4 s.
   - 10 MB/s: p50 184 with 1 lost → p50 244, max 303, 0 lost.
 
-**Visible first.** A new document's keyframe over 64 KB of tree is sent as a small keyframe followed by `mut` add events. The small keyframe holds the document skeleton, `<head>` (every stylesheet), and the body's content in document order up to 64 KB. The adds carry the rest in document order, in frames of 64 KB or less. Live values of deferred inputs and the window scroll follow the adds.
-- **Invariant:** after the batch, the stream's state equals the file's (the engine's keyframe).
-- **Tested:**
-  - `split` unit tests (tree, inputs and scroll equal after the batch).
-  - `real_big_pages_end_equal_after_the_batch` on YouTube, GitHub and Wikipedia (`DOMCAST_REAL_SITES=1`).
-- The file keeps the engine's keyframe. Joining viewers get the current state the same way.
-- Assets referenced by the first frame are queued first, and the viewer's `WANT` still puts visible ones ahead.
+**Visible first (removed 23 Dec).** A new document's keyframe used to be split: a small keyframe (skeleton, `<head>`, body content up to 64 KB), then `mut` adds with the rest. The viewer painted the first part on its own, which is a state the page never painted. On GitHub the replica showed about 100 characters of a 10,000-character page for ~30 ms (the "body text drops to 105" flash).
+- A keyframe is now always one frame. A large one goes in paced `FRAME_PART` pieces and is applied once whole. Joining viewers get the current state the same way.
+- **Tested:** `a_large_keyframe_is_one_frame_never_a_partial_state` (hub).
+- **Measured:** GitHub through the Daytona preview, 3 navigations per build. Old build: 3 of 3 showed ~100 characters for ~30 ms. New build: none.
+
+### Paint holding and the first-paint gate (23 Dec)
+- **Paint holding.** The player builds a new document (any keyframe rebuild, files and live alike) in a second, hidden iframe. It replaces the shown one when that document's gate opens. The old page stays on screen and takes input meanwhile, and `loading()` stays true. The stage never shows the viewer's background between pages.
+- **The gate holds only for the closure the page's first paint used:**
+  - stylesheet texts still on the way;
+  - fonts whose bytes are on the way, of a family, weight, style and `unicode-range` used by text in the viewport.
+  - A face no visible text uses swaps in later, as in a browser. A new document's frames are no longer held per frame for every font referenced.
+- **Server.** A new document sets aside the old one's part-sent asset. A `WANT` whose first asset is a stylesheet or font sets aside a part-sent image or video.
 
 ### Stylesheet text as assets (22 Dec, third pass)
 
 The first frame of a page was mostly CSS: YouTube 836 of 890 KB gzip, GitHub 546 of 610 KB, Wikipedia 102 of 184 KB. Stylesheet text is now a `text/css` asset referenced by hash (SCHEMA.md §3.1), in files and streams alike.
 - **The hub** sends events with their stylesheet text as references (the same hashes a file of the session has) and keeps its state inline. Viewers cache assets by hash and announce them with `HAVE`, so CSS already seen costs nothing on later pages and sessions.
-- **Stylesheets are render-blocking, as in a browser.** A stylesheet text goes first among a viewer's bulk bytes, after earlier stylesheets. A part-sent image or font is set aside and resumes where it stopped. The viewer shows a new document once the stylesheet texts it uses are here, and until then the replica stays hidden. There is no time limit: on one ordered socket they always arrive, and after a reconnect `HAVE`/`WANT` asks again. `WANT` lists stylesheet texts first, then the other missing assets in document order.
+- **Stylesheets are render-blocking, as in a browser.** A stylesheet text goes first among a viewer's bulk bytes, after earlier stylesheets. A part-sent image or font is set aside and resumes where it stopped. The viewer shows a new document once the stylesheet texts it uses are here; until then the previous page stays on screen (paint holding, below). There is no time limit: on one ordered socket they always arrive, and after a reconnect `HAVE`/`WANT` asks again. `WANT` lists stylesheet texts first, then the other missing assets in document order.
 - **Tested:**
   - `stylesheet_text_is_sent_as_an_asset_ahead_of_images` (hub).
   - The player's `live-style-gate` test: 400 KB of CSS at 100 KB/s takes 4.3 s, and no animation frame shows the page unstyled.

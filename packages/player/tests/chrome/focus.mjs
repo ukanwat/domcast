@@ -13,14 +13,14 @@ const ts = Object.keys(focusWant).map(Number);
 const { result } = await run({
   file: focusFile(),
   body: `const fo=(d)=>[...d.querySelectorAll("[data-dc-s~=focus],[data-dc-s~=focus-visible]")].map((e)=>e.id+(e.matches("[data-dc-s~=focus-visible]")?"+fv":"")).join(" ");
-const mk=async()=>{const div=document.createElement("div");div.style.cssText="width:800px;height:500px";document.body.appendChild(div);const q=await window.domcast.createPlayer(div,{src:b});return [q,div.querySelector("iframe")];};
+const mk=async()=>{const div=document.createElement("div");div.style.cssText="width:800px;height:500px";document.body.appendChild(div);const q=await window.domcast.createPlayer(div,{src:b});return [q,()=>[...div.querySelectorAll("iframe")].pop()];};
 r.play={};r.seek={};r.forward={};r.cold={};
 await p.seek(0);
 for(const t of ${JSON.stringify(ts)}){await p.playUntil(t);r.play[t]=fo(f.contentDocument);}
 for(const t of ${JSON.stringify(ts)}){await p.seek(1500);await p.seek(t);r.seek[t]=fo(f.contentDocument);}
 await p.seek(0);
 for(const t of ${JSON.stringify(ts)}){await p.seek(t);r.forward[t]=fo(f.contentDocument);}
-for(const t of ${JSON.stringify(ts)}){const [c,h]=await mk();await c.seek(t);r.cold[t]=fo(h.contentDocument);}`,
+for(const t of ${JSON.stringify(ts)}){const [c,h]=await mk();await c.seek(t);r.cold[t]=fo(h().contentDocument);}`,
 });
 const want = Object.fromEntries(Object.entries(focusWant).map(([k, v]) => [k, v]));
 expect("focus", result, { play: want, seek: want, forward: want, cold: want });
@@ -31,10 +31,10 @@ const tk = await run({
   file: take,
   size: [1280, 800],
   body: `const fo=(d)=>[...d.querySelectorAll("[data-dc-s~=focus],[data-dc-s~=focus-visible]")].map((e)=>e.id+(e.matches("[data-dc-s~=focus-visible]")?"+fv":"")).join(" ");
-const mk=async()=>{const div=document.createElement("div");div.style.cssText="width:1280px;height:800px";document.body.appendChild(div);const q=await window.domcast.createPlayer(div,{src:b,fit:"none"});return [q,div.querySelector("iframe")];};
+const mk=async()=>{const div=document.createElement("div");div.style.cssText="width:1280px;height:800px";document.body.appendChild(div);const q=await window.domcast.createPlayer(div,{src:b,fit:"none"});return [q,()=>[...div.querySelectorAll("iframe")].pop()];};
 r.play={};r.cold={};
 for(const t of ${JSON.stringify(takeTs)}){await p.playUntil(t);r.play[t]=fo(f.contentDocument);}
-for(const t of ${JSON.stringify(takeTs)}){const [c,h]=await mk();await c.seek(t);r.cold[t]=fo(h.contentDocument);}`,
+for(const t of ${JSON.stringify(takeTs)}){const [c,h]=await mk();await c.seek(t);r.cold[t]=fo(h().contentDocument);}`,
 });
 const takeWant = { 2112: "register-email-input+fv", 3000: "register-email-input+fv", 3200: "register-name-input+fv", 3760: "register-name-input+fv", 5151: "register-name-input+fv" };
 expect("focus take", tk.result, { play: takeWant, cold: takeWant });

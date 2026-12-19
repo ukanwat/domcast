@@ -24,7 +24,7 @@ const PRIVATE = "jumpMatch runSearch syncAttributes teardown toggleSearch".split
 // build): `this.`, `renderer.` or `opts.` accesses only.
 const RENDERER = (
   "getDoc getViewport getCursor getCurrentMs syncPlaybackState idOf settle reindex gate gated iframe " +
-  "onViewportChange onEmitEvent onLink pointer held frameDocs"
+  "onViewportChange onEmitEvent onLink pointer held frameDocs onScreen viewTo"
 ).split(" ");
 {
   const srcDir = path.join(root, "src");
@@ -46,7 +46,10 @@ const RENDERER = (
   }
 }
 
+// `__LIVE__`: live-only code (asset tracking for bytes still on the way, the viewer's own pointer,
+// held scrollers, instant resize) is in the live bundles only; the file player is built without it.
 const common = {
+  define: { __LIVE__: "false" },
   bundle: true,
   minify: true,
   target: ["es2022"],
@@ -88,12 +91,13 @@ await Promise.all([
     outfile: path.join(distDir, "player.min.js"),
     format: "iife",
     globalName: "__domcast__",
-    define: { "import.meta.url": "document.currentScript.src" },
+    define: { __LIVE__: "false", "import.meta.url": "document.currentScript.src" },
   }),
   // Lazily loaded by the player only for recordings with pixel tiles or packed media.
   build({
     ...common,
     entryPoints: [path.join(root, "src/media.ts")],
+    define: { __LIVE__: "true" },
     outfile: path.join(distDir, "media.min.js"),
     format: "iife",
   }),
@@ -101,12 +105,14 @@ await Promise.all([
   build({
     ...common,
     entryPoints: [path.join(root, "src/live.ts")],
+    define: { __LIVE__: "true" },
     outfile: path.join(distDir, "live.js"),
     format: "esm",
   }),
   build({
     ...common,
     entryPoints: [path.join(root, "src/standalone-live.ts")],
+    define: { __LIVE__: "true" },
     outfile: path.join(distDir, "player-live.min.js"),
     format: "iife",
     globalName: "__domcast__",

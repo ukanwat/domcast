@@ -213,7 +213,12 @@ function setElementAttr(
 export class DcastRenderer {
   #rootGutter: number | undefined;
   #bars = "";
-  readonly iframe: HTMLIFrameElement;
+  /** The newest document's iframe (events apply to it), and the one shown. A new document is
+   *  built in its own iframe, out of sight, and replaces the shown one when its gate opens, as a
+   *  browser keeps the old page on screen until the new one can paint (paint holding). */
+  iframe: HTMLIFrameElement;
+  onScreen: HTMLIFrameElement;
+  readonly #stage: HTMLElement;
   readonly #dcast: DcastDocument;
   readonly #assetUrls: Map<string, string>;
   readonly #resolveUrl: (u: string) => string;
@@ -223,7 +228,8 @@ export class DcastRenderer {
   readonly #emitEvent?: (ev: DcastEvent) => void;
 
   #copyMode: boolean;
-  #localPointer: boolean;
+  // Live-only members (`__LIVE__`: player-live.min.js; player.min.js is built without them).
+  #localPointer?: boolean;
   #syncAnimations: boolean;
   #muted: boolean;
   #playing = false;
@@ -246,7 +252,7 @@ export class DcastRenderer {
   #gateFor?: Document;
   #gateLoad?: Promise<unknown>;
   gated = false;
-  readonly #tracker?: AssetTracker;
+  #tracker?: AssetTracker;
   #topLayerIds = new Set<number>();
 
   /** Elements currently carrying each recorded-state token of `data-dc-s` (`hover`, `focus`, ...). */
@@ -254,7 +260,13 @@ export class DcastRenderer {
   /** Recorded scroll offset of each scroller (0 = the top document) at the current time. */
   #scrollState = new Map<number, [number, number]>();
   /** Scrollers the live viewer is scrolling itself: recorded offsets leave them alone. */
-  held?: { has(el: Element): boolean };
+  declare held?: { has(el: Element): boolean };
+  /** The viewer's own pointer (live control) is over `n`, a button down or not: the same state a
+   *  recorded pointer sets, so `:hover` and `:active` follow it at once. */
+  declare pointer: (n: Node | null, down: boolean) => void;
+  /** The viewer's own window is the page's new viewport (live control): the replica takes it at
+   *  once and reflows, as a browser does; the page's own layout follows. */
+  declare viewTo: (w: number, h: number) => void;
   /** Recorded box size of each `content-visibility: auto` element (its skipped size is engine state). */
   #sizeState = new Map<number, number[] | null>();
   #docUrl = new WeakMap<Document, string>();
@@ -292,19 +304,27 @@ export class DcastRenderer {
     this.#dcast = opts.doc;
     this.#assetUrls = opts.assetUrls;
     this.#copyMode = opts.copyMode;
-    this.#localPointer = opts.localPointer ?? false;
     this.#syncAnimations = opts.syncAnimations;
     this.#muted = opts.muted ?? false;
     this.#vpChanged = opts.onViewportChange;
     this.#emitEvent = opts.onEmitEvent;
     this.#linkClicked = opts.onLink;
     this.#cssTexts = opts.cssTexts ?? new Map();
-    this.#tracker = opts.tracker;
+    if (__LIVE__) {
+      this.#localPointer = opts.localPointer;
+      this.#tracker = opts.tracker;
+      this.pointer = (n, down) => {
+        const c = this.#chain(0, n);
+        this.#setState("hover", c);
+        this.#setState("active", down ? c : []);
+      };
+      this.viewTo = (w, h) => this.#setViewport({ ...this.#viewport, w, h });
+    }
     this.#resolveUrl = (u: string) => {
       const url = resolveAssetUrl(u, this.#assetUrls);
       const t = u.trim();
       // An asset not here yet (a live stream's bytes may land after the state using them).
-      if (url === t && t.startsWith("dcast://a/")) this.#tracker?.miss(t.slice(10));
+      if (__LIVE__ && url === t && t.startsWith("dcast://a/")) this.#tracker?.miss(t.slice(10));
       return url;
     };
 
@@ -323,10 +343,11 @@ export class DcastRenderer {
     s.width = `${this.#viewport.w}px`;
     s.height = `${this.#viewport.h}px`;
     s.background = this.#colorScheme === "dark" ? "#0d1117" : "#fff";
-    s.pointerEvents = this.#copyMode || this.#localPointer ? "auto" : "none";
+    s.pointerEvents = this.#copyMode || (__LIVE__ && this.#localPointer) ? "auto" : "none";
 
     stageEl.appendChild(iframe);
-    this.iframe = iframe;
+    this.#stage = stageEl;
+    this.iframe = this.onScreen = iframe;
   }
 
   /** Index keyframes appended to `doc.events` since the last call (live streams). */
@@ -363,7 +384,9 @@ export class DcastRenderer {
   }
 
   idOf(node: Node): number | null {
-    return this.#nodeToId.get(node) ?? null;
+    // (A node of the document still shown while the next one is built is no longer the page's.)
+    const id = this.#nodeToId.get(node);
+    return id !== undefined && this.#nodeMap.get(id) === node ? id : null;
   }
 
   query(selector: string): Element | null {
@@ -390,7 +413,7 @@ export class DcastRenderer {
 
   setCopyMode(enabled: boolean): void {
     this.#copyMode = enabled;
-    this.iframe.style.pointerEvents = enabled || this.#localPointer ? "auto" : "none";
+    this.iframe.style.pointerEvents = enabled || (__LIVE__ && this.#localPointer) ? "auto" : "none";
     this.iframe.setAttribute("tabindex", enabled ? "0" : "-1");
     this.#updateBaseStyle();
   }
@@ -483,10 +506,12 @@ export class DcastRenderer {
         const src = img.getAttribute?.("src");
         // In a live stream an image whose bytes are still on the way keeps its ref (the tracker
         // shows it when they land): not a failure.
-        if (n.nodeName === "IMG" && img.decode && src && !(this.#tracker && src.startsWith("dcast:"))) waits.push(img.decode().catch(() => bad.push(id)));
+        if (n.nodeName === "IMG" && img.decode && src && !(__LIVE__ && this.#tracker && src.startsWith("dcast:"))) waits.push(img.decode().catch(() => bad.push(id)));
       }
       if (doc.fonts) waits.push(doc.fonts.ready);
     }
+    // The frame is on screen once its document's gate opened (a file's opens once its fonts load).
+    if (this.#gateLoad) waits.push(this.#gateLoad);
     await Promise.all(waits);
     // Fonts and images change layout: offsets a shorter layout clamped now fit.
     this.#applyState();
@@ -524,6 +549,7 @@ export class DcastRenderer {
     this.#injectedStyleEls.clear();
     this.#injectedCss.clear();
     this.iframe.remove();
+    this.onScreen.remove();
   }
 
   #ensureSafeHead(doc: Document): HTMLHeadElement {
@@ -545,7 +571,7 @@ export class DcastRenderer {
 
   #updateBaseStyle(): void {
     if (!this.#baseStyleEl) return;
-    const select = this.#copyMode ? "text" : this.#localPointer ? "auto" : "none";
+    const select = this.#copyMode ? "text" : (__LIVE__ && this.#localPointer) ? "auto" : "none";
     this.#baseStyleEl.textContent = baseCss(select, this.#rootGutter, this.#bars);
   }
 
@@ -572,7 +598,7 @@ export class DcastRenderer {
     this.#barSheets = new WeakMap();
     this.#styleTexts.clear();
     this.#styleOfText.clear();
-    this.#tracker?.reset();
+    if (__LIVE__) this.#tracker?.reset();
     this.#topLayerIds.clear();
     this.#stateEls.clear();
     this.#scrollState.clear();
@@ -581,9 +607,14 @@ export class DcastRenderer {
   }
 
   #applyKeyframe(frame: FrameSnapshot): void {
+    if (this.iframe === this.onScreen) {
+      // (A copy of the shown iframe's element: its sandbox, size, transform; not its document.)
+      const f = this.iframe.cloneNode() as HTMLIFrameElement;
+      f.style.visibility = "hidden";
+      this.#stage.appendChild((this.iframe = f));
+    }
     const doc = this.getDoc();
-    if (!doc) return;
-    this.#renderFrameIntoDocument(doc, frame, true);
+    if (doc) this.#renderFrameIntoDocument(doc, frame, true);
     // A new document: its first paint waits at the gate.
     this.#gateFor = this.#gateLoad = undefined;
     this.gate();
@@ -652,7 +683,7 @@ export class DcastRenderer {
     // older files: keep a stable gutter there) and copy-mode user-select
     const baseStyle = doc.createElement("style");
     baseStyle.setAttribute("data-dc-base", "");
-    const select = isRoot && this.#copyMode ? "text" : isRoot && this.#localPointer ? "auto" : "none";
+    const select = isRoot && this.#copyMode ? "text" : isRoot && (__LIVE__ && this.#localPointer) ? "auto" : "none";
     const gutter = isRoot ? frame.scrollbar ?? 1 : frame.scrollbar;
     // The browser's scrollbars are the same in every document it shows.
     const bars = isRoot ? barsCss(frame.scrollbars) : this.#bars;
@@ -1183,7 +1214,7 @@ export class DcastRenderer {
 
         if (val === null) {
           if (tag === "iframe" && lowerName === "sandbox") continue;
-          if (this.#tracker) this.#tracker.track(this.#tracker.key(el, name), () => {});
+          if (__LIVE__ && this.#tracker) this.#tracker.track(this.#tracker.key(el, name), () => {});
           el.removeAttribute(name);
           continue;
         }
@@ -1230,7 +1261,7 @@ export class DcastRenderer {
       const cleanRule = target ? this.#ruleCss(target, c.rule) : "";
       const live = liveSheet(target);
       if (live) {
-        if (target) this.#tracker?.edited(target);
+        if (__LIVE__ && target) this.#tracker?.edited(target);
         try {
           live.insertRule(cleanRule, c.idx ?? live.cssRules.length);
         } catch {
@@ -1249,7 +1280,7 @@ export class DcastRenderer {
       const target = this.#sheetMap.get(c.sheetId);
       const live = liveSheet(target);
       if (live) {
-        if (target) this.#tracker?.edited(target);
+        if (__LIVE__ && target) this.#tracker?.edited(target);
         try {
           live.deleteRule(c.idx);
         } catch {
@@ -1355,7 +1386,7 @@ export class DcastRenderer {
       const n = id === 0 ? this.getDoc() : this.#nodeMap.get(id);
       const el = (n?.nodeType === 9 ? (n as Document).scrollingElement : n) as Element | null | undefined;
       // Setting the offset it already has is a no-op. (No layout, no scrollTo: jsdom.)
-      if (el && !this.held?.has(el)) el.scrollTo?.({ left: x, top: y, behavior: "instant" });
+      if (el && !(__LIVE__ && this.held?.has(el))) el.scrollTo?.({ left: x, top: y, behavior: "instant" });
     }
   }
 
@@ -1380,7 +1411,7 @@ export class DcastRenderer {
   /** The recorded pressed element (`k` "d"/"u") or hover chain of `p`. In live control the viewer's
    *  own pointer shows them. */
   #setPointerState(p: PtrPayload, active: boolean): void {
-    if (this.#localPointer) return;
+    if (__LIVE__ && this.#localPointer) return;
     if (!active) this.#setState("hover", p.hover!.map((id) => this.#nodeMap.get(id) as Element).filter((n) => n?.nodeType === 1));
     else this.#setState("active", this.#chain(p.k === "d" ? p.id : null));
   }
@@ -1438,17 +1469,9 @@ export class DcastRenderer {
     this.#stateEls.set(token, els);
   }
 
-  /** The viewer's own pointer (live control) is over `n`, a button down or not: the same state a
-   *  recorded pointer sets, so `:hover` and `:active` follow it at once. */
-  pointer(n: Node | null, down: boolean): void {
-    const c = this.#chain(0, n);
-    this.#setState("hover", c);
-    this.#setState("active", down ? c : []);
-  }
-
   #applySelection(sel: SelPayload): void {
     // The viewer's own selection is shown in live control; the recorded one would steal it.
-    if (this.#localPointer) return;
+    if (__LIVE__ && this.#localPointer) return;
     const doc = this.getDoc();
     if (!doc) return;
     const anchor = this.#nodeMap.get(sel.aId);
@@ -1592,7 +1615,7 @@ export class DcastRenderer {
    *  every byte: the loads settle at once. */
   gate(): void {
     const d = this.getDoc();
-    let hold = !!d && !!this.#tracker?.holds(d);
+    let hold = __LIVE__ && !!d && !!this.#tracker?.holds(d);
     if (!hold && d?.fonts && this.#gateFor !== d) {
       hold = true;
       const load = (this.#gateLoad ??= Promise.allSettled([...d.fonts].map((f) => f.load())).then(() => {
@@ -1604,7 +1627,10 @@ export class DcastRenderer {
       }));
     }
     this.gated = hold;
-    this.iframe.style.visibility = hold ? "hidden" : "";
+    if (!hold && this.onScreen !== this.iframe) {
+      this.onScreen.remove();
+      (this.onScreen = this.iframe).style.visibility = "";
+    }
   }
 
   /** The scrollbar rules reach into shadow trees too (a document's rules do not). */
@@ -1623,7 +1649,7 @@ export class DcastRenderer {
   // its `tracker` records such writes and does them again on arrival (see live-assets.ts).
 
   #track(target: object, write: () => void, again?: () => void, sheet?: object): void {
-    if (this.#tracker) this.#tracker.track(target, write, again, sheet);
+    if (__LIVE__ && this.#tracker) this.#tracker.track(target, write, again, sheet);
     else write();
   }
 
@@ -1641,7 +1667,7 @@ export class DcastRenderer {
     if (h === null) return sanitizeCss(v, this.#resolveUrl);
     const text = this.#cssTexts.get(h);
     if (text !== undefined) return sanitizeCss(text, this.#resolveUrl);
-    this.#tracker?.miss(h, true);
+    if (__LIVE__) this.#tracker?.miss(h, true);
   }
 
   /** A top-document sheet by its id, with its text set from its recorded value. */
@@ -1674,7 +1700,7 @@ export class DcastRenderer {
 
   #setAttr(el: Element, tag: string, name: string, v: string): void {
     const write = (): void => setElementAttr(el, tag, name, v, this.#resolveUrl);
-    if (this.#tracker && v.includes("dcast://a/")) this.#track(this.#tracker.key(el, name), write);
+    if (__LIVE__ && this.#tracker && v.includes("dcast://a/")) this.#track(this.#tracker.key(el, name), write);
     else write();
   }
 

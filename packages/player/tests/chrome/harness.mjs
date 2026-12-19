@@ -40,8 +40,8 @@ export function makeDoc(frame, events = [], durationMs = 3000) {
 }
 
 /**
- * Runs `body` (the source of an async function body with `p` = player, `f` = replay iframe,
- * `d` = its document, `w` = its window, `r` = result object) and returns `{result, requests}`.
+ * Runs `body` (the source of an async function body with `p` = player, `f` = the current replay
+ * iframe, `d` = its document, `w` = its window (looked up at each use), `r` = result object) and returns `{result, requests}`.
  * No virtual time (it doesn't wait for off-thread image decodes): the page holds its load event
  * on /hold until it has posted its result to /done, and Chrome dumps/screenshots after load.
  * `png` also writes a screenshot of the page after the script finished.
@@ -53,7 +53,9 @@ export async function run({ file, body, png, size = [800, 500], pre = "" }) {
 <script>${fs.readFileSync(PLAYER, "utf8").replace(/<\/script/g, "<\\/script")}</script><script>${pre}
 (async()=>{const r={};try{const b=new Uint8Array(await (await fetch("/file.dcast")).arrayBuffer());
 const p=await window.domcast.createPlayer(document.getElementById("m"),{src:b});
-const f=document.querySelector("#m iframe"),d=f.contentDocument,w=f.contentWindow;
+// f/d/w: the current replay iframe, its document and window (a rebuild from a keyframe is a new
+// document in a new iframe, shown when its gate opens).
+const cur=()=>[...document.querySelectorAll("#m iframe")].pop();Object.defineProperties(window,{f:{get:cur,configurable:true},d:{get:()=>cur().contentDocument,configurable:true},w:{get:()=>cur().contentWindow,configurable:true}});
 ${body}
 }catch(e){r.error=String(e&&e.message||e);}await fetch("/done",{method:"POST",body:JSON.stringify(r)});})();
 </script><img src="/hold" style="display:none">`;

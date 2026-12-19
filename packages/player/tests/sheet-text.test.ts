@@ -75,7 +75,7 @@ describe("stylesheet text as text/css assets", () => {
     return el;
   };
   const html = (el: HTMLElement): string => {
-    const d = el.querySelector("iframe")!.contentDocument!;
+    const d = el.querySelector("iframe:last-of-type")!.contentDocument!;
     const rules = [...d.querySelectorAll("style")].map((s) => [...(s.sheet?.cssRules ?? [])].map((r) => r.cssText).join(" "));
     return d.documentElement.outerHTML + "\n" + rules.join("\n");
   };
@@ -208,7 +208,7 @@ describe("stylesheet text as text/css assets", () => {
     const tracker = new LateAssets(decoded.assetUrls);
     const el = mount();
     await mountPlayer(el, { src: doc, tracker }, decoded);
-    const styleText = () => el.querySelector("iframe")!.contentDocument!.querySelector("style:not([data-dc-base])")!.textContent;
+    const styleText = () => el.querySelector("iframe:last-of-type")!.contentDocument!.querySelector("style:not([data-dc-base])")!.textContent;
     expect(styleText()).toBe("");
     // The stylesheet lands first; its font is still on the way.
     decoded.cssTexts!.set(cssHash, `@font-face{font-family:X;src:url(dcast://a/${font})}h1{font-family:X}`);

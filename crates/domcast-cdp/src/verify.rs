@@ -82,7 +82,8 @@ const STATE_JS: &str = r#"async (samples, dur) => {
   const p = window.__domcastPlayer;
   let byId = () => null;
   const off = p.onFrame((_ms, ctx) => { byId = ctx.byId; });
-  const f = document.querySelector('iframe');
+  // The newest replay document: a new one is built in its own iframe (shown when its gate opens).
+  const F = () => [...document.querySelectorAll('iframe')].pop();
   const dom = () => {
     const out = [];
     const walk = (n) => {
@@ -97,13 +98,13 @@ const STATE_JS: &str = r#"async (samples, dur) => {
       } else if (n.nodeType === 3) out.push(n.nodeValue);
       for (const c of n.childNodes) walk(c);
     };
-    walk(f.contentDocument);
+    walk(F().contentDocument);
     // Pixel images get a blob URL per decode, so URLs compare as "blob:" (which frame shows is
     // the tile pixel check's job).
     return out.join('\n').replace(/blob:[^"')\s]*/g, 'blob:');
   };
   const read = (s) => {
-    const w = f.contentWindow, bad = [];
+    const w = F().contentWindow, bad = [];
     const near = (a, b) => Math.abs(a - b) <= 1;
     if (!near(w.scrollX, s.scroll[0]) || !near(w.scrollY, s.scroll[1]))
       bad.push(`window scroll ${w.scrollX},${w.scrollY} != recorded ${s.scroll[0]},${s.scroll[1]}`);
@@ -120,7 +121,7 @@ const STATE_JS: &str = r#"async (samples, dur) => {
     }
     // Every content-visibility: auto element needs its recorded box: without it the replay's
     // layout depends on what the viewer renders (older recordings: record again).
-    const d = f.contentDocument, cv = [...d.querySelectorAll('*')].filter((e) => w.getComputedStyle(e).contentVisibility === 'auto').length;
+    const d = F().contentDocument, cv = [...d.querySelectorAll('*')].filter((e) => w.getComputedStyle(e).contentVisibility === 'auto').length;
     if (cv > s.sizes.length) bad.push(`${cv - s.sizes.length} content-visibility: auto element(s) without a recorded box (recorded before sizes were recorded? record again)`);
     return { bad, dom: dom() };
   };
