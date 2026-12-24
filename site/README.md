@@ -42,13 +42,8 @@ The main site (Next.js) must not be affected, so:
   `/domcast/` (allowed: `https://utkarshkanwat.com/` and `https://github.com/ukanwat/domcast`), and on service
   workers, cookies or unprefixed storage keys.
 
-The rewrite this expects on the main site (`next.config.js`), with this build deployed as its own static site
-(for example Cloudflare Pages with output directory `site/dist`):
+## Deploying
 
-```js
-async rewrites() {
-  return [{ source: "/domcast/:path*", destination: "https://<domcast-pages-host>/domcast/:path*" }];
-}
-```
-
-Nothing here is deployed automatically.
+A push to `main` that touches `site/` runs `.github/workflows/site.yml`, which builds the site and publishes
+`dist/domcast` to GitHub Pages at `ukanwat.github.io/domcast/`. The main site's `next.config.ts` rewrites
+`/domcast` and `/domcast/*` there, keeps the trailing slash under `/domcast/`, and adds it to pages requested without one.
