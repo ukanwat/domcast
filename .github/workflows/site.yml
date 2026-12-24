@@ -1,5 +1,5 @@
 # Builds site/ and publishes it to GitHub Pages (ukanwat.github.io/domcast/).
-# utkarshkanwat.com/domcast/ is a rewrite to that URL.
+# utkarshkanwat.com/domcast/ redirects there.
 name: site
 
 on:

@@ -25,7 +25,7 @@ version = "1.0.1"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/ukanwat/domcast"
-homepage = "https://utkarshkanwat.com/domcast"
+homepage = "https://ukanwat.github.io/domcast/"
 authors = ["Utkarsh Kanwat"]
 
 [workspace.dependencies]

@@ -1,7 +1,7 @@
 # site
 
 The domcast landing page and docs, built with Astro + Starlight into a static folder. It's served at
-`utkarshkanwat.com/domcast/` through a rewrite from the main site, so the build is self-contained
+`ukanwat.github.io/domcast/` (`utkarshkanwat.com/domcast` redirects there), so the build is self-contained
 under `/domcast/`.
 
 ```sh
@@ -29,15 +29,15 @@ pnpm preview          # scripts/serve-rewrite.mjs: /domcast/* → dist, anything
 
 ## Staying inside /domcast/
 
-The main site (Next.js) must not be affected, so:
+Other sites can share the origin, so:
 
 - `base: "/domcast"` and `outDir: "dist/domcast"`: every URL starts with `/domcast/` and every file sits at that
   path, including `_astro/` (JS, CSS, self-hosted fonts), `pagefind/` (search index) and the sitemap. `dist/`
   contains nothing but `domcast/`.
 - No service worker, no cookies. Browser storage keys are prefixed `domcast:` (`domcast:theme`,
-  `domcast:sidebar-state`), because storage is shared with the main site's origin.
+  `domcast:sidebar-state`), because storage is shared across the origin.
 - Fonts are bundled from `@fontsource-variable/*`; nothing is fetched from another origin at runtime.
-- Canonical URLs and the sitemap point to `https://utkarshkanwat.com/domcast/...`.
+- Canonical URLs and the sitemap point to `https://ukanwat.github.io/domcast/...`.
 - `check-isolation.mjs` runs after every build and fails on any root-absolute path or external URL outside
   `/domcast/` (allowed: `https://utkarshkanwat.com/` and `https://github.com/ukanwat/domcast`), and on service
   workers, cookies or unprefixed storage keys.
@@ -45,5 +45,5 @@ The main site (Next.js) must not be affected, so:
 ## Deploying
 
 A push to `main` that touches `site/` runs `.github/workflows/site.yml`, which builds the site and publishes
-`dist/domcast` to GitHub Pages at `ukanwat.github.io/domcast/`. The main site's `next.config.ts` rewrites
-`/domcast` and `/domcast/*` there, keeps the trailing slash under `/domcast/`, and adds it to pages requested without one.
+`dist/domcast` to GitHub Pages at `ukanwat.github.io/domcast/`. `utkarshkanwat.com/domcast`
+and everything under it redirect there (static rules in the main site's `public/_redirects`).

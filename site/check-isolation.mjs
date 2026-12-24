@@ -1,5 +1,5 @@
-// Fails the build if anything in dist/ could reach outside /domcast/ on utkarshkanwat.com.
-// The site is mounted into his main site by a rewrite (/domcast/* -> this build), so every
+// Fails the build if anything in dist/ could reach outside /domcast/ on ukanwat.github.io.
+// Other sites can share that origin, so every
 // page, asset, font, script and search index must be addressed under /domcast/.
 //
 // Checks every built .html/.css/.js/.mjs/.json/.xml/.txt/.webmanifest file for:
@@ -15,9 +15,9 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const dist = path.join(here, "dist");
 const BASE = "/domcast/";
 const ALLOWED_URLS = [
-  "https://utkarshkanwat.com/", // his main site, and canonical URLs under /domcast/
+  "https://utkarshkanwat.com/", // the author link
   "https://github.com/ukanwat/domcast",
-  "https://ukanwat.github.io/domcast/", // this same site's Pages origin (recordings fetched from it on the main domain)
+  "https://ukanwat.github.io/domcast/", // this site: canonical URLs and its files
 ];
 // Outbound citations on the landing page (plain <a href> links a reader follows; never fetched).
 const CITATIONS = [
