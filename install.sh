@@ -11,6 +11,8 @@ say() { printf '%s\n' "$*" >&2; }
 die() { say "domcast install: $*"; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || die "needs $1"; }
 need curl; need tar; need uname
+# A dead download mirror should cost seconds, not minutes: give up on a connect quickly and try again.
+CURL_OPTS="--connect-timeout 8 --retry 3 --retry-delay 1"
 
 case "$(uname -s)" in
   Darwin) os=macos ;;
@@ -34,7 +36,7 @@ fi
 
 tag="${DOMCAST_VERSION:-}"
 if [ -z "$tag" ]; then
-  tag=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$repo/releases/latest" | sed 's#.*/tag/##')
+  tag=$(curl $CURL_OPTS -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$repo/releases/latest" | sed 's#.*/tag/##')
   [ -n "$tag" ] || die "couldn't find the latest release"
 fi
 
@@ -44,8 +46,8 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 say "Downloading $name"
-curl -fsSL "$base/$name.tar.gz" -o "$tmp/$name.tar.gz" || die "download failed: $base/$name.tar.gz"
-curl -fsSL "$base/SHA256SUMS" -o "$tmp/SHA256SUMS" || die "couldn't fetch SHA256SUMS"
+curl $CURL_OPTS -fsSL "$base/$name.tar.gz" -o "$tmp/$name.tar.gz" || die "download failed: $base/$name.tar.gz"
+curl $CURL_OPTS -fsSL "$base/SHA256SUMS" -o "$tmp/SHA256SUMS" || die "couldn't fetch SHA256SUMS"
 
 want=$(grep " $name.tar.gz\$" "$tmp/SHA256SUMS" | cut -d' ' -f1)
 [ -n "$want" ] || die "$name.tar.gz is not in SHA256SUMS"
