@@ -26,6 +26,9 @@ Opt-in harnesses (network or long): `DOMCAST_LIVE_SITES=1 cargo test -p domcast-
 - The site's CLI pages and format page are generated: after changing the CLI or SCHEMA.md, run
   `python3 site/scripts/gen-docs.py` (with a release build at `target/release/domcast`);
   `python3 site/scripts/gen-docs.py --check` fails if they're out of date.
+- The CLI embeds a copy of `skills/domcast` (a published crate can only read its own folder). After
+  editing the skill: `rm -r crates/domcast-cli/assets/skill && cp -R skills/domcast
+  crates/domcast-cli/assets/skill`; the `packaged_files` test fails if they differ.
 - Any size or speed you write down is measured on the commit it ships with.
 
 ## Rust toolchain and WebAssembly
