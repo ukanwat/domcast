@@ -1,7 +1,9 @@
 <p align="center">
   <a href="https://utkarshkanwat.com/domcast/">
-    <img src="docs/readme/wordmark-light.svg#gh-light-mode-only" alt="domcast" height="60">
-    <img src="docs/readme/wordmark-dark.svg#gh-dark-mode-only" alt="domcast" height="60">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/readme/wordmark-dark.svg">
+      <img src="docs/readme/wordmark-light.svg" alt="domcast" height="60">
+    </picture>
   </a>
 </p>
 
