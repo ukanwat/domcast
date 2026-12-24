@@ -21,7 +21,7 @@ codegen-units = 1
 panic = "abort"
 
 [workspace.package]
-version = "1.0.1"
+version = "1.0.2"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/ukanwat/domcast"
@@ -30,12 +30,12 @@ authors = ["Utkarsh Kanwat"]
 
 [workspace.dependencies]
 # Our own crates are one program split up: they only work with each other's exact version.
-domcast-format = { version = "=1.0.1", path = "crates/domcast-format" }
-domcast-opt = { version = "=1.0.1", path = "crates/domcast-opt" }
-domcast-tiles = { version = "=1.0.1", path = "crates/domcast-tiles", default-features = false }
-domcast-cdp = { version = "=1.0.1", path = "crates/domcast-cdp", default-features = false }
-domcast-stream = { version = "=1.0.1", path = "crates/domcast-stream" }
-domcast-viewer = { version = "=1.0.1", path = "crates/domcast-viewer" }
+domcast-format = { version = "=1.0.2", path = "crates/domcast-format" }
+domcast-opt = { version = "=1.0.2", path = "crates/domcast-opt" }
+domcast-tiles = { version = "=1.0.2", path = "crates/domcast-tiles", default-features = false }
+domcast-cdp = { version = "=1.0.2", path = "crates/domcast-cdp", default-features = false }
+domcast-stream = { version = "=1.0.2", path = "crates/domcast-stream" }
+domcast-viewer = { version = "=1.0.2", path = "crates/domcast-viewer" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["unbounded_depth"] }
 serde_stacker = "0.1"

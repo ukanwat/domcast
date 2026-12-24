@@ -1,13 +1,13 @@
 ; UNTESTED: never built or run on Windows. Unsigned per-user installer for domcast
 ; that registers .dcast -> `domcast.exe play "%1"`.
 ;
-; Build (on Windows, NSIS 3.x):  makensis /DVERSION=1.0.1 /DEXE=path\to\domcast.exe installer.nsi
+; Build (on Windows, NSIS 3.x):  makensis /DVERSION=1.0.2 /DEXE=path\to\domcast.exe installer.nsi
 ; Needs the Microsoft Edge WebView2 Runtime (preinstalled on Windows 11 and current
 ; Windows 10); the viewer fails to open a window without it, so the installer checks.
 
 Unicode true
 !ifndef VERSION
-  !define VERSION "1.0.1"
+  !define VERSION "1.0.2"
 !endif
 !ifndef EXE
   !define EXE "..\..\target\release\domcast.exe"

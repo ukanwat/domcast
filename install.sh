@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs the domcast binary from the latest GitHub release.
 #   curl -fsSL https://ukanwat.github.io/domcast/install.sh | sh
-# Options (env): DOMCAST_VERSION=v1.0.1  DOMCAST_INSTALL_DIR=/usr/local/bin  DOMCAST_NOVIEWER=1
+# Options (env): DOMCAST_VERSION=v1.0.2  DOMCAST_INSTALL_DIR=/usr/local/bin  DOMCAST_NOVIEWER=1
 set -eu
 
 repo="ukanwat/domcast"

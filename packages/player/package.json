@@ -1,6 +1,6 @@
 {
   "name": "@domcast/player",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Zero-dependency, zero-trust headless browser player and <domcast-player> web component for .dcast v1 recordings.",
   "repository": {
     "type": "git",
