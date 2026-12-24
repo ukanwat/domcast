@@ -63,6 +63,8 @@ if (!wasmOpt) console.warn("@domcast/engine build: wasm-opt not found; shipping 
 
 rmSync(dist, { recursive: true, force: true });
 mkdirSync(dist, { recursive: true });
+// The wasm contains third-party crates: the published package carries their licences.
+copyFileSync(join(repo, "THIRD_PARTY_NOTICES.md"), join(pkgDir, "THIRD_PARTY_NOTICES.md"));
 // Keep build-machine paths out of the shipped binary.
 const rustflags = [
   process.env.RUSTFLAGS || "",

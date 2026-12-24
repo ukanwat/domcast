@@ -19,3 +19,6 @@
 !packages/core/tests/fixtures/*.dcast
 !packages/player/tests/fixtures/*.dcast
 !site/public/rec/agent-run.mp4
+
+# copied from the root by the package builds
+/packages/*/THIRD_PARTY_NOTICES.md

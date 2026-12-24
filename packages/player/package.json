@@ -2,6 +2,13 @@
   "name": "@domcast/player",
   "version": "1.0.1",
   "description": "Zero-dependency, zero-trust headless browser player and <domcast-player> web component for .dcast v1 recordings.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ukanwat/domcast.git",
+    "directory": "packages/player"
+  },
+  "homepage": "https://ukanwat.github.io/domcast/",
+  "author": "Utkarsh Kanwat",
   "type": "module",
   "license": "MIT",
   "main": "./dist/index.js",
@@ -33,7 +40,13 @@
   "files": [
     "dist"
   ],
-  "sideEffects": false,
+  "publishConfig": {
+    "access": "public"
+  },
+  "sideEffects": [
+    "./dist/element.js",
+    "./dist/*.min.js"
+  ],
   "scripts": {
     "build": "node scripts/build.mjs",
     "typecheck": "tsc --noEmit",

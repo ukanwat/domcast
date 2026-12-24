@@ -2,6 +2,13 @@
   "name": "@domcast/engine",
   "version": "1.0.1",
   "description": "domcast's CDP recording engine (the CLI's recorder) compiled to WebAssembly, driven through any JS CDP transport: Playwright CDPSession, chrome.debugger.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ukanwat/domcast.git",
+    "directory": "packages/engine"
+  },
+  "homepage": "https://ukanwat.github.io/domcast/",
+  "author": "Utkarsh Kanwat",
   "type": "module",
   "license": "MIT",
   "types": "./lib/index.d.ts",
@@ -16,8 +23,12 @@
   "files": [
     "lib",
     "dist/*.js",
-    "dist/*.wasm"
+    "dist/*.wasm",
+    "THIRD_PARTY_NOTICES.md"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "sideEffects": false,
   "scripts": {
     "build": "node scripts/build.mjs",

@@ -2,6 +2,13 @@
   "name": "@domcast/react",
   "version": "1.0.1",
   "description": "React hooks and <DomcastPlayer> component wrapping @domcast/player.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ukanwat/domcast.git",
+    "directory": "packages/react"
+  },
+  "homepage": "https://ukanwat.github.io/domcast/",
+  "author": "Utkarsh Kanwat",
   "type": "module",
   "license": "MIT",
   "main": "./dist/index.cjs",
@@ -17,6 +24,9 @@
   "files": [
     "dist"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "sideEffects": false,
   "scripts": {
     "build": "node scripts/build.mjs",

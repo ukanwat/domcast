@@ -2,6 +2,13 @@
   "name": "@domcast/remotion",
   "version": "1.0.1",
   "description": "Remotion adapter for @domcast/player with deterministic frame seeking and delayRender/fonts.ready synchronization.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ukanwat/domcast.git",
+    "directory": "packages/remotion"
+  },
+  "homepage": "https://ukanwat.github.io/domcast/",
+  "author": "Utkarsh Kanwat",
   "type": "module",
   "license": "MIT",
   "main": "./dist/index.cjs",
@@ -17,6 +24,9 @@
   "files": [
     "dist"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "sideEffects": false,
   "scripts": {
     "build": "node scripts/build.mjs",

@@ -71,6 +71,8 @@ if (!wasmOpt) console.warn("@domcast/core build: wasm-opt not found; shipping un
 // 2. Build each module: cargo -> wasm-bindgen (web target) -> wasm-opt -Oz.
 rmSync(dist, { recursive: true, force: true });
 mkdirSync(dist, { recursive: true });
+// The wasm contains third-party crates: the published package carries their licences.
+copyFileSync(join(repo, "THIRD_PARTY_NOTICES.md"), join(pkgDir, "THIRD_PARTY_NOTICES.md"));
 // Keep build-machine paths out of the shipped binary.
 const rustflags = [
   process.env.RUSTFLAGS || "",

@@ -2,6 +2,13 @@
   "name": "@domcast/core",
   "version": "1.0.1",
   "description": "domcast's Rust toolchain compiled to WebAssembly: decode, inspect, search, diff, patch, redact, edit, concat, verify and optimise .dcast recordings in Node and browsers.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ukanwat/domcast.git",
+    "directory": "packages/core"
+  },
+  "homepage": "https://ukanwat.github.io/domcast/",
+  "author": "Utkarsh Kanwat",
   "type": "module",
   "license": "MIT",
   "types": "./lib/index.d.ts",
@@ -20,8 +27,12 @@
   "files": [
     "lib",
     "dist/*.js",
-    "dist/*.wasm"
+    "dist/*.wasm",
+    "THIRD_PARTY_NOTICES.md"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "sideEffects": false,
   "scripts": {
     "build": "node scripts/build.mjs",
