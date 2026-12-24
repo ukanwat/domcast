@@ -122,9 +122,17 @@ fn opt_keeps_the_input_when_nothing_shrinks_it() {
 }
 
 #[test]
-fn opt_packs_a_data_url_repeated_across_keyframes_and_replays_the_same() {
-    // The same image inline in every keyframe: gzip's 32 KB window can't see across them.
+fn opt_packs_a_data_url_used_in_two_attributes_and_replays_the_same() {
+    // The same image inline as an `src` and a `poster`: the timeline stores a value once per
+    // attribute (repeats across keyframes cost nothing), and gzip's 32 KB window can't see across
+    // the two.
     let url = png_data_url();
+    let page = |url: &str, text: &str| {
+        let DomNode::Element { id, tag, attrs, mut children, ns } = page(url, text) else { panic!() };
+        let [DomNode::Element { children: html, .. }] = &mut children[..] else { panic!() };
+        html.push(el(6, "video", &[("poster", url)], vec![]));
+        DomNode::Element { id, tag, attrs, children, ns }
+    };
     let mut events = vec![kf(0, page(&url, "t0"))];
     for i in 1..6u64 {
         events.push(txt(i * 5000 - 10, 5, &format!("t{i}")));

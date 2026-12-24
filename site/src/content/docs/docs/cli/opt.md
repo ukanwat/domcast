@@ -44,7 +44,7 @@ Options:
           Explicit path to domcast TOML config file
       --webp-quality <WEBP_QUALITY>
           WebP quality hint (0..=100)
-          Write recordings with the timeline as plain gzipped JSON, which players and tools before 1.1 read too (bigger files)
+          Write timelines as plain gzipped JSON, for players and tools before 1.1
       --keyframe-every <KEYFRAME_EVERY>
           Periodic keyframe interval (e.g. 5s; 0 disables)
       --strip-provenance

@@ -67,7 +67,7 @@ struct Cli {
     #[arg(long, global = true)]
     config: Option<PathBuf>,
 
-    /// Write recordings with the timeline as plain gzipped JSON, which players and tools before 1.1 read too (bigger files)
+    /// Write timelines as plain gzipped JSON, for players and tools before 1.1
     #[arg(long, global = true)]
     json_timeline: bool,
 

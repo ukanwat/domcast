@@ -7,7 +7,7 @@
 //!
 //! Writers keep `data:` URLs inline (they are self-contained, `domcast_format::urls`): per-asset
 //! gzip loses the context many small images share in one stylesheet. `opt` packs them as assets
-//! only when that makes the file smaller (e.g. an image repeated across keyframes).
+//! only when that makes the file smaller (e.g. an image used in several attributes).
 
 use domcast_format::{
     DcastEvent, DomNode, ElementIndex, EventPayload, FrameSnapshot, SheetTexts, UrlAttr, format_srcset, map_css_urls,

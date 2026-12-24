@@ -168,8 +168,11 @@ fn float32(s: &[u8]) -> Option<f32> {
     ((1e-3..1e9).contains(&x.abs()) && s.contains('.') && f64::from(f) == x && x.to_string() == s).then_some(f)
 }
 
+/// A node's id, tag, other parts, and whole text.
+type Node<'v, 'a> = (i64, &'a [u8], &'v [Json<'a>], &'a [u8]);
+
 /// A DOM node as the JSON has it: `[id, tag, ...]`.
-fn as_node<'v, 'a>(v: &'v Json<'a>) -> Option<(i64, &'a [u8], &'v [Json<'a>], &'a [u8])> {
+fn as_node<'v, 'a>(v: &'v Json<'a>) -> Option<Node<'v, 'a>> {
     let Json::Arr(a, text) = v else { return None };
     let [Json::Num(id), Json::Str(tag), rest @ ..] = a.as_slice() else { return None };
     match fixed(id)? {
@@ -183,13 +186,16 @@ fn as_node<'v, 'a>(v: &'v Json<'a>) -> Option<(i64, &'a [u8], &'v [Json<'a>], &'
 #[derive(Default)]
 struct EncCtx<'a> { cols: [Option<usize>; 10], strings: HashMap<&'a [u8], u64>, num: [i64; 7] }
 
+/// An element head: its tag, and each part's kind and names.
+type HeadKey<'a> = (&'a [u8], Vec<(u64, Vec<&'a [u8]>)>);
+
 #[derive(Default)]
 struct Encoder<'a> {
     cols: Vec<Vec<u8>>,
     index: HashMap<Vec<u8>, usize>,
     ctx: Vec<EncCtx<'a>>,
     shapes: HashMap<Vec<&'a [u8]>, u64>,
-    heads: HashMap<(&'a [u8], Vec<(u64, Vec<&'a [u8]>)>), u64>,
+    heads: HashMap<HeadKey<'a>, u64>,
     /// Each node's JSON when last written, and the last id inside it.
     nodes: HashMap<i64, (&'a [u8], i64)>,
     last_id: i64,
@@ -409,7 +415,7 @@ fn on_stack<T>(f: impl FnOnce() -> T) -> T {
 #[derive(Default)]
 struct DecCtx { cols: [Option<usize>; 10], strings: Vec<Text>, num: [i64; 7] }
 
-/// Where a string's text lies: in the output, or (a name in a dictionary) in `names`.
+/// Where a text already written lies in the output.
 #[derive(Clone, Copy)]
 struct Text { start: usize, end: usize }
 
