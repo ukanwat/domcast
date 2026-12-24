@@ -79,6 +79,9 @@ kill $chrome_pid 2>/dev/null || true
 "$domcast" patch "$out/pricing-tour.dcast" -o "$out/pricing-tour.patched.dcast" --force --json \
   --replace "Ships, tides and people are free.=Patched after recording: this line was never on the page." >/dev/null
 
+# And the same tour with its prices in dollars.
+"$domcast" patch "$out/pricing-tour.dcast" -o "$out/pricing-tour.usd.dcast" --force --json --replace '€=$' >/dev/null
+
 changes() { # changes <a> <b> <name> [time]: what differs in the page's body, for the page to draw on the replay of b
   "$domcast" diff "$out/$1.dcast" "$out/$2.dcast" --at-a "${4:-0s}" --at-b "${4:-0s}" --json | node -e '
     const d = JSON.parse(require("fs").readFileSync(0));
@@ -142,7 +145,7 @@ done
 "$domcast" inspect "$out/agent-run.dcast" --json >"$out/agent-run.inspect.json"
 "$domcast" export "$out/agent-run.dcast" --at 7.5s -o "$out/agent-run.frozen.html" --force --json >/dev/null
 (cd "$out" && "$domcast" verify agent-run.dcast --browser --player "$assets/player.min.js" >agent-run.verify.txt 2>&1)  # names the file, not this machine's path
-for f in harbour pricing-tour pricing-tour.patched release.mock release.patched signup-form.redacted docs-v4; do "$domcast" inspect "$out/$f.dcast" >"$out/$f.inspect.txt"; done  # "view source" links
+for f in harbour pricing-tour pricing-tour.patched release release.mock release.patched signup-form.redacted docs-v4; do "$domcast" inspect "$out/$f.dcast" >"$out/$f.inspect.txt"; done  # "view source" links
 wait $mp4; wait $gif
 
 # Every shipped file replays cleanly with the player the site ships (three at a time).

@@ -1,9 +1,11 @@
 // Landing page behaviour. Every replay is a <domcast-player> playing a real
 // file under rec/ (made by recordings/make.sh); the studio add-on draws the pointer.
-// - the hero: show.ts plays the chapters in the laptop frame, one after another;
+// - the hero: hero.ts, one recording to select, search, edit and read as text;
+// - what it's for: jobs.ts, one real recording per job;
 // - each section card: its tab bar switches what the window shows (a moment of a recording,
 //   another file, a diff drawn on the page, or a text pane).
-import { mountShow } from "./show";
+import { mountHero } from "./hero";
+import { mountJobs } from "./jobs";
 import { rectOf } from "./ops";
 import { mountDemo } from "./demo";
 import { mountDuo } from "./live";
@@ -39,7 +41,8 @@ for (const box of $$("[data-copy]")) {
 const nav = document.querySelector(".nav")!;
 addEventListener("scroll", () => nav.classList.toggle("scrolled", scrollY > 8), { passive: true });
 
-mountShow(document.getElementById("show")!);
+void mountHero(document.getElementById("hero")!, base);
+mountJobs(document.getElementById("jobs")!, base);
 mountDemo(document.getElementById("demo")!, base);
 mountDuo(document.querySelector<HTMLElement>("[data-duo]")!);
 

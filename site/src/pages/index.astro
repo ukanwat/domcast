@@ -6,6 +6,7 @@ import { gunzipSync } from "node:zlib";
 import path from "node:path";
 import { fingerprint } from "../../scripts/fingerprint.mjs";
 import "../styles/landing.css";
+import "../styles/launch.css";
 
 const base = import.meta.env.BASE_URL; // "/domcast/"
 const canonical = new URL(base, Astro.site).href;
@@ -66,17 +67,25 @@ const edits = [
     cmd: `domcast diff docs-v3.dcast docs-v4.dcast` },
 ];
 
-// The hero's chapters (show.ts): one job each, a real recording, and the turn it ends on.
-const chapters = [
-  { id: "agent", tab: "Agent run", file: "agent-run.dcast" },
-  { id: "demo", tab: "Product demo", file: "release.dcast",
-    turn: { file: "release.patched.dcast", at: "end" } },
-  { id: "share", tab: "Share safely", file: "signup-form.dcast",
-    turn: { file: "signup-form.redacted.dcast", at: "end" } },
-  { id: "diff", tab: "What changed", file: "docs-v3.dcast",
-    turn: { file: "docs-v4.dcast", at: "start", diff: "docs-v3-v4.json" } },
-];
+// The hero's "As text" drawer, the bug report's steps and the agent's log are read from the files.
+const lines = (f: string) => [...readFileSync(path.join(rec, f), "utf8").matchAll(/^ {2}@([\d.]+)s (.*)$/gm)].map((m) => ({ ms: Math.round(Number(m[1]) * 1000), text: m[2] }));
+const heroLines = lines("release.inspect.txt").filter((l) => l.text.startsWith("["));
+const clicks = (f: string) => (decode(f).doc.events as [number, string, { k?: string; loc?: { name?: string; text?: string } }][])
+  .filter((e) => e[1] === "ptr" && e[2].k === "c").map((e) => ({ ms: Math.round(e[0]), name: e[2].loc?.name || e[2].loc?.text || "" }));
+const bugSteps = clicks("release.dcast").filter((c) => c.ms < 7000);
+if (bugSteps.map((c) => c.name).join() !== "Aldis,Settle clashes") throw new Error("rec/release changed: rewrite the bug report");
+const agentLog = lines("agent-run.inspect.txt").map((l) => ({ ms: l.ms, text: l.text.replace(/^http:\/\/[^/]+(\S*).*$/, "open $1").replace(/^\[n\d+\].*"(.+)" \(.*$/, 'click "$1"').replace(/^(\w+) (.+)$/, (all, w, rest) => (w === "open" || w === "click" ? all : `mark ${rest}`)) })).sort((a, b) => a.ms - b.ms);
+const at = (ms: number) => `0:${(ms / 1000).toFixed(1).padStart(4, "0")}`;
 
+// What it's for: one job per tab, each on a real recording (jobs.ts).
+const jobs = [
+  { id: "agent", name: "Agent runs you can audit", cmd: "domcast inspect agent-run.dcast" },
+  { id: "bug", name: "Bug reports with the real page", cmd: "domcast rec bug.dcast --cdp 9222" },
+  { id: "mock", name: "Features you mock before building", cmd: 'domcast patch release.dcast --insert ".insp@append=$(cat wind.html)"' },
+  { id: "demo", name: "Demos you patch when prices change", cmd: 'domcast patch pricing-tour.dcast --replace "€=$"' },
+  { id: "docs", name: "Docs that show the app working", cmd: '<domcast-player src="release.dcast">' },
+  { id: "share", name: "Sessions safe to share", cmd: 'domcast patch signup.dcast --redact-regex "Jane Doe"' },
+];
 
 const faq = [
   ["Why not rrweb or another session-replay tool?", `rrweb runs a script inside the page and serialises the DOM from JavaScript, which is the right design for recording your own users in production. domcast records from outside the page through Chrome's DevTools protocol, so it works on any site with nothing added, and reads state from the engine (closed shadow roots, the bytes of loaded assets). It doesn't do production analytics.`],
@@ -120,38 +129,143 @@ const faq = [
 
     <main>
       <section class="hero">
-        <div class="hero-panel">
-          <span class="mode-pill"><i class="rec" aria-hidden="true"></i>introducing .dcast</span>
-          <h1>An open format for <em>recording the web.</em></h1>
-          <p class="serif-sub">A .dcast file holds a browser session's DOM, styles, assets and timing. Built in Rust, so it records, seeks and edits in milliseconds.</p>
-          <div class="hero-ctas">
-            <div class="install" data-copy={install}><span class="pr">$</span><code>{install}</code><button type="button" class="copy" aria-label="Copy install command" set:html={copyIcon} /></div>
-            <a class="pill-btn lg" href={repo}><Fragment set:html={ghIcon} />GitHub</a>
-          </div>
-          <p class="avail">MIT · no account, no server · records in Chromium, plays in any modern browser</p>
+        <span class="mode-pill"><i class="rec" aria-hidden="true"></i>introducing .dcast</span>
+        <h1>A recording that’s <span class="nb">still <em class="picked" data-t="the web page.">the web page.</em></span></h1>
+        <p class="serif-sub">.dcast is an open format that saves the page itself. Select the text below, search it, or type over it.</p>
+        <div class="hero-ctas">
+          <div class="install" data-copy={install}><span class="pr">$</span><code>{install}</code><button type="button" class="copy" aria-label="Copy install command" set:html={copyIcon} /></div>
+          <a class="pill-btn lg" href={repo}><Fragment set:html={ghIcon} />GitHub</a>
+        </div>
 
-          <div class="show" id="show" data-base={base} data-chapters={JSON.stringify(chapters)}>
-            <div class="laptop">
-              <div class="lid">
-                <div class="notch" aria-hidden="true"></div>
-                <div class="screen"><domcast-player studio="1.4" copy-mode></domcast-player></div>
-              </div>
-              <div class="base" aria-hidden="true"></div>
+        <div class="h-win" id="hero" data-src="rec/release.dcast">
+          <div class="h-bar">
+            <button type="button" class="h-play" data-h-play aria-label="Play" aria-pressed="false"><svg class="pl" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.5l9 5.5-9 5.5z" /></svg><svg class="pa" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 2.5h3v11h-3zm6 0h3v11h-3z" /></svg></button>
+            <div class="h-track"><div class="h-ticks" data-h-ticks aria-hidden="true"></div><input type="range" min="0" max="1" value="0" step="10" data-h-range aria-label="Position in the recording" /></div>
+            <span class="h-time" data-h-time>0:00 / 0:21</span>
+            <label class="h-search"><Fragment set:html={icon("search")} /><input type="search" placeholder="Search" aria-label="Search the recording" autocomplete="off" spellcheck="false" data-h-query /><span data-h-count></span></label>
+            <button type="button" class="h-btn" data-h-edit aria-pressed="false"><Fragment set:html={icon("text-cursor-input")} />Edit text</button>
+            <button type="button" class="h-btn" data-h-text aria-pressed="false"><Fragment set:html={icon("terminal")} />As text</button>
+          </div>
+          <div class="h-view" data-h-view>
+            <div class="h-pan" data-h-pan>
+              <domcast-player class="on" studio="cursor" copy-mode></domcast-player>
+              <domcast-player studio="cursor" copy-mode></domcast-player>
+              <div class="h-layer" data-h-layer></div>
             </div>
-            <div class="hero-under">
-              <div class="tabbar" role="tablist" aria-label="Example recordings">
-                {chapters.map((c, i) => <button role="tab" type="button" aria-selected={String(i === 0)} data-ch={c.id}>{c.tab}<i aria-hidden="true"></i></button>)}
-              </div>
-              <a class="dl" data-file href={`${base}rec/${chapters[0].file}`} download>↓ <span data-file-name>{chapters[0].file}</span></a>
+            <div class="h-drawer" data-h-drawer hidden>
+              <p>$ domcast inspect release.dcast</p>
+              {heroLines.map((l) => <button type="button" data-ms={l.ms}><b>@{(l.ms / 1000).toFixed(2)}s</b><span data-was={l.text}>{l.text}</span></button>)}
             </div>
+          </div>
+        </div>
+        <p class="h-under"><a data-h-file href={`${base}rec/release.dcast`} download>↓ <span>release.dcast</span></a><button type="button" data-h-reset hidden>undo the edits</button></p>
+        <p class="avail">MIT · written in Rust · no account, no server · records in Chromium, plays in any modern browser</p>
+      </section>
+
+      <section class="jobs" id="jobs">
+        <h2>What it’s for</h2>
+        <div class="jobs-in">
+          <div class="jobs-list" role="tablist" aria-label="What it’s for" aria-orientation="vertical">
+            {jobs.map((j, i) => <button role="tab" type="button" id={`job-${j.id}`} aria-controls={`stage-${j.id}`} aria-selected={String(i === 0)}><span>{j.name}</span><code>{j.cmd}</code></button>)}
+          </div>
+          <div class="jobs-stage">
+            <div role="tabpanel" data-job="agent" id="stage-agent" aria-labelledby="job-agent">
+              <div class="win"><div class="win-bar"><span class="dots"><i></i><i></i><i></i></span><span class="url">slackwater.example/docs</span></div>
+                <div class="screen"><domcast-player studio="cursor" copy-mode data-src="rec/agent-run.dcast"></domcast-player></div></div>
+              <div class="j-log">{agentLog.map((l) => <button type="button" data-ms={l.ms}><b>{at(l.ms)}</b>{l.text}</button>)}</div>
+            </div>
+            <div role="tabpanel" data-job="bug" id="stage-bug" aria-labelledby="job-bug" hidden>
+              <div class="j-issue">
+                <p class="j-state"><i></i>Open</p>
+                <h3>Ships run off the end of the board after Settle clashes</h3>
+                <div class="screen"><domcast-player studio="cursor" copy-mode data-src="rec/release.dcast" data-from="2400" data-to="8200"></domcast-player></div>
+                <div class="j-steps">{bugSteps.map((c, i) => <button type="button" data-ms={c.ms}><b>{at(c.ms)}</b>{i === 0 ? "drag" : "click"} “{c.name}”</button>)}<button type="button" data-ms="7000"><b>{at(7000)}</b>Halcyon Reach leaves at 04:00 Wed, past the edge</button></div>
+              </div>
+            </div>
+            <div role="tabpanel" data-job="mock" id="stage-mock" aria-labelledby="job-mock" hidden>
+              <div class="win"><div class="win-bar"><span class="dots"><i></i><i></i><i></i></span><span class="url">slackwater.example/app</span></div>
+                <div class="screen j-wipe from-right" data-wipe>
+                  <domcast-player data-src="rec/release.dcast" data-at="900"></domcast-player>
+                  <domcast-player class="over" data-src="rec/release.mock.dcast" data-at="900"></domcast-player>
+                  <i class="j-edge" aria-hidden="true"></i><input type="range" min="0" max="100" value="50" aria-label="Compare the recording with the mock" />
+                </div></div>
+              <p class="j-ends"><span>release.dcast</span><span>release.mock.dcast</span></p>
+            </div>
+            <div role="tabpanel" data-job="demo" id="stage-demo" aria-labelledby="job-demo" hidden>
+              <div class="win"><div class="win-bar"><span class="dots"><i></i><i></i><i></i></span><span class="url">slackwater.example/pricing</span></div>
+                <div class="screen j-wipe" data-wipe>
+                  <domcast-player data-src="rec/pricing-tour.dcast" data-at="900"></domcast-player>
+                  <domcast-player class="over" data-src="rec/pricing-tour.usd.dcast" data-at="900"></domcast-player>
+                  <i class="j-edge" aria-hidden="true"></i><input type="range" min="0" max="100" value="50" aria-label="Compare the recording with the patched file" />
+                </div></div>
+              <p class="j-ends"><span>pricing-tour.usd.dcast</span><span>pricing-tour.dcast</span></p>
+            </div>
+            <div role="tabpanel" data-job="docs" id="stage-docs" aria-labelledby="job-docs" hidden>
+              <div class="j-docs">
+                <nav aria-hidden="true"><b>The board</b><span>Tidal windows</span><span>Berths and depths</span><span>Clashes</span><span class="on">Run the day</span></nav>
+                <article>
+                  <h3>Run the day</h3>
+                  <p>Play all 24 hours in six seconds before you commit to them.</p>
+                  <div class="screen"><domcast-player studio="cursor" copy-mode data-src="rec/release.dcast" data-from="11200" data-to="19000"></domcast-player></div>
+                  <p>Press <b>Stop</b> to go back to the current hour.</p>
+                </article>
+              </div>
+            </div>
+            <div role="tabpanel" data-job="share" id="stage-share" aria-labelledby="job-share" hidden>
+              <div class="win"><div class="win-bar"><span class="dots"><i></i><i></i><i></i></span><span class="url">slackwater.example/signup</span></div>
+                <div class="screen j-wipe" data-wipe>
+                  <domcast-player data-src="rec/signup-form.dcast" data-at="end"></domcast-player>
+                  <domcast-player class="over" data-src="rec/signup-form.redacted.dcast" data-at="end"></domcast-player>
+                  <i class="j-edge" aria-hidden="true"></i><input type="range" min="0" max="100" value="50" aria-label="Compare the recording with the redacted file" />
+                </div></div>
+              <p class="j-ends"><span>signup-form.redacted.dcast</span><span>signup-form.dcast</span></p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="demos" id="demos">
+        <div class="demo-panel">
+          <div class="demo-side">
+            <h2>Click through a demo, one step at a time.</h2>
+            <p class="serif-sub">The player turns a recording's marks into a guided demo.</p>
+            <div class="demo-ctl">
+              <div class="demo-bars">{demoSteps.map((l, i) => <button type="button" data-demo-bar aria-label={`Step ${i + 1}: ${l}`}><i></i></button>)}</div>
+              <div class="demo-btns">
+                <button type="button" data-demo-auto aria-pressed="true" aria-label="Pause the demo"><svg class="pl" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.5l9 5.5-9 5.5z" /></svg><svg class="pa" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 2.5h3v11h-3zm6 0h3v11h-3z" /></svg></button>
+                <button type="button" data-demo-back>Back</button>
+                <button type="button" class="next" data-demo-next>Next</button>
+              </div>
+            </div>
+            <div class="demo-tabs" role="tablist" aria-label="Product demos">
+              <button role="tab" type="button" aria-selected="true" data-demo-tab="try">As recorded</button>
+              <button role="tab" type="button" aria-selected="false" data-demo-tab="patched">Patched later</button>
+              <button role="tab" type="button" aria-selected="false" data-demo-tab="agent">Recorded by an agent</button>
+            </div>
+            <p class="file-row"><a href={`${base}rec/pricing-tour.dcast`} download>↓ pricing-tour.dcast</a><a href={`${base}rec/pricing-tour.inspect.txt`}>view source</a></p>
+          </div>
+          <div class="demo-win">
+            <div class="bw-tabs" aria-hidden="true"><span class="dots"><i></i><i></i><i></i></span><span class="bw-tab"><img src={`${base}slackwater/assets/favicon.svg`} alt="" width="14" height="14" /><span data-demo-name>Pricing: Slackwater</span><Fragment set:html={icon("x")} /></span></div>
+            <div class="bw-bar"><Fragment set:html={icon("arrow-left")} /><Fragment set:html={icon("arrow-right")} /><Fragment set:html={icon("rotate-cw")} /><span class="bw-url"><Fragment set:html={icon("lock")} />slackwater.example/pricing</span></div>
+            <div class="demo-screen" id="demo">
+              <div class="demo-cam">
+                <domcast-player studio="cursor" copy-mode></domcast-player>
+                <div class="demo-hole"></div>
+                <button class="demo-spot" type="button" aria-label="Go to the next step"><i></i></button>
+              </div>
+              <div class="demo-tip" aria-live="polite"><span data-demo-n>1</span><p data-demo-text>{demoSteps[0]}</p></div>
+            </div>
+            <pre class="term-pane" data-pane="agent" hidden>{`$ domcast start --cdp 9222 --session demo
+${demoMarks.map((m) => `$ domcast mark ${m.name.padEnd(9)} --label "${m.label}"`).join("\n")}
+$ domcast stop --session demo -o pricing-tour.dcast`}</pre>
           </div>
         </div>
       </section>
 
       <section class="feature" id="replay">
         <span class="mode-pill">record · replay</span>
-        <h2>Scrub through <em>the real page.</em></h2>
-        <p class="serif-sub">Drag the timeline, search it, or pause and select any text.</p>
+        <h2>It records <em>the hard parts too.</em></h2>
+        <p class="serif-sub">WebGL, video, dialogs and another site’s iframe, in one take.</p>
         <div class="card" data-card>
           <div class="win"><div class="win-bar"><span class="dots"><i></i><i></i><i></i></span><span class="url" data-card-url>slackwater.example/app</span></div>
             <div class="screen with-bar"><domcast-player controls search copy-mode studio="cursor" data-src="rec/harbour.dcast"></domcast-player></div></div>
@@ -160,34 +274,6 @@ const faq = [
           </div>
         </div>
         <p class="file-row"><a href={`${base}rec/harbour.dcast`} download>↓ harbour.dcast</a><a href={`${base}rec/harbour.inspect.txt`}>view source</a></p>
-      </section>
-
-      <section class="feature" id="demos">
-        <span class="mode-pill">product demos</span>
-        <h2>Click through a demo, <em>one step at a time.</em></h2>
-        <p class="serif-sub">The player turns a recording's marks into a guided demo.</p>
-        <div class="card">
-          <div class="win"><div class="win-bar"><span class="dots"><i></i><i></i><i></i></span><span class="url" data-card-url>slackwater.example/pricing · guided demo</span></div>
-            <div class="screen demo-screen" id="demo" data-src="rec/pricing-tour.dcast" data-steps={JSON.stringify(demoSteps)}>
-              <domcast-player studio="cursor"></domcast-player>
-              <button class="demo-spot" type="button" aria-label="Go to the next step"><i></i></button>
-              <div class="demo-tip" role="dialog" aria-live="polite">
-                <p class="demo-count"><span data-demo-n>1</span> / {demoSteps.length}</p>
-                <p class="demo-text" data-demo-text>{demoSteps[0]}</p>
-                <div class="demo-nav"><button type="button" data-demo-back>Back</button><button type="button" class="next" data-demo-next>Next</button></div>
-              </div>
-              <div class="demo-progress" aria-hidden="true">{demoSteps.map(() => <i></i>)}</div>
-              <pre class="term-pane" data-pane="agent" hidden>{`$ domcast start --cdp 9222 --session demo
-${demoMarks.map((m) => `$ domcast mark ${m.name.padEnd(9)} --label "${m.label}"`).join("\n")}
-$ domcast stop --session demo -o pricing-tour.dcast`}</pre>
-            </div></div>
-          <div class="tabbar" role="tablist" aria-label="Product demos">
-            <button role="tab" type="button" aria-selected="true" data-demo-tab="try">Try it</button>
-            <button role="tab" type="button" aria-selected="false" data-demo-tab="patched">Patched later</button>
-            <button role="tab" type="button" aria-selected="false" data-demo-tab="agent">Recorded by an agent</button>
-          </div>
-        </div>
-        <p class="file-row"><a href={`${base}rec/pricing-tour.dcast`} download>↓ pricing-tour.dcast</a><a href={`${base}rec/pricing-tour.inspect.txt`}>view source</a></p>
       </section>
 
       <section class="feature" id="agents">
