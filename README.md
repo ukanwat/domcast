@@ -201,11 +201,11 @@ How it works and what's still rough: [STREAM.md](STREAM.md).
 
 ## Install
 
-| [v1.0.0](https://github.com/ukanwat/domcast/releases/tag/v1.0.0) | |
+| [v1.0.1](https://github.com/ukanwat/domcast/releases/tag/v1.0.1) | |
 |---|---|
-| macOS | [Apple silicon](https://github.com/ukanwat/domcast/releases/download/v1.0.0/domcast-v1.0.0-macos-arm64.tar.gz) · [Intel](https://github.com/ukanwat/domcast/releases/download/v1.0.0/domcast-v1.0.0-macos-x86_64.tar.gz) |
-| Linux desktop | [x86_64](https://github.com/ukanwat/domcast/releases/download/v1.0.0/domcast-v1.0.0-linux-x86_64.tar.gz) · [arm64](https://github.com/ukanwat/domcast/releases/download/v1.0.0/domcast-v1.0.0-linux-arm64.tar.gz). Needs WebKitGTK (`libwebkit2gtk-4.1-0`) |
-| Linux servers, containers | [x86_64](https://github.com/ukanwat/domcast/releases/download/v1.0.0/domcast-v1.0.0-linux-x86_64-noviewer.tar.gz) · [arm64](https://github.com/ukanwat/domcast/releases/download/v1.0.0/domcast-v1.0.0-linux-arm64-noviewer.tar.gz). No WebKitGTK; `play` opens in the browser |
+| macOS | [Apple silicon](https://github.com/ukanwat/domcast/releases/download/v1.0.1/domcast-v1.0.1-macos-arm64.tar.gz) · [Intel](https://github.com/ukanwat/domcast/releases/download/v1.0.1/domcast-v1.0.1-macos-x86_64.tar.gz) |
+| Linux desktop | [x86_64](https://github.com/ukanwat/domcast/releases/download/v1.0.1/domcast-v1.0.1-linux-x86_64.tar.gz) · [arm64](https://github.com/ukanwat/domcast/releases/download/v1.0.1/domcast-v1.0.1-linux-arm64.tar.gz). Needs WebKitGTK (`libwebkit2gtk-4.1-0`) |
+| Linux servers, containers | [x86_64](https://github.com/ukanwat/domcast/releases/download/v1.0.1/domcast-v1.0.1-linux-x86_64-noviewer.tar.gz) · [arm64](https://github.com/ukanwat/domcast/releases/download/v1.0.1/domcast-v1.0.1-linux-arm64-noviewer.tar.gz). No WebKitGTK; `play` opens in the browser |
 
 The Mac builds aren't signed. If you downloaded one with a browser, run `xattr -d com.apple.quarantine domcast` once. The Linux builds need glibc 2.35 or newer. There's no Windows build yet.
 
