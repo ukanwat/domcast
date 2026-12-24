@@ -15,24 +15,25 @@ pub fn player_with_media() -> String {
 /// `player.min.js` plus live mode (`@domcast/player/standalone-live`), for `play ws://...`.
 pub const PLAYER_LIVE_MIN_JS: &str = include_str!("../assets/player-live.min.js");
 
-/// Embedded broad agent skill (`skills/domcast/SKILL.md` and `references/*.md`).
-pub const SKILL_MD: &str = include_str!("../../../skills/domcast/SKILL.md");
+/// Embedded broad agent skill (`SKILL.md` and `references/*.md`): copies of
+/// `skills/domcast`, inside the crate so its published package has them (tests/packaged_files.rs).
+pub const SKILL_MD: &str = include_str!("../assets/skill/SKILL.md");
 
 pub const SKILL_REFERENCES: &[(&str, &str)] = &[
     (
         "record.md",
-        include_str!("../../../skills/domcast/references/record.md"),
+        include_str!("../assets/skill/references/record.md"),
     ),
     (
         "read.md",
-        include_str!("../../../skills/domcast/references/read.md"),
+        include_str!("../assets/skill/references/read.md"),
     ),
     (
         "change.md",
-        include_str!("../../../skills/domcast/references/change.md"),
+        include_str!("../assets/skill/references/change.md"),
     ),
     (
         "export-and-play.md",
-        include_str!("../../../skills/domcast/references/export-and-play.md"),
+        include_str!("../assets/skill/references/export-and-play.md"),
     ),
 ];

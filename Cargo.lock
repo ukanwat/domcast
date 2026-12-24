@@ -865,6 +865,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "domcast"
+version = "1.0.1"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "dirs 6.0.0",
+ "domcast-cdp",
+ "domcast-format",
+ "domcast-opt",
+ "domcast-stream",
+ "domcast-viewer",
+ "flate2",
+ "futures-util",
+ "opus",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "toml 0.8.23",
+ "tower-http",
+]
+
+[[package]]
 name = "domcast-cdp"
 version = "1.0.1"
 dependencies = [
@@ -906,33 +933,6 @@ dependencies = [
  "sha2 0.10.9",
  "wasm-bindgen",
  "wasm-bindgen-futures",
-]
-
-[[package]]
-name = "domcast-cli"
-version = "1.0.1"
-dependencies = [
- "axum",
- "base64 0.22.1",
- "chrono",
- "clap",
- "dirs 6.0.0",
- "domcast-cdp",
- "domcast-format",
- "domcast-opt",
- "domcast-stream",
- "domcast-viewer",
- "flate2",
- "futures-util",
- "opus",
- "regex",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-tungstenite",
- "toml 0.8.23",
- "tower-http",
 ]
 
 [[package]]

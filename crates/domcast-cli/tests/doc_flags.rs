@@ -268,7 +268,7 @@ fn the_scanner_reads_what_docs_write() {
     );
     assert!(
         invocations(
-            "cargo install domcast-cli; @domcast/player; claude mcp add domcast -- domcast mcp"
+            "cargo install domcast --locked; @domcast/player; claude mcp add domcast -- domcast mcp"
         )
         .iter()
         .all(|(c, _)| c == "mcp")

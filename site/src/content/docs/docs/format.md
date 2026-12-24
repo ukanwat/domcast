@@ -7,7 +7,7 @@ description: The v1 container, event types and sanitizer contract.
 This page is [SCHEMA.md](https://github.com/ukanwat/domcast/blob/main/SCHEMA.md), copied in by `site/scripts/gen-docs.py`.
 :::
 
-**Single Source of Truth** shared by all Rust crates (`domcast-format`, `domcast-opt`, `domcast-cdp`, `domcast-cli`) and TypeScript packages (`@domcast/engine`, `@domcast/player`, `@domcast/extension`, `@domcast/remotion`, `@domcast/playwright`, `@domcast/react`).
+**Single Source of Truth** shared by all Rust crates (`domcast-format`, `domcast-opt`, `domcast-cdp`, `domcast`) and TypeScript packages (`@domcast/engine`, `@domcast/player`, `@domcast/extension`, `@domcast/remotion`, `@domcast/playwright`, `@domcast/react`).
 
 Any change to this contract requires updating BOTH Rust and TypeScript codecs and passing round-trip tests.
 

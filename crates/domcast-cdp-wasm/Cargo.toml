@@ -10,14 +10,14 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-domcast-format = { path = "../domcast-format" }
+domcast-format.workspace = true
 serde.workspace = true
 sha2.workspace = true
 hex.workspace = true
 
 # The binding (`binding.rs`) builds only for wasm32; `metrics` builds everywhere.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-domcast-cdp = { path = "../domcast-cdp", default-features = false }
+domcast-cdp.workspace = true
 serde_json.workspace = true
 futures-util.workspace = true
 futures-channel = "0.3"

@@ -1,7 +1,7 @@
 // Parity: every operation run through the `domcast` CLI and through @domcast/core (wasm, in
 // Node) must give byte-identical archives and JSON-identical reports on the same input.
 //
-// The CLI binary comes from DOMCAST_CLI, or is built with `cargo build -p domcast-cli`.
+// The CLI binary comes from DOMCAST_CLI, or is built with `cargo build -p domcast`.
 
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -26,7 +26,7 @@ let cli;
 before(() => {
   cli = process.env.DOMCAST_CLI;
   if (!cli) {
-    execFileSync("cargo", ["build", "-q", "-p", "domcast-cli"], { cwd: repo, stdio: "inherit" });
+    execFileSync("cargo", ["build", "-q", "-p", "domcast"], { cwd: repo, stdio: "inherit" });
     cli = join(repo, "target", "debug", "domcast");
   }
 });

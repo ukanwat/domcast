@@ -32,7 +32,7 @@ build() {
   ${LAB_HEAVY:-} docker run --rm --name $C-build --cpus 4 --memory 6g --memory-swap 6g -v $VOL:/target "${reg[@]}" \
     -v "$WORK:/work" -e CARGO_TARGET_DIR=/target -e CARGO_BUILD_JOBS=4 -e CARGO_INCREMENTAL=0 $C:build bash -c "
       mkdir /src && cd /src && tar xmf /work/src-$s.tar &&
-      cargo build --release -p domcast-cli --no-default-features --features stream,tiles,audio &&
+      cargo build --release --manifest-path crates/domcast-cli/Cargo.toml --no-default-features --features stream,tiles,audio &&
       cp /target/release/domcast /work/bin/domcast-$s.tmp && mv /work/bin/domcast-$s.tmp /work/bin/domcast-$s" > "$WORK/build-$s.log" 2>&1 ||
     { tail -20 "$WORK/build-$s.log" >&2; exit 1; }
   rm -f "$WORK/src-$s.tar"; echo "built $s"

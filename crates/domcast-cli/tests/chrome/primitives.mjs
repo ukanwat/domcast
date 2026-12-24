@@ -9,7 +9,7 @@
 //  5. player + @domcast/player/extras: retarget() reflows to 390 wide and evaluates dark;
 //     retargetCursor() follows its target through tx/ty; annotations() list and events.
 // PNGs land in $OUT (default: a temp dir) — look at them.
-// Run: cargo build -p domcast-cli && pnpm --filter @domcast/player build &&
+// Run: cargo build -p domcast && pnpm --filter @domcast/player build &&
 //      CHROME_NO_SANDBOX=1 node crates/domcast-cli/tests/chrome/primitives.mjs
 import { spawn, execFile } from "node:child_process";
 import { promisify } from "node:util";

@@ -1,7 +1,7 @@
 // `domcast patch --insert/--add-css` in the real player: a list that is prepended to, reordered,
 // emptied and re-created around the inserted nodes shows them in place at every sampled instant,
 // played and sought alike, styled by the added sheet (and only in its range).
-// Run: cargo build -p domcast-cli && pnpm --filter @domcast/player build &&
+// Run: cargo build -p domcast && pnpm --filter @domcast/player build &&
 //      CHROME_NO_SANDBOX=1 node crates/domcast-cli/tests/chrome/insert.mjs   (PLAYER=, DOMCAST= other builds)
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";

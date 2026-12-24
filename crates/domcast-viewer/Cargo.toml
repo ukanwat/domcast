@@ -7,6 +7,8 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
+readme = "README.md"
+include = ["src/**", "assets/**", "examples/open.rs", "/README.md", "/LICENSE"]
 
 [[bin]]
 name = "domcast-viewer"

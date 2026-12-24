@@ -1,8 +1,14 @@
 [package]
-name = "domcast-cli"
+name = "domcast"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Record web pages to .dcast, a recording that is still the page: replay, search, inspect, redact and edit it"
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "README.md"
+include = ["src/**", "assets/**", "/README.md", "/LICENSE", "/THIRD_PARTY_NOTICES.md"]
 
 [[bin]]
 name = "domcast"
@@ -23,12 +29,12 @@ stream = []
 audio = ["stream", "dep:opus"]
 
 [dependencies]
-domcast-viewer = { path = "../domcast-viewer", optional = true }
+domcast-viewer = { workspace = true, optional = true }
 regex.workspace = true
-domcast-format = { path = "../domcast-format" }
-domcast-opt = { path = "../domcast-opt", features = ["harfbuzz", "html"] }
-domcast-cdp = { path = "../domcast-cdp", default-features = false, features = ["native"] }
-domcast-stream = { path = "../domcast-stream" }
+domcast-format.workspace = true
+domcast-opt = { workspace = true, features = ["harfbuzz", "html"] }
+domcast-cdp = { workspace = true, features = ["native"] }
+domcast-stream.workspace = true
 opus = { version = "0.3", optional = true }
 clap.workspace = true
 serde.workspace = true

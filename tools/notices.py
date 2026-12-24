@@ -12,7 +12,7 @@ import collections, glob, json, os, re, subprocess, sys
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 out = os.path.join(root, "THIRD_PARTY_NOTICES.md")
-ROOTS = {"domcast-cli", "domcast-wasm", "domcast-cdp-wasm"}
+ROOTS = {"domcast", "domcast-wasm", "domcast-cdp-wasm"}
 NAMES = ("LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE", "COPYRIGHT")
 # A crate under several licences is used under the first of these it offers.
 PREFER = ["MIT", "Apache-2.0", "BSD-3-Clause", "BSD-2-Clause", "ISC", "Zlib", "0BSD", "BSL-1.0", "Unicode-3.0", "MPL-2.0", "CC0-1.0", "Unlicense"]

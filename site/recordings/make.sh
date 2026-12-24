@@ -27,7 +27,7 @@ mkdir -p "$out" "$assets" "$root/docs/media"
 [ -f "$demo_app/build.mjs" ] || { echo "no demo app at $demo_app: set DEMO_APP" >&2; exit 1; }
 
 if [ ! -x "$domcast" ]; then
-  (cd "$root" && cargo build --release -p domcast-cli)
+  (cd "$root" && cargo build --release -p domcast)
 fi
 export DOMCAST="$domcast"
 

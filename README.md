@@ -30,7 +30,7 @@ The replay is the page's own HTML and CSS, so you can select the text, search it
 ```sh
 # macOS and Linux: installs the right binary for your machine
 curl -fsSL https://ukanwat.github.io/domcast/install.sh | sh
-# or build it: cargo install --git https://github.com/ukanwat/domcast domcast-cli
+# or build it: cargo install --git https://github.com/ukanwat/domcast domcast
 
 curl -LO https://ukanwat.github.io/domcast/rec/harbour.dcast
 domcast play harbour.dcast --browser --open --watch

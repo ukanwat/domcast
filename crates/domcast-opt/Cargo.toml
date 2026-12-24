@@ -3,9 +3,19 @@ name = "domcast-opt"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Optimise, subset fonts, patch, redact, edit and concatenate .dcast web recordings"
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "README.md"
+include = [
+    "src/**", "build.rs", "/README.md", "/LICENSE",
+    "vendor/harfbuzz/README.md", "vendor/harfbuzz/**/COPYING",
+    "vendor/harfbuzz/src/**/*.cc", "vendor/harfbuzz/src/**/*.hh", "vendor/harfbuzz/src/**/*.h",
+]
 
 [dependencies]
-domcast-format = { path = "../domcast-format" }
+domcast-format.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

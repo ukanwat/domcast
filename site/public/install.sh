@@ -17,7 +17,7 @@ CURL_OPTS="--connect-timeout 8 --retry 3 --retry-delay 1"
 case "$(uname -s)" in
   Darwin) os=macos ;;
   Linux) os=linux ;;
-  *) die "no prebuilt binary for $(uname -s) yet; build from source: cargo install --git https://github.com/$repo domcast-cli" ;;
+  *) die "no prebuilt binary for $(uname -s) yet; build from source: cargo install --git https://github.com/$repo domcast" ;;
 esac
 case "$(uname -m)" in
   x86_64|amd64) arch=x86_64 ;;

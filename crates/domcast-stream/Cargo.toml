@@ -3,11 +3,17 @@ name = "domcast-stream"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Journal and live-stream .dcast recordings as they are made (used by the domcast CLI)"
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "README.md"
+include = ["src/**", "/README.md", "/LICENSE"]
 
 [dependencies]
-domcast-format = { path = "../domcast-format" }
-domcast-opt = { path = "../domcast-opt", features = ["harfbuzz"] }
-domcast-cdp = { path = "../domcast-cdp", default-features = false, features = ["native"] }
+domcast-format.workspace = true
+domcast-opt = { workspace = true, features = ["harfbuzz"] }
+domcast-cdp = { workspace = true, features = ["native"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
