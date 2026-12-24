@@ -17,6 +17,7 @@ const BASE = "/domcast/";
 const ALLOWED_URLS = [
   "https://utkarshkanwat.com/", // his main site, and canonical URLs under /domcast/
   "https://github.com/ukanwat/domcast",
+  "https://ukanwat.github.io/domcast/", // this same site's Pages origin (recordings fetched from it on the main domain)
 ];
 // Outbound citations on the landing page (plain <a href> links a reader follows; never fetched).
 const CITATIONS = [
