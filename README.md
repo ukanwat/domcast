@@ -1,9 +1,6 @@
 <p align="center">
   <a href="https://utkarshkanwat.com/domcast/">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="docs/readme/wordmark-dark.svg">
-      <img src="docs/readme/wordmark-light.svg" alt="domcast" height="60">
-    </picture>
+    <img src="docs/readme/wordmark.svg" alt="domcast" height="64">
   </a>
 </p>
 
@@ -22,11 +19,11 @@
 <a href="https://utkarshkanwat.com/domcast/">
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="docs/readme/hero-still.webp">
-    <img src="docs/readme/hero.webp" width="100%" alt="A recording of a harbour planning app plays in the domcast player. It's paused and the ship's details are selected as text. A search for “moved to T2” jumps to the moment that message appeared. Then domcast patch renames the “Settle clashes” button to “Fix clashes” in the recording.">
+    <img src="docs/readme/hero.webp" width="100%" alt="A recording of a harbour planning app, playing in the domcast player. Ships move in a 3D view next to a video. The replay is paused, a search for Solveig jumps to the moment that ship was booked, and its details are selected as text. Then it plays on and the app switches to dark mode.">
   </picture>
 </a>
 
-That's just an animation. To try the real recording:
+The replay is the page's own HTML and CSS, so you can select the text, search it and open it in DevTools. To try this one yourself:
 
 ```sh
 # the binary, for Apple silicon (other builds are under Install)
@@ -34,79 +31,104 @@ curl -L https://github.com/ukanwat/domcast/releases/download/v1.0.0/domcast-v1.0
 sudo mv domcast-v1.0.0-macos-arm64/domcast /usr/local/bin/
 # or build it: cargo install --git https://github.com/ukanwat/domcast domcast-cli
 
-# the recording above
-curl -LO https://utkarshkanwat.com/domcast/rec/release.dcast
-domcast play release.dcast --browser --open --watch
-
-# the same tools for your agent
-claude mcp add domcast -- domcast mcp
+curl -LO https://utkarshkanwat.com/domcast/rec/harbour.dcast
+domcast play harbour.dcast --browser --open --watch
 ```
 
-## Read it
+## What to use it for
 
-A recording is text, so you can read it. Here's the page at 4.5 s, and what `inspect` prints for the side panel:
-
-<img src="docs/readme/moment.webp" width="100%" alt="The app 4.5 seconds into the recording: the berth timeline, and the details of the ship Aldis">
-
-```text
-$ domcast inspect release.dcast --at 4.5s --selector "section aside"
-…
-    - heading "Aldis" [node=n1764]
-…
-  - text "Berth" [node=n1778]
-  - text "T2, Timber Wharf" [node=n1780]
-  - text "From" [node=n1783]
-  - text "Saltmouth" [node=n1785]
-  - text "Next port" [node=n1788]
-  - text "Orrness" [node=n1790]
-…
-```
+The commands below run on real recordings. To get the rest of them:
 
 ```sh
-domcast inspect release.dcast                       # pages, clicks and marks, with times
-domcast inspect release.dcast --search "moved to"   # @3.60s [n1846] Aldis moved to T2 at 13:30
-domcast inspect release.dcast --diff 5s..7s         # what changed on the page in between
-domcast inspect release.dcast --to-playwright       # the clicks and typing, as a Playwright test
+curl -LO "https://utkarshkanwat.com/domcast/rec/{release,agent-run,signup-form,docs-v3,docs-v4}.dcast"
 ```
 
-## Change it
+### Bug reports
 
-You can edit a recording after the fact. Say the button got renamed after you recorded the demo:
+Attach the page to the ticket. Whoever picks it up can inspect the elements as they were when it broke. In this one, a ship got booked onto a berth that was already taken.
+
+<img src="docs/readme/bug-report.webp" width="100%" alt="The planning app frozen at 23 seconds. Chrome's inspector is on the Solveig button, which overlaps Halcyon Reach on berth C3, and shows its classes, colour and padding.">
+
+```sh
+domcast export harbour.dcast -o bug.html --at 23s   # that moment, as a plain HTML page
+domcast inspect harbour.dcast --to-playwright       # the clicks and typing, as a Playwright test
+```
+
+### Agent runs
+
+Record the browser while an agent uses it. You get what was on the page at every step, and the agent can mark the steps as it goes.
+
+<img src="docs/readme/agent-run.webp" width="100%" alt="An agent has just clicked Copy on a code sample. Below it are the steps it marked: open “Plan a deep arrival”, find the code, copy the snippet.">
+
+```sh
+domcast inspect agent-run.dcast                     # pages, clicks and marked steps, with times
+domcast inspect agent-run.dcast --search Copied     # @7.50s [n640] Copied
+domcast inspect agent-run.dcast --diff 7.4s..7.7s   # what that click changed on the page
+```
+
+### Product demos and docs
+
+When a button gets renamed, change it in the recording. You don't have to record the demo again.
+
+<img src="docs/readme/demo.webp" width="100%" alt="The same moment before and after the patch. The button said “Settle clashes” and now says “Fix clashes”.">
 
 ```sh
 domcast patch release.dcast --in-place --replace "Settle clashes=Fix clashes"
 ```
 
-Same for redaction. Here someone typed their details into a form and the page copied them onto a card. After `--redact-regex`, both are gone, including the keystrokes:
+`domcast edit` trims, cuts and speeds up.
 
-<img src="docs/readme/redact.webp" width="100%" alt="Left: a sign-up form and a card, both showing Jane Doe and jane.doe@example.com. Right: the same moment after redaction, with [REDACTED] in all four places.">
+### Mock a feature before you build it
+
+Add HTML and CSS to a recording of your app, and the new part shows up in the replay. Here it's a wind forecast for the crane crew.
+
+<img src="docs/readme/mock.webp" width="100%" alt="The planning app with a new Wind panel in the bottom right corner, outlined and labelled “added”. It shows a bar chart of the day's wind and says the cranes stop from 16:00 to 19:00.">
 
 ```sh
-curl -LO https://utkarshkanwat.com/domcast/rec/signup-form.dcast
+domcast patch release.dcast -o mock.dcast \
+  --insert ".insp@append=$(cat wind.html)" --add-css wind.css
+```
+
+This one is newer than v1.0.0, so build domcast from `main` to use it. The two files are in [site/recordings/mock](site/recordings/mock).
+
+### Sharing without the private bits
+
+Redaction rewrites the file, including the recorded typing.
+
+<img src="docs/readme/redact.webp" width="100%" alt="Left: a card showing Jane Doe and jane.doe@example.com. Right: the same card after redaction, with [REDACTED] in both places.">
+
+```sh
 domcast patch signup-form.dcast -o clean.dcast \
   --redact-regex 'Jane Doe' --redact-regex '[\w.+-]+@[\w-]+\.\w+' --verify-no-pii
 ```
 
 `--verify-no-pii` fails if anything that looks like an email, JWT, API key or card number is left. Password, card and one-time-code fields are already masked while recording. Text inside images and canvases can't be matched; remove those with `--redact <selector>`.
 
-`edit` trims, cuts and speeds up. `diff` compares two recordings element by element.
+### Comparing two versions
+
+Record a page before and after a release, and list the elements, text and styles that changed.
+
+<img src="docs/readme/versions.webp" width="100%" alt="Version 4 of a docs page, with the differences from version 3 outlined: two reworded paragraphs, one added paragraph and new links in the sidebar.">
+
+```sh
+domcast diff docs-v3.dcast docs-v4.dcast   # add --json for scripts
+```
 
 ## Record your own
 
 ```sh
 domcast rec demo.dcast https://news.ycombinator.com --headed    # browse, Ctrl+C to stop
-domcast rec demo.dcast http://localhost:3000 -- node drive.js   # while a script drives the page
-domcast rec demo.dcast --cdp 9222                               # a Chrome with that debugging port
+domcast rec demo.dcast http://localhost:3000 -- node drive.js   # while a script runs
+domcast rec demo.dcast --cdp 9222                               # an open Chrome
 ```
 
 You need Chrome or Chromium. Nothing gets injected into the page. When you stop, domcast replays the file and checks it against the browser's final DOM.
 
-To share it with someone who doesn't have domcast:
+To send it to someone who doesn't have domcast:
 
 ```sh
 domcast export demo.dcast -o demo.html            # one file with the player inside
 domcast export demo.dcast -o demo.mp4             # or .webm, .gif (needs ffmpeg)
-domcast export demo.dcast -o page.html --at 4.5s  # one moment, as a static page
 ```
 
 Or embed it with [the player](https://utkarshkanwat.com/domcast/docs/player/) (about 16 KB gzipped). The recorded page's scripts don't run during replay and nothing is fetched over the network.
@@ -116,15 +138,14 @@ Or embed it with [the player](https://utkarshkanwat.com/domcast/docs/player/) (a
 <domcast-player src="demo.dcast" controls copy-mode search></domcast-player>
 ```
 
-## Give it to your agent
+## Set it up for your agent
 
-```json
-{ "mcpServers": { "domcast": { "command": "domcast", "args": ["mcp"] } } }
+```sh
+claude mcp add domcast -- domcast mcp   # any MCP client works: the command is "domcast mcp"
+domcast skill install                   # or a skill, for Claude Code, Codex, Cursor and Antigravity
 ```
 
-Or `domcast skill install`, which adds a skill to Claude Code, Codex, Cursor and Antigravity.
-
-Your agent can then record its own browser, mark steps, and search or diff the result. Every command also takes `--json`, never prompts, and has fixed exit codes. [More on agents](https://utkarshkanwat.com/domcast/docs/agents/).
+Every command also takes `--json`, never prompts, and has fixed exit codes. [More on agents](https://utkarshkanwat.com/domcast/docs/agents/).
 
 ## Why not a video, or rrweb?
 
@@ -142,8 +163,8 @@ A `.dcast` isn't always smaller than a video. Its size depends on the page's ima
 |---|---:|---:|
 | [a small todo app](site/public/rec/todo.dcast), 12 s | 37 KB | 65 KB |
 | [an agent reading docs](site/public/rec/agent-run.dcast), 9 s | 76 KB | 444 KB |
-| [the planning app above](site/public/rec/release.dcast), 22 s | 387 KB | 966 KB |
-| [its 3D view, video and map](site/public/rec/harbour.dcast), 35 s | 1,785 KB | 2,666 KB |
+| [a planning app](site/public/rec/release.dcast), 22 s | 387 KB | 966 KB |
+| [the recording at the top](site/public/rec/harbour.dcast), 35 s | 1,785 KB | 2,666 KB |
 
 A page full of large photos can come out bigger than its MP4.
 
