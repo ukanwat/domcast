@@ -1,4 +1,5 @@
 import type { create as createMedia } from "./media";
+import type { attachSteps } from "./steps";
 import type { DcastEvent } from "./types";
 
 // Where this script was loaded from (the IIFE build defines it as document.currentScript.src).
@@ -6,26 +7,30 @@ let selfUrl = "";
 try {
   selfUrl = import.meta.url;
 } catch {
-  // no script URL (inline): media.min.js must be preloaded or given as `mediaModule`
+  // no script URL (inline): the modules must be preloaded (media.min.js can be given as `mediaModule`)
 }
 
-type MediaGlobal = { domcastMedia?: { create: typeof createMedia }; DOMCAST_MEDIA_URL?: string };
+type Modules = { domcastMedia?: { create: typeof createMedia }; domcastSteps?: { attachSteps: typeof attachSteps }; DOMCAST_MEDIA_URL?: string };
 
-/** `media.min.js` (tiles + synced media): already present, or loaded from `url` / next to this script. */
-export function loadMedia(url?: string): Promise<MediaGlobal["domcastMedia"]> {
-  const g = globalThis as MediaGlobal;
-  if (g.domcastMedia) return Promise.resolve(g.domcastMedia);
+/** An optional module's global `key`: already present, or loaded from `url` (`file` next to this
+ *  script); undefined if it can't be. */
+export function loadModule<K extends "domcastMedia" | "domcastSteps">(key: K, file: string, url?: string): Promise<Modules[K]> {
+  const g = globalThis as Modules;
+  if (g[key]) return Promise.resolve(g[key]);
   return new Promise((resolve) => {
     try {
       const s = document.createElement("script");
-      s.src = url || g.DOMCAST_MEDIA_URL || new URL("media.min.js", selfUrl || location.href).href;
-      s.onload = s.onerror = () => resolve(g.domcastMedia);
+      s.src = url || new URL(file, selfUrl || location.href).href;
+      s.onload = s.onerror = () => resolve(g[key]);
       document.head.appendChild(s);
     } catch {
       resolve(undefined);
     }
   });
 }
+
+/** `media.min.js` (tiles + synced media). */
+export const loadMedia = (url?: string) => loadModule("domcastMedia", "media.min.js", url || (globalThis as Modules).DOMCAST_MEDIA_URL);
 
 /** An event the media module plays (pixels, media, sound, recorded animations and transitions,
  *  videos' boxes; in the file player also the top layer and content-visibility boxes, which its

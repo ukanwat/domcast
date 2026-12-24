@@ -55,6 +55,10 @@ URL (or `--cdp` tab) and checks that the replay reproduces the page's final DOM.
 recordings with pixel tiles, synced media and audio tracks, recorded animations and transitions, a top layer (modal dialogs, popovers) or `content-visibility: auto` boxes. The replay
 runs in a sandboxed iframe with no scripts and no network; clicked links are reported, not followed.
 
+`<domcast-player src="run.dcast" steps>` is a click-through demo: it waits before each recorded click
+until the highlighted element is clicked. Host `steps.min.js` next to `player.min.js`. Step text comes
+from `annotate add --at <click time> --text` or a marker's `--label`.
+
 ```ts
 import { createPlayer } from "@domcast/player";
 const player = await createPlayer(el, { src: "run.dcast", fit: "contain" });

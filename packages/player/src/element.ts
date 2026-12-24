@@ -1,4 +1,5 @@
 import { createPlayer } from "./player";
+import { loadModule } from "./load-media";
 import type { DomcastPlayer, FitMode, SearchHit } from "./types";
 
 const SPEEDS = [1, 1.25, 1.5, 2];
@@ -36,7 +37,7 @@ function fmtTime(ms: number): string {
 }
 
 export class DomcastPlayerElement extends HTMLElement {
-  static observedAttributes = ["src", "controls", "copy-mode", "search", "fit", "autoplay", "loop", "rate"];
+  static observedAttributes = ["src", "controls", "copy-mode", "search", "fit", "autoplay", "loop", "rate", "steps"];
 
   private _player: DomcastPlayer | null = null;
   private _stage: HTMLDivElement;
@@ -173,6 +174,11 @@ export class DomcastPlayerElement extends HTMLElement {
       else this.teardown();
       return;
     }
+    // Click-through on or off: from the start, with a fresh player.
+    if (name === "steps" && this._player && (oldVal === null || newVal === null)) {
+      void this.load(this.getAttribute("src")!);
+      return;
+    }
     this.syncAttributes();
   }
 
@@ -202,7 +208,7 @@ export class DomcastPlayerElement extends HTMLElement {
         src,
         fit: fitAttr === "cover" || fitAttr === "none" ? fitAttr : "contain",
         copyMode: this.hasAttribute("copy-mode"),
-        autoplay: this.hasAttribute("autoplay"),
+        autoplay: this.hasAttribute("autoplay") && !this.hasAttribute("steps"),
         loop: this.hasAttribute("loop"),
         rate: Number.isFinite(rateAttr) && rateAttr > 0 ? rateAttr : 1,
       });
@@ -244,6 +250,19 @@ export class DomcastPlayerElement extends HTMLElement {
     );
 
     this.dispatchEvent(new CustomEvent("load", { detail: meta }));
+
+    if (this.hasAttribute("steps")) {
+      const m = await loadModule("domcastSteps", "steps.min.js");
+      if (seq !== this._loadSeq) return;
+      if (m) this._unsubs.push(m.attachSteps(this));
+      else {
+        // Never a dead still: say it, and leave a player that can be played.
+        const err = new Error("domcast: steps.min.js not loaded (no click-through)");
+        console.error(err.message);
+        this._bar.hidden = false;
+        this.dispatchEvent(new CustomEvent("error", { detail: err }));
+      }
+    }
   }
 
   private toggleSearch(open: boolean): void {

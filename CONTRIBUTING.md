@@ -59,6 +59,7 @@ For a slim build without either: `cargo build -p domcast-cli --no-default-featur
 
 `packages/player` builds `player.min.js` (core, gate ≤ 16,384 B gzip) and the lazily loaded
 `media.min.js` (tiles, synced media and audio, recorded animations and transitions; for the
-file player also the state in `src/rare-state.ts`). The build copies both into `crates/domcast-cli/assets`
+file player also the state in `src/rare-state.ts`). `steps.min.js` (click-through) is loaded only for
+`<domcast-player steps>` and isn't embedded in the CLI. The build copies the first two into `crates/domcast-cli/assets`
 and `crates/domcast-viewer/assets`, which embed them with `include_str!`. Never edit or
 hand-merge those copies; rebuild the player.

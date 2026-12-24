@@ -27,7 +27,8 @@
     "./standalone": "./dist/player.min.js",
     "./standalone-live": "./dist/player-live.min.js",
     "./media": "./dist/media.min.js",
-    "./studio": "./dist/studio.min.js"
+    "./studio": "./dist/studio.min.js",
+    "./steps": "./dist/steps.min.js"
   },
   "files": [
     "dist"

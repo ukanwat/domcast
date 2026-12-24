@@ -416,11 +416,17 @@ STREAM.md has the protocol and its limits.
 ```
 
 Attributes: `src`, `controls`, `copy-mode`, `search`, `fit` (`contain` | `cover` | `none`),
-`autoplay`, `loop`, `rate`. The element exposes the API below as `element.player`. Put
+`autoplay`, `loop`, `rate`, `steps`. The element exposes the API below as `element.player`. Put
 `media.min.js` next to `player.min.js`: it's loaded only for recordings with pixel tiles,
 synced media and audio tracks, recorded animations and transitions, a top layer (modal dialogs,
 popovers) or `content-visibility: auto` boxes. `player-live.min.js` is `player.min.js` plus the
 experimental live mode (`src="ws://…"`, §2.6).
+
+`steps` makes it a click-through: it waits before each recorded click with the element highlighted,
+and clicking that element plays on to the next. It needs `steps.min.js` next to `player.min.js`; without it
+the element logs an error, fires `error` and shows its controls. A step's text is the last
+annotation, or else the last marker label, after the previous click and up to its own. Events:
+`step` (`detail`: `{ index, count, ms, nodeId?, text? }`) and `finish`.
 
 ### 3.2 `@domcast/player`
 

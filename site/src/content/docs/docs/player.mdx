@@ -4,7 +4,7 @@ description: "@domcast/player: the <domcast-player> element and the headless JS 
 ---
 
 `@domcast/player` plays `.dcast` files in the browser. It has no dependencies; the standalone
-bundle (`player.min.js`) is 15,970 B gzipped, and the build fails above 16,384 B. Recordings with
+bundle (`player.min.js`) is 16,104 B gzipped, and the build fails above 16,384 B. Recordings with
 pixel tiles, synced media and audio tracks, recorded animations and transitions, a top layer (modal dialogs, popovers) or `content-visibility: auto` boxes also load `media.min.js` (8,511 B gzipped). The
 recording is mounted in a sandboxed iframe with a strict CSP: scripts from the recording don't
 run and it can't make network requests.
@@ -22,8 +22,47 @@ and logs a console error if it can't. Before you publish, check every recording 
 `domcast verify demo.dcast --browser --player path/to/player.min.js`.
 
 Attributes: `src`, `controls`, `copy-mode`, `search`, `fit` (`contain` | `cover` | `none`),
-`autoplay`, `loop`, `rate`. The element fires `load` (with `meta()` as `detail`) and exposes the
+`autoplay`, `loop`, `rate`, `steps`. The element fires `load` (with `meta()` as `detail`) and exposes the
 API below as `element.player`.
+
+## Click-through demos
+
+```html
+<script src="player.min.js"></script>
+<domcast-player src="demo.dcast" steps></domcast-player>
+```
+
+With `steps`, the recording plays up to just before each recorded click and waits there with the
+clicked element highlighted. Clicking it plays on to the next step. There are Back and Next buttons
+and a step count, the arrow keys work while the focus is in the player, and the last step ends with
+Restart. The steps come from the clicks in the file, so any recording with clicks works as it is.
+
+Host these files together: `player.min.js`, `steps.min.js`, and `media.min.js` for recordings that
+need it. If `steps.min.js` can't be loaded, the element logs a console error, fires `error` and
+shows its normal controls.
+
+To add text to a step, annotate the recording at the click's time (`domcast inspect` prints it):
+
+```sh
+domcast annotate demo.dcast add --at 2.4s --text "Switch to monthly" --in-place
+```
+
+A step shows the last annotation after the previous click and up to its own. Without one it shows
+the last marker label in that stretch, so `domcast mark plan --label "Pick a plan"` before a click
+also works while recording. Any kind of annotation is shown, notes included.
+
+The element fires `step` each time it waits and `finish` at the end:
+
+```js
+el.addEventListener("step", (e) => {});   // e.detail: { index, count, ms, nodeId?, text? }, index from 0
+el.addEventListener("finish", () => {});
+```
+
+- A double click is one step. A drag that ends in a click, like a slider, plays after the stop.
+  Typing between clicks just plays.
+- If the clicked element can't be found, the recorded point is highlighted. Next always works.
+- With reduced motion on, it goes from step to step without playing in between.
+- `autoplay`, `loop` and `copy-mode` have no effect with `steps`, and live streams aren't supported.
 
 ## API
 

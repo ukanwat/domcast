@@ -79,6 +79,13 @@ await Promise.all([
     format: "iife",
     globalName: "DomcastStudio",
   }),
+  // Click-through (`<domcast-player steps>`), loaded by the element only when it has the attribute.
+  build({
+    ...common,
+    entryPoints: [path.join(root, "src/steps.ts")],
+    outfile: path.join(distDir, "steps.min.js"),
+    format: "iife",
+  }),
   build({
     ...common,
     entryPoints: [path.join(root, "src/extras.ts")],
@@ -125,7 +132,7 @@ execFileSync(tscBin, ["-p", path.join(root, "tsconfig.json")], {
   stdio: "inherit",
 });
 
-const targets = ["index.js", "element.js", "player.min.js", "extras.js", "media.min.js", "studio.min.js"];
+const targets = ["index.js", "element.js", "player.min.js", "extras.js", "media.min.js", "studio.min.js", "steps.min.js"];
 let failed = false;
 
 console.log("\n@domcast/player bundle sizes (gate: <= 16,384 B gzipped):");
