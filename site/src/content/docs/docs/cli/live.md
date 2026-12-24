@@ -88,6 +88,8 @@ Options:
       --headed
           Show the browser window
 
+          Write recordings with the timeline as plain gzipped JSON, which players and tools before 1.1 read too (bigger files)
+
       --no-platform-fonts
           Don't pack the platform (system) fonts the page's text used: replays then lay text out with the viewer's own fonts for names like Verdana or system-ui (SCHEMA.md §3.3)
 

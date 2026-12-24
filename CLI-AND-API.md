@@ -43,6 +43,10 @@ if any doc in the repo names a command or flag the binary doesn't have.
    `./domcast.toml`, else `domcast/config.toml` in the user config directory
    (`~/.config` on Linux, `~/Library/Application Support` on macOS). Keys: `viewport`, `dpr`,
    `color_scheme`, `format`, `webp_quality`, `keyframe_every`, `cdp`, `trace`.
+7. **`--json-timeline`.** Any command that writes a `.dcast` stores its timeline in the structured
+   encoding (SCHEMA.md §1.1); players and tools from before 1.1 refuse such a file. With this flag
+   it is plain gzipped JSON, which they read. The content is the same. `domcast opt` moves an old
+   file to the new encoding.
 
 ---
 
@@ -424,7 +428,7 @@ experimental live mode (`src="ws://…"`, §2.6).
 
 ### 3.2 `@domcast/player`
 
-`player.min.js` is at most 16,384 B gzipped (the build fails above that). On its own it plays
+`player.min.js` is at most 17,408 B gzipped (the build fails above that). On its own it plays
 recordings with none of the above; the others also load `media.min.js` (what it carries is
 listed in 3.1).
 

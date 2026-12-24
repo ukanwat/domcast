@@ -2,7 +2,7 @@
 // The landing page. Every replay is a real file in rec/, made by recordings/make.sh from our own
 // demo app (Slackwater, a made-up product).
 import { readFileSync, statSync } from "node:fs";
-import { gunzipSync } from "node:zlib";
+import { readSection } from "../../../packages/player/src/decode";
 import path from "node:path";
 import { fingerprint } from "../../scripts/fingerprint.mjs";
 import "../styles/landing.css";
@@ -25,15 +25,15 @@ const ghIcon = `<svg viewBox="0 0 16 16" width="20" height="20" aria-hidden="tru
 const rec = path.join(process.cwd(), "public/rec");
 const size = (f: string) => statSync(path.join(rec, f)).size;
 const mb = (n: number) => (n < 1024 * 1024 ? `${Math.round(n / 1024)} KB` : `${(n / 1048576).toFixed(1)} MB`);
-const decode = (f: string) => { const raw = readFileSync(path.join(rec, f)); return { raw, doc: JSON.parse(gunzipSync(raw.subarray(16, 16 + raw.readUInt32LE(8))).toString("utf8")) }; };
-const s = decode("agent-run.dcast");
+const decode = async (f: string) => { const raw = readFileSync(path.join(rec, f)); return { raw, doc: JSON.parse((await readSection(raw)).json) }; };
+const s = await decode("agent-run.dcast");
 const agentRun = { bytes: s.raw.length };
-const d = decode("pricing-tour.dcast");
+const d = await decode("pricing-tour.dcast");
 const demoMarks = (d.doc.meta.markers || []) as { name: string; label?: string }[];
 const demoSteps = demoMarks.map((m) => m.label || m.name);
 
 // The hard-parts take: its tabs are moments found by the clicks in the file itself.
-const hard = decode("harbour.dcast");
+const hard = await decode("harbour.dcast");
 const clicked = (hard.doc.events as [number, string, { k?: string; loc?: { name?: string }; sel?: string }][]).filter((e) => e[1] === "ptr" && e[2].k === "c").map((e) => e[0]);
 const pick = (i: number, after = 0) => Math.min(clicked[i] + after, hard.doc.meta.durationMs);
 const moments = [
@@ -52,9 +52,9 @@ if (madeWith !== fingerprint(path.join(process.cwd(), "public/slackwater"))) thr
 // The hero's "As text" drawer, the bug report's steps and the agent's log are read from the files.
 const lines = (f: string) => [...readFileSync(path.join(rec, f), "utf8").matchAll(/^ {2}@([\d.]+)s (.*)$/gm)].map((m) => ({ ms: Math.round(Number(m[1]) * 1000), text: m[2] }));
 const heroLines = lines("release.inspect.txt").filter((l) => l.text.startsWith("["));
-const clicks = (f: string) => (decode(f).doc.events as [number, string, { k?: string; loc?: { name?: string; text?: string } }][])
+const clicks = async (f: string) => ((await decode(f)).doc.events as [number, string, { k?: string; loc?: { name?: string; text?: string } }][])
   .filter((e) => e[1] === "ptr" && e[2].k === "c").map((e) => ({ ms: Math.round(e[0]), name: e[2].loc?.name || e[2].loc?.text || "" }));
-const bugSteps = clicks("release.dcast").filter((c) => c.ms < 7000);
+const bugSteps = (await clicks("release.dcast")).filter((c) => c.ms < 7000);
 if (bugSteps.map((c) => c.name).join() !== "Aldis,Settle clashes") throw new Error("rec/release changed: rewrite the bug report");
 const agentLog = lines("agent-run.inspect.txt").map((l) => ({ ms: l.ms, text: l.text.replace(/^http:\/\/[^/]+(\S*).*$/, "open $1").replace(/^\[n\d+\].*"(.+)" \(.*$/, 'click "$1"').replace(/^(\w+) (.+)$/, (all, w, rest) => (w === "open" || w === "click" ? all : `mark ${rest}`)) })).sort((a, b) => a.ms - b.ms);
 const at = (ms: number) => `0:${(ms / 1000).toFixed(1).padStart(4, "0")}`;

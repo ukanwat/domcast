@@ -1,6 +1,7 @@
 // Rewrites one text everywhere in a .dcast, in the browser: the visible text, its accessible names,
-// data-* attributes and the click labels, at every moment. The container is a 16-byte header, a gzipped JSON
-// document and the asset pack (SCHEMA.md §1); only the document changes.
+// data-* attributes and the click labels, at every moment. The container is a 16-byte header, the gzipped
+// document and the asset pack (SCHEMA.md §1); only the document changes, and is written as plain JSON.
+import { readSection } from "../../../packages/player/src/decode";
 const NAMES = new Set(["aria-label", "title", "alt", "placeholder", "value", "label", "name", "text"]);
 
 const named = (k: string) => NAMES.has(k) || k.startsWith("data-");
@@ -22,7 +23,7 @@ const pipe = (b: BlobPart, t: GenericTransformStream) => new Response(new Blob([
 
 export async function patchText(file: ArrayBuffer, from: string, to: string): Promise<ArrayBuffer> {
   const len = new DataView(file).getUint32(8, true);
-  const doc = JSON.parse(new TextDecoder().decode(await pipe(file.slice(16, 16 + len), new DecompressionStream("gzip"))));
+  const doc = JSON.parse((await readSection(new Uint8Array(file))).json);
   const sw = (s: string) => swapText(s, from, to);
   const walk = (v: any) => {
     if (Array.isArray(v)) {
@@ -40,6 +41,7 @@ export async function patchText(file: ArrayBuffer, from: string, to: string): Pr
   const out = new Uint8Array(16 + body.byteLength + file.byteLength - 16 - len);
   out.set(new Uint8Array(file, 0, 16));
   new DataView(out.buffer).setUint32(8, body.byteLength, true);
+  new DataView(out.buffer).setUint16(14, 0, true); // not the structured encoding
   out.set(new Uint8Array(body), 16);
   out.set(new Uint8Array(file, 16 + len), 16 + body.byteLength);
   return out.buffer;

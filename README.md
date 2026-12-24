@@ -133,7 +133,7 @@ domcast export demo.dcast -o demo.html            # one file with the player ins
 domcast export demo.dcast -o demo.mp4             # or .webm, .gif (needs ffmpeg)
 ```
 
-Or embed it with [the player](https://utkarshkanwat.com/domcast/docs/player/) (about 16 KB gzipped). The recorded page's scripts don't run during replay and nothing is fetched over the network.
+Or embed it with [the player](https://utkarshkanwat.com/domcast/docs/player/) (about 17 KB gzipped). The recorded page's scripts don't run during replay and nothing is fetched over the network.
 
 ```html
 <script src="player.min.js"></script>
@@ -188,7 +188,7 @@ How it works and what's still rough: [STREAM.md](STREAM.md).
 
 ## The format
 
-`.dcast` v1 is frozen and written down in [SCHEMA.md](SCHEMA.md): a 16-byte header, then gzipped JSON. Later versions only add to it. The spec is MIT like the code. If you write your own recorder or player, `domcast verify --browser` will check its files.
+`.dcast` v1 is frozen and written down in [SCHEMA.md](SCHEMA.md): a 16-byte header, then gzipped JSON, stored as columns so it packs smaller. Later versions only add to it. The spec is MIT like the code. If you write your own recorder or player, `domcast verify --browser` will check its files.
 
 ## Limits
 

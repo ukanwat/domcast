@@ -155,3 +155,41 @@ fn malformed_columns_fail_within_their_bounds() {
         }
     }
 }
+
+/// Random damage to real columns: every result is an error or JSON within the declared size, soon.
+/// Run it in a container, not on a workstation: `cargo test --release -p domcast-format --test
+/// timeline fuzz -- --ignored` (`FUZZ_SECONDS`, default 60).
+#[test]
+#[ignore = "fuzzing: run in a container"]
+fn fuzz_damaged_columns() {
+    let secs = std::env::var("FUZZ_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(60);
+    let seeds: Vec<Vec<u8>> = recordings().iter().filter_map(|f| encode(&document_json(&std::fs::read(f).ok()?).ok()?)).collect();
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    let mut rnd = move |n: usize| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x % n.max(1) as u64) as usize };
+    let start = std::time::Instant::now();
+    let (mut runs, mut decoded, mut slowest) = (0u64, 0u64, 0u128);
+    while start.elapsed().as_secs() < secs {
+        let mut b = seeds[rnd(seeds.len())].clone();
+        for _ in 0..1 + rnd(8) {
+            let i = rnd(b.len());
+            // The header and the small columns (kinds, shapes, heads) are where structure is.
+            let i = if rnd(2) == 0 { i } else { rnd(b.len().min(600)) };
+            match rnd(5) {
+                0 => b[i] = rnd(256) as u8,
+                1 => b[i] ^= 1 << rnd(8),
+                2 => { b.remove(i); }
+                3 => b.insert(i, [0, 1, 6, 7, 127, 128, 255][rnd(7)]),
+                _ => { let j = rnd(b.len()); b.swap(i, j) }
+            }
+        }
+        let t = std::time::Instant::now();
+        if let Ok(out) = decode(&b, 64 << 20) {
+            assert!(out.len() <= 64 << 20);
+            decoded += 1;
+        }
+        slowest = slowest.max(t.elapsed().as_millis());
+        runs += 1;
+    }
+    println!("{runs} runs, {decoded} still decoded, slowest {slowest} ms");
+    assert!(slowest < 2000, "a decode took {slowest} ms");
+}

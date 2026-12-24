@@ -20,20 +20,21 @@ Little-endian binary framing:
 | Offset | Size | Type | Description |
 |---:|---:|---|---|
 | `0` | `8` | `[u8; 8]` | Magic + version: `b"DCAST\x01\x00\x00"` (`[0x44, 0x43, 0x41, 0x53, 0x54, 0x01, 0x00, 0x00]`) |
-| `8` | `4` | `u32 LE` | `meta_len`: exact byte length of the gzip-compressed UTF-8 JSON payload immediately following the 16-byte header |
-| `12` | `4` | `u32 LE` | `flags`: bit `0` (`0x01`) = `has_audio`, bit `1` (`0x02`) = `has_trace`, bit `2` (`0x04`) = `sanitized` (MUST be `1` on published files), bits `3..15` = reserved (writers write `0`, readers ignore them), bits `16..31` = **must-understand** features (v1 defines none: a reader refuses a file with a must-understand bit it does not implement, `UNSUPPORTED_FEATURE`; see §4.3) |
-| `16` | `meta_len` | `bytes` | Standard RFC 1952 gzip stream inflating to UTF-8 JSON (`DcastDocument`) |
+| `8` | `4` | `u32 LE` | `meta_len`: exact byte length of the gzip-compressed document section immediately following the 16-byte header |
+| `12` | `4` | `u32 LE` | `flags`: bit `0` (`0x01`) = `has_audio`, bit `1` (`0x02`) = `has_trace`, bit `2` (`0x04`) = `sanitized` (MUST be `1` on published files), bits `3..15` = reserved (writers write `0`, readers ignore them), bits `16..31` = **must-understand** features (bit `16` (`0x10000`) = `structured`, §1.1; no other is defined: a reader refuses a file with a must-understand bit it does not implement, `UNSUPPORTED_FEATURE`; see §4.3) |
+| `16` | `meta_len` | `bytes` | The document: a standard RFC 1952 gzip stream inflating to its UTF-8 JSON (`DcastDocument`, §2), or, with the `structured` flag, to the columns that hold that JSON (§1.1) |
 | `16 + meta_len` | `rest` | `bytes` | Concatenated raw binary asset pack referenced by `assets[hash].off` + `assets[hash].len` |
 
 ### Decode limits (readers MUST enforce)
 A malformed or hostile file fails fast, in memory bounded by its own size plus the cap:
 - **One inflate cap per file**, default 512 MiB: the JSON section and every `enc: "gzip"` asset together.
 - **Every gzip member** (the JSON section, each gzip asset) is bounded: its trailer's `ISIZE` must be `≤ min(64 × its compressed size, what is left of the cap)` (real recordings inflate < 10×), checked before inflating, and inflation stops as soon as the stream produces more than `ISIZE` bytes. Otherwise the file is `INVALID_DCAST`.
+- **Structured JSON** (§1.1): the JSON length the columns declare must be `≤ min(1,024 × the section's compressed size, what is left of the cap)`, and decoding stops as soon as it would produce more. The columns and the JSON both count against the file's cap. The ratio is higher than gzip's because a page that stays the same restates its keyframe in a few bytes.
 - **Asset ranges** `[off, off + len)` lie inside the asset pack (`ASSET_OUT_OF_BOUNDS`) and no two non-empty ranges overlap (`ASSET_RANGE_OVERLAP`), checked before any asset is inflated.
 - **DOM depth** `MAX_DOM_DEPTH` = 1,024 levels (a keyframe tree's root is level 1; each child, and a frame's tree, one more; a mutation's added node is one below its parent). Script can build deeper; writers clip instead of refusing: a node at the limit keeps no children (a frame there is left out), the element so cut carries `data-dc-clipped=""` (set by a `mut` `attr` change when a later add is left out), and the rest of the recording is kept. `verify` reports these as the warning `DOM_DEPTH_CLIPPED`. Readers ignore an add that would land deeper (or under itself).
 - **JSON nesting** `MAX_JSON_DEPTH` = 64 + 2 × `MAX_DOM_DEPTH` arrays/objects (two per DOM level), checked in one pass before parsing (`JSON_TOO_DEEP`). At the limit, the tree walks after the parse need about 1 MiB of native stack, and WebAssembly in V8 handles about 1,700 levels; native readers parse on a growable stack.
 
-Writers therefore emit one gzip member per section or asset, packed back to back, and write what would compress past 64× uncompressed (stored gzip blocks for the JSON section, no `enc` for an asset), so a reader accepts everything a writer produces.
+Writers therefore emit one gzip member per section or asset, packed back to back, and write what would compress past 64× uncompressed (stored gzip blocks for the document section, no `enc` for an asset), and a document past the structured ratio as plain JSON, so a reader accepts everything a writer produces.
 
 ### Decoding in Browser (Zero Dependencies)
 ```ts
@@ -42,12 +43,61 @@ const view = new DataView(buf);
 const metaLen = view.getUint32(8, true);
 const flags = view.getUint32(12, true);
 const gzSlice = new Uint8Array(buf, 16, metaLen);
-const jsonText = await new Response(
+const section = new Uint8Array(await new Response(
   new Blob([gzSlice]).stream().pipeThrough(new DecompressionStream("gzip"))
-).text();
+).arrayBuffer());
+if (flags >>> 17) throw new Error("UNSUPPORTED_FEATURE");
+const jsonText = flags & 0x10000
+  ? decodeTimeline(section, 512 * 1024 * 1024)   // §1.1; packages/player/src/timeline.ts, no imports, copy it
+  : new TextDecoder().decode(section);
 const doc: DcastDocument = JSON.parse(jsonText);
 const assetPack = new Uint8Array(buf, 16 + metaLen);
 ```
+
+`documentJson(bytes)` in `@domcast/player/extras` does this with the limits above.
+
+### 1.1 Structured encoding (flag bit 16)
+
+The document is JSON (§2); that is the only data model. This section defines a second way to store
+its bytes. It is lossless: decoding gives exactly the JSON text the writer had, so everything
+above the container is the same for both. It typically makes the section 70% smaller than gzip
+alone on recordings of more than a few seconds. Readers read both. Writers write this one by
+default and plain JSON on request (`--json-timeline`), or when the text is not compact JSON or
+passes the limits above. Readers from before it (domcast 1.0) refuse such a file with `UNSUPPORTED_FEATURE`.
+
+**Section** (after gunzip): `varint` JSON length in bytes, `varint` number of columns (≥ 2), each
+column's length as a `varint`, then the columns' bytes back to back, ending with the section.
+
+- `varint`: little-endian base 128, high bit = more, at most 8 bytes. `signed`: a varint `z` with value `z/2` if even, `-(z+1)/2` if odd.
+- Column 0 is *text*: strings and numbers as they stand in the JSON (strings without their quotes, escapes as written), each followed by a `0` byte. Column 1 is *hash*: 8 raw bytes per asset hash.
+- Every other column belongs to a (*context*, *role*) pair. They are numbered from 2 in the order the decoder first reads from them. A context is a name; it also holds a list of strings and one previous integer per number of decimals (0 at first).
+
+**String** in a context, from its `str` column: varint `i`. `i ≥ 3`: the context's string number `i - 3`. Otherwise a new one, added to the context's list: `0` the next text, `1` the next hash as 16 hex digits, `2` `dcast://a/` and the next hash.
+
+**Value** in a context `c`, from its `kind` column: varint `k`.
+
+| `k` | Value |
+|---:|---|
+| `0`, `1`, `2` | `null`, `true`, `false` |
+| `3` | a string in `c` |
+| `4` | a number: the next text |
+| `5` | a number: a big-endian IEEE single, one byte from each of the columns `f0`..`f3`, written as the shortest decimal that reads back as the same double. Only for magnitudes in [0.001, 10⁹) |
+| `6` | an array: varint length `n` from `len`, then its values. Element `i`'s context is `c` followed by the digit `i` when `n ≤ 3`, else by `*` |
+| `7` | a DOM node (below) |
+| `8 + d`, `d ≤ 6` | a number with `d` decimals: signed difference, from `num`, to the previous integer `c` has for `d`; the integer over 10^`d` |
+| `15 + s` | an object of shape `s`. If `s` is the number of shapes so far, the shape is new: its key count and keys follow (*names*, below). Then the values, each in the context named by its key, or in the empty context if the key is 16 hex digits (asset entries) |
+
+*Names* (keys, tags, attribute names) are strings in the context `"` (one quote, which no key can be), and counts of names are varints from its `len` column.
+
+**Node** `[id, tag, ...]`: varint `h` from the `head` column of the context `"`, then a signed step from its `id` column: the id is the previous node's id + 1 + step.
+
+- `h = 0`: the node with that id, exactly as it was last written, with everything in it. (The previous id is then the last id read when it was written.) A keyframe is mostly these.
+- Otherwise the element head number `h - 1`. If that is the number of heads so far, it is new and follows: the tag (a name), the number of parts (from `len`), and for each part a varint from `len`: `0` any value, `1` children, `2` a string, `3 + n` an object of `n` strings and its `n` names.
+- Then the parts in order: a value in the context named by the tag; children, a varint count from `len` of the context `#` and that many nodes; a string in the context `#`; or the object's strings, each in the context `@` followed by its name.
+
+The root is a value in the empty context. The JSON is compact (no spaces), and must come out exactly as long as declared, using every column to its end. Anything else is `INVALID_DCAST`. An array of the form `[integer ≥ 0, string, ...]` is written as a node wherever it occurs.
+
+Implementations: `crates/domcast-format/src/timeline.rs` (both ways), `packages/player/src/timeline.ts` (decoder). Test cases with their exact bytes: `crates/domcast-format/tests/fixtures/timeline-cases.json`.
 
 ---
 
@@ -376,7 +426,7 @@ they don't understand, so an older tool never erases a newer writer's data.
 - **Must-understand features.** A feature an older reader would silently misplay (rather than
   skip) sets one of header bits `16..31` (§1) and is defined with its bit. A reader that sees a
   must-understand bit it does not implement refuses the file with `UNSUPPORTED_FEATURE` and
-  writes nothing. Bits `3..15` are for features an older reader can safely ignore.
+  writes nothing. Bit `16` is the structured encoding (§1.1). Bits `3..15` are for features an older reader can safely ignore.
 
 ---
 

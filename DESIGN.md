@@ -26,9 +26,12 @@ new command.
 
 ## 2. The file
 
-A `.dcast` is one binary file: a 16-byte header, a gzip JSON section (meta, asset table,
-events, optional annotations and audio tracks), then the raw asset bytes. The browser inflates
-the JSON with `DecompressionStream`, so the player has no decompression code.
+A `.dcast` is one binary file: a 16-byte header, a gzip section holding one JSON document
+(meta, asset table, events, optional annotations and audio tracks), then the raw asset bytes. The
+JSON is the only data model. It is stored as columns (SCHEMA §1.1), a lossless encoding in which a
+keyframe costs only what changed since the one before; plain JSON is still read, and written with
+`--json-timeline`. The browser does the gunzip (`DecompressionStream`); the column decoder is about
+1.1 KB of the player.
 
 - **Events** are `[t_ms, code, payload]`. A keyframe (`kf`) holds the full state of the page
   (DOM tree, stylesheets, form values, scroll, top layer). Other events are the changes between
@@ -89,7 +92,7 @@ CDP session or `chrome.debugger` in the extension.
 page never run and the replay makes no network requests; links are reported to the embedder
 instead of navigating. The same renderer plays files and (experimental) live streams.
 
-`player.min.js` is at most 16,384 B gzipped (a build gate). Pixel tiles, synced media and
+`player.min.js` is at most 17,408 B gzipped (a build gate: 16 KiB, and 1 KiB for the column decoder). Pixel tiles, synced media and
 audio tracks, recorded animations and transitions, and state few pages have (a top layer,
 `content-visibility: auto` boxes) live in `media.min.js`, which loads only for recordings that
 use them.
