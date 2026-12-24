@@ -26,7 +26,7 @@
   </picture>
 </a>
 
-That's an animated image, so you can't select anything in it. In the recording you can:
+That's just an animation. To try the real recording:
 
 ```sh
 # the binary, for Apple silicon (other builds are under Install)
@@ -44,7 +44,7 @@ claude mcp add domcast -- domcast mcp
 
 ## Read it
 
-This is 4.5 seconds in, as you see it and as `inspect` prints it. An agent can answer questions about a recording from this, without a vision model.
+A recording is text, so you can read it. Here's the page at 4.5 s, and what `inspect` prints for the side panel:
 
 <img src="docs/readme/moment.webp" width="100%" alt="The app 4.5 seconds into the recording: the berth timeline, and the details of the ship Aldis">
 
@@ -71,13 +71,13 @@ domcast inspect release.dcast --to-playwright       # the clicks and typing, as 
 
 ## Change it
 
-The button got renamed after you recorded the demo? Rename it in the recording. With `play --watch` still running, the replay reloads.
+You can edit a recording after the fact. Say the button got renamed after you recorded the demo:
 
 ```sh
 domcast patch release.dcast --in-place --replace "Settle clashes=Fix clashes"
 ```
 
-Redaction works the same way. Here someone typed their details into a form, and the page copied them onto a card. Both are gone from every frame, down to the half-typed keystrokes:
+Same for redaction. Here someone typed their details into a form and the page copied them onto a card. After `--redact-regex`, both are gone, including the keystrokes:
 
 <img src="docs/readme/redact.webp" width="100%" alt="Left: a sign-up form and a card, both showing Jane Doe and jane.doe@example.com. Right: the same moment after redaction, with [REDACTED] in all four places.">
 
@@ -99,9 +99,9 @@ domcast rec demo.dcast http://localhost:3000 -- node drive.js   # while a script
 domcast rec demo.dcast --cdp 9222                               # a Chrome with that debugging port
 ```
 
-It needs Chrome or Chromium, and nothing added to the page. When it stops, it replays the result and checks it against the browser's final DOM.
+You need Chrome or Chromium. Nothing gets injected into the page. When you stop, domcast replays the file and checks it against the browser's final DOM.
 
-Then send it to someone who has never heard of domcast:
+To share it with someone who doesn't have domcast:
 
 ```sh
 domcast export demo.dcast -o demo.html            # one file with the player inside
@@ -109,7 +109,7 @@ domcast export demo.dcast -o demo.mp4             # or .webm, .gif (needs ffmpeg
 domcast export demo.dcast -o page.html --at 4.5s  # one moment, as a static page
 ```
 
-Or put it on your own page with [the player](https://utkarshkanwat.com/domcast/docs/player/): about 16 KB gzipped, no dependencies. Page scripts never run in a replay, and it makes no network requests.
+Or embed it with [the player](https://utkarshkanwat.com/domcast/docs/player/) (about 16 KB gzipped). The recorded page's scripts don't run during replay and nothing is fetched over the network.
 
 ```html
 <script src="player.min.js"></script>
@@ -124,7 +124,7 @@ Or put it on your own page with [the player](https://utkarshkanwat.com/domcast/d
 
 Or `domcast skill install`, which adds a skill to Claude Code, Codex, Cursor and Antigravity.
 
-The agent can record its own browser, mark each step, and search, diff, patch or export what came out. Every CLI command also takes `--json`, never prompts, and has fixed exit codes. [More on agents](https://utkarshkanwat.com/domcast/docs/agents/).
+Your agent can then record its own browser, mark steps, and search or diff the result. Every command also takes `--json`, never prompts, and has fixed exit codes. [More on agents](https://utkarshkanwat.com/domcast/docs/agents/).
 
 ## Why not a video, or rrweb?
 
@@ -136,7 +136,7 @@ The agent can record its own browser, mark each step, and search, diff, patch or
 | Records in | anything | any modern browser | Chromium only |
 | Best at | playing anywhere | recording your users in production | recordings you want to read, edit or hand on |
 
-A `.dcast` isn't always smaller than a video. It grows with the page's own images, fonts and CSS, not with length or resolution. These are four recordings of our own pages, next to the MP4 that `domcast export` makes from each (H.264, CRF 20, 30 fps):
+A `.dcast` isn't always smaller than a video. Its size depends on the page's images, fonts and CSS, not on length or resolution. Four of my recordings next to the MP4 `domcast export` makes from each (H.264, CRF 20, 30 fps):
 
 | Recording | `.dcast` | MP4 |
 |---|---:|---:|
@@ -149,7 +149,7 @@ A page full of large photos can come out bigger than its MP4.
 
 ## The format
 
-`.dcast` v1 is frozen and written down in [SCHEMA.md](SCHEMA.md): a 16-byte header, then gzipped JSON. Later versions only add to it. The spec is MIT like the code, so write your own recorder or player; `domcast verify --browser` will check its files.
+`.dcast` v1 is frozen and written down in [SCHEMA.md](SCHEMA.md): a 16-byte header, then gzipped JSON. Later versions only add to it. The spec is MIT like the code. If you write your own recorder or player, `domcast verify --browser` will check its files.
 
 ## Limits
 
