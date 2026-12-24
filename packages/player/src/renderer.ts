@@ -1158,21 +1158,20 @@ export class DcastRenderer {
         if (!built) continue;
 
         // Protect CSP meta: never let mutations insert before it in <head>
-        if (entry.prev === null) {
+        // No `prev`: first child (the Rust writer leaves a null out).
+        if (entry.prev == null) {
           const ref =
             parent === doc.head && doc.head.firstChild
               ? doc.head.firstChild.nextSibling
               : parent.firstChild;
           parent.insertBefore(built, ref);
-        } else if (typeof entry.prev === "number") {
+        } else {
           const prevNode = this.#nodeMap.get(entry.prev);
           if (prevNode && prevNode.parentNode === parent) {
             parent.insertBefore(built, prevNode.nextSibling);
           } else {
             parent.appendChild(built);
           }
-        } else {
-          parent.appendChild(built);
         }
       }
 

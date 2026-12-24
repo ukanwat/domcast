@@ -111,12 +111,12 @@ export class LiveState {
     }
   }
 
-  /** The renderer's add: a node id that exists moves; `prev` null is first, unknown is last. */
+  /** The renderer's add: a node id that exists moves; no `prev` is first, unknown is last. */
   #add(a: MutAdd): void {
     const parent = this.#nodes.get(a.p);
     if (!parent) return;
     this.#detach(a.n[0]);
-    let at = a.prev === null ? 0 : parent.kids.length;
+    let at = a.prev == null ? 0 : parent.kids.length;
     if (typeof a.prev === "number") {
       const i = parent.kids.indexOf(a.prev);
       if (i >= 0) at = i + 1;
