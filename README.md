@@ -26,9 +26,8 @@
 The replay is the page's own HTML and CSS, so you can select the text, search it and open it in DevTools. To try this one yourself:
 
 ```sh
-# the binary, for Apple silicon (other builds are under Install)
-curl -L https://github.com/ukanwat/domcast/releases/download/v1.0.0/domcast-v1.0.0-macos-arm64.tar.gz | tar xz
-sudo mv domcast-v1.0.0-macos-arm64/domcast /usr/local/bin/
+# macOS and Linux: installs the right binary for your machine
+curl -fsSL https://utkarshkanwat.com/domcast/install.sh | sh
 # or build it: cargo install --git https://github.com/ukanwat/domcast domcast-cli
 
 curl -LO https://utkarshkanwat.com/domcast/rec/harbour.dcast
