@@ -18,8 +18,10 @@
 
 <a href="https://utkarshkanwat.com/domcast/">
   <picture>
-    <source media="(prefers-reduced-motion: reduce)" srcset="docs/readme/hero-still.webp">
-    <img src="docs/readme/hero.webp" width="100%" alt="A recording of a harbour planning app, playing in the domcast player. Ships move in a 3D view next to a video. The replay is paused, a search for Solveig jumps to the moment that ship was booked, and its details are selected as text. Then it plays on and the app switches to dark mode.">
+    <source media="(prefers-reduced-motion: reduce)" type="image/avif" srcset="docs/readme/hero-v2-still.avif">
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/readme/hero-v2-still.webp">
+    <source type="image/avif" srcset="docs/readme/hero-v2.avif">
+    <img src="docs/readme/hero-v2.webp" width="100%" alt="A recording of a harbour planning app, playing in the domcast player. Ships move in a 3D view next to a video. The replay is paused, a search for Solveig jumps to the moment that ship was booked, and its details are selected as text.">
   </picture>
 </a>
 
