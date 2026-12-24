@@ -31,6 +31,8 @@ jobs:
         working-directory: site
       - run: pnpm build # includes check-isolation.mjs
         working-directory: site
+        env:
+          SITE_FILES_ORIGIN: https://ukanwat.github.io
       - uses: actions/upload-pages-artifact@v5
         with:
           path: site/dist/domcast # Pages serves it at /domcast/, the site's base

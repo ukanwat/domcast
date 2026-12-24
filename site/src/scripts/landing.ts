@@ -21,10 +21,7 @@ type Player = {
 type PlayerEl = HTMLElement & { player: Player | null };
 
 const base = document.body.dataset.base || "/";
-// Recordings are also served from the GitHub Pages origin, which streams large files more reliably than the
-// proxied main domain (a 1.8 MB file stalled ~20 s in 1 of 5 loads through it). Pages sends CORS *, so the player can fetch.
-const recBase = location.hostname === "utkarshkanwat.com" ? "https://ukanwat.github.io/domcast/" : base;
-const url = (f: string) => (f.startsWith("rec/") ? recBase : base) + f;
+const url = (f: string) => base + f;
 const $$ = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document) => [...root.querySelectorAll<T>(sel)];
 const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
 

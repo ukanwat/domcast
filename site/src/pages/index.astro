@@ -10,6 +10,8 @@ import "../styles/launch.css";
 
 const base = import.meta.env.BASE_URL; // "/domcast/"
 const canonical = new URL(base, Astro.site).href;
+declare const __FILES__: string;
+const files = __FILES__; // where scripts, images and recordings load from (astro.config.mjs)
 const docs = `${base}docs/`;
 const spec = `${docs}format/`;
 const repo = "https://github.com/ukanwat/domcast";
@@ -91,14 +93,14 @@ const faq = [
     <title>{title}</title>
     <meta name="description" content={description} />
     <link rel="canonical" href={canonical} />
-    <link rel="icon" href={`${base}favicon.svg`} type="image/svg+xml" />
+    <link rel="icon" href={`${files}favicon.svg`} type="image/svg+xml" />
     <meta property="og:title" content={title} />
     <meta property="og:description" content={description} />
     <meta property="og:url" content={canonical} />
-    <script is:inline src={`${base}assets/player.min.js`} defer></script>
-    <script is:inline src={`${base}assets/studio.min.js`} defer></script>
+    <script is:inline src={`${files}assets/player.min.js`} defer></script>
+    <script is:inline src={`${files}assets/studio.min.js`} defer></script>
   </head>
-  <body data-base={base}>
+  <body data-base={files}>
     <header class="nav">
       <div class="nav-in">
         <a class="wordmark" href={base} aria-label="domcast home">dom<i aria-hidden="true"></i>cast</a>
@@ -140,7 +142,7 @@ const faq = [
             </div>
           </div>
         </div>
-        <p class="h-under"><a data-h-file href={`${base}rec/release.dcast`} download>↓ <span>release.dcast</span></a><button type="button" data-h-reset hidden>undo the edits</button></p>
+        <p class="h-under"><a data-h-file href={`${files}rec/release.dcast`} download>↓ <span>release.dcast</span></a><button type="button" data-h-reset hidden>undo the edits</button></p>
         <p class="avail">MIT · written in Rust · no account, no server · records in Chromium, plays in any modern browser</p>
       </section>
 
@@ -224,10 +226,10 @@ const faq = [
               <button role="tab" type="button" aria-selected="false" data-demo-tab="patched">Patched later</button>
               <button role="tab" type="button" aria-selected="false" data-demo-tab="agent">Recorded by an agent</button>
             </div>
-            <p class="file-row"><a href={`${base}rec/pricing-tour.dcast`} download>↓ pricing-tour.dcast</a><a href={`${base}rec/pricing-tour.inspect.txt`}>view source</a></p>
+            <p class="file-row"><a href={`${files}rec/pricing-tour.dcast`} download>↓ pricing-tour.dcast</a><a href={`${files}rec/pricing-tour.inspect.txt`}>view source</a></p>
           </div>
           <div class="demo-win">
-            <div class="bw-tabs" aria-hidden="true"><span class="dots"><i></i><i></i><i></i></span><span class="bw-tab"><img src={`${base}slackwater/assets/favicon.svg`} alt="" width="14" height="14" /><span data-demo-name>Pricing: Slackwater</span><Fragment set:html={icon("x")} /></span></div>
+            <div class="bw-tabs" aria-hidden="true"><span class="dots"><i></i><i></i><i></i></span><span class="bw-tab"><img src={`${files}slackwater/assets/favicon.svg`} alt="" width="14" height="14" /><span data-demo-name>Pricing: Slackwater</span><Fragment set:html={icon("x")} /></span></div>
             <div class="bw-bar"><Fragment set:html={icon("arrow-left")} /><Fragment set:html={icon("arrow-right")} /><Fragment set:html={icon("rotate-cw")} /><span class="bw-url"><Fragment set:html={icon("lock")} />slackwater.example/pricing</span></div>
             <div class="demo-screen" id="demo">
               <div class="demo-cam">
@@ -255,7 +257,7 @@ $ domcast stop --session demo -o pricing-tour.dcast`}</pre>
             {moments.map(([l, at], i) => <button role="tab" type="button" aria-selected={String(i === 0)} data-at={at}>{l}</button>)}
           </div>
         </div>
-        <p class="file-row"><a href={`${base}rec/harbour.dcast`} download>↓ harbour.dcast</a><a href={`${base}rec/harbour.inspect.txt`}>view source</a></p>
+        <p class="file-row"><a href={`${files}rec/harbour.dcast`} download>↓ harbour.dcast</a><a href={`${files}rec/harbour.inspect.txt`}>view source</a></p>
       </section>
 
       <section class="feature" id="where">
@@ -268,7 +270,7 @@ $ domcast stop --session demo -o pricing-tour.dcast`}</pre>
           <a class="os" href={`${docs}viewer/`}><b>Desktop viewer</b><span>A native window. Double-click a .dcast.</span><code>domcast play run.dcast</code></a>
         </div>
         <div class="os2">
-          <a class="os ext" href={`${docs}extension/`}><div><b>Chrome extension</b><span>Record the tab you're on, trim and redact.</span></div><img src={`${base}assets/extension.png`} alt="The domcast extension's popup, with a Record button" width="320" height="250" loading="lazy" /></a>
+          <a class="os ext" href={`${docs}extension/`}><div><b>Chrome extension</b><span>Record the tab you're on, trim and redact.</span></div><img src={`${files}assets/extension.png`} alt="The domcast extension's popup, with a Record button" width="320" height="250" loading="lazy" /></a>
           <a class="os dev" href={`${docs}player/`}><b>Built for developers</b><span>Record every Playwright test; play in React or render with Remotion.</span><pre>{`const cast = await attachDomcast(page);
 await cast.mark("checkout");
 await cast.save("test.dcast");`}</pre></a>
@@ -317,10 +319,10 @@ await cast.save("test.dcast");`}</pre></a>
         <span class="mode-pill">streaming · experimental</span>
         <h2>Watch one browser <em>from another.</em></h2>
         <p class="serif-sub">The copy is a page too, so it stays sharp.</p>
-        <div class="duo" data-duo data-base={base}>
+        <div class="duo" data-duo data-base={files} data-app={`${base}slackwater/app/?play`}>
           {[["src", "Skarhaven: Slackwater", "slackwater.example/app", "Source"], ["copy", "domcast live", "127.0.0.1:4174", "Copy"]].map(([side, tab, addr, role]) => (
             <figure class="bw" data-side={side}>
-              <div class="bw-tabs"><span class="dots"><i></i><i></i><i></i></span><span class="bw-tab"><img src={side === "src" ? `${base}slackwater/assets/favicon.svg` : `${base}favicon.svg`} alt="" width="14" height="14" />{tab}<Fragment set:html={icon("x")} /></span></div>
+              <div class="bw-tabs"><span class="dots"><i></i><i></i><i></i></span><span class="bw-tab"><img src={side === "src" ? `${files}slackwater/assets/favicon.svg` : `${files}favicon.svg`} alt="" width="14" height="14" />{tab}<Fragment set:html={icon("x")} /></span></div>
               <div class="bw-bar"><Fragment set:html={icon("arrow-left")} /><Fragment set:html={icon("arrow-right")} /><Fragment set:html={icon("rotate-cw")} /><span class="bw-url"><Fragment set:html={icon(side === "src" ? "lock" : "radio")} />{addr}</span></div>
               <div class="bw-view"><div class="bw-stage"></div></div>
               <figcaption>{role}</figcaption>

@@ -67,7 +67,7 @@ export function mountDuo(root: HTMLElement) {
     const zero = d.log[0][0] - 600, last = Math.max(d.log[d.log.length - 1][0], d.frames[d.frames.length - 1].at) - zero;
     for (const s of stages) s.replaceChildren();
     const app = document.createElement("iframe");
-    app.title = "The Slackwater app"; app.tabIndex = -1; app.src = `${base}slackwater/app/?play`;
+    app.title = "The Slackwater app"; app.tabIndex = -1; app.src = root.dataset.app!;
     const mount = document.createElement("div");
     stages[0].append(app); stages[1].append(mount);
     const curA = cursor(stages[0]), curB = cursor(stages[1]);
