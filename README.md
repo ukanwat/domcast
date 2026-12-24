@@ -5,8 +5,8 @@
 </p>
 
 <p align="center">
-  <b>Screen recordings of the web that are still the web page.</b><br>
-  Select the text, search it, inspect it, edit it after the fact. One open <code>.dcast</code> file that plays in any browser and that agents can read.
+  <b>.dcast: an open file format for recording the web.</b><br>
+  A recording that is still the web page: select its text, search it, inspect it, edit it after the fact. Open spec, MIT, plays in any browser, readable by agents.
 </p>
 
 <p align="center">

@@ -28,12 +28,6 @@ const mb = (n: number) => (n < 1024 * 1024 ? `${Math.round(n / 1024)} KB` : `${(
 const decode = (f: string) => { const raw = readFileSync(path.join(rec, f)); return { raw, doc: JSON.parse(gunzipSync(raw.subarray(16, 16 + raw.readUInt32LE(8))).toString("utf8")) }; };
 const s = decode("agent-run.dcast");
 const agentRun = { bytes: s.raw.length };
-const agentMarks = (s.doc.meta.markers || []) as { t: number; name: string; label?: string }[];
-// "Ask it": what `domcast inspect agent-run.dcast` prints, from its Clicks: line on.
-const inspected = readFileSync(path.join(rec, "agent-run.inspect.txt"), "utf8").trimEnd();
-const seen = inspected.slice(inspected.indexOf("Clicks:"));
-const copied = seen.match(/@([\d.]+)s .*button "Copy"/);
-if (!copied || agentMarks[2]?.name !== "copy" || Number(copied[1]) * 1000 < agentMarks[2].t) throw new Error("rec/agent-run changed: rewrite the answer in the Ask it pane");
 const d = decode("pricing-tour.dcast");
 const demoMarks = (d.doc.meta.markers || []) as { name: string; label?: string }[];
 const demoSteps = demoMarks.map((m) => m.label || m.name);
@@ -54,18 +48,6 @@ const moments = [
 const session = readFileSync(path.join(rec, "stream-session.bin"));
 const madeWith = JSON.parse(session.toString("utf8", 4, 4 + session.readUInt32LE(0))).app;
 if (madeWith !== fingerprint(path.join(process.cwd(), "public/slackwater"))) throw new Error("rec/stream-session.bin was recorded with another build of public/slackwater: run recordings/make.sh");
-
-// The edit section: a job per tab, its result, and the command that made it (recordings/make.sh).
-const edits = [
-  { tab: "Mock a feature", file: "release.mock", at: "900", play: true, diff: "release-mock", url: "slackwater.example/app",
-    cmd: `domcast patch release.dcast --insert ".insp@append=$(cat wind.html)" --add-css wind.css` },
-  { tab: "Update for a release", file: "release.patched", at: "end", diff: "release-patched", url: "slackwater.example/app",
-    cmd: `domcast patch release.dcast --replace "4.2.0=4.3.0" --replace "to its nearest free slot.=and tells its pilot."` },
-  { tab: "Share safely", file: "signup-form.redacted", at: "end", url: "slackwater.example/signup",
-    cmd: String.raw`domcast patch signup-form.dcast --redact-regex '[\w.+-]+@[\w-]+\.[\w.]+' --redact-regex 'Jane Doe' --verify-no-pii` },
-  { tab: "What changed", file: "docs-v4", at: "0", diff: "docs-v3-v4", url: "slackwater.example/docs",
-    cmd: `domcast diff docs-v3.dcast docs-v4.dcast` },
-];
 
 // The hero's "As text" drawer, the bug report's steps and the agent's log are read from the files.
 const lines = (f: string) => [...readFileSync(path.join(rec, f), "utf8").matchAll(/^ {2}@([\d.]+)s (.*)$/gm)].map((m) => ({ ms: Math.round(Number(m[1]) * 1000), text: m[2] }));
@@ -276,46 +258,6 @@ $ domcast stop --session demo -o pricing-tour.dcast`}</pre>
         <p class="file-row"><a href={`${base}rec/harbour.dcast`} download>↓ harbour.dcast</a><a href={`${base}rec/harbour.inspect.txt`}>view source</a></p>
       </section>
 
-      <section class="feature" id="agents">
-        <span class="mode-pill">for agents</span>
-        <h2>Give your agent <em>a recorder.</em></h2>
-        <p class="serif-sub">It records its own browser, then answers questions from the file.</p>
-        <div class="card" data-card>
-          <div class="win"><div class="win-bar"><span class="dots"><i></i><i></i><i></i></span><span class="url" data-card-url>slackwater.example/docs</span></div>
-            <div class="screen">
-              <domcast-player studio="1.4" copy-mode data-src="rec/agent-run.dcast"></domcast-player>
-              <pre class="term-pane" data-pane="record" hidden>{`> record the docs and find how to plan a deep arrival
-
-  record_start   slackwater.example/docs
-${agentMarks.map((m) => `  record_mark    "${m.name}"  · ${m.label}`).join("\n")}
-  record_stop    agent-run.dcast · ${mb(agentRun.bytes)}`}</pre>
-              <pre class="term-pane" data-pane="ask" hidden>{"> when did you copy the code?\n\n$ domcast inspect agent-run.dcast\n"}<span class="c">{`  …\n${seen}`}</span>{`\n\nAt ${Number(copied[1]).toFixed(1)} s, in step 3: I clicked "Copy".`}</pre>
-            </div></div>
-          <div class="tabbar" role="tablist" aria-label="The agent's run">
-            {agentMarks.map((m, i) => <button role="tab" type="button" aria-selected={String(i === 0)} data-at={m.t}>{i + 1} · {m.label}</button>)}
-            <button role="tab" type="button" aria-selected="false" data-pane="record" data-url="claude code · domcast mcp">Record it</button>
-            <button role="tab" type="button" aria-selected="false" data-pane="ask" data-url="claude code">Ask it</button>
-          </div>
-        </div>
-        <p class="file-row"><a href={`${base}rec/agent-run.dcast`} download>↓ agent-run.dcast</a><a href={`${base}rec/agent-run.inspect.txt`}>view source</a></p>
-        <div class="install sm center" data-copy="claude mcp add domcast -- domcast mcp"><span class="pr">$</span><code>claude mcp add domcast -- domcast mcp</code><button type="button" class="copy" aria-label="Copy MCP setup" set:html={copyIcon} /></div>
-      </section>
-
-      <section class="feature" id="edit">
-        <span class="mode-pill">edit</span>
-        <h2>Change a recording <em>after it's made.</em></h2>
-        <p class="serif-sub">Every frame changes, and nothing is recorded again.</p>
-        <div class="card" data-card>
-          <div class="win"><div class="win-bar"><span class="dots"><i></i><i></i><i></i></span><span class="url" data-card-url>{edits[0].url}</span></div>
-            <div class="screen"><domcast-player studio="cursor" copy-mode data-src={`rec/${edits[0].file}.dcast`}></domcast-player></div></div>
-          <pre class="cmd"><code data-card-cmd>{edits[0].cmd}</code></pre>
-          <div class="tabbar" role="tablist" aria-label="Edits">
-            {edits.map((e, i) => <button role="tab" type="button" aria-selected={i === 0 ? "true" : "false"} data-file={`${e.file}.dcast`} data-at={e.at} data-diff={e.diff && `rec/${e.diff}.json`} data-play={e.play} data-cmd={e.cmd} data-url={e.url}>{e.tab}</button>)}
-          </div>
-          <p class="file-row"><a href={`${base}rec/${edits[0].file}.dcast`} data-card-file download>↓ {edits[0].file}.dcast</a><a href={`${base}rec/${edits[0].file}.inspect.txt`} data-card-source>view source</a></p>
-        </div>
-      </section>
-
       <section class="feature" id="where">
         <span class="mode-pill">everywhere</span>
         <h2>Use it from the <em>tools you have.</em></h2>
@@ -402,7 +344,7 @@ await cast.save("test.dcast");`}</pre></a>
       <section class="final" id="get">
         <h2>Record a session <em>in a minute.</em></h2>
         <div class="install lg" data-copy={install}><span class="pr">$</span><code>{install}</code><button type="button" class="copy" aria-label="Copy install command" set:html={copyIcon} /></div>
-        <p class="avail"><a href={`${docs}getting-started/`}>Read the docs →</a></p>
+        <p class="avail">For agents: <code>claude mcp add domcast -- domcast mcp</code> · <a href={`${docs}getting-started/`}>Read the docs →</a></p>
       </section>
     </main>
 
