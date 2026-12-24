@@ -316,30 +316,12 @@ ${agentMarks.map((m) => `  record_mark    "${m.name}"  · ${m.label}`).join("\n"
         </div>
       </section>
 
-      <section class="split">
-        <div class="split-text">
-          <span class="mode-pill">freeze</span>
-          <h2>Save one moment <em>as a web page.</em></h2>
-          <p class="serif-sub left"><b>domcast export --at 7.5s</b> writes that moment as static HTML.</p>
-          <ul class="bullets">
-            <li><b>Script-free.</b> One HTML file with its styles and images inlined.</li>
-            <li><b>Selectable.</b> Copy the text, search it, link to it.</li>
-            <li><b>Or pixels.</b> MP4, WebM and GIF when you need video.</li>
-            <li><b>Or a guide.</b> A Markdown walkthrough with cropped screenshots.</li>
-          </ul>
-        </div>
-        <div class="card side">
-          <div class="win"><div class="win-bar"><span class="dots"><i></i><i></i><i></i></span><span class="url">page.html · static</span></div>
-            <div class="screen frozen-box"><iframe class="frozen" title="A frozen moment of the agent run, as static HTML" sandbox="allow-same-origin" loading="lazy" data-src={`${base}rec/agent-run.frozen.html`}></iframe></div></div>
-        </div>
-      </section>
-
       <section class="feature" id="where">
         <span class="mode-pill">everywhere</span>
         <h2>Use it from the <em>tools you have.</em></h2>
         <p class="serif-sub">On macOS and Linux.</p>
         <div class="os3">
-          <a class="os" href={`${docs}cli/`}><b>CLI</b><span>Record, inspect, patch, diff, export, verify.</span><code>domcast rec run.dcast https://…</code></a>
+          <a class="os" href={`${docs}cli/`}><b>CLI</b><span>Record, inspect, patch, diff, verify. Export a moment as static HTML, or the run as MP4, GIF or a Markdown guide.</span><code>domcast rec run.dcast https://…</code></a>
           <a class="os" href={`${docs}player/`}><b>Player</b><span>For any web page.</span><code>&lt;domcast-player src="run.dcast"&gt;</code></a>
           <a class="os" href={`${docs}viewer/`}><b>Desktop viewer</b><span>A native window. Double-click a .dcast.</span><code>domcast play run.dcast</code></a>
         </div>
