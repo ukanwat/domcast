@@ -165,7 +165,7 @@ How it works and what's still rough: [STREAM.md](STREAM.md).
 | Select, search and copy the text | ✗ | ✓ | ✓ |
 | Edit after recording: rename, redact, add UI | re-record | no built-in tool | `domcast patch` |
 | Record any site without adding code to it | ✓ | ✗ needs its script in the page | ✓ records from outside, over CDP |
-| Closed shadow roots, cross-origin iframes | as pixels | ✗ needs the script in every frame | ✓ read from the engine |
+| Closed shadow roots, cross-origin iframes | as pixels | ✗ closed roots are out of reach; iframes need the script too | ✓ read from the engine |
 | Canvas, WebGL, video | ✓ | opt-in canvas snapshots | ✓ as small video tiles |
 | Fonts and images in one file | ✓ as pixels | linked by default | ✓ |
 | An agent can read it | needs a vision model | raw event JSON | `inspect`, `search`, MCP |
