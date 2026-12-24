@@ -106,10 +106,11 @@ export function mountDemo(screen: HTMLElement, base: string) {
   }
   // From the top: the whole page first, then in to the first step.
   async function open() {
+    if (!p) return; // tapped before the player has loaded
     const my = ++token;
     lit(false); i = 0; fill(0, 0); back.disabled = true;
-    p!.pause();
-    await p!.seek(0);
+    p.pause();
+    await p.seek(0);
     if (my !== token) return;
     look(wide());
     await wait(reduce ? 0 : MOVE);
