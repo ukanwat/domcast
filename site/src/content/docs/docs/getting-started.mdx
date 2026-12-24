@@ -18,6 +18,8 @@ and, only if you build the CLI yourself, a Rust toolchain.
 
    That installs the prebuilt binary for macOS or Linux. To build it yourself instead:
    `cargo install --git https://github.com/ukanwat/domcast domcast-cli`.
+   Running as root, as in most containers? Chrome won't start with its sandbox there, so set
+   `CHROME_NO_SANDBOX=1`.
 
 2. **Record a page.** domcast opens Chrome; browse, then press Ctrl+C to stop.
 
