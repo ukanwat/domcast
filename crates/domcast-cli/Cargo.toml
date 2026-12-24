@@ -25,7 +25,7 @@ tiles = ["domcast-cdp/tiles"]
 # itself is always in: `rec` journals the same published events to disk (`domcast repair`).
 stream = []
 # `domcast live` plays the page's sound in the viewer: captured from a PulseAudio sink, coded
-# as Opus (libopus, built from source when the system has none).
+# as Opus (libopus, built from source with cmake).
 audio = ["stream", "dep:opus"]
 
 [dependencies]
@@ -35,7 +35,7 @@ domcast-format.workspace = true
 domcast-opt = { workspace = true, features = ["harfbuzz", "html"] }
 domcast-cdp = { workspace = true, features = ["native"] }
 domcast-stream.workspace = true
-opus = { version = "0.3", optional = true }
+opus = { version = "0.4", optional = true }
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

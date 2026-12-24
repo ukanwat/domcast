@@ -52,6 +52,7 @@ wasm builds use `--target-dir target/wasm`, so they don't invalidate the native 
 |---|---|---|---|
 | `domcast` | `viewer` | the OS webview: WKWebView (macOS), WebView2 (Windows), WebKitGTK + its pkg-config files (Linux) | `domcast play` serves the recording to the browser (`--browser`) |
 | `domcast`, `domcast-cdp` | `tiles` | libvpx built from vendored source (`vp9-sys`): a C compiler, `make`, `perl`, libclang (for bindgen) and, on x86_64, `nasm` | canvas/WebGL/MSE video are recorded as WebP `can` bitmaps instead of VP9 tile tracks |
+| `domcast` | `audio` | libopus built from vendored source: `cmake` | `domcast live` has no sound |
 
 For a slim build without any of them (HarfBuzz still needs a C++ compiler):
 `cargo build -p domcast --no-default-features`. The package is `domcast`; its folder is
