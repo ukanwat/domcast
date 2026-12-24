@@ -160,13 +160,18 @@ How it works and what's still rough: [STREAM.md](STREAM.md).
 
 ## Why not a video, or rrweb?
 
-| | Video | [rrweb](https://github.com/rrweb-io/rrweb) | domcast |
+| | Screen video | [rrweb](https://github.com/rrweb-io/rrweb) | domcast |
 |---|---|---|---|
-| What it keeps | pixels | the DOM and its changes | the DOM and its changes |
-| How it records | the screen | a script inside your page | from outside, over Chrome's DevTools protocol |
-| Images and fonts | in the pixels | linked by default | in the file |
-| Records in | anything | any modern browser | Chromium only |
-| Best at | playing anywhere | recording your users in production | recordings you want to read, edit or hand on |
+| Select, search and copy the text | ✗ | ✓ | ✓ |
+| Edit after recording: rename, redact, add UI | re-record | no built-in tool | `domcast patch` |
+| Record any site without adding code to it | ✓ | ✗ needs its script in the page | ✓ records from outside, over CDP |
+| Closed shadow roots, cross-origin iframes | as pixels | ✗ needs the script in every frame | ✓ read from the engine |
+| Canvas, WebGL, video | ✓ | opt-in canvas snapshots | ✓ as small video tiles |
+| Fonts and images in one file | ✓ as pixels | linked by default | ✓ |
+| An agent can read it | needs a vision model | raw event JSON | `inspect`, `search`, MCP |
+| Replay checked against the live page | n/a | ✗ | ✓ `domcast verify` |
+| Written-down file spec | ✓ | ✗ | ✓ [SCHEMA.md](SCHEMA.md), v1 |
+| Records in | anything | any modern browser | Chromium; plays in any browser |
 
 ## The format
 
