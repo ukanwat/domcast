@@ -26,10 +26,13 @@ const size = (f: string) => statSync(path.join(rec, f)).size;
 const mb = (n: number) => (n < 1024 * 1024 ? `${Math.round(n / 1024)} KB` : `${(n / 1048576).toFixed(1)} MB`);
 const decode = (f: string) => { const raw = readFileSync(path.join(rec, f)); return { raw, doc: JSON.parse(gunzipSync(raw.subarray(16, 16 + raw.readUInt32LE(8))).toString("utf8")) }; };
 const s = decode("agent-run.dcast");
-const agentRun = { bytes: s.raw.length, mp4: size("agent-run.mp4") };
+const agentRun = { bytes: s.raw.length };
 const agentMarks = (s.doc.meta.markers || []) as { t: number; name: string; label?: string }[];
-const copyMark = agentMarks.find((m) => m.name === "copy") || agentMarks[agentMarks.length - 1];
-const fmt = (ms: number) => `${Math.floor(ms / 60000)}:${((ms / 1000) % 60).toFixed(1).padStart(4, "0")}`;
+// "Ask it": what `domcast inspect agent-run.dcast` prints, from its Clicks: line on.
+const inspected = readFileSync(path.join(rec, "agent-run.inspect.txt"), "utf8").trimEnd();
+const seen = inspected.slice(inspected.indexOf("Clicks:"));
+const copied = seen.match(/@([\d.]+)s .*button "Copy"/);
+if (!copied || agentMarks[2]?.name !== "copy" || Number(copied[1]) * 1000 < agentMarks[2].t) throw new Error("rec/agent-run changed: rewrite the answer in the Ask it pane");
 const d = decode("pricing-tour.dcast");
 const demoMarks = (d.doc.meta.markers || []) as { name: string; label?: string }[];
 const demoSteps = demoMarks.map((m) => m.label || m.name);
@@ -39,11 +42,11 @@ const hard = decode("harbour.dcast");
 const clicked = (hard.doc.events as [number, string, { k?: string; loc?: { name?: string }; sel?: string }][]).filter((e) => e[1] === "ptr" && e[2].k === "c").map((e) => e[0]);
 const pick = (i: number, after = 0) => Math.min(clicked[i] + after, hard.doc.meta.durationMs);
 const moments = [
-  ["3D model", pick(0, 900), "WebGL is kept as its own small video, only while it's on screen."],
-  ["Video", pick(1, 700), "The page's video plays its own file, on the recorded frame."],
-  ["Another site's map", pick(3, -1700), "The chart is an iframe from a different site. It's recorded as a page, not a picture."],
-  ["A form", pick(4, 700), "Every control keeps its state: text, menu, date, ticks and a note."],
-  ["Dark mode", pick(11, 600), "Themes, dialogs and transitions replay as they happened."],
+  ["3D model", pick(0, 900)],
+  ["Video", pick(1, 700)],
+  ["Another site's map", pick(3, -1700)],
+  ["A form", pick(4, 700)],
+  ["Dark mode", pick(11, 600)],
 ] as const;
 
 // The streaming section plays a recorded session into the real app: they must be the same build.
@@ -53,27 +56,27 @@ if (madeWith !== fingerprint(path.join(process.cwd(), "public/slackwater"))) thr
 
 // The hero's chapters (show.ts): one job each, a real recording, and the turn it ends on.
 const chapters = [
-  { id: "agent", tab: "Agent run", file: "agent-run.dcast", host: "slackwater.example/docs", why: "", cmd: "" },
-  { id: "demo", tab: "Product demo", file: "release.dcast", host: "slackwater.example/app", why: "", cmd: "",
-    turn: { file: "release.patched.dcast", at: "end", label: "patched", caption: "Patched to 4.3.0: same recording, one command" } },
-  { id: "share", tab: "Share safely", file: "signup-form.dcast", host: "slackwater.example/signup", why: "", cmd: "",
-    turn: { file: "signup-form.redacted.dcast", at: "end", label: "shared copy", caption: "Shared copy: the email and name are gone from every frame" } },
-  { id: "diff", tab: "What changed", file: "docs-v3.dcast", host: "slackwater.example/docs/tidal-windows", why: "", cmd: "",
-    turn: { file: "docs-v4.dcast", at: "start", label: "version 4", diff: "docs-v3-v4.json", caption: "Version 3 → 4: what changed, marked on the page" } },
+  { id: "agent", tab: "Agent run", file: "agent-run.dcast" },
+  { id: "demo", tab: "Product demo", file: "release.dcast",
+    turn: { file: "release.patched.dcast", at: "end" } },
+  { id: "share", tab: "Share safely", file: "signup-form.dcast",
+    turn: { file: "signup-form.redacted.dcast", at: "end" } },
+  { id: "diff", tab: "What changed", file: "docs-v3.dcast",
+    turn: { file: "docs-v4.dcast", at: "start", diff: "docs-v3-v4.json" } },
 ];
 
 
 const faq = [
-  ["Why not rrweb or another session-replay tool?", `rrweb runs a script inside the page and serialises the DOM from JavaScript, which is the right design for recording your own users in production. domcast records from outside the page through Chrome's DevTools protocol, so it works on any site with nothing added, reads state from the engine (closed shadow roots, cross-origin iframes, the bytes of loaded assets), and gives you one self-contained file. It doesn't do production analytics, and it records in Chromium only.`],
-  ["Why not just a screen video?", `A video is pixels: you can't select or search its text, an agent needs a vision model to read it, and changing a word means recording again. Video wins on exact pixels and on playing in any app, and domcast exports one when you need it. Size depends on the page: the agent run on this page is ${mb(agentRun.bytes)} as .dcast and ${mb(agentRun.mp4)} as a 30 fps MP4.`],
-  ["Why not a Playwright trace, HAR, MHTML or WARC?", `A Playwright trace is a zip of DOM snapshots per action plus a screencast, made during Playwright runs. HAR and WARC archive network traffic; MHTML and SingleFile save one moment of one page. A .dcast is a continuous timeline of the rendered page (DOM, styles, input, scroll, pointer) with its assets, and an open spec. HAR and WARC are better archives of raw traffic; domcast keeps what rendered.`],
+  ["Why not rrweb or another session-replay tool?", `rrweb runs a script inside the page and serialises the DOM from JavaScript, which is the right design for recording your own users in production. domcast records from outside the page through Chrome's DevTools protocol, so it works on any site with nothing added, and reads state from the engine (closed shadow roots, the bytes of loaded assets). It doesn't do production analytics.`],
+  ["Why not just a screen video?", `A video is pixels: its text can't be searched, and changing a word means recording again. Video wins on exact pixels and on playing in any app.`],
+  ["Why not a Playwright trace, HAR, MHTML or WARC?", `A Playwright trace is a zip of DOM snapshots per action plus a screencast, made during Playwright runs. HAR and WARC archive network traffic; MHTML and SingleFile save one moment of one page. A .dcast is a continuous timeline of what rendered, with input, scroll and pointer. HAR and WARC are better archives of raw traffic.`],
   ["How big are the files?", `It depends more on the page than on the length: each asset is stored once, by hash, and time adds only the changes. On this page: ${mb(size("release.dcast"))} for an app with a live chart, ${mb(agentRun.bytes)} for a run through its docs. domcast opt removes duplicate assets, subsets fonts and converts images to WebP.`],
-  ["Is it private?", `Recording and playback run on your machine. There's no hosted service and no account, and the player makes no network requests. domcast patch --redact-regex removes matches from every frame, including each keystroke of a typed value and URL-encoded copies, and --verify-no-pii fails if anything is left.`],
+  ["Is it private?", `Recording and playback run on your machine, and the player makes no network requests. domcast patch --redact-regex also catches each keystroke of a typed value and URL-encoded copies, and --verify-no-pii fails if anything is left.`],
   ["Which browsers record, and which play?", `Recording needs Chromium: Chrome, Edge, Brave, or anything that exposes the DevTools protocol. Playback is plain browser JavaScript, tested in the Chromium, Firefox and WebKit (Safari's engine) builds that Playwright ships, including WebGL tiles.`],
-  ["Can agents read it?", `Yes, without a vision model. domcast inspect prints pages, clicks with selectors and accessible names, marks, failed requests and the DOM at any moment, as text or JSON. domcast mcp serves recording, inspecting, searching, patching and exporting as MCP tools.`],
+  ["Can agents read it?", `Yes, without a vision model. domcast inspect prints pages, clicks with selectors and accessible names, marks, failed requests and the DOM at any moment, as text or JSON.`],
   ["What about canvas, WebGL and video?", `Pixel-only elements (canvas, WebGL, MSE video) are stored as pixel tiles cut from Chrome's compositor and drawn by an optional small module, media.min.js. A video with a real file plays that file, in sync. DRM video can't be captured; the player shows a labelled placeholder.`],
   ["What about cross-origin iframes?", `They're recorded as real DOM: the recorder attaches to each out-of-process frame through the DevTools protocol, so embedded cross-site content replays as a document, not a picture. The exception is a canvas or WebGL inside such a frame: its pixels aren't captured yet, so it replays blank.`],
-  ["What's the license? Can I implement the format?", `The spec and all the code are MIT. Spec v1 documents the binary layout and every event type, and domcast verify --browser checks a file from any recorder.`],
+  ["Can I implement the format?", `Yes, the spec is MIT too. Spec v1 documents the binary layout and every event type, and domcast verify --browser checks a file from any recorder.`],
 ];
 ---
 
@@ -106,9 +109,9 @@ const faq = [
     <main>
       <section class="hero">
         <div class="hero-panel">
-          <span class="mode-pill"><i class="rec" aria-hidden="true"></i>introducing .dcast · a new open format, written in Rust</span>
+          <span class="mode-pill"><i class="rec" aria-hidden="true"></i>introducing .dcast</span>
           <h1>An open format for <em>recording the web.</em></h1>
-          <p class="serif-sub">A .dcast file holds a browser session's DOM, styles, assets and timing. Built in Rust, so it records, seeks and edits in milliseconds, and plays in any browser.</p>
+          <p class="serif-sub">A .dcast file holds a browser session's DOM, styles, assets and timing. Built in Rust, so it records, seeks and edits in milliseconds.</p>
           <div class="hero-ctas">
             <div class="install" data-copy={install}><span class="pr">$</span><code>{install}</code><button type="button" class="copy" aria-label="Copy install command" set:html={copyIcon} /></div>
             <a class="pill-btn lg" href={repo}><Fragment set:html={ghIcon} />GitHub</a>
@@ -127,8 +130,6 @@ const faq = [
               <div class="tabbar" role="tablist" aria-label="Example recordings">
                 {chapters.map((c, i) => <button role="tab" type="button" aria-selected={String(i === 0)} data-ch={c.id}>{c.tab}<i aria-hidden="true"></i></button>)}
               </div>
-              <p class="caption" aria-live="polite"><span class="tc" data-tc>0:00</span><b data-cap>&nbsp;</b><span class="step" data-step></span></p>
-              <span hidden data-url></span><span hidden data-turn></span><span hidden data-why></span><span hidden data-cmd></span><span hidden data-bar><b></b></span>
               <a class="dl" data-file href={`${base}rec/${chapters[0].file}`} download>↓ <span data-file-name>{chapters[0].file}</span></a>
             </div>
           </div>
@@ -143,17 +144,16 @@ const faq = [
           <div class="win"><div class="win-bar"><span class="dots"><i></i><i></i><i></i></span><span class="url" data-card-url>slackwater.example/app</span></div>
             <div class="screen with-bar"><domcast-player controls search copy-mode studio="cursor" data-src="rec/harbour.dcast"></domcast-player></div></div>
           <div class="tabbar" role="tablist" aria-label="Moments in this recording">
-            {moments.map(([l, at, cap], i) => <button role="tab" type="button" aria-selected={String(i === 0)} data-at={at} data-cap={cap}>{l}</button>)}
+            {moments.map(([l, at], i) => <button role="tab" type="button" aria-selected={String(i === 0)} data-at={at}>{l}</button>)}
           </div>
         </div>
-        <p class="card-cap" data-card-cap>{moments[0][2]}</p>
         <p class="file-row"><a href={`${base}rec/harbour.dcast`} download>↓ harbour.dcast</a><a href={`${base}rec/harbour.inspect.txt`}>view source</a></p>
       </section>
 
       <section class="feature" id="demos">
         <span class="mode-pill">product demos</span>
         <h2>Click through a demo, <em>one step at a time.</em></h2>
-        <p class="serif-sub">Record a flow once and mark each step. The player turns it into a guided demo.</p>
+        <p class="serif-sub">The player turns a recording's marks into a guided demo.</p>
         <div class="card">
           <div class="win"><div class="win-bar"><span class="dots"><i></i><i></i><i></i></span><span class="url" data-card-url>slackwater.example/pricing · guided demo</span></div>
             <div class="screen demo-screen" id="demo" data-src="rec/pricing-tour.dcast" data-steps={JSON.stringify(demoSteps)}>
@@ -170,38 +170,35 @@ ${demoMarks.map((m) => `$ domcast mark ${m.name.padEnd(9)} --label "${m.label}"`
 $ domcast stop --session demo -o pricing-tour.dcast`}</pre>
             </div></div>
           <div class="tabbar" role="tablist" aria-label="Product demos">
-            <button role="tab" type="button" aria-selected="true" data-demo-tab="try" data-cap="Click the dot or Next. Each step plays the recording to the next mark.">Try it</button>
-            <button role="tab" type="button" aria-selected="false" data-demo-tab="patched" data-cap="The subtitle was changed with one domcast patch, after recording.">Patched later</button>
-            <button role="tab" type="button" aria-selected="false" data-demo-tab="agent" data-cap="Four commands. An agent can run them while it uses the product.">Recorded by an agent</button>
+            <button role="tab" type="button" aria-selected="true" data-demo-tab="try">Try it</button>
+            <button role="tab" type="button" aria-selected="false" data-demo-tab="patched">Patched later</button>
+            <button role="tab" type="button" aria-selected="false" data-demo-tab="agent">Recorded by an agent</button>
           </div>
         </div>
-        <p class="card-cap" data-demo-cap>Click the dot or Next. Each step plays the recording to the next mark.</p>
         <p class="file-row"><a href={`${base}rec/pricing-tour.dcast`} download>↓ pricing-tour.dcast</a><a href={`${base}rec/pricing-tour.inspect.txt`}>view source</a></p>
       </section>
 
       <section class="feature" id="agents">
         <span class="mode-pill">for agents</span>
         <h2>Give your agent <em>a recorder.</em></h2>
-        <p class="serif-sub">The agent records its own browser, marks each step, and can answer questions about the run from the file.</p>
+        <p class="serif-sub">It records its own browser, then answers questions from the file.</p>
         <div class="card" data-card>
           <div class="win"><div class="win-bar"><span class="dots"><i></i><i></i><i></i></span><span class="url" data-card-url>slackwater.example/docs</span></div>
             <div class="screen">
               <domcast-player studio="1.4" copy-mode data-src="rec/agent-run.dcast"></domcast-player>
-              <pre class="term-pane" data-pane="setup" hidden>{`$ claude mcp add domcast -- domcast mcp
-
-> record the docs and find how to plan a deep arrival
+              <pre class="term-pane" data-pane="record" hidden>{`> record the docs and find how to plan a deep arrival
 
   record_start   slackwater.example/docs
 ${agentMarks.map((m) => `  record_mark    "${m.name}"  · ${m.label}`).join("\n")}
   record_stop    agent-run.dcast · ${mb(agentRun.bytes)}`}</pre>
+              <pre class="term-pane" data-pane="ask" hidden>{"> when did you copy the code?\n\n$ domcast inspect agent-run.dcast\n"}<span class="c">{`  …\n${seen}`}</span>{`\n\nAt ${Number(copied[1]).toFixed(1)} s, in step 3: I clicked "Copy".`}</pre>
             </div></div>
           <div class="tabbar" role="tablist" aria-label="The agent's run">
-            {agentMarks.map((m, i) => <button role="tab" type="button" aria-selected={String(i === 0)} data-at={m.t} data-cap={`Step ${i + 1}, marked by the agent while it worked.`}>{i + 1} · {m.label}</button>)}
-            <button role="tab" type="button" aria-selected="false" data-ask data-at={copyMark.t} data-cap={`<b>“When did you copy the code?”</b> The agent reads the file and answers “step ${agentMarks.indexOf(copyMark) + 1}, at ${fmt(copyMark.t)}”. The replay is at that moment.`}>Ask it</button>
-            <button role="tab" type="button" aria-selected="false" data-pane="setup" data-url="claude code · domcast mcp" data-cap="The agent's side: the MCP server gives it record_start, record_mark and record_stop.">Set up</button>
+            {agentMarks.map((m, i) => <button role="tab" type="button" aria-selected={String(i === 0)} data-at={m.t}>{i + 1} · {m.label}</button>)}
+            <button role="tab" type="button" aria-selected="false" data-pane="record" data-url="claude code · domcast mcp">Record it</button>
+            <button role="tab" type="button" aria-selected="false" data-pane="ask" data-url="claude code">Ask it</button>
           </div>
         </div>
-        <p class="card-cap" data-card-cap>Step 1, marked by the agent while it worked.</p>
         <p class="file-row"><a href={`${base}rec/agent-run.dcast`} download>↓ agent-run.dcast</a><a href={`${base}rec/agent-run.inspect.txt`}>view source</a></p>
         <div class="install sm center" data-copy="claude mcp add domcast -- domcast mcp"><span class="pr">$</span><code>claude mcp add domcast -- domcast mcp</code><button type="button" class="copy" aria-label="Copy MCP setup" set:html={copyIcon} /></div>
       </section>
@@ -209,37 +206,29 @@ ${agentMarks.map((m) => `  record_mark    "${m.name}"  · ${m.label}`).join("\n"
       <section class="feature" id="edit">
         <span class="mode-pill">edit</span>
         <h2>Change a recording <em>after it's made.</em></h2>
-        <p class="serif-sub">domcast patch rewrites every frame of the file: a version number, a banner, or what someone typed.</p>
+        <p class="serif-sub">domcast patch rewrites every frame of the file.</p>
         <div class="card" data-card>
           <div class="win"><div class="win-bar"><span class="dots"><i></i><i></i><i></i></span><span class="url" data-card-url>slackwater.example/app · patched</span></div>
             <div class="screen"><domcast-player studio="cursor" copy-mode data-src="rec/release.patched.dcast"></domcast-player></div></div>
           <div class="tabbar" role="tablist" aria-label="Edits">
-            <button role="tab" type="button" aria-selected="true" data-file="release.patched.dcast" data-at="700" data-url="slackwater.example/app · patched" data-cap="The version now reads 4.3.0. The old text is gone from the file.">Patch</button>
-            <button role="tab" type="button" aria-selected="false" data-file="signup-form.redacted.dcast" data-at="end" data-url="slackwater.example/signup · redacted" data-cap="The typed email and name are gone from every frame.">Redact</button>
-            <button role="tab" type="button" aria-selected="false" data-file="docs-v4.dcast" data-at="0" data-diff="rec/docs-v3-v4.json" data-url="slackwater.example/docs · v3 → v4" data-cap="Two versions of the same page, with the changes marked.">Compare</button>
-            <button role="tab" type="button" aria-selected="false" data-file="release.dcast" data-at="700" data-url="slackwater.example/app · as recorded" data-cap="The original recording.">Original</button>
+            <button role="tab" type="button" aria-selected="true" data-file="release.patched.dcast" data-at="700" data-url="slackwater.example/app · patched">Patch</button>
+            <button role="tab" type="button" aria-selected="false" data-file="signup-form.redacted.dcast" data-at="end" data-url="slackwater.example/signup · redacted">Redact</button>
+            <button role="tab" type="button" aria-selected="false" data-file="docs-v4.dcast" data-at="0" data-diff="rec/docs-v3-v4.json" data-url="slackwater.example/docs · v3 → v4">Compare</button>
+            <button role="tab" type="button" aria-selected="false" data-file="release.dcast" data-at="700" data-url="slackwater.example/app · as recorded">Original</button>
           </div>
         </div>
-        <p class="card-cap" data-card-cap>The version now reads 4.3.0. The old text is gone from the file.</p>
         <p class="file-row"><a href={`${base}rec/release.patched.dcast`} download>↓ release.patched.dcast</a><a href={`${base}rec/release.patched.inspect.txt`}>view source</a></p>
-      </section>
-
-      <section class="try">
-        <div class="try-box">
-          <div><h3>Record your next session</h3><p>MIT licensed. One binary, runs locally, writes one file.</p></div>
-          <div class="install sm" data-copy={install}><span class="pr">$</span><code>cargo install … domcast-cli</code><button type="button" class="copy" aria-label="Copy install command" set:html={copyIcon} /></div>
-        </div>
       </section>
 
       <section class="split">
         <div class="split-text">
           <span class="mode-pill">freeze</span>
           <h2>Save one moment <em>as a web page.</em></h2>
-          <p class="serif-sub left"><b>domcast export --at 7.5s</b> writes that moment as static HTML with no scripts. The text stays text.</p>
+          <p class="serif-sub left"><b>domcast export --at 7.5s</b> writes that moment as static HTML.</p>
           <ul class="bullets">
             <li><b>Script-free.</b> One HTML file with its styles and images inlined.</li>
             <li><b>Selectable.</b> Copy the text, search it, link to it.</li>
-            <li><b>Or pixels.</b> MP4, WebM and GIF when you need video ({mb(agentRun.mp4)} for this run).</li>
+            <li><b>Or pixels.</b> MP4, WebM and GIF when you need video.</li>
             <li><b>Or a guide.</b> A Markdown walkthrough with cropped screenshots.</li>
           </ul>
         </div>
@@ -252,14 +241,14 @@ ${agentMarks.map((m) => `  record_mark    "${m.name}"  · ${m.label}`).join("\n"
       <section class="feature" id="where">
         <span class="mode-pill">everywhere</span>
         <h2>Use it from the <em>tools you have.</em></h2>
-        <p class="serif-sub">A CLI for <b>macOS, Linux and Windows</b>, a player for any web page, a desktop viewer, and a Chrome extension.</p>
+        <p class="serif-sub">On macOS, Linux and Windows.</p>
         <div class="os3">
           <a class="os" href={`${docs}cli/`}><b>CLI</b><span>Record, inspect, patch, diff, export, verify.</span><code>domcast rec run.dcast https://…</code></a>
-          <a class="os" href={`${docs}player/`}><b>Player</b><span>Any page, no dependencies.</span><code>&lt;domcast-player src="run.dcast"&gt;</code></a>
+          <a class="os" href={`${docs}player/`}><b>Player</b><span>For any web page.</span><code>&lt;domcast-player src="run.dcast"&gt;</code></a>
           <a class="os" href={`${docs}viewer/`}><b>Desktop viewer</b><span>A native window. Double-click a .dcast.</span><code>domcast play run.dcast</code></a>
         </div>
         <div class="os2">
-          <a class="os ext" href={`${docs}extension/`}><div><b>Chrome extension</b><span>Record the tab you're on, trim and redact. No backend.</span></div><img src={`${base}assets/extension.png`} alt="The domcast extension's popup, with a Record button" width="320" height="250" loading="lazy" /></a>
+          <a class="os ext" href={`${docs}extension/`}><div><b>Chrome extension</b><span>Record the tab you're on, trim and redact.</span></div><img src={`${base}assets/extension.png`} alt="The domcast extension's popup, with a Record button" width="320" height="250" loading="lazy" /></a>
           <a class="os dev" href={`${docs}player/`}><b>Built for developers</b><span>Record every Playwright test; play in React or render with Remotion.</span><pre>{`const cast = await attachDomcast(page);
 await cast.mark("checkout");
 await cast.save("test.dcast");`}</pre></a>
@@ -267,9 +256,9 @@ await cast.save("test.dcast");`}</pre></a>
       </section>
 
       <section class="feature" id="hosts">
-        <span class="mode-pill">anywhere</span>
+        <span class="mode-pill">embed</span>
         <h2>Plays wherever <em>you host it.</em></h2>
-        <p class="serif-sub">The player is one small script with no dependencies. The recording is one file next to it.</p>
+        <p class="serif-sub">One small script with no dependencies, and one file next to it.</p>
         <div class="hosts">
           <figure class="host host-docs">
             <div class="host-frame">
@@ -278,12 +267,12 @@ await cast.save("test.dcast");`}</pre></a>
                 <nav aria-hidden="true"><b>Guides</b><span>Install</span><span class="on">Arrivals</span><span>Webhooks</span><span>Testing</span></nav>
                 <article>
                   <h3>Plan a deep arrival</h3>
-                  <p>Here is the whole flow, recorded from the docs. Pause it and select any text.</p>
+                  <p>Here is the whole flow, recorded from the docs.</p>
                   <div class="host-player"><domcast-player studio="cursor" copy-mode data-host-src="rec/agent-run.dcast"></domcast-player></div>
                 </article>
               </div>
             </div>
-            <figcaption><b>A docs page</b><code>&lt;domcast-player src="arrival.dcast"&gt;</code></figcaption>
+            <figcaption><b>A docs page</b></figcaption>
           </figure>
           <div class="host-col">
             <figure class="host host-app">
@@ -298,10 +287,31 @@ await cast.save("test.dcast");`}</pre></a>
                 <div class="host-bar"><span class="dots"><i></i><i></i><i></i></span><span>release.dcast</span></div>
                 <div class="host-player"><domcast-player studio="cursor" data-host-src="rec/release.dcast"></domcast-player></div>
               </div>
-              <figcaption><b>The desktop viewer</b><code>domcast play release.dcast</code></figcaption>
+              <figcaption><b>The desktop viewer</b></figcaption>
             </figure>
           </div>
         </div>
+      </section>
+
+      <section class="feature minor" id="live">
+        <span class="mode-pill">streaming · experimental</span>
+        <h2>Watch one browser <em>from another.</em></h2>
+        <p class="serif-sub">The copy is a page too, so it stays sharp.</p>
+        <div class="duo" data-duo data-base={base}>
+          {[["src", "Skarhaven: Slackwater", "slackwater.example/app", "Source"], ["copy", "domcast live", "127.0.0.1:4174", "Copy"]].map(([side, tab, addr, role]) => (
+            <figure class="bw" data-side={side}>
+              <div class="bw-tabs"><span class="dots"><i></i><i></i><i></i></span><span class="bw-tab"><img src={side === "src" ? `${base}slackwater/assets/favicon.svg` : `${base}favicon.svg`} alt="" width="14" height="14" />{tab}<Fragment set:html={icon("x")} /></span></div>
+              <div class="bw-bar"><Fragment set:html={icon("arrow-left")} /><Fragment set:html={icon("arrow-right")} /><Fragment set:html={icon("rotate-cw")} /><span class="bw-url"><Fragment set:html={icon(side === "src" ? "lock" : "radio")} />{addr}</span></div>
+              <div class="bw-view"><div class="bw-stage"></div></div>
+              <figcaption>{role}</figcaption>
+            </figure>
+          ))}
+        </div>
+        <div class="duo-ctl">
+          <p class="mono" aria-live="off"><b data-duo-ms>–</b> behind · simulated</p>
+          <div class="tabbar"><button type="button" data-duo-swap>Swap sides</button><button type="button" data-duo-zoom aria-pressed="false">Zoom in</button><button type="button" data-duo-again>Start over</button></div>
+        </div>
+        <p class="file-row"><a href={`${docs}streaming/`}>How streaming works</a></p>
       </section>
 
       <section class="faq" id="faq">
@@ -316,33 +326,11 @@ await cast.save("test.dcast");`}</pre></a>
         <div class="install lg" data-copy={install}><span class="pr">$</span><code>{install}</code><button type="button" class="copy" aria-label="Copy install command" set:html={copyIcon} /></div>
         <p class="avail"><a href={`${docs}getting-started/`}>Read the docs →</a></p>
       </section>
-
-      <section class="feature minor" id="live">
-        <span class="mode-pill">streaming · experimental</span>
-        <h2>Watch one browser <em>from another.</em></h2>
-        <p class="serif-sub">The same recorder can stream a page while it records. The copy is a page too, so it stays sharp.</p>
-        <div class="duo" data-duo data-base={base}>
-          {[["src", "Skarhaven: Slackwater", "slackwater.example/app", "Source"], ["copy", "domcast live", "127.0.0.1:4174", "Copy"]].map(([side, tab, addr, role]) => (
-            <figure class="bw" data-side={side}>
-              <div class="bw-tabs"><span class="dots"><i></i><i></i><i></i></span><span class="bw-tab"><img src={side === "src" ? `${base}slackwater/assets/favicon.svg` : `${base}favicon.svg`} alt="" width="14" height="14" />{tab}<Fragment set:html={icon("x")} /></span></div>
-              <div class="bw-bar"><Fragment set:html={icon("arrow-left")} /><Fragment set:html={icon("arrow-right")} /><Fragment set:html={icon("rotate-cw")} /><span class="bw-url"><Fragment set:html={icon(side === "src" ? "lock" : "radio")} />{addr}</span></div>
-              <div class="bw-view"><div class="bw-stage"></div></div>
-              <figcaption>{role}</figcaption>
-            </figure>
-          ))}
-        </div>
-        <div class="duo-ctl">
-          <p class="mono" aria-live="off"><b data-duo-ms>–</b> behind</p>
-          <div class="tabbar"><button type="button" data-duo-swap>Swap sides</button><button type="button" data-duo-zoom aria-pressed="false">Zoom in</button><button type="button" data-duo-again>Start over</button></div>
-        </div>
-        <p class="card-cap">Simulated: a real stream, recorded once and played back here with 40 ms of network added. The delay shown is measured in your browser.</p>
-        <p class="file-row"><a href={`${docs}streaming/`}>How streaming works</a></p>
-      </section>
     </main>
 
     <footer class="foot">
       <div class="foot-in">
-        <div class="foot-brand"><a class="wordmark" href={base}>dom<i aria-hidden="true"></i>cast</a><p>A new open format for recording the web. Written in Rust, MIT licensed.</p></div>
+        <div class="foot-brand"><a class="wordmark" href={base}>dom<i aria-hidden="true"></i>cast</a></div>
         <div><h4>Format</h4><a href={spec}>Spec v1</a><a href={`${docs}architecture/`}>Architecture</a><a href={`${docs}limits/`}>Limits</a></div>
         <div><h4>Docs</h4><a href={`${docs}getting-started/`}>Getting started</a><a href={`${docs}cli/`}>CLI</a><a href={`${docs}player/`}>Player</a><a href={`${docs}agents/`}>Agents</a></div>
         <div><h4>Project</h4><a href={repo}>Source</a><a href={`${repo}/blob/main/LICENSE`}>MIT license</a><a href={`${repo}/commits/main`}>Changelog</a><a href={`${repo}/issues`}>Issues</a></div>

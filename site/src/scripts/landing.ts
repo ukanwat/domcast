@@ -2,8 +2,7 @@
 // file under rec/ (made by recordings/make.sh); the studio add-on draws the pointer.
 // - the hero: show.ts plays the chapters in the laptop frame, one after another;
 // - each section card: its tab bar switches what the window shows (a moment of a recording,
-//   another file, a live search, a diff drawn on the page, or a text pane), and the caption
-//   under the card follows the tab.
+//   another file, a diff drawn on the page, or a text pane).
 import { mountShow } from "./show";
 import { rectOf } from "./ops";
 import { mountDemo } from "./demo";
@@ -13,7 +12,6 @@ type Player = {
   seek(ms: number): Promise<void>;
   play(): void;
   pause(): void;
-  search(q: string): { ms: number; nodeId: number; snippet: string }[];
   meta(): { durationMs: number; viewport: { w: number; h: number } };
   onFrame(fn: (ms: number, ctx: { byId: (id: number) => Node | null }) => void): () => void;
   on(ev: "time", fn: (e: { ms: number }) => void): () => void;
@@ -55,23 +53,20 @@ function loaded(el: PlayerEl, src: string): Promise<Player> {
 }
 
 for (const card of $$("[data-card]")) {
-  const section = card.closest("section")!;
   const el = card.querySelector<PlayerEl>("domcast-player");
   const screen = card.querySelector<HTMLElement>(".screen")!;
   const panes = $$<HTMLElement>("[data-pane]", screen);
   const tabs = $$<HTMLButtonElement>("[role=tab]", card);
-  const cap = section.querySelector<HTMLElement>("[data-card-cap]");
   const urlEl = card.querySelector<HTMLElement>("[data-card-url]");
-  const defaultFile = el?.dataset.src;
+  const defaultFile = el?.dataset.src, defaultUrl = urlEl?.textContent || "";
   let visible = false, started = false, token = 0, follow: (() => void) | null = null;
 
-  const overlays = () => screen.querySelectorAll(".hitbox, .dbox").forEach((o) => o.remove());
+  const overlays = () => screen.querySelectorAll(".dbox").forEach((o) => o.remove());
 
   async function activate(tab: HTMLButtonElement, play: boolean) {
     const my = ++token;
     tabs.forEach((t) => t.setAttribute("aria-selected", String(t === tab)));
-    if (tab.dataset.url && urlEl) urlEl.textContent = tab.dataset.url;
-    if (cap && tab.dataset.cap) cap.innerHTML = tab.dataset.cap;
+    if (urlEl) urlEl.textContent = tab.dataset.url || defaultUrl;
     overlays();
     if (tab.dataset.pane) {
       el?.player?.pause();
@@ -88,27 +83,14 @@ for (const card of $$("[data-card]")) {
     p.pause();
     let byId: ((id: number) => Node | null) | null = null;
     const off = p.onFrame((_m, ctx) => { byId = ctx.byId; });
-    if (tab.dataset.search) {
-      const q = tab.dataset.search;
-      const hits = p.search(q);
-      const seen = new Set<number>();
-      const moments = hits.filter((h) => { const k = Math.round(h.ms / 300); if (seen.has(k)) return false; seen.add(k); return true; });
-      // Jump to the first moment whose match is actually on screen, and outline it.
-      for (const h of moments) {
-        await p.seek(h.ms + 40);
-        if (box(byId, h.nodeId, p, "hitbox")) break;
-      }
-      if (cap) cap.innerHTML = `<b>${hits.length} matches for “${q}”.</b> On screen at ${moments.slice(0, 4).map((m) => (m.ms / 1000).toFixed(1) + " s").join(", ")}: every moment the words appeared, with the element that showed them.`;
-    } else {
-      const at = tab.dataset.at === "end" ? p.meta().durationMs : Number(tab.dataset.at || 0);
-      await p.seek(at);
-      if (tab.dataset.diff) {
-        const d = await fetch(url(tab.dataset.diff)).then((r) => r.json());
-        if (my !== token) { off(); return; }
-        for (const c of d.changes) if (c.op !== "removed" && c.b_id) box(byId, c.b_id, p, `dbox ${c.op}`, { added: "added", text: "reworded" }[c.op as "added" | "text"]);
-      }
-      if (play && !reduce) p.play();
+    const at = tab.dataset.at === "end" ? p.meta().durationMs : Number(tab.dataset.at || 0);
+    await p.seek(at);
+    if (tab.dataset.diff) {
+      const d = await fetch(url(tab.dataset.diff)).then((r) => r.json());
+      if (my !== token) { off(); return; }
+      for (const c of d.changes) if (c.op !== "removed" && c.b_id) box(byId, c.b_id, p, `dbox ${c.op}`, { added: "added", text: "reworded" }[c.op as "added" | "text"]);
     }
+    if (play && !reduce) p.play();
     off();
   }
 
@@ -128,9 +110,9 @@ for (const card of $$("[data-card]")) {
 
   // A card whose tabs are moments of one recording (the agent's marks) plays through, and the
   // tab follows the playhead; clicking a tab jumps there and plays on.
-  // Step tabs are moments of the one recording; other tabs (a pane, an "ask" moment) pause the
+  // Step tabs are moments of the one recording; other tabs (a pane) pause the
   // follow until a step is clicked again.
-  const steps = tabs.filter((t) => t.dataset.at !== undefined && !t.dataset.file && !t.dataset.pane && t.dataset.ask === undefined);
+  const steps = tabs.filter((t) => t.dataset.at !== undefined && !t.dataset.file && !t.dataset.pane);
   const stepsOnly = steps.length >= 2 && !tabs.some((t) => t.dataset.file);
   let manual = false;
   tabs.forEach((t) => t.addEventListener("click", () => {
@@ -151,7 +133,6 @@ for (const card of $$("[data-card]")) {
           for (const t of steps) if (Number(t.dataset.at) <= ev.ms + 60) cur = t;
           if (cur.getAttribute("aria-selected") !== "true") {
             tabs.forEach((t) => t.setAttribute("aria-selected", String(t === cur)));
-            if (cap && cur.dataset.cap) cap.innerHTML = cur.dataset.cap;
           }
           if (ev.ms >= p.meta().durationMs - 40 && !reduce) setTimeout(() => { p.seek(0).then(() => visible && p.play()); }, 1600);
         });

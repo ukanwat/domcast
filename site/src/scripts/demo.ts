@@ -5,8 +5,8 @@
 //   - each step's hotspot is the first recorded click after its mark, at the recorded position,
 //     with the clicked element outlined (its box measured in the replay);
 //   - Next plays the real recording up to the next step's click and waits there.
-// Tabs: "Patched later" swaps in pricing-tour.patched.dcast at the same step; "Made by an agent" shows how
-// it was recorded.
+// Tabs: "Patched later" swaps in pricing-tour.patched.dcast at the same step; "Recorded by an agent" shows
+// how it was recorded.
 import { rectOf } from "./ops";
 
 type Player = {
@@ -31,7 +31,6 @@ export function mountDemo(screen: HTMLElement, base: string) {
   const next = screen.querySelector<HTMLButtonElement>("[data-demo-next]")!;
   const bars = [...screen.querySelectorAll<HTMLElement>(".demo-progress i")];
   const agentPane = screen.querySelector<HTMLElement>('[data-pane="agent"]')!;
-  const cap = section.querySelector<HTMLElement>("[data-demo-cap]")!;
   const urlEl = section.querySelector<HTMLElement>("[data-card-url]")!;
   const tabs = [...section.querySelectorAll<HTMLButtonElement>("[data-demo-tab]")];
   const hole = document.createElement("div");
@@ -71,7 +70,7 @@ export function mountDemo(screen: HTMLElement, base: string) {
     back.disabled = i === 0;
     if (i >= steps.length) {
       nEl.textContent = `${steps.length}`;
-      textEl.textContent = "That's the whole flow. Every step above is part of one .dcast file.";
+      textEl.textContent = "That's the whole flow.";
       next.textContent = "Start over";
       hole.hidden = true;
       place(spot, -999, -999);
@@ -123,7 +122,6 @@ export function mountDemo(screen: HTMLElement, base: string) {
   for (const t of tabs) {
     t.addEventListener("click", async () => {
       tabs.forEach((o) => o.setAttribute("aria-selected", String(o === t)));
-      if (t.dataset.cap) cap.innerHTML = t.dataset.cap;
       const mode = t.dataset.demoTab;
       agentPane.hidden = mode !== "agent";
       if (mode === "agent") { screen.classList.remove("waiting"); hole.hidden = true; p?.pause(); urlEl.textContent = "how pricing-tour.dcast was made"; return; }
