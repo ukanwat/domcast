@@ -866,7 +866,7 @@ dependencies = [
 
 [[package]]
 name = "domcast-cdp"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -893,7 +893,7 @@ dependencies = [
 
 [[package]]
 name = "domcast-cdp-wasm"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "domcast-cdp",
  "domcast-format",
@@ -910,7 +910,7 @@ dependencies = [
 
 [[package]]
 name = "domcast-cli"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -937,7 +937,7 @@ dependencies = [
 
 [[package]]
 name = "domcast-format"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -953,7 +953,7 @@ dependencies = [
 
 [[package]]
 name = "domcast-opt"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "base64 0.22.1",
  "cc",
@@ -976,7 +976,7 @@ dependencies = [
 
 [[package]]
 name = "domcast-stream"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "base64 0.22.1",
  "domcast-cdp",
@@ -1000,7 +1000,7 @@ dependencies = [
 
 [[package]]
 name = "domcast-tiles"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "base64 0.22.1",
  "image",
@@ -1010,7 +1010,7 @@ dependencies = [
 
 [[package]]
 name = "domcast-viewer"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "block2",
  "flate2",
@@ -1029,7 +1029,7 @@ dependencies = [
 
 [[package]]
 name = "domcast-wasm"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "domcast-format",
  "domcast-opt",

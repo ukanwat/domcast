@@ -1,6 +1,6 @@
 {
   "name": "@domcast/playwright",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Record Playwright pages to .dcast with domcast's CDP engine (the CLI's recorder, compiled to WebAssembly) over a CDPSession.",
   "type": "module",
   "license": "MIT",

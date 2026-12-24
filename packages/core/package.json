@@ -1,6 +1,6 @@
 {
   "name": "@domcast/core",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "domcast's Rust toolchain compiled to WebAssembly: decode, inspect, search, diff, patch, redact, edit, concat, verify and optimise .dcast recordings in Node and browsers.",
   "type": "module",
   "license": "MIT",

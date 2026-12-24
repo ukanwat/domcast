@@ -247,7 +247,7 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
             *self.pump_waker.lock().unwrap_or_else(|e| e.into_inner()) = Some(cx.waker().clone());
             let empty = self.sheets.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
                 && self.background.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
-                && !(loads && !self.loads.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+                && (!loads || self.loads.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
             if empty { std::task::Poll::Pending } else { std::task::Poll::Ready(()) }
         })
     }
