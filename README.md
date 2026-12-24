@@ -224,7 +224,7 @@ choosers, the context menu, permission prompts) isn't shown to viewers yet. Deta
 
 ## Docs
 
-The docs live at [utkarshkanwat.com/domcast/docs](https://utkarshkanwat.com/domcast/docs/) (source in
+The docs are in [site/src/content/docs](site/src/content/docs/docs/) (the site at utkarshkanwat.com/domcast is coming soon; source in
 [site/src/content/docs](site/src/content/docs/docs/)): getting started, one page per command, the
 [player](site/src/content/docs/docs/player.mdx), agents and limits. The format is
 [SCHEMA.md](SCHEMA.md), the design is [DESIGN.md](DESIGN.md) and [ARCHITECTURE.md](ARCHITECTURE.md),
