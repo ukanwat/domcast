@@ -169,6 +169,11 @@ impl DcastDocument {
         }
         self.events.last().map(|e| e.t).unwrap_or(0)
     }
+
+    /// Where the timeline ends: its duration, and never before its last event.
+    pub fn timeline_end(&self) -> u64 {
+        self.computed_duration_ms().max(self.events.last().map_or(0, |e| e.t))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -337,6 +342,17 @@ pub struct AudioTrack {
         deserialize_with = "de_opt_u64_round"
     )]
     pub offset_ms: Option<u64>,
+    /// How long it plays on the timeline (ms); absent = to the end of its sound.
+    #[serde(
+        rename = "durMs",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_opt_u64_round"
+    )]
+    pub dur_ms: Option<u64>,
+    /// Playback rate (absent = 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gain: Option<f64>,
     pub kind: AudioKind,
@@ -787,6 +803,10 @@ pub struct Transition {
     /// From and to values (computed).
     pub from: String,
     pub to: String,
+    /// The stretch of the timeline `[from, to)` this record is for (absent = all of the
+    /// transition): an edit that changes time in the middle of one leaves a record per stretch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<[f64; 2]>,
     /// Fields this version does not know, kept as written (SCHEMA.md §4.3).
     #[serde(flatten, skip_serializing_if = "Extra::is_empty")]
     pub extra: Extra,

@@ -219,6 +219,8 @@ fn binary_roundtrip_and_asset_offsets() {
         asset: h_b.clone(),
         start_ms: 0,
         offset_ms: None,
+        dur_ms: None,
+        rate: None,
         gain: Some(1.0),
         kind: AudioKind::Narration,
         extra: Default::default(),

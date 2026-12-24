@@ -616,6 +616,8 @@ fn concat_stitches_epochs_timestamps_and_dedups_assets() {
         asset: h2,
         start_ms: 500,
         offset_ms: None,
+        dur_ms: None,
+        rate: None,
         gain: None,
         kind: AudioKind::Mic,
         extra: Default::default(),

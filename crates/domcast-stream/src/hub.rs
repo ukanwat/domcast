@@ -2057,7 +2057,7 @@ mod tests {
         // the viewer's replica (focus, caret, typed text) is updated in place.
         let (mut hub, c) = joined_hub();
         hub.publish(&[kf(0, mk_frame(page(""), vec![], vec![]))]);
-        let tr = domcast_format::Transition { id: 3, p: "boxShadow".into(), t: 10.0, d: 150.0, delay: 0.0, e: String::new(), from: "a".into(), to: "b".into(), extra: Default::default() };
+        let tr = domcast_format::Transition { id: 3, p: "boxShadow".into(), t: 10.0, d: 150.0, delay: 0.0, e: String::new(), from: "a".into(), to: "b".into(), span: None, extra: Default::default() };
         let m = MutEvent { epoch: 1, tr: vec![tr], anim: vec![(2, "spin".into(), Some((0.0, 1.0)))], size: vec![(2, Some((10.0, 20.0)))], ..Default::default() };
         hub.publish(&[DcastEvent::new(10, EventPayload::Mut(m))]);
         drain(&c);
@@ -2067,7 +2067,7 @@ mod tests {
         assert_eq!(types(&drain(&c)), vec![frame::EVENTS]);
         assert_eq!((hub.stats().kf_as_diff, hub.stats().kf_kept), (1, 0));
         // A transition still running at the keyframe is state: dropping it needs the keyframe.
-        let tr = domcast_format::Transition { id: 3, p: "color".into(), t: 5000.0, d: 10_000.0, delay: 0.0, e: String::new(), from: "a".into(), to: "b".into(), extra: Default::default() };
+        let tr = domcast_format::Transition { id: 3, p: "color".into(), t: 5000.0, d: 10_000.0, delay: 0.0, e: String::new(), from: "a".into(), to: "b".into(), span: None, extra: Default::default() };
         hub.publish(&[DcastEvent::new(5001, EventPayload::Mut(MutEvent { epoch: 1, tr: vec![tr], ..Default::default() }))]);
         drain(&c);
         let mut f = mk_frame(page(""), vec![], vec![]);

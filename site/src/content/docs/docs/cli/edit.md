@@ -6,7 +6,8 @@ sidebar:
 ---
 
 Trims, cuts, speeds up, squeezes idle pauses, and adds or strips audio. Nothing is re-encoded:
-it's the same events on a new clock.
+it's the same events on a new clock. Everything that runs follows it: at 2x, animations, video and
+attached audio play twice as fast.
 
 ## Examples
 

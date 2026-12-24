@@ -96,6 +96,8 @@ export interface AudioTrack {
   asset: string;               // key in `assets`
   startMs: number;             // timeline start offset
   offsetMs?: number;           // trim offset inside audio blob
+  durMs?: number;              // how long it plays on the timeline; absent = to the end of its sound
+  rate?: number;               // playback rate; default 1.0
   gain?: number;               // default 1.0
   kind: "mic" | "tab" | "narration";
 }
@@ -118,8 +120,31 @@ export interface Annotation {
 Annotations never carry pixels or styling and players never paint them: a player exposes them
 (`annotations(player)` from `@domcast/player/extras`) and the consumer decides what, if anything, to show.
 Backward compatible: v1 readers that predate the field ignore it, and files without annotations
-encode exactly as before. Timeline edits (`edit --trim/--cut/--speed/--compress-idle`, `concat`)
-move annotations with the timeline; one whose start is cut away is dropped (like markers).
+encode exactly as before. Timeline edits move annotations with the timeline (§2.1).
+
+### 2.1 Time
+
+Every time in a document is on one timeline (ms from 0 to `durationMs`), and an operation that changes
+time (`edit --trim/--cut/--speed/--compress-idle`, `concat`) changes all of them together, through one
+monotonic map (`domcast-format::retime`):
+
+| Value | Under an edit |
+|---|---|
+| **Positions:** event `t`, `meta.pages[].t`, `meta.markers[].t`, annotation `t` and `t + dur`, `durationMs` | go where their instant goes. One that is cut away is dropped (the page a cut ends on moves to the join); an idle pause that is compressed keeps what stands in it |
+| **Clocks:** `anims`/`anim` (start, rate), `trans`/`tr` (`t`, `d`, `delay`, `span`), `media` (`ct` at `t`, `r`), audio tracks (`startMs`, `offsetMs`, `durMs`, `rate`) | show at every kept instant what they showed there: at 2x a 300 ms fade is recorded as 150 ms, an animation's rate and a video's `r` as 2 |
+| **Not on the timeline:** a paused animation's own time (rate 0), `aud.d`/`aud.f` (length of the coded sound; live streams only), `net.durMs` (what the request took), `createdAt` | unchanged |
+
+At a join (a cut, a change of speed) the clocks that run on are stated again for what follows: a
+keyframe and the state after it (§4) when events were removed, else a `mut` and `media` events. A
+transition or an audio track that crosses a join becomes one record per stretch.
+
+`verify` checks that times agree, and `inspect` lists what does not (`time_errors`):
+
+- `CLOCK_OUT_OF_TIMELINE`: an animation or transition starts after the timeline ends.
+- `CLOCK_AHEAD_OF_EVENT`: one starts after the second state read (`kf`/`mut` time) following the event
+  that reports it. A read is stamped when it begins, and its reports may race the next one, so a
+  clock can start a little after its event, but never later than that.
+- `INVALID_CLOCK`: a negative length.
 
 ### `Locator` (optional, on `ptr` clicks)
 
@@ -216,6 +241,8 @@ export interface Transition {  // a CSS transition as the engine ran it
   id: number; p: string;       // element; property as Web Animations names it (e.g. "backgroundColor")
   t: number; d: number; delay?: number; e?: string;  // start (timeline ms), duration, delay (ms), timing function (default linear)
   from: string; to: string;    // computed values
+  span?: [number, number];     // the stretch of the timeline [from, to) this record is for; absent = the whole transition.
+                               // An edit that changes time in the middle of one leaves a record per stretch (§2.1)
 }
 ```
 

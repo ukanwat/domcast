@@ -1022,6 +1022,9 @@ pub struct TimelineSummary {
     pub markers: Vec<MarkerEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub annotations: Vec<Annotation>,
+    /// Times that contradict each other ([`crate::retime::verify_times`]); empty in a sound file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub time_errors: Vec<InvariantViolation>,
     pub stats: SizeStats,
 }
 
@@ -1033,7 +1036,7 @@ pub fn filter_summary_fields(summary: &TimelineSummary, fields: &str) -> serde_j
     for field in fields.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
         let keys = match field {
             "meta" => vec!["title", "url", "generator", "duration_ms", "viewport", "color_scheme"],
-            "errors" => vec!["console_errors"],
+            "errors" => vec!["console_errors", "time_errors"],
             "network" => vec!["failed_network"],
             other => vec![other],
         };
@@ -1102,6 +1105,7 @@ pub fn inspect_summary(doc: &DcastDocument) -> TimelineSummary {
         failed_network,
         markers,
         annotations: doc.annotations.clone(),
+        time_errors: crate::retime::verify_times(doc),
         stats: SizeStats {
             events: doc.events.len(),
             keyframes,
@@ -1193,6 +1197,12 @@ pub fn format_summary(s: &TimelineSummary) -> String {
                 a.kind,
                 a.text
             ));
+        }
+    }
+    if !s.time_errors.is_empty() {
+        out.push_str("Time errors (`domcast verify` fails):\n");
+        for v in &s.time_errors {
+            out.push_str(&format!("  [{}] {}\n", v.code, v.message));
         }
     }
     if !s.console_errors.is_empty() {
@@ -2128,6 +2138,8 @@ pub fn verify_invariants(archive: &DcastArchive) -> Vec<InvariantViolation> {
             ));
         }
     }
+
+    violations.extend(crate::retime::verify_times(doc));
 
     // Check asset table integrity and pack offsets.
     let mut ranges: Vec<(u64, u64, &str)> = Vec::new();

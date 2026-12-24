@@ -3239,6 +3239,7 @@ impl<S: EventSink> RecorderEngine<S> {
             e: String::new(),
             from: String::new(),
             to: String::new(),
+            span: None,
             extra: Default::default(),
         };
         let mut params = json!({ "backendNodeId": self.page_backend(node), "objectGroup": OBJECT_GROUP });

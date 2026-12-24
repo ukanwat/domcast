@@ -83,6 +83,12 @@ function lastAt<T extends { t: number }>(list: T[], ms: number): number {
   return ans;
 }
 
+/** A media element's playback rate, within what browsers play (they throw outside it; `sync`
+ *  corrects the drift). */
+const setRate = (el: HTMLMediaElement, r: number): void => {
+  el.playbackRate = Math.max(0.0625, Math.min(16, r));
+};
+
 const HAS_CODEC = typeof VideoDecoder !== "undefined" && typeof OffscreenCanvas !== "undefined";
 /** Frames decoded ahead of the playhead while playing. */
 const AHEAD = 3;
@@ -378,13 +384,13 @@ export function create(host: MediaHost): MediaExt {
   const codec = () => (port ??= codecPort((m) => byId.get(m.id)?.result(m)));
   const media = new Map<string, State[]>();
   const kfs: Array<{ t: number; epoch: number }> = [];
-  /** Recorded CSS animation timing by "element name": [time recorded, start, rate]. An animation
+  /** Recorded CSS animation timing by "element name": [time recorded, epoch, start, rate]. An animation
    *  the engine stopped stands at its start, paused, as the new, unstarted one the page made of it
    *  would (rate 0, time 0). */
   const anims = new Map<string, number[][]>();
-  const addAnim = (t: number, id: number, n: string, v: number[] | null): void => {
+  const addAnim = (t: number, epoch: number, id: number, n: string, v: number[] | null): void => {
     const k = id + " " + n;
-    (anims.get(k) || anims.set(k, []).get(k)!).push([t, ...(v || [0, 0])]);
+    (anims.get(k) || anims.set(k, []).get(k)!).push([t, epoch, ...(v || [0, 0])]);
   };
   /** Recorded transitions by epoch, and the Web Animations running them (by element/property/start). */
   const trans = new Map<number, Map<string, Transition>>();
@@ -425,7 +431,7 @@ export function create(host: MediaHost): MediaExt {
     if (host.live) return;
     let m = trans.get(epoch);
     if (!m) trans.set(epoch, (m = new Map()));
-    for (const tr of list || []) m.set(`${tr.id} ${tr.p} ${tr.t}`, tr);
+    for (const tr of list || []) m.set(`${tr.id} ${tr.p} ${tr.t} ${tr.span}`, tr);
   };
   let indexed = 0;
   let muted = false;
@@ -441,11 +447,11 @@ export function create(host: MediaHost): MediaExt {
         kfs.push({ t, epoch: p.epoch });
         addTrans(p.epoch, p.frame.trans);
         addVstyle(p.epoch, t, p.frame.vstyle);
-        for (const [id, n, s, r] of p.frame.anims || []) addAnim(t, id, n, [s, r]);
+        for (const [id, n, s, r] of p.frame.anims || []) addAnim(t, p.epoch, id, n, [s, r]);
       } else if (code === "mut") {
         addTrans(p.epoch, p.tr);
         addVstyle(p.epoch, t, p.vstyle);
-        for (const [id, n, v] of p.anim || []) addAnim(t, id, n, v);
+        for (const [id, n, v] of p.anim || []) addAnim(t, p.epoch, id, n, v);
       }
       else if ((code === "tile" && !live) || code === "can") {
         const key = `${p.epoch}:${p.id}`;
@@ -476,7 +482,7 @@ export function create(host: MediaHost): MediaExt {
     const run = playing && !s.p && s.k !== "ended";
     el.muted = muted || !!s.muted;
     if (s.vol !== undefined) el.volume = Math.max(0, Math.min(1, s.vol));
-    if (r > 0) el.playbackRate = r * rate;
+    if (r > 0) setRate(el, r * rate);
     // Paused: exact frame; playing: let the element run, correct only real drift.
     if (Math.abs(el.currentTime - want) > (run ? 0.3 : 0.02)) {
       try {
@@ -564,10 +570,11 @@ export function create(host: MediaHost): MediaExt {
       }
     }
     for (const { el, track } of tracks) {
-      const trackLocalSec = (ms - track.startMs + (track.offsetMs ?? 0)) / 1000;
+      const r = track.rate ?? 1, trackLocalSec = ((ms - track.startMs) * r + (track.offsetMs ?? 0)) / 1000;
       try {
-        el.playbackRate = rate;
-        if (ms < track.startMs) {
+        setRate(el, r * rate);
+        // Before it starts, and after its stretch or its sound ends (play() would start it over).
+        if (ms < track.startMs || ms >= track.startMs + (track.durMs ?? Infinity) || trackLocalSec >= el.duration) {
           if (!el.paused) el.pause();
           el.currentTime = Math.max(0, (track.offsetMs ?? 0) / 1000);
           continue;
@@ -649,18 +656,18 @@ export function create(host: MediaHost): MediaExt {
       }
       for (const [key, list] of anims) {
         let rec: number[] | undefined;
-        for (const x of list) if (x[0] <= ms) rec = x;
+        for (const x of list) if (x[0] <= ms && x[1] === epoch) rec = x;
         const i = key.indexOf(" ");
         const el = rec && (host.byId(+key.slice(0, i)) as Element | null);
         if (!rec || !el) continue;
         for (const a of of.get(el) || []) {
           if ((a as CSSAnimation).animationName !== key.slice(i + 1) || a.timeline !== el.ownerDocument.timeline) continue;
           try {
-            if (playing && rec[2]) {
-              a.playbackRate = rate * rec[2];
+            if (playing && rec[3]) {
+              a.playbackRate = rate * rec[3];
               if (a.playState === "paused") a.play();
             } else a.pause();
-            a.currentTime = rec[2] ? Math.max(0, (ms - rec[1]) * rec[2]) : rec[1];
+            a.currentTime = rec[3] ? Math.max(0, (ms - rec[2]) * rec[3]) : rec[2];
           } catch (e) {
             console.debug("domcast: animation not timed", key, e);
           }
@@ -671,7 +678,7 @@ export function create(host: MediaHost): MediaExt {
       for (const [key, tr] of [...(trans.get(epoch) || [])].sort((a, b) => a[1].t - b[1].t)) {
         const el = host.byId(tr.id) as Element | null;
         let a = running.get(key);
-        if (!el || ms < tr.t || ms > tr.t + (tr.delay || 0) + tr.d) {
+        if (!el || ms < tr.t || ms > tr.t + (tr.delay || 0) + tr.d || (tr.span && (ms < tr.span[0] || ms >= tr.span[1]))) {
           a?.cancel();
           running.delete(key);
           continue;

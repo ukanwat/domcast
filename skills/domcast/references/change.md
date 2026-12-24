@@ -70,7 +70,7 @@ domcast edit in.dcast --cut 2s..3s --dry-run --json         # {"duration_ms": â€
 ```
 
 `--compress-idle T` shortens each pause longer than T to a third of T, at most 0.5 s.
-Annotations and markers move with the timeline.
+Annotations, markers, animations, video and audio move with the timeline: at 2x they all run twice as fast.
 
 ## `concat`
 

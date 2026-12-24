@@ -8,6 +8,7 @@ pub mod depth;
 pub mod freeze;
 pub mod ops;
 pub mod retarget;
+pub mod retime;
 pub mod sanitize;
 pub mod schema;
 pub mod selector;
@@ -22,6 +23,7 @@ pub use depth::{CLIPPED_ATTR, DepthClamp, MAX_DOM_DEPTH, clip_tree, tree_height}
 pub use codec::{DcastArchive, asset_keys, DcastError, HEADER_LEN, MAX_INFLATE_RATIO, MAX_JSON_BYTES, MAX_JSON_DEPTH, Result, parse_document, parse_json};
 pub use freeze::{FreezeOpts, FreezeReport, freeze_html, resolve_color_scheme_css};
 pub use retarget::retarget_document;
+pub use retime::{TimeMap, retime, verify_times};
 pub use ops::{OpError, OpErrorKind, OpResult, state_at};
 pub use sanitize::{
     FORBIDDEN_TAGS, SanitizeStats, URI_ATTRS, css_has_forbidden_uri, extract_css_urls,

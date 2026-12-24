@@ -207,7 +207,8 @@ should find nothing.""",
     "edit": dict(
         title="edit: change the timeline",
         intro="""Trims, cuts, speeds up, squeezes idle pauses, and adds or strips audio. Nothing is re-encoded:
-it's the same events on a new clock.""",
+it's the same events on a new clock. Everything that runs follows it: at 2x, animations, video and
+attached audio play twice as fast.""",
         examples="""```sh
 domcast edit demo.dcast -o short.dcast --trim 1s..10s
 domcast edit demo.dcast -o short.dcast --cut 2s..3s --cut 5s..6s

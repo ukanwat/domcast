@@ -50,6 +50,9 @@ export interface AudioTrack {
   asset: string;
   startMs: number;
   offsetMs?: number;
+  /** How long it plays on the timeline (absent: to the end of its sound), and its playback rate (default 1). */
+  durMs?: number;
+  rate?: number;
   gain?: number;
   kind: "mic" | "tab" | "narration";
 }
@@ -559,4 +562,6 @@ export interface Transition {
   e?: string;
   from: string;
   to: string;
+  /** The stretch of the timeline `[from, to)` this record is for (absent: all of the transition). */
+  span?: [number, number];
 }
