@@ -121,8 +121,12 @@ fn reject(bytes: &[u8], cap: u64) -> DcastError {
 const CAP: u64 = 512 << 20;
 const KEY: &str = "0123456789abcdef";
 
+/// LIVE and PEAK count the whole process: these tests take turns, or one measures the other.
+static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn malformed_files_fail_fast_in_bounded_memory() {
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     // A 1 MiB gzip asset that inflates to 1 GiB, trailer honest: rejected before inflating.
     let bomb = zero_bomb(1024, 1 << 30);
     assert!(bomb.len() < 1_100_000, "{}", bomb.len());
@@ -181,6 +185,7 @@ fn malformed_files_fail_fast_in_bounded_memory() {
 /// 64× ratio is stored uncompressed instead (found by fuzzing).
 #[test]
 fn what_encode_writes_always_decodes() {
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     let svg = format!("<svg xmlns=\"http://www.w3.org/2000/svg\">{}</svg>", "<g/>".repeat(200_000));
     let hash = DcastArchive::asset_hash(svg.as_bytes());
     let mark = r#",[1,"mark",{"name":"same"}]"#.repeat(50_000);
