@@ -4,6 +4,7 @@ import { gzipSync } from "node:zlib";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
+import { addDtsExtensions } from "../../../tools/dts-extensions.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, "..");
@@ -131,6 +132,7 @@ const tscBin = path.join(root, "node_modules/.bin/tsc");
 execFileSync(tscBin, ["-p", path.join(root, "tsconfig.json")], {
   stdio: "inherit",
 });
+addDtsExtensions(distDir);
 
 const targets = ["index.js", "element.js", "player.min.js", "extras.js", "media.min.js", "studio.min.js", "steps.min.js"];
 let failed = false;

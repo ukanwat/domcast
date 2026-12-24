@@ -17,19 +17,19 @@
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "default": "./dist/index.js"
     },
     "./element": {
       "types": "./dist/element.d.ts",
-      "import": "./dist/element.js"
+      "default": "./dist/element.js"
     },
     "./extras": {
       "types": "./dist/extras.d.ts",
-      "import": "./dist/extras.js"
+      "default": "./dist/extras.js"
     },
     "./live": {
       "types": "./dist/live.d.ts",
-      "import": "./dist/live.js"
+      "default": "./dist/live.js"
     },
     "./standalone": "./dist/player.min.js",
     "./standalone-live": "./dist/player-live.min.js",

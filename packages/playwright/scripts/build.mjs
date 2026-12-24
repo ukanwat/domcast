@@ -3,6 +3,7 @@ import { mkdirSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
+import { addDtsExtensions } from "../../../tools/dts-extensions.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, "..");
@@ -39,6 +40,7 @@ execFileSync(
   ["-p", path.join(root, "tsconfig.json")],
   { stdio: "inherit" },
 );
+addDtsExtensions(distDir);
 
 const esmBytes = statSync(path.join(distDir, "index.js")).size;
 const cjsBytes = statSync(path.join(distDir, "index.cjs")).size;
