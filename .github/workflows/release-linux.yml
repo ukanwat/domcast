@@ -8,6 +8,11 @@ on:
       ref:
         description: Commit or tag to build
         required: true
+      os:
+        description: Which archives
+        type: choice
+        options: [all, linux, macos]
+        default: all
 
 permissions:
   contents: read
@@ -29,10 +34,18 @@ env:
     </script>
     HTML
     python3 -m http.server 8931 --bind 127.0.0.1 -d page > /dev/null 2>&1 & trap "kill $!" EXIT
-    sleep 2
+    # http.server looks its own name up before it listens, which takes many seconds on some Macs.
+    python3 -c 'import time,urllib.request as u
+    t=time.time()
+    while True:
+        try: u.urlopen("http://127.0.0.1:8931/",timeout=2).read(); break
+        except OSError:
+            if time.time()-t>120: raise
+            time.sleep(.5)
+    print("page served after %.1f s"%(time.time()-t))'
     "$B" --version
     [ "$("$B" --version)" = "domcast $VERSION" ]
-    "$B" rec a.dcast http://127.0.0.1:8931/ --duration 5s --viewport 1280x800 --json > rec.json
+    "$B" rec a.dcast http://127.0.0.1:8931/ --duration 5s --viewport 1280x800 --json > rec.json || { rc=$?; cat rec.json; exit $rc; }
     nodes=$(grep -o '"expected_nodes": *[0-9]*' rec.json | grep -o '[0-9]*$'); echo "rec ok, $nodes nodes"
     [ "$nodes" -gt 200 ]
     "$B" verify a.dcast; "$B" verify a.dcast --browser
@@ -46,6 +59,7 @@ env:
 
 jobs:
   linux:
+    if: inputs.os != 'macos'
     strategy:
       fail-fast: false
       matrix:
@@ -97,10 +111,21 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
-  macos:
-    name: macos (both architectures)
-    runs-on: macos-15
+  macos: # each on its own kind of Mac: Chrome under Rosetta is too slow to start for the smoke test
+    if: inputs.os != 'linux'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: arm64, target: aarch64-apple-darwin, chost: arm64-apple-darwin20, runner: macos-15 }
+          - { arch: x86_64, target: x86_64-apple-darwin, chost: x86_64-apple-darwin19, runner: macos-15-intel }
+    name: macos-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
+    env:
+      NAME: macos-${{ matrix.arch }}
+      TARGET: ${{ matrix.target }}
+      CHOST: ${{ matrix.chost }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -109,35 +134,30 @@ jobs:
       - name: Build
         run: |
           brew install nasm
-          rustup toolchain install "$RUST" --profile minimal --target x86_64-apple-darwin,aarch64-apple-darwin
-          rm -f rust-toolchain.toml
+          rustup toolchain install "$RUST" --profile minimal --target "$TARGET"
           export RUSTUP_TOOLCHAIN=$RUST CARGO_PROFILE_RELEASE_STRIP=symbols MACOSX_DEPLOYMENT_TARGET=11.0
-          # Keep the runner's paths out of the binaries.
+          # Keep the runner's paths out of the binary.
           export RUSTFLAGS="--remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$PWD=/domcast --remap-path-prefix=$HOME/.rustup=/rustup"
           export CFLAGS="-ffile-prefix-map=$HOME/.cargo=/cargo -ffile-prefix-map=$PWD=/domcast"; export CXXFLAGS=$CFLAGS
-          CHOST=arm64-apple-darwin20 cargo build --release --locked -p domcast --target aarch64-apple-darwin
-          CHOST=x86_64-apple-darwin19 cargo build --release --locked -p domcast --target x86_64-apple-darwin
+          cargo build --release --locked -p domcast --target "$TARGET"
       - name: Archive
         run: |
           VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1); echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-          mkdir dist
-          for p in arm64:aarch64 x86_64:x86_64; do
-            n=domcast-v$VERSION-macos-${p%:*}; mkdir -p "stage/$n"
-            install -m 755 "target/${p#*:}-apple-darwin/release/domcast" "stage/$n/"
-            cp LICENSE THIRD_PARTY_NOTICES.md README.md "stage/$n/"
-            COPYFILE_DISABLE=1 tar --no-xattrs --uid 0 --gid 0 --uname root --gname root -C stage -czf "dist/$n.tar.gz" "$n"
-          done
-          echo "commit $(git rev-parse HEAD)"; shasum -a 256 dist/*
-      - name: Smoke test of both archives (x86_64 through Rosetta)
+          n=domcast-v$VERSION-$NAME; mkdir -p "stage/$n" dist
+          install -m 755 "target/$TARGET/release/domcast" "stage/$n/"; cp LICENSE THIRD_PARTY_NOTICES.md README.md "stage/$n/"
+          COPYFILE_DISABLE=1 tar --no-xattrs --uid 0 --gid 0 --uname root --gname root -C stage -czf "dist/$n.tar.gz" "$n"
+          echo "commit $(git rev-parse HEAD)"; shasum -a 256 dist/*; otool -L "stage/$n/domcast"
+      - name: Smoke test of the archive
         run: |
           printf '%s' "$SMOKE" > smoke.sh
-          arch -x86_64 /usr/bin/true || softwareupdate --install-rosetta --agree-to-license
-          for a in arm64 x86_64; do
-            mkdir "b-$a"; tar xzf dist/*macos-$a.tar.gz -C "b-$a" --strip-components 1; file "b-$a/domcast"
-            bash smoke.sh "$PWD/b-$a/domcast" "$RUNNER_TEMP/smoke-$a"
-          done
+          mkdir b; tar xzf dist/*.tar.gz -C b --strip-components 1; file b/domcast; uname -m
+          # A Mac runner is busy for minutes after it boots (load 50 on 4 cores on Intel): let it settle.
+          for _ in $(seq 40); do
+            l=$(sysctl -n vm.loadavg | awk '{print int($2)}'); [ "$l" -lt 8 ] && break; sleep 15
+          done; echo "load $l"
+          bash smoke.sh "$PWD/b/domcast" "$RUNNER_TEMP/smoke"
       - uses: actions/upload-artifact@v7
         with:
-          name: macos
+          name: ${{ env.NAME }}
           path: dist/*.tar.gz
           if-no-files-found: error
