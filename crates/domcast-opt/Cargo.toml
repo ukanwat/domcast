@@ -20,11 +20,14 @@ subsetter.workspace = true
 wuff = "0.2.10"
 ttf-parser.workspace = true
 icu_normalizer = { version = "2.2", default-features = false, features = ["compiled_data"] }
+html5ever = { version = "0.40", optional = true }
 
 [features]
 # Layout-preserving font subsetting with HarfBuzz's subsetter (vendored, compiled with `cc`):
 # fonts with layout, variation or AAT tables are subset too. Native only (C++; not wasm32).
 harfbuzz = ["dep:cc"]
+# `patch`'s `insert` op: the HTML parser. Off in the WebAssembly build, which refuses the op.
+html = ["dep:html5ever"]
 
 [build-dependencies]
 cc = { version = "1", optional = true }

@@ -222,3 +222,32 @@ fn verify_no_pii_sees_encoded_and_typed_values() {
     let json = serde_json::to_string(&patched.doc).unwrap();
     assert!(!json.contains("jane") && !json.contains("Jane") && !json.contains("%40"), "{json}");
 }
+
+#[test]
+fn patch_inserts_html_and_css() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = write_rec(dir.path(), "a.dcast", &["Milk"]);
+    let (css, spec, out) = (dir.path().join("mock.css"), dir.path().join("spec.json"), dir.path().join("out.dcast"));
+    std::fs::write(&css, ".new { color: red } /* </style> */").unwrap();
+    std::fs::write(&spec, r#"{"ops": [{"op": "insert", "selector": "ul", "position": "after", "html": "<hr>"}]}"#).unwrap();
+    let (rec, css, spec, out) = (rec.to_str().unwrap(), css.to_str().unwrap(), spec.to_str().unwrap(), out.to_str().unwrap());
+
+    // The selector and the HTML may hold `=` and `@` themselves.
+    let (code, v) = run(&["patch", rec, "-o", out, "--spec", spec, "--insert", "ul[id=list]@append=<li class=new>a@b=c", "--add-css", css]);
+    assert_eq!((code, v["report"]["op_matches"].clone()), (0, json!([1, 1, 1])), "{v}");
+    let dom = domcast_format::reconstruct_at(&DcastArchive::read_file(out).unwrap().doc, 0).unwrap();
+    assert_eq!(
+        dom.to_html(dom.root_id, 99),
+        "<!DOCTYPE html><html><head><style>.new { color: red } /* &lt;\\/style&gt; */</style></head>\
+         <body><ul id=\"list\"><li>Milk</li><li class=\"new\">a@b=c</li></ul><hr></body></html>"
+    );
+
+    for (args, exit, error) in [
+        (["--insert", "ul=<li>"], 2, "INVALID_INSERT"),
+        (["--insert", "ul@append=<img src=a.png>"], 2, "INVALID_PATCH"),
+        (["--add-css", "missing.css"], 3, "CSS_NOT_FOUND"),
+    ] {
+        let (code, v) = run(&["patch", rec, "-o", out, "--force", args[0], args[1]]);
+        assert_eq!((code, v["error"]["code"].clone()), (exit, json!(error)), "{v}");
+    }
+}

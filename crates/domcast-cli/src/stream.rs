@@ -41,9 +41,12 @@ pub fn read_rules(path: &Path) -> Result<PatchSpec, CliError> {
     let text = std::fs::read_to_string(path).map_err(|e| {
         CliError::not_found("REDACT_NOT_FOUND", format!("cannot read '{}': {e}", path.display()), "Check the --redact path.")
     })?;
-    serde_json::from_str(&text).map_err(|e| {
+    let bad = |e: String| {
         CliError::bad_args("BAD_REDACT_RULES", format!("invalid rules in '{}': {e}", path.display()), "Use the patches.json format of `domcast patch --spec`.")
-    })
+    };
+    let spec = serde_json::from_str(&text).map_err(|e| bad(e.to_string()))?;
+    domcast_opt::LivePatch::new(&spec).map_err(|e| bad(e.to_string()))?;
+    Ok(spec)
 }
 
 #[cfg(feature = "stream")]

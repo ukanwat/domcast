@@ -59,6 +59,8 @@ Options:
       --set-text <SET_TEXT>          Replace text inside selector (`selector=value`)
       --set-attr <SET_ATTR>          Set attribute on selector (`selector@attr=value`)
       --replace <REPLACE>            Global replacement (`match=replacement`, supports `re:/pattern/[i]=replacement`)
+      --insert <INSERT>              Insert HTML at matching elements (`selector@append=<html>`; also `prepend`, `before`, `after`)
+      --add-css <FILE>               Add a stylesheet file to every page (a `<style>` at the end of `<head>`)
       --range <RANGE>                Restrict patch ops to timestamp range (`start..end`)
       --from <FROM>                  Restrict patch ops from start timestamp
       --to <TO>                      Restrict patch ops until end timestamp

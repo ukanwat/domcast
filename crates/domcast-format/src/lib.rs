@@ -51,7 +51,7 @@ pub use state::{
     InspectAtResult, InvariantViolation, SearchHit, SizeStats, TimelineDiff, TimelineSummary,
     VNode, VerifyReport, VirtualDom, filter_summary_fields, format_diff, format_summary,
     generate_playwright_test, inspect_at, inspect_diff, inspect_summary, reconstruct_at,
-    search_timeline, verify_archive, verify_invariants, verify_mutation_consistency, verify_warnings,
+    search_timeline, verify_archive, verify_invariants, verify_mutation_consistency, verify_node_invariants, verify_warnings,
 };
 
 /// Puts events in timeline order (SCHEMA.md §2: `t` non-decreasing): by `t`, and at equal `t`

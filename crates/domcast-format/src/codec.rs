@@ -60,6 +60,8 @@ pub enum DcastError {
     Json(#[from] serde_json::Error),
     #[error("invalid selector: {0}")]
     InvalidSelector(String),
+    #[error("cannot insert: {0}")]
+    InvalidInsert(String),
     #[error("timestamp {t_ms}ms has no preceding keyframe")]
     NoKeyframe { t_ms: u64 },
     #[error("the file needs features this reader does not implement (must-understand header flags 0x{bits:08x}); use a newer domcast")]

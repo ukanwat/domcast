@@ -16,6 +16,8 @@ content is gone from the file (not hidden).
 | `--remove` | `"css selector"` | matching elements are dropped |
 | `--set-text` | `"selector=text"` | replace the text inside matching elements |
 | `--set-attr` | `"selector@attr=value"` | set an attribute on matching elements |
+| `--insert` | `"selector@append=<html>"` (or `prepend`, `before`, `after`) | add new UI at every matching element, for as long as it is in the page, through re-renders |
+| `--add-css` | `mock.css` | add a stylesheet to the page |
 | `--range` / `--from` / `--to` | `2s..6s` | limit the ops to a time window |
 | `--spec` | `patches.json` | the same ops as JSON |
 
@@ -23,6 +25,11 @@ content is gone from the file (not hidden).
 contains anything that looks like an email, JWT, API key or card number, matches one of the
 run's own text patterns, or has a field that is redacted at only some moments; text the same run wrote (the `--replace` value) doesn't count.
 `--replace 'preset:pii=[REDACTED]'` uses those detectors as the match.
+
+To mock a feature in an existing recording, write the UI with the page's own classes and CSS
+variables (read them with `inspect --at 2s --selector … --raw-html`), then
+`domcast patch app.dcast -o mock.dcast --insert "#side@append=$(cat panel.html)" --add-css panel.css`.
+Images must be `data:` URLs; scripts are dropped. Insert before `opt` (it drops unused glyphs).
 
 How matching works:
 - **Selector rules follow the page's state.** An element that matches at any moment (in the
@@ -50,12 +57,13 @@ How matching works:
     { "op": "redact",  "selector": ".api-key, [data-pii]", "placeholder": "••••" },
     { "op": "replace", "match": "re:/\\$[0-9,]+\\.\\d{2}/", "with": "$1,000.00" },
     { "op": "remove",  "selector": ".toast" },
-    { "op": "set",     "selector": ".plan", "attr": "data-plan", "value": "pro", "range": ["3.0s", "7.5s"] }
+    { "op": "set",     "selector": ".plan", "attr": "data-plan", "value": "pro", "range": [3000, 7500] },
+    { "op": "insert",  "selector": "#side", "position": "append", "html": "<section>…</section>" }
   ]
 }
 ```
 
-The same file is accepted by `rec --redact` and `rec --stream --redact`.
+The same file is accepted by `rec --redact` and `rec --stream --redact`, without `insert`.
 
 ## `edit`
 

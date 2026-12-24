@@ -1,4 +1,5 @@
 use crate::fields::Ids;
+use crate::insert::{Position, insert_html};
 use crate::normalize;
 use crate::secrets::{MIN_CHARS, Said, Secrets, each_text};
 use crate::rewrite::{Eval, Hit, Key, RewriteWalk, Rewriter, Scope, ScopeWalk, in_range, rewrite_timeline};
@@ -63,6 +64,14 @@ pub enum PatchOp {
         attr: String,
         #[serde(default)]
         value: Option<String>,
+        #[serde(default)]
+        range: Option<[u64; 2]>,
+    },
+    /// Put an HTML fragment next to or inside every matching element (see `insert.rs`).
+    Insert {
+        selector: String,
+        position: Position,
+        html: String,
         #[serde(default)]
         range: Option<[u64; 2]>,
     },
@@ -423,6 +432,7 @@ fn apply_patch_inner(archive: &mut DcastArchive, spec: &PatchSpec) -> Result<Pat
                 rewrite_timeline(doc, &scope, &mut rw, *range, false);
                 scope.matched_count()
             }
+            PatchOp::Insert { selector, position, html, range } => insert_html(doc, selector, *position, html, *range)?,
         };
         op_matches.push(count);
         total_matches += count;
@@ -1229,6 +1239,9 @@ impl LivePatch {
                     *range,
                     false,
                 )?),
+                PatchOp::Insert { .. } => {
+                    return Err(DcastError::InvalidInsert("`insert` changes a finished recording (domcast patch), not one being made".into()));
+                }
             }
         }
         Ok(Self { ops })
@@ -1378,6 +1391,7 @@ pub fn verify_patched(archive: &DcastArchive, spec: &PatchSpec) -> Result<Vec<Pi
                 written.extend(placeholder.as_deref());
             }
             PatchOp::Set { value, .. } => written.extend(value.as_deref()),
+            PatchOp::Insert { html, .. } => written.push(html),
             PatchOp::Remove { .. } => {}
         }
     }

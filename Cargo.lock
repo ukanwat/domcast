@@ -960,6 +960,7 @@ dependencies = [
  "domcast-format",
  "flate2",
  "hex",
+ "html5ever",
  "icu_normalizer",
  "image",
  "regex",

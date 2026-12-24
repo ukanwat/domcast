@@ -2406,7 +2406,8 @@ fn verify_css_invariants(
     }
 }
 
-fn verify_node_invariants(
+/// What a player would refuse or have to fetch in one node tree (part of [`verify_invariants`]).
+pub fn verify_node_invariants(
     doc: &DcastDocument,
     node: &DomNode,
     t_ms: u64,

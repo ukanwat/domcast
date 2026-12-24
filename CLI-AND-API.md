@@ -117,6 +117,8 @@ domcast patch raw.dcast -o clean.dcast \
   --redact ".api-key,[data-pii]" \
   --remove ".intercom-launcher,.cookie-banner" \
   --set-attr ".pricing-card@data-featured=true" \
+  --insert "#toolbar@append=<button class='btn'>Share</button>" \
+  --add-css mock.css \
   --from 2.0s --to 6.5s \
   --verify-no-pii
 # --verify-no-pii: exit 6 if an email, JWT, API key or card number is left (this run's own
@@ -144,7 +146,8 @@ sRGB (identical pixels in Chrome); JPEGs stay.
 0.5 s. `--audio <file> [--audio-offset 1s]` adds a track and `--mute` strips them.
 
 **`patch`** ops: `--replace` (plain or `re:/pattern/flags`), `--set-text "sel=value"`,
-`--set-attr "sel@attr=value"`, `--remove`, `--redact`, `--blur`, `--redact-regex`. Limit them in
+`--set-attr "sel@attr=value"`, `--insert "sel@position=html"`, `--add-css file`, `--remove`,
+`--redact`, `--blur`, `--redact-regex`. Limit them in
 time with `--range`/`--from`/`--to`, or list them in a JSON file with `--spec`. `--blur` is
 `--redact` plus `filter: blur(6px) !important` in the matched element's inline style (`"blur": true`
 on a spec's `redact` op), written into the recording, so every player and export shows it.
@@ -197,6 +200,18 @@ secret fields with the code `patch` uses. What no text rule can see: pixels (a c
 that draws the text; use `--redact` with a selector), a value that never became a match (typing
 abandoned half way), and a value spread over several elements (one box per digit).
 
+**`--insert "sel@append=<html>"`** adds new UI (also `prepend`, `before`, `after`; from a file:
+`"sel@append=$(cat panel.html)"`). It means `insertAdjacentHTML` on every element the selector
+matches, held at every moment: the HTML is parsed for the element it goes into, stays in place when
+the page re-renders around it, comes back when a matching element does, and with `--range` is there
+from the range's start to its end. Elements inside iframes don't match. `--add-css mock.css` is
+`--insert "head@append=<style>…</style>"` with the file's text; the CSS sees the page's own
+variables, classes and fonts. What is inserted must be self-contained: images as `data:` URLs
+(anything a replay would have to fetch is an error), and scripts and event handlers are dropped.
+Insert before `domcast opt`: opt keeps only the glyphs the recording shows, so new text may fall
+back to another font. `insert` runs on finished files in the CLI, not in `rec --redact`, live streams or
+`@domcast/core`.
+
 **`patches.json`** (`patch --spec`, and `rec --redact`):
 ```json
 {
@@ -204,7 +219,8 @@ abandoned half way), and a value spread over several elements (one box per digit
     { "op": "redact",  "selector": ".api-key, [data-pii]", "placeholder": "••••-••••" },
     { "op": "replace", "match": "re:/\\$[0-9,]+\\.\\d{2}/", "with": "$48,920.00" },
     { "op": "remove",  "selector": ".toast-notification" },
-    { "op": "set",     "selector": ".plan-pro", "attr": "data-highlight", "value": "true", "range": ["3.0s", "7.5s"] }
+    { "op": "set",     "selector": ".plan-pro", "attr": "data-highlight", "value": "true", "range": [3000, 7500] },
+    { "op": "insert",  "selector": "#toolbar", "position": "append", "html": "<button>Share</button>" }
   ]
 }
 ```

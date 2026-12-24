@@ -30,7 +30,7 @@ use domcast_format::{
     inspect_diff, inspect_summary, search_timeline, verify_archive, verify_invariants,
 };
 use domcast_opt::{
-    AudioAddition, EditOpts, OptimizeOpts, PatchOp, PatchOpts, PatchSpec, compress_idle_opts,
+    AudioAddition, EditOpts, OptimizeOpts, PatchOp, PatchOpts, PatchSpec, Position, compress_idle_opts,
     concat, edit, optimize_no_bigger, patch, verify_patched,
 };
 use error::{CliError, EXIT_OK};
@@ -327,6 +327,12 @@ struct PatchArgs {
     /// Global replacement (`match=replacement`, supports `re:/pattern/[i]=replacement`)
     #[arg(long)]
     replace: Vec<String>,
+    /// Insert HTML at matching elements (`selector@append=<html>`; also `prepend`, `before`, `after`)
+    #[arg(long)]
+    insert: Vec<String>,
+    /// Add a stylesheet file to every page (a `<style>` at the end of `<head>`)
+    #[arg(long, value_name = "FILE")]
+    add_css: Vec<PathBuf>,
     /// Restrict patch ops to timestamp range (`start..end`)
     #[arg(long)]
     range: Option<String>,
@@ -1598,6 +1604,32 @@ fn cmd_patch(
             range,
         });
     }
+    for kv in args.insert {
+        // The selector may hold `=` and `@` itself (`[a=b]`), so the position marks the split.
+        let split = [Position::Before, Position::Prepend, Position::Append, Position::After]
+            .into_iter()
+            .filter_map(|p| {
+                let mark = format!("@{}=", serde_json::to_value(p).ok()?.as_str()?);
+                kv.find(&mark).map(|at| (at, p, at + mark.len()))
+            })
+            .min_by_key(|(at, ..)| *at);
+        let Some((at, position, html)) = split else {
+            return Err(CliError::bad_args(
+                "INVALID_INSERT",
+                format!("Invalid --insert '{kv}': expected 'selector@position=html', position before, prepend, append or after"),
+                "Example: --insert '#toolbar@append=<button>Share</button>'",
+            ));
+        };
+        ops.push(PatchOp::Insert { selector: kv[..at].to_string(), position, html: kv[html..].to_string(), range });
+    }
+    for path in args.add_css {
+        let css = std::fs::read_to_string(&path).map_err(|e| {
+            CliError::not_found("CSS_NOT_FOUND", format!("Failed to read '{}': {e}", path.display()), "Check the --add-css file path.")
+        })?;
+        // `</` would end the element; in CSS it only occurs in strings and comments, where `<\/` says the same.
+        let html = format!("<style>{}</style>", css.replace("</", "<\\/"));
+        ops.push(PatchOp::Insert { selector: "head".into(), position: Position::Append, html, range });
+    }
 
     let spec = PatchSpec { ops };
     let report = patch(
@@ -1611,7 +1643,7 @@ fn cmd_patch(
         CliError::bad_args(
             "INVALID_PATCH",
             e.to_string(),
-            "Check your CSS selector or regex syntax.",
+            "Check your CSS selector, regex or inserted HTML.",
         )
     })?;
 

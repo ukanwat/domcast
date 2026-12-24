@@ -26,7 +26,7 @@ audio = ["stream", "dep:opus"]
 domcast-viewer = { path = "../domcast-viewer", optional = true }
 regex.workspace = true
 domcast-format = { path = "../domcast-format" }
-domcast-opt = { path = "../domcast-opt", features = ["harfbuzz"] }
+domcast-opt = { path = "../domcast-opt", features = ["harfbuzz", "html"] }
 domcast-cdp = { path = "../domcast-cdp", default-features = false, features = ["native"] }
 domcast-stream = { path = "../domcast-stream" }
 opus = { version = "0.3", optional = true }

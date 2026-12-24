@@ -159,6 +159,7 @@ const TOOLS: &[Tool] = &[
             ("set_text", "array", "'selector=text' replacements", Arg::Many("--set-text"), false),
             ("set_attr", "array", "'selector@attr=value' replacements", Arg::Many("--set-attr"), false),
             ("replace", "array", "'match=replacement' everywhere ('re:/x/=y'; 'preset:pii=[REDACTED]')", Arg::Many("--replace"), false),
+            ("insert", "array", "'selector@append=<html>' insertions (also prepend, before, after)", Arg::Many("--insert"), false),
             ("range", "string", "Limit to time range start..end", Arg::Opt("--range"), false),
             ("verify_no_pii", "boolean", "Fail (policy gate) if PII remains", Arg::Flag("--verify-no-pii"), false),
             ("dry_run", "boolean", "Report what would change", Arg::Flag("--dry-run"), false),

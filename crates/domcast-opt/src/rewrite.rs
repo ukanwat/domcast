@@ -375,7 +375,7 @@ pub(crate) fn rewrite_timeline(
 }
 
 /// An event a rewrite left with nothing to say.
-fn is_empty(ev: &DcastEvent) -> bool {
+pub(crate) fn is_empty(ev: &DcastEvent) -> bool {
     match &ev.payload {
         EventPayload::Mut(m) => m.is_empty(),
         EventPayload::Inp(inp) => inp.val.is_none() && inp.chk.is_none() && inp.sel.is_none(),

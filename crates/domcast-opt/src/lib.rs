@@ -11,6 +11,9 @@ mod fields;
 pub mod font;
 #[cfg(feature = "harfbuzz")]
 mod hb;
+#[cfg(feature = "html")]
+mod html;
+mod insert;
 pub mod lean;
 pub mod optimize;
 pub mod patch;
@@ -28,6 +31,7 @@ pub use font::{collect_used_codepoints, is_font_asset, subset_font, subset_font_
 pub use optimize::{
     OptimizeOpts, OptimizeStats, optimize, rebalance_keyframes,
 };
+pub use insert::Position;
 pub use patch::{
     LivePatch, PII_PRESET, PatchOp, PatchOpts, PatchReport, PatchSpec, PiiFinding, PiiKind, patch,
     redact_pii, verify_no_pii, verify_patched, verify_patterns,
