@@ -86,11 +86,12 @@ Add HTML and CSS to a recording of your app, and the new part shows up in the re
 <img src="docs/readme/mock.webp" width="100%" alt="The planning app with a new Wind panel in the bottom right corner, outlined and labelled “added”. It shows a bar chart of the day's wind and says the cranes stop from 16:00 to 19:00.">
 
 ```sh
+curl -LO "https://raw.githubusercontent.com/ukanwat/domcast/main/site/recordings/mock/wind.{html,css}"
 domcast patch release.dcast -o mock.dcast \
   --insert ".insp@append=$(cat wind.html)" --add-css wind.css
 ```
 
-This one is newer than v1.0.0, so build domcast from `main` to use it. The two files are in [site/recordings/mock](site/recordings/mock).
+`--insert` and `--add-css` need v1.0.1 or newer.
 
 ### Sharing without the private bits
 

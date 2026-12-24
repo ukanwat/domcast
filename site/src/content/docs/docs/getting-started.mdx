@@ -6,18 +6,18 @@ description: Install domcast, make a recording, play it, share it.
 import { Steps } from "@astrojs/starlight/components";
 
 You need Chrome or Chromium installed for recording (domcast drives it over the DevTools protocol)
-and, to build the CLI yourself, a Rust toolchain.
+and, only if you build the CLI yourself, a Rust toolchain.
 
 <Steps>
 
 1. **Install the CLI.**
 
    ```sh
-   cargo install --git https://github.com/ukanwat/domcast domcast-cli
+   curl -fsSL https://utkarshkanwat.com/domcast/install.sh | sh
    ```
 
-   Or unpack a prebuilt binary for macOS or Linux from the
-   [releases page](https://github.com/ukanwat/domcast/releases) and put `domcast` on your `PATH`.
+   That installs the prebuilt binary for macOS or Linux. To build it yourself instead:
+   `cargo install --git https://github.com/ukanwat/domcast domcast-cli`.
 
 2. **Record a page.** domcast opens Chrome; browse, then press Ctrl+C to stop.
 
@@ -53,7 +53,7 @@ Before sharing anything recorded from a real account, check it:
 
 ```sh
 domcast inspect demo.dcast --search "you@company.com"
-domcast patch demo.dcast -o share.dcast --replace "you@company.com=alex@example.com" --verify-no-pii
+domcast patch demo.dcast -o share.dcast --redact-regex '[\w.+-]+@[\w-]+\.[\w.]+' --verify-no-pii
 ```
 
 Next: the [CLI overview](../cli/) or the [agent setup](../agents/).
