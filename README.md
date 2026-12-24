@@ -5,8 +5,8 @@
 </p>
 
 <p align="center">
-  <b>An open format for recording the web.</b><br>
-  A <code>.dcast</code> file keeps the page itself, not a video of it.
+  <b>Screen recordings of the web that are still the web page.</b><br>
+  Select the text, search it, inspect it, edit it after the fact. One open <code>.dcast</code> file that plays in any browser and that agents can read.
 </p>
 
 <p align="center">
