@@ -147,6 +147,17 @@ domcast skill install                   # or a skill, for Claude Code, Codex, Cu
 
 Every command also takes `--json`, never prompts, and has fixed exit codes. [More on agents](https://utkarshkanwat.com/domcast/docs/agents/).
 
+## Live streaming (experimental)
+
+The same recorder can stream a page while it records. The viewer gets a live copy that is itself a page, so text stays sharp and selectable, and you can take control from the other side. It's behind a flag while it matures:
+
+```sh
+domcast live https://example.com --experimental      # open the printed link in another browser
+domcast rec https://example.com --experimental --stream -o run.dcast
+```
+
+How it works and what's still rough: [STREAM.md](STREAM.md).
+
 ## Why not a video, or rrweb?
 
 | | Video | [rrweb](https://github.com/rrweb-io/rrweb) | domcast |
@@ -199,6 +210,5 @@ Building from source needs Rust and a C compiler. [CONTRIBUTING.md](CONTRIBUTING
 - [Examples](examples/): a custom player, a guided tour, a scroll-driven hero, a Remotion video
 - [`packages/`](packages/): the player, React and Playwright bindings, the Chrome extension, and the CLI's core as WebAssembly. They aren't on npm or the Chrome Web Store yet
 - [DESIGN.md](DESIGN.md) and [ARCHITECTURE.md](ARCHITECTURE.md): how it works and why
-- Live streaming a page is experimental and off by default: [STREAM.md](STREAM.md)
 
 MIT. A personal project by [Utkarsh Kanwat](https://utkarshkanwat.com).
