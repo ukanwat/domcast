@@ -1,0 +1,10 @@
+.insp .wind { margin-top: auto; padding-top: 14px; border-top: 1px solid var(--line); }
+.wind header { align-items: baseline; }
+.wind header b { font-size: 15px; font-weight: 560; letter-spacing: -.01em; }
+.wind header span { color: var(--ink-3); font-size: 12.5px; }
+.wind svg { display: block; height: 54px; width: 100%; margin: 12px 0 10px; }
+.wind rect { fill: var(--deep); }
+.wind .over { fill: var(--mag); }
+.wind path { stroke: var(--ink-3); stroke-dasharray: 3 3; }
+.wind p { display: flex; justify-content: space-between; color: var(--ink-3); }
+.wind time { color: var(--mag); font-weight: 500; font-variant-numeric: tabular-nums; }

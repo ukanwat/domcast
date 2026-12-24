@@ -500,3 +500,12 @@ em { font-weight: 600; }
 /* a player with its control bar: the picture keeps its shape, the bar adds to it */
 .win:has(.with-bar) { container-type: inline-size; } .win .screen.with-bar { aspect-ratio: auto; height: calc(62.5cqw + 44px); }
 .os.ext img { width: 320px; max-width: 58%; height: auto; object-fit: contain; align-self: center; }
+
+/* the command behind an edit */
+.cmd { margin: 18px 0 0; overflow-x: auto; scrollbar-width: none; text-align: center; font-size: 12.5px; line-height: 1.5; color: var(--ink-2); }
+.cmd code { display: inline-block; padding: 0 2px; white-space: pre; }
+.cmd code::before { content: "$ "; color: var(--mute); }
+/* its marks: an outline, so what's inside shows as it is, with the label clear of the text */
+#edit .dbox { background: none; }
+#edit .dbox::before { left: auto; right: -3px; }
+@media (max-width: 700px) { #edit .dbox::before { display: none; } }

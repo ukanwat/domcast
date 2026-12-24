@@ -79,10 +79,23 @@ kill $chrome_pid 2>/dev/null || true
 "$domcast" patch "$out/pricing-tour.dcast" -o "$out/pricing-tour.patched.dcast" --force --json \
   --replace "Ships, tides and people are free.=Patched after recording: this line was never on the page." >/dev/null
 
-# 3. The app in use, then the same file patched for a new release (no re-recording).
+changes() { # changes <a> <b> <name> [time]: what differs in the page's body, for the page to draw on the replay of b
+  "$domcast" diff "$out/$1.dcast" "$out/$2.dcast" --at-a "${4:-0s}" --at-b "${4:-0s}" --json | node -e '
+    const d = JSON.parse(require("fs").readFileSync(0));
+    const changes = d.changes.filter((c) => c.path.startsWith("html > body") && ["added", "removed", "text"].includes(c.op))
+      .map(({ op, a_id, b_id, path }) => ({ op, a_id, b_id, path }));
+    process.stdout.write(JSON.stringify({ summary: d.summary, changes }));' >"$out/$3.json"
+}
+
+# 3. The app in use, then two files made from it (no re-recording): patched for a new release,
+#    and with a panel nobody has built yet.
 rec release "$APP/app/" release
 "$domcast" patch "$out/release.dcast" -o "$out/release.patched.dcast" --force --json \
-  --replace 're:/^4\.2\.0$/=4.3.0' --replace "One click moves each clashing ship to its nearest free slot.=A new release, without re-recording." >/dev/null
+  --replace "4.2.0=4.3.0" --replace "to its nearest free slot.=and tells its pilot." >/dev/null
+"$domcast" patch "$out/release.dcast" -o "$out/release.mock.dcast" --force --json \
+  --insert ".insp@append=$(cat "$here/mock/wind.html")" --add-css "$here/mock/wind.css" >/dev/null
+changes release release.patched release-patched 20.5s
+changes release release.mock release-mock
 
 # 3b. The hard parts of the web in one take: WebGL, video, shadow DOM, another site's frame.
 rec harbour "$APP/app/" harbour
@@ -99,11 +112,7 @@ node "$here/typed-gone.mjs" "$out/signup-form.redacted.dcast" jane.doe@example.c
 #    the page draws them on the replay).
 rec docs-v3 "$APP/docs/v3/tidal-windows/" still
 rec docs-v4 "$APP/docs/tidal-windows/" still
-"$domcast" diff "$out/docs-v3.dcast" "$out/docs-v4.dcast" --json | node -e '
-  const d = JSON.parse(require("fs").readFileSync(0));
-  const changes = d.changes.filter((c) => c.path.startsWith("html > body") && ["added", "removed", "text"].includes(c.op))
-    .map(({ op, a_id, b_id, path }) => ({ op, a_id, b_id, path }));
-  process.stdout.write(JSON.stringify({ summary: d.summary, changes }));' >"$out/docs-v3-v4.json"
+changes docs-v3 docs-v4 docs-v3-v4
 
 # 5b. The streaming section: the app as the site embeds it, and one real stream of it.
 node "$demo_app/build.mjs" --out "$site/public/slackwater" --base /domcast/slackwater/ --only /app/ --chart /domcast/slackwater/chart/ --session >/dev/null
@@ -133,7 +142,7 @@ done
 "$domcast" inspect "$out/agent-run.dcast" --json >"$out/agent-run.inspect.json"
 "$domcast" export "$out/agent-run.dcast" --at 7.5s -o "$out/agent-run.frozen.html" --force --json >/dev/null
 (cd "$out" && "$domcast" verify agent-run.dcast --browser --player "$assets/player.min.js" >agent-run.verify.txt 2>&1)  # names the file, not this machine's path
-for f in harbour pricing-tour pricing-tour.patched release.patched signup-form.redacted docs-v4; do "$domcast" inspect "$out/$f.dcast" >"$out/$f.inspect.txt"; done  # "view source" links
+for f in harbour pricing-tour pricing-tour.patched release.mock release.patched signup-form.redacted docs-v4; do "$domcast" inspect "$out/$f.dcast" >"$out/$f.inspect.txt"; done  # "view source" links
 wait $mp4; wait $gif
 
 # Every shipped file replays cleanly with the player the site ships (three at a time).

@@ -54,6 +54,18 @@ const session = readFileSync(path.join(rec, "stream-session.bin"));
 const madeWith = JSON.parse(session.toString("utf8", 4, 4 + session.readUInt32LE(0))).app;
 if (madeWith !== fingerprint(path.join(process.cwd(), "public/slackwater"))) throw new Error("rec/stream-session.bin was recorded with another build of public/slackwater: run recordings/make.sh");
 
+// The edit section: a job per tab, its result, and the command that made it (recordings/make.sh).
+const edits = [
+  { tab: "Mock a feature", file: "release.mock", at: "900", play: true, diff: "release-mock", url: "slackwater.example/app",
+    cmd: `domcast patch release.dcast --insert ".insp@append=$(cat wind.html)" --add-css wind.css` },
+  { tab: "Update for a release", file: "release.patched", at: "end", diff: "release-patched", url: "slackwater.example/app",
+    cmd: `domcast patch release.dcast --replace "4.2.0=4.3.0" --replace "to its nearest free slot.=and tells its pilot."` },
+  { tab: "Share safely", file: "signup-form.redacted", at: "end", url: "slackwater.example/signup",
+    cmd: String.raw`domcast patch signup-form.dcast --redact-regex '[\w.+-]+@[\w-]+\.[\w.]+' --redact-regex 'Jane Doe' --verify-no-pii` },
+  { tab: "What changed", file: "docs-v4", at: "0", diff: "docs-v3-v4", url: "slackwater.example/docs",
+    cmd: `domcast diff docs-v3.dcast docs-v4.dcast` },
+];
+
 // The hero's chapters (show.ts): one job each, a real recording, and the turn it ends on.
 const chapters = [
   { id: "agent", tab: "Agent run", file: "agent-run.dcast" },
@@ -206,18 +218,16 @@ ${agentMarks.map((m) => `  record_mark    "${m.name}"  · ${m.label}`).join("\n"
       <section class="feature" id="edit">
         <span class="mode-pill">edit</span>
         <h2>Change a recording <em>after it's made.</em></h2>
-        <p class="serif-sub">domcast patch rewrites every frame of the file.</p>
+        <p class="serif-sub">Every frame changes, and nothing is recorded again.</p>
         <div class="card" data-card>
-          <div class="win"><div class="win-bar"><span class="dots"><i></i><i></i><i></i></span><span class="url" data-card-url>slackwater.example/app · patched</span></div>
-            <div class="screen"><domcast-player studio="cursor" copy-mode data-src="rec/release.patched.dcast"></domcast-player></div></div>
+          <div class="win"><div class="win-bar"><span class="dots"><i></i><i></i><i></i></span><span class="url" data-card-url>{edits[0].url}</span></div>
+            <div class="screen"><domcast-player studio="cursor" copy-mode data-src={`rec/${edits[0].file}.dcast`}></domcast-player></div></div>
+          <pre class="cmd"><code data-card-cmd>{edits[0].cmd}</code></pre>
           <div class="tabbar" role="tablist" aria-label="Edits">
-            <button role="tab" type="button" aria-selected="true" data-file="release.patched.dcast" data-at="700" data-url="slackwater.example/app · patched">Patch</button>
-            <button role="tab" type="button" aria-selected="false" data-file="signup-form.redacted.dcast" data-at="end" data-url="slackwater.example/signup · redacted">Redact</button>
-            <button role="tab" type="button" aria-selected="false" data-file="docs-v4.dcast" data-at="0" data-diff="rec/docs-v3-v4.json" data-url="slackwater.example/docs · v3 → v4">Compare</button>
-            <button role="tab" type="button" aria-selected="false" data-file="release.dcast" data-at="700" data-url="slackwater.example/app · as recorded">Original</button>
+            {edits.map((e, i) => <button role="tab" type="button" aria-selected={i === 0 ? "true" : "false"} data-file={`${e.file}.dcast`} data-at={e.at} data-diff={e.diff && `rec/${e.diff}.json`} data-play={e.play} data-cmd={e.cmd} data-url={e.url}>{e.tab}</button>)}
           </div>
+          <p class="file-row"><a href={`${base}rec/${edits[0].file}.dcast`} data-card-file download>↓ {edits[0].file}.dcast</a><a href={`${base}rec/${edits[0].file}.inspect.txt`} data-card-source>view source</a></p>
         </div>
-        <p class="file-row"><a href={`${base}rec/release.patched.dcast`} download>↓ release.patched.dcast</a><a href={`${base}rec/release.patched.inspect.txt`}>view source</a></p>
       </section>
 
       <section class="split">
@@ -241,7 +251,7 @@ ${agentMarks.map((m) => `  record_mark    "${m.name}"  · ${m.label}`).join("\n"
       <section class="feature" id="where">
         <span class="mode-pill">everywhere</span>
         <h2>Use it from the <em>tools you have.</em></h2>
-        <p class="serif-sub">On macOS, Linux and Windows.</p>
+        <p class="serif-sub">On macOS and Linux.</p>
         <div class="os3">
           <a class="os" href={`${docs}cli/`}><b>CLI</b><span>Record, inspect, patch, diff, export, verify.</span><code>domcast rec run.dcast https://…</code></a>
           <a class="os" href={`${docs}player/`}><b>Player</b><span>For any web page.</span><code>&lt;domcast-player src="run.dcast"&gt;</code></a>

@@ -58,6 +58,8 @@ for (const card of $$("[data-card]")) {
   const panes = $$<HTMLElement>("[data-pane]", screen);
   const tabs = $$<HTMLButtonElement>("[role=tab]", card);
   const urlEl = card.querySelector<HTMLElement>("[data-card-url]");
+  const cmdEl = card.querySelector("[data-card-cmd]");
+  const fileEl = card.querySelector<HTMLAnchorElement>("[data-card-file]"), sourceEl = card.querySelector<HTMLAnchorElement>("[data-card-source]");
   const defaultFile = el?.dataset.src, defaultUrl = urlEl?.textContent || "";
   let visible = false, started = false, token = 0, follow: (() => void) | null = null;
 
@@ -68,6 +70,13 @@ for (const card of $$("[data-card]")) {
     tabs.forEach((t) => t.setAttribute("aria-selected", String(t === tab)));
     if (urlEl) urlEl.textContent = tab.dataset.url || defaultUrl;
     overlays();
+    if (cmdEl) cmdEl.textContent = tab.dataset.cmd!;
+    if (fileEl && sourceEl) {
+      const file = tab.dataset.file!;
+      fileEl.href = url(`rec/${file}`);
+      fileEl.textContent = `↓ ${file}`;
+      sourceEl.href = url(`rec/${file.replace(/dcast$/, "inspect.txt")}`);
+    }
     if (tab.dataset.pane) {
       el?.player?.pause();
       if (el) el.hidden = true;
@@ -90,7 +99,7 @@ for (const card of $$("[data-card]")) {
       if (my !== token) { off(); return; }
       for (const c of d.changes) if (c.op !== "removed" && c.b_id) box(byId, c.b_id, p, `dbox ${c.op}`, { added: "added", text: "reworded" }[c.op as "added" | "text"]);
     }
-    if (play && !reduce) p.play();
+    if ((play || tab.dataset.play) && !reduce) p.play();
     off();
   }
 
