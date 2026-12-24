@@ -150,7 +150,18 @@ Every command also takes `--json`, never prompts, and has fixed exit codes. [Mor
 
 ## Live streaming (experimental)
 
-The same recorder can stream a page while it records. The viewer gets a live copy that is itself a page, so text stays sharp and selectable, and you can take control from the other side. It's behind a flag while it matures:
+The same recorder can stream a page while it records. The viewer gets a live copy that is itself a page, so text stays sharp and selectable, and you can take control from the other side.
+
+<a href="https://utkarshkanwat.com/domcast/#live">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" type="image/avif" srcset="docs/readme/stream-still.avif">
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/readme/stream-still.webp">
+    <source type="image/avif" srcset="docs/readme/stream.avif">
+    <img src="docs/readme/stream.webp" width="100%" alt="Simulated demo: two browser windows side by side, Source and Copy. In the source, someone drags two ships to new times on a planning board and opens a filter menu. The copy follows a moment later. It replays one recorded streaming session over a simulated network.">
+  </picture>
+</a>
+
+It's behind a flag while it matures:
 
 ```sh
 domcast live https://example.com --experimental      # open the printed link in another browser
