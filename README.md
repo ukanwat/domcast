@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://utkarshkanwat.com/domcast/">
+  <a href="https://ukanwat.github.io/domcast/">
     <img src="docs/readme/wordmark.svg" alt="domcast" height="64">
   </a>
 </p>
@@ -10,13 +10,13 @@
 </p>
 
 <p align="center">
-  <a href="https://utkarshkanwat.com/domcast/">Site</a> ·
-  <a href="https://utkarshkanwat.com/domcast/docs/">Docs</a> ·
+  <a href="https://ukanwat.github.io/domcast/">Site</a> ·
+  <a href="https://ukanwat.github.io/domcast/docs/">Docs</a> ·
   <a href="SCHEMA.md">Format spec</a> ·
   <a href="https://github.com/ukanwat/domcast/releases">Releases</a>
 </p>
 
-<a href="https://utkarshkanwat.com/domcast/">
+<a href="https://ukanwat.github.io/domcast/">
   <picture>
     <source media="(prefers-reduced-motion: reduce)" type="image/avif" srcset="docs/readme/hero-v2-still.avif">
     <source media="(prefers-reduced-motion: reduce)" srcset="docs/readme/hero-v2-still.webp">
@@ -29,7 +29,7 @@ The replay is the page's own HTML and CSS, so you can select the text, search it
 
 ```sh
 # macOS and Linux: installs the right binary for your machine
-curl -fsSL https://utkarshkanwat.com/domcast/install.sh | sh
+curl -fsSL https://ukanwat.github.io/domcast/install.sh | sh
 # or build it: cargo install --git https://github.com/ukanwat/domcast domcast-cli
 
 curl -LO https://ukanwat.github.io/domcast/rec/harbour.dcast
@@ -133,7 +133,7 @@ domcast export demo.dcast -o demo.html            # one file with the player ins
 domcast export demo.dcast -o demo.mp4             # or .webm, .gif (needs ffmpeg)
 ```
 
-Or embed it with [the player](https://utkarshkanwat.com/domcast/docs/player/) (about 16 KB gzipped). The recorded page's scripts don't run during replay and nothing is fetched over the network.
+Or embed it with [the player](https://ukanwat.github.io/domcast/docs/player/) (about 16 KB gzipped). The recorded page's scripts don't run during replay and nothing is fetched over the network.
 
 ```html
 <script src="player.min.js"></script>
@@ -147,13 +147,13 @@ claude mcp add domcast -- domcast mcp   # any MCP client works: the command is "
 domcast skill install                   # or a skill, for Claude Code, Codex, Cursor and Antigravity
 ```
 
-Every command also takes `--json`, never prompts, and has fixed exit codes. [More on agents](https://utkarshkanwat.com/domcast/docs/agents/).
+Every command also takes `--json`, never prompts, and has fixed exit codes. [More on agents](https://ukanwat.github.io/domcast/docs/agents/).
 
 ## Live streaming (experimental)
 
 The same recorder can stream a page while it records. The viewer gets a live copy that is itself a page, so text stays sharp and selectable, and you can take control from the other side.
 
-<a href="https://utkarshkanwat.com/domcast/#live">
+<a href="https://ukanwat.github.io/domcast/#live">
   <picture>
     <source media="(prefers-reduced-motion: reduce)" type="image/avif" srcset="docs/readme/stream-still.avif">
     <source media="(prefers-reduced-motion: reduce)" srcset="docs/readme/stream-still.webp">
@@ -197,7 +197,7 @@ How it works and what's still rough: [STREAM.md](STREAM.md).
 - A replay is a document, not the app. You can't click into it and keep using it.
 - Whatever the page never loaded isn't in the file.
 
-[All the limits](https://utkarshkanwat.com/domcast/docs/limits/).
+[All the limits](https://ukanwat.github.io/domcast/docs/limits/).
 
 ## Install
 
@@ -213,7 +213,7 @@ Building from source needs Rust and a C compiler. [CONTRIBUTING.md](CONTRIBUTING
 
 ## More
 
-- [Getting started](https://utkarshkanwat.com/domcast/docs/getting-started/) and [every command](https://utkarshkanwat.com/domcast/docs/cli/)
+- [Getting started](https://ukanwat.github.io/domcast/docs/getting-started/) and [every command](https://ukanwat.github.io/domcast/docs/cli/)
 - [Examples](examples/): a custom player, a guided tour, a scroll-driven hero, a Remotion video
 - [`packages/`](packages/): the player, React and Playwright bindings, the Chrome extension, and the CLI's core as WebAssembly. They aren't on npm or the Chrome Web Store yet
 - [DESIGN.md](DESIGN.md) and [ARCHITECTURE.md](ARCHITECTURE.md): how it works and why
