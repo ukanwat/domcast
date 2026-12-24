@@ -4,7 +4,8 @@
 # domcast CLI from this repo; nothing is hand-edited. Each one must pass
 # `domcast verify --browser --player` with the player the site ships, or the script fails.
 #
-# Every page recorded here is our own: Slackwater, a demo app in its own repo
+# Every page recorded here is our own: Slackwater, a demo app in its own repo:
+# https://github.com/ukanwat/slackwater (clone it next to this repo as domcast-demo-app)
 # (static, MIT, OFL fonts), and the little to-do page next to this script.
 #
 #   DEMO_APP=<checkout of the demo app> site/recordings/make.sh   # needs Chrome, node + pnpm install
