@@ -32,7 +32,7 @@ The replay is the page's own HTML and CSS, so you can select the text, search it
 curl -fsSL https://utkarshkanwat.com/domcast/install.sh | sh
 # or build it: cargo install --git https://github.com/ukanwat/domcast domcast-cli
 
-curl -LO https://utkarshkanwat.com/domcast/rec/harbour.dcast
+curl -LO https://ukanwat.github.io/domcast/rec/harbour.dcast
 domcast play harbour.dcast --browser --open --watch
 ```
 
@@ -41,7 +41,7 @@ domcast play harbour.dcast --browser --open --watch
 The commands below run on real recordings. To get the rest of them:
 
 ```sh
-curl -LO "https://utkarshkanwat.com/domcast/rec/{release,agent-run,signup-form,docs-v3,docs-v4}.dcast"
+curl -LO "https://ukanwat.github.io/domcast/rec/{release,agent-run,signup-form,docs-v3,docs-v4}.dcast"
 ```
 
 ### Bug reports
