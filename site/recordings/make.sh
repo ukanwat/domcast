@@ -31,14 +31,14 @@ if [ ! -x "$domcast" ]; then
 fi
 export DOMCAST="$domcast"
 
-# Player: the standalone bundle plus media.min.js (pixel tiles and media) and studio.min.js (the
-# page's presentation add-on), served side by side. All three come from this repo's build.
+# Player: the standalone bundle plus media.min.js (pixel tiles and media), steps.min.js
+# (click-through) and studio.min.js (the page's presentation add-on), served side by side. All come from this repo's build.
 # PLAYER_DIST=<dir> uses an already-built player instead (e.g. another checkout's packages/player/dist).
 if [ -z "${PLAYER_DIST:-}" ]; then
   (cd "$root/packages/player" && pnpm build >/dev/null)
   PLAYER_DIST="$root/packages/player/dist"
 fi
-cp "$PLAYER_DIST/player.min.js" "$PLAYER_DIST/media.min.js" "$PLAYER_DIST/studio.min.js" "$assets/"
+cp "$PLAYER_DIST/player.min.js" "$PLAYER_DIST/media.min.js" "$PLAYER_DIST/steps.min.js" "$PLAYER_DIST/studio.min.js" "$assets/"
 
 # The demo app and the to-do page, served for as long as this script runs.
 pids=()
@@ -81,6 +81,15 @@ kill $chrome_pid 2>/dev/null || true
 
 # And the same tour with its prices in dollars.
 "$domcast" patch "$out/pricing-tour.dcast" -o "$out/pricing-tour.usd.dcast" --force --json --replace '€=$' >/dev/null
+
+# And with a text per click, for the click-through demo in the player's docs.
+cp "$out/pricing-tour.dcast" "$out/pricing-tour.steps.dcast"
+texts=("Switch to paying monthly" "Set the length of your quay" "Pick the Port plan")
+i=0
+for t in $("$domcast" inspect "$out/pricing-tour.dcast" --json --fields clicks | node -e 'for (const c of JSON.parse(require("fs").readFileSync(0, "utf8")).clicks) console.log(c.t_ms + "ms")'); do
+  "$domcast" annotate "$out/pricing-tour.steps.dcast" add --at "$t" --kind callout --text "${texts[$i]}" --in-place >/dev/null
+  i=$((i + 1))
+done
 
 changes() { # changes <a> <b> <name> [time]: what differs in the page's body, for the page to draw on the replay of b
   "$domcast" diff "$out/$1.dcast" "$out/$2.dcast" --at-a "${4:-0s}" --at-b "${4:-0s}" --json | node -e '

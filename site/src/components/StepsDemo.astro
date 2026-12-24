@@ -1,0 +1,14 @@
+---
+// A working click-through for docs/player: the real player on rec/pricing-tour.steps.dcast.
+declare const __FILES__: string; // see astro.config.mjs
+const files = __FILES__;
+---
+<div class="steps-demo not-content">
+  <domcast-player src={`${files}rec/pricing-tour.steps.dcast`} steps></domcast-player>
+</div>
+<script is:inline src={`${files}assets/player.min.js`} defer></script>
+<style>
+  .steps-demo { container-type: inline-size; margin-block: 1.5rem; }
+  /* The recording is 1280x800; the step bar is 45 px. */
+  .steps-demo domcast-player { display: flex; height: calc(62.5cqw + 45px); }
+</style>

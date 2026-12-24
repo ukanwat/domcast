@@ -140,7 +140,9 @@ Or embed it with [the player](https://ukanwat.github.io/domcast/docs/player/) (a
 <domcast-player src="demo.dcast" controls copy-mode search></domcast-player>
 ```
 
-For a demo people click through, use `steps`. It stops before each recorded click and highlights the element; clicking it plays on to the next one. Host `steps.min.js` next to `player.min.js`. [How to add text to a step](https://ukanwat.github.io/domcast/docs/player/#click-through-demos).
+Download [player.min.js](https://ukanwat.github.io/domcast/assets/player.min.js), [media.min.js](https://ukanwat.github.io/domcast/assets/media.min.js) and [steps.min.js](https://ukanwat.github.io/domcast/assets/steps.min.js), and host them in one folder.
+
+For a demo people click through, use `steps`. It stops before each recorded click and highlights the element; clicking it plays on to the next one. [How to add text to a step](https://ukanwat.github.io/domcast/docs/player/#click-through-demos).
 
 ```html
 <domcast-player src="demo.dcast" steps></domcast-player>
