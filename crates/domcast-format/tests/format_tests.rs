@@ -404,12 +404,7 @@ fn binary_roundtrip_and_asset_offsets() {
     assert_eq!(&bytes[16..18], &[0x1f, 0x8b]);
     // The pack holds the images as they are and each distinct stylesheet text once, gzipped
     // (text/css assets). `len` is of the stored bytes.
-    let stored: serde_json::Value = {
-        use std::io::Read;
-        let mut j = String::new();
-        flate2::read::GzDecoder::new(&bytes[16..16 + meta_len]).read_to_string(&mut j).unwrap();
-        serde_json::from_str(&j).unwrap()
-    };
+    let stored: serde_json::Value = serde_json::from_slice(&domcast_format::document_json(&bytes).unwrap()).unwrap();
     let table = stored["assets"].as_object().unwrap();
     let pack_len: u64 = table.values().map(|e| e["len"].as_u64().unwrap()).sum();
     assert_eq!(bytes.len() as u64, 16 + meta_len as u64 + pack_len);

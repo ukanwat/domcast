@@ -1,11 +1,12 @@
 use crate::schema::{
-    ASSET_URL_PREFIX, AssetEntry, ENC_GZIP, Extra, compressible_mime, DcastDocument, FLAG_HAS_AUDIO, FLAG_HAS_TRACE, FLAG_SANITIZED,
+    ASSET_URL_PREFIX, AssetEntry, ENC_GZIP, Extra, compressible_mime, DcastDocument, FLAG_HAS_AUDIO, FLAG_HAS_TRACE, FLAG_SANITIZED, FLAG_STRUCTURED,
     FLAGS_MUST_UNDERSTAND, FLAGS_UNDERSTOOD, FORMAT_VERSION, MAGIC,
 };
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use sha2::{Digest, Sha256};
+use crate::timeline::MAX_TIMELINE_RATIO;
 use crate::sheet_text::{CSS_MIME, externalize, for_each_sheet_text, sheet_text_ref};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -56,6 +57,8 @@ pub enum DcastError {
     AssetRangeOverlap { key: String, other: String, off: u64, len: u64 },
     #[error("gzip error: {0}")]
     Gzip(#[from] std::io::Error),
+    #[error("structured timeline: {0}")]
+    Timeline(&'static str),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("invalid selector: {0}")]
@@ -83,6 +86,30 @@ impl DcastError {
 }
 
 pub type Result<T> = std::result::Result<T, DcastError>;
+
+/// How the document's JSON is stored (SCHEMA.md §1). Both hold the same bytes of JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimelineEncoding {
+    /// As columns ([`crate::timeline`]), gzipped; readers before 1.1 refuse the file.
+    Structured,
+    /// As it is, gzipped: every v1 reader reads it.
+    Json,
+}
+
+static JSON_BY_DEFAULT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What [`DcastArchive::encode`] writes from now on in this process (at first: structured).
+pub fn set_default_encoding(encoding: TimelineEncoding) {
+    JSON_BY_DEFAULT.store(encoding == TimelineEncoding::Json, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The encoding [`DcastArchive::encode`] writes in this process.
+pub fn default_encoding() -> TimelineEncoding {
+    match JSON_BY_DEFAULT.load(std::sync::atomic::Ordering::Relaxed) {
+        true => TimelineEncoding::Json,
+        false => TimelineEncoding::Structured,
+    }
+}
 
 /// In-memory representation of a decoded `.dcast` v1 archive.
 ///
@@ -259,6 +286,12 @@ impl DcastArchive {
 
     /// Encodes the archive into the exact `.dcast` v1 2-section binary container.
     pub fn encode(&self) -> Result<Vec<u8>> {
+        self.encode_as(default_encoding())
+    }
+
+    /// [`encode`](Self::encode) with the timeline stored as `encoding`. JSON that the structured
+    /// encoding cannot hold within the readers' limits is stored as JSON.
+    pub fn encode_as(&self, encoding: TimelineEncoding) -> Result<Vec<u8>> {
         let mut doc_clone = self.doc.clone();
         let mut css = BTreeMap::new();
         for_each_sheet_text(&mut doc_clone, |v| {
@@ -295,15 +328,23 @@ impl DcastArchive {
         let json_bytes = serde_json::to_vec(&doc_clone)?;
         // Write nothing a reader would reject.
         check_json_depth(&json_bytes)?;
-        let mut meta_gz = gzip(&json_bytes)?;
-        if json_bytes.len() as u64 > MAX_INFLATE_RATIO * meta_gz.len() as u64 {
-            // Compresses past the readers' inflate ratio (SCHEMA.md §1): stored blocks instead.
-            let mut gz = GzEncoder::new(Vec::with_capacity(json_bytes.len() + 1024), Compression::none());
-            gz.write_all(&json_bytes)?;
-            meta_gz = gz.finish()?;
-        }
-
+        let structured = match encoding {
+            TimelineEncoding::Structured => crate::timeline::encode(&json_bytes),
+            TimelineEncoding::Json => None,
+        };
+        let structured = match structured {
+            Some(columns) => Some(gzip_section(&columns, Compression::best())?),
+            None => None,
+        };
+        let structured = structured.filter(|gz| json_bytes.len() as u64 <= MAX_TIMELINE_RATIO * gz.len() as u64);
         let mut flags = self.flags & FLAG_SANITIZED;
+        let meta_gz = match structured {
+            Some(gz) => {
+                flags |= FLAG_STRUCTURED;
+                gz
+            }
+            None => gzip_section(&json_bytes, Compression::default())?,
+        };
         if doc_clone.has_audio() {
             flags |= FLAG_HAS_AUDIO;
         }
@@ -360,8 +401,7 @@ impl DcastArchive {
         let gz_slice = &bytes[HEADER_LEN..HEADER_LEN + meta_len];
         let asset_pack = &bytes[HEADER_LEN + meta_len..];
 
-        let json_bytes = inflate(gz_slice, max_inflate_bytes, |declared, limit| DcastError::InflateLimit { declared, limit })?;
-        let mut budget = max_inflate_bytes - json_bytes.len() as u64;
+        let (json_bytes, mut budget) = section_json(gz_slice, flags, max_inflate_bytes)?;
         let mut doc = parse_document(&json_bytes)?;
         if doc.v != FORMAT_VERSION {
             return Err(DcastError::UnsupportedVersion(doc.v));
@@ -433,6 +473,32 @@ impl DcastArchive {
     pub fn total_asset_bytes(&self) -> usize {
         self.assets.values().map(|v| v.len()).sum()
     }
+}
+
+/// The document's JSON text of a `.dcast` file, exactly as its writer had it, whichever way it
+/// is stored.
+pub fn document_json(bytes: &[u8]) -> Result<Vec<u8>> {
+    if bytes.len() < HEADER_LEN {
+        return Err(DcastError::TruncatedHeader(bytes.len()));
+    }
+    let word = |i: usize| u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+    let (meta_len, available) = (word(8) as usize, bytes.len() - HEADER_LEN);
+    if meta_len > available {
+        return Err(DcastError::TruncatedMeta { meta_len, available });
+    }
+    Ok(section_json(&bytes[HEADER_LEN..HEADER_LEN + meta_len], word(12), MAX_JSON_BYTES)?.0)
+}
+
+/// The JSON of a stored section, and what is left of the inflate cap after it (SCHEMA.md §1).
+fn section_json(gz: &[u8], flags: u32, cap: u64) -> Result<(Vec<u8>, u64)> {
+    let section = inflate(gz, cap, |declared, limit| DcastError::InflateLimit { declared, limit })?;
+    let left = cap - section.len() as u64;
+    if flags & FLAG_STRUCTURED == 0 {
+        return Ok((section, left));
+    }
+    let json = crate::timeline::decode(&section, left.min(MAX_TIMELINE_RATIO * gz.len() as u64))?;
+    let left = left - json.len() as u64;
+    Ok((json, left))
 }
 
 /// What in a text can name an asset: every run of exactly 16 or 64 lowercase hex digits.
@@ -620,6 +686,20 @@ fn inline_sheet_texts(doc: &mut DcastDocument, assets: &mut HashMap<String, Vec<
         }
     }
     extra
+}
+
+/// The JSON section's gzip member. What compresses past the readers' inflate ratio (SCHEMA.md §1)
+/// is written as stored blocks instead.
+fn gzip_section(raw: &[u8], level: Compression) -> Result<Vec<u8>> {
+    let mut gz = GzEncoder::new(Vec::with_capacity(raw.len() / 4 + 64), level);
+    gz.write_all(raw)?;
+    let out = gz.finish()?;
+    if raw.len() as u64 <= MAX_INFLATE_RATIO * out.len() as u64 {
+        return Ok(out);
+    }
+    let mut gz = GzEncoder::new(Vec::with_capacity(raw.len() + 1024), Compression::none());
+    gz.write_all(raw)?;
+    Ok(gz.finish()?)
 }
 
 /// Deterministic gzip (no timestamp or name in the header): the same bytes encode the same.

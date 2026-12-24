@@ -19,11 +19,14 @@ pub const FLAG_HAS_AUDIO: u32 = 0x01;
 pub const FLAG_HAS_TRACE: u32 = 0x02;
 /// Header flag: archive has passed the zero-trust sanitizer.
 pub const FLAG_SANITIZED: u32 = 0x04;
-/// Header flags bits 16..31: "must-understand" features (SCHEMA.md §1, §4.3). v1 defines none, so
-/// a reader refuses a file with any of them set (`UNSUPPORTED_FEATURE`) rather than misplay it.
+/// Header flags bits 16..31: "must-understand" features (SCHEMA.md §1, §4.3): a reader refuses a
+/// file with one it does not implement (`UNSUPPORTED_FEATURE`) rather than misplay it.
 pub const FLAGS_MUST_UNDERSTAND: u32 = 0xFFFF_0000;
 /// The must-understand bits this reader implements.
-pub const FLAGS_UNDERSTOOD: u32 = 0;
+pub const FLAGS_UNDERSTOOD: u32 = FLAG_STRUCTURED;
+/// Header flag (must-understand): the JSON is stored in the structured timeline encoding
+/// ([`crate::timeline`], SCHEMA.md §1.1).
+pub const FLAG_STRUCTURED: u32 = 0x0001_0000;
 
 /// URL scheme prefix used for internal asset references.
 pub const ASSET_URL_PREFIX: &str = "dcast://a/";

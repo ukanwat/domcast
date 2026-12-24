@@ -198,12 +198,14 @@ export function init(source?: string | URL | Response | BufferSource | WebAssemb
 export function decode(bytes: Bytes): Promise<Decoded>;
 /**
  * Encodes a document plus asset bytes into `.dcast` bytes. `doc.assets` is the asset table;
- * offsets/lengths are recomputed. `encode(decode(x))` reproduces `x` byte for byte.
+ * offsets/lengths are recomputed. `encode(decode(x))` reproduces `x` byte for byte
+ * (with `timeline: "json"` for a file stored that way: what domcast wrote before 1.1, and what
+ * players and tools before 1.1 can read).
  */
 export function encode(
   doc: DcastDocument,
   assets?: Map<string, Bytes> | Record<string, Bytes>,
-  options?: { flags?: number },
+  options?: { flags?: number; timeline?: "structured" | "json" },
 ): Promise<Uint8Array>;
 
 /** `domcast inspect`. */

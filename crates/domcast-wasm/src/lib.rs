@@ -11,7 +11,7 @@
 //! which pulls in the image and font stacks and is loaded only when used).
 
 use domcast_format::{
-    DcastArchive, DcastError, InspectAtOpts, filter_summary_fields, inspect_at,
+    DcastArchive, DcastError, InspectAtOpts, TimelineEncoding, filter_summary_fields, inspect_at,
     inspect_diff, inspect_summary, search_timeline, verify_archive,
 };
 use domcast_opt::{
@@ -131,7 +131,8 @@ pub fn decode_doc(bytes: &[u8]) -> CoreResult<(String, AssetList)> {
 }
 
 /// Encodes a document and its asset bytes (keyed by asset hash) into a `.dcast` archive.
-pub fn encode_doc(doc_json: &str, assets: HashMap<String, Vec<u8>>, flags: u32) -> CoreResult<Vec<u8>> {
+/// `json_timeline`: store the timeline as plain JSON, which readers before 1.1 read too.
+pub fn encode_doc(doc_json: &str, assets: HashMap<String, Vec<u8>>, flags: u32, json_timeline: bool) -> CoreResult<Vec<u8>> {
     // The same parse as a file's JSON section: deep DOMs, within the format's depth limit.
     let doc = domcast_format::parse_document(doc_json.as_bytes()).map_err(|e| {
         let code = if matches!(e, DcastError::JsonTooDeep { .. }) { e.code() } else { "INVALID_DOCUMENT" };
@@ -143,7 +144,10 @@ pub fn encode_doc(doc_json: &str, assets: HashMap<String, Vec<u8>>, flags: u32) 
         .extract_if(.., |k, e| e.mime == domcast_format::CSS_MIME && e.len == 0 && !e.extra.is_empty() && !assets.contains_key(k))
         .map(|(k, e)| (k, e.extra))
         .collect();
-    write(&DcastArchive { doc, assets, flags, sheet_asset_extra })
+    let encoding = if json_timeline { TimelineEncoding::Json } else { TimelineEncoding::Structured };
+    DcastArchive { doc, assets, flags, sheet_asset_extra }
+        .encode_as(encoding)
+        .map_err(|e| CoreError::new("ENCODE_FAILED", format!("Failed to encode archive: {e}")))
 }
 
 /// `domcast inspect [--fields] [--at --selector --around --depth --max-chars --raw-html] --json`.
@@ -362,7 +366,7 @@ pub fn wasm_decode(bytes: &[u8]) -> JsResult<JsValue> {
 /// `assets` is an array of `[hash, Uint8Array]` pairs.
 #[cfg(feature = "core")]
 #[wasm_bindgen(js_name = encode)]
-pub fn wasm_encode(doc_json: &str, assets: js_sys::Array, flags: u32) -> JsResult<Vec<u8>> {
+pub fn wasm_encode(doc_json: &str, assets: js_sys::Array, flags: u32, json_timeline: bool) -> JsResult<Vec<u8>> {
     let mut map = HashMap::new();
     for pair in assets.iter() {
         let pair = js_sys::Array::from(&pair);
@@ -372,7 +376,7 @@ pub fn wasm_encode(doc_json: &str, assets: js_sys::Array, flags: u32) -> JsResul
             .ok_or_else(|| js_err(CoreError::new("INVALID_OPTIONS", "asset key must be a string")))?;
         map.insert(key, js_sys::Uint8Array::new(&pair.get(1)).to_vec());
     }
-    encode_doc(doc_json, map, flags).map_err(js_err)
+    encode_doc(doc_json, map, flags, json_timeline).map_err(js_err)
 }
 
 #[cfg(feature = "core")]

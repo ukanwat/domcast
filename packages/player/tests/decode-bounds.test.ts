@@ -107,7 +107,9 @@ describe("decode bounds", () => {
     const bytes = encodeDcast(makeDoc({ events: [[0, "zzz", { from: "the future" }]] as never }));
     const ok = await decodeDcastBuffer(bytes);
     expect(ok.doc.events[0][1]).toBe("zzz");
-    new DataView(bytes.buffer, bytes.byteOffset).setUint32(12, 1 << 16, true);
+    new DataView(bytes.buffer, bytes.byteOffset).setUint32(12, 1 << 17, true);
+    await reject(bytes, /^UNSUPPORTED_FEATURE/);
+    new DataView(bytes.buffer, bytes.byteOffset).setUint32(12, 0x80010000, true);
     await reject(bytes, /^UNSUPPORTED_FEATURE/);
     // Optional (non must-understand) bits are not a reason to refuse.
     new DataView(bytes.buffer, bytes.byteOffset).setUint32(12, 1 << 15, true);

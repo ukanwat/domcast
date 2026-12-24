@@ -15,13 +15,14 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { gunzipSync } from "node:zlib";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { chromium } from "playwright-core";
 import {
   CHROME, cliBinary, launchChromePipe, serve, sleep,
   // @ts-expect-error untyped shared test harness
 } from "../../engine/tests/harness.mjs";
+// @ts-expect-error built package (pnpm build)
+import { documentJson } from "../../player/dist/extras.js";
 // @ts-expect-error built package (pnpm build)
 import { attachDomcast } from "../../playwright/dist/index.js";
 
@@ -31,10 +32,10 @@ const SETTLE_MS = 1500;
 
 /** The normalised form of a `.dcast` file: its JSON with times and the host's name cleared
  *  (see the top of this file), and its flags and asset section as they are. */
-export function normalise(bytes: Uint8Array): { json: string; flags: number; assets: Buffer } {
+export async function normalise(bytes: Uint8Array): Promise<{ json: string; flags: number; assets: Buffer }> {
   const b = Buffer.from(bytes);
   const metaLen = b.readUInt32LE(8);
-  const doc = JSON.parse(gunzipSync(b.subarray(16, 16 + metaLen)).toString("utf8"));
+  const doc = JSON.parse(await documentJson(b));
   doc.meta.createdAt = "";
   doc.meta.generator = "";
   doc.meta.durationMs = 0;
@@ -118,7 +119,7 @@ describe.skipIf(!CHROME || !cliBinary())("cross-host: CLI, Playwright and extens
     for (const host of ["cli", "playwright", "extension"] as Host[]) {
       const bytes = await record(host);
       writeFileSync(join(out, `${host}.dcast`), bytes);
-      files[host] = normalise(bytes);
+      files[host] = await normalise(bytes);
       writeFileSync(join(out, `${host}.json`), files[host].json);
     }
     for (const host of ["playwright", "extension"]) {

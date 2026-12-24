@@ -18,6 +18,7 @@ import http from "node:http";
 import zlib from "node:zlib";
 import os from "node:os";
 import path from "node:path";
+import { documentJson } from "../../../../packages/player/dist/extras.js"; // pnpm build
 
 const here = path.dirname(new URL(import.meta.url).pathname);
 const root = path.resolve(here, "../../../..");
@@ -58,7 +59,7 @@ await dc("annotate", rec, "add", "--at", "1s", "--dur", "1s", "--kind", "callout
 {
   const buf = fs.readFileSync(rec);
   const metaLen = buf.readUInt32LE(8);
-  const doc = JSON.parse(zlib.gunzipSync(buf.subarray(16, 16 + metaLen)));
+  const doc = JSON.parse(await documentJson(buf));
   const find = (n) => (n[1] !== "#t" && n[2] && n[2].id === "go" ? n[0] : (Array.isArray(n[3]) ? n[3].map(find).find((x) => x !== undefined) : undefined));
   const goId = find(doc.events[0][2].frame.tree);
   doc.events.push([2900, "ptr", { epoch: 0, k: "m", x: 999, y: 999, id: goId, tx: 0.25, ty: 0.5 }]);
@@ -67,6 +68,7 @@ await dc("annotate", rec, "add", "--at", "1s", "--dur", "1s", "--kind", "callout
   const head = Buffer.alloc(16);
   buf.copy(head, 0, 0, 16);
   head.writeUInt32LE(gz.length, 8);
+  head.writeUInt16LE(0, 14); // plain JSON, not the structured encoding
   fs.writeFileSync(rec, Buffer.concat([head, gz, buf.subarray(16 + metaLen)]));
 }
 const frozen = path.join(OUT, "frozen-1024-light.html");

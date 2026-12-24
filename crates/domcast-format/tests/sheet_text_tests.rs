@@ -84,10 +84,7 @@ fn archive() -> DcastArchive {
 }
 
 fn stored_json(bytes: &[u8]) -> serde_json::Value {
-    let meta_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
-    let mut s = String::new();
-    GzDecoder::new(&bytes[HEADER_LEN..HEADER_LEN + meta_len]).read_to_string(&mut s).unwrap();
-    serde_json::from_str(&s).unwrap()
+    serde_json::from_slice(&domcast_format::document_json(bytes).unwrap()).unwrap()
 }
 
 #[test]

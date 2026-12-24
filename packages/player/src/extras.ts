@@ -6,8 +6,15 @@
  * - `retarget({ viewport, colorScheme })`: EXPERIMENTAL replay at another viewport / theme, as a
  *   `transform` for `createPlayer`; `retargetCursor(player)` maps the cursor onto the reflowed
  *   layout through the `ptr` events' element-relative `tx`/`ty`.
+ * - `documentJson(bytes)`: a file's document as its JSON text, whichever way it is stored.
  */
+import { readSection } from "./decode";
 import type { CursorState, DcastAnnotation, DcastDocument, DomcastPlayer, PtrPayload } from "./types";
+
+/** The document of a `.dcast` file (SCHEMA.md §2) as JSON text, exactly as its writer had it. */
+export async function documentJson(bytes: ArrayBuffer | Uint8Array): Promise<string> {
+  return (await readSection(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes))).json;
+}
 
 export interface AnnotationsTrack {
   /** All annotations sorted by `t` (copies). */

@@ -2,7 +2,7 @@
 //! back; a feature a reader must understand and doesn't is refused with its own code.
 
 use domcast_format::{DcastArchive, EventPayload, MAGIC, reconstruct_at, verify_archive};
-use std::io::{Read, Write};
+use std::io::Write;
 
 const HEAD: &str = r#""v":1,"meta":{"createdAt":"2026-12-22T00:00:00Z","generator":"t","title":"t","url":"https://example.test/","viewport":{"w":800,"h":600,"dpr":1.0,"hdr":true},"colorScheme":"light","durationMs":1000,"pages":[],"future":{"x":[1,2]}},"assets":{},"futureTop":"kept""#;
 const KF: &str = r##"[0,"kf",{"epoch":0,"frame":{"url":"https://example.test/","title":"t","vp":{"w":800,"h":600,"dpr":1.0},"scroll":[0.0,0.0],"sheets":[],"tree":[0,"#doc",{},[[1,"html",{},[[2,"body",{},[[3,"#t","hi"]]]]]]],"futureFrame":7},"futureKf":"k"}]"##;
@@ -16,10 +16,7 @@ fn file_with(json: &str, flags: u32) -> Vec<u8> {
 }
 
 fn json_of(bytes: &[u8]) -> serde_json::Value {
-    let len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
-    let mut s = String::new();
-    flate2::read::GzDecoder::new(&bytes[16..16 + len]).read_to_string(&mut s).unwrap();
-    serde_json::from_str(&s).unwrap()
+    serde_json::from_slice(&domcast_format::document_json(bytes).unwrap()).unwrap()
 }
 
 fn newer() -> (Vec<u8>, serde_json::Value) {

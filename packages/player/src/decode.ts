@@ -1,3 +1,4 @@
+import { decodeTimeline } from "./timeline";
 import type { DcastDocument, DecodedDcast, PlayerSource } from "./types";
 
 /** 8-byte `.dcast` v1 magic header: "DCAST\x01\x00\x00" */
@@ -8,6 +9,8 @@ export const DCAST_MAGIC = new Uint8Array([
 export const FLAG_HAS_AUDIO = 0x01;
 export const FLAG_HAS_TRACE = 0x02;
 export const FLAG_SANITIZED = 0x04;
+/** Must-understand: the JSON is stored in the structured timeline encoding (SCHEMA.md §1.1). */
+export const FLAG_STRUCTURED = 0x10000;
 
 const HEADER_SIZE = 16;
 
@@ -26,6 +29,8 @@ function assertValidDoc(doc: unknown): asserts doc is DcastDocument {
 export const MAX_JSON_BYTES = 512 * 1024 * 1024;
 /** A gzip member may inflate to at most this multiple of its compressed size (real recordings: < 10×). */
 export const MAX_INFLATE_RATIO = 64;
+/** Structured JSON may be at most this multiple of its stored section: a still page restates its keyframe in a few bytes. */
+export const MAX_TIMELINE_RATIO = 1024;
 
 /** Decodes an asset's stored bytes by its `enc` (absent: identity), with the same bound as the JSON. */
 export async function decodeAssetBytes(bytes: Uint8Array, enc: string | undefined, maxBytes = MAX_JSON_BYTES): Promise<Uint8Array> {
@@ -72,20 +77,11 @@ async function gunzip(gzBytes: Uint8Array, maxBytes: number, what: string): Prom
   return out;
 }
 
-/**
- * Decode a `.dcast` v1 binary buffer (`ArrayBuffer` or `Uint8Array`) or accept an
- * already-parsed `DcastDocument`. Asset slices are zero-copy `subarray()` views
- * wrapped in `Blob` + `URL.createObjectURL`, revoked via `dispose()`.
- */
-export async function decodeDcastBuffer(
-  input: ArrayBuffer | Uint8Array,
-  maxBytes?: number,
-): Promise<DecodedDcast> {
-  const bytes =
-    input instanceof Uint8Array
-      ? input
-      : new Uint8Array(input);
-
+/** The document's JSON text, exactly as written, whichever way the file stores it; the header flags, the asset pack, and what is left of the inflate budget. */
+export async function readSection(
+  bytes: Uint8Array,
+  maxBytes = MAX_JSON_BYTES,
+): Promise<{ json: string; flags: number; pack: Uint8Array; left: number }> {
   if (bytes.byteLength < HEADER_SIZE) {
     throw new Error(`INVALID_DCAST: truncated header (${bytes.byteLength} B)`);
   }
@@ -99,8 +95,8 @@ export async function decodeDcastBuffer(
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const metaLen = view.getUint32(8, true);
   const flags = view.getUint32(12, true);
-  // Bits 16..31 are must-understand features (SCHEMA.md §1); this version knows none.
-  if (flags >>> 16) throw new Error("UNSUPPORTED_FEATURE: needs a newer player");
+  // Bits 16..31 are must-understand features (SCHEMA.md §1); this version knows the first.
+  if (flags >>> 17) throw new Error("UNSUPPORTED_FEATURE: needs a newer player");
 
   if (HEADER_SIZE + metaLen > bytes.byteLength) {
     throw new Error(`INVALID_DCAST: meta_len ${metaLen} B past the end`);
@@ -108,13 +104,32 @@ export async function decodeDcastBuffer(
 
   const gzSlice = bytes.subarray(HEADER_SIZE, HEADER_SIZE + metaLen);
   // One inflate budget for the whole file: the JSON, then each gzip asset (SCHEMA.md §1).
-  let budget = maxBytes ?? MAX_JSON_BYTES;
-  const json = await gunzip(gzSlice, budget, "JSON");
-  budget -= json.byteLength;
-  const doc: unknown = JSON.parse(new TextDecoder().decode(json));
+  let budget = maxBytes;
+  const section = await gunzip(gzSlice, budget, "JSON");
+  budget -= section.byteLength;
+  let json: string;
+  if (flags & FLAG_STRUCTURED) {
+    json = decodeTimeline(section, Math.min(budget, MAX_TIMELINE_RATIO * metaLen));
+    budget -= json.length;
+  } else json = new TextDecoder().decode(section);
+  return { json, flags, pack: bytes.subarray(HEADER_SIZE + metaLen), left: budget };
+}
+
+/**
+ * Decode a `.dcast` v1 binary buffer (`ArrayBuffer` or `Uint8Array`) or accept an
+ * already-parsed `DcastDocument`. Asset slices are zero-copy `subarray()` views
+ * wrapped in `Blob` + `URL.createObjectURL`, revoked via `dispose()`.
+ */
+export async function decodeDcastBuffer(
+  input: ArrayBuffer | Uint8Array,
+  maxBytes?: number,
+): Promise<DecodedDcast> {
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  const { json, flags, pack: assetPack, left } = await readSection(bytes, maxBytes ?? MAX_JSON_BYTES);
+  let budget = left;
+  const doc: unknown = JSON.parse(json);
   assertValidDoc(doc);
 
-  const assetPack = bytes.subarray(HEADER_SIZE + metaLen);
   const assetUrls = new Map<string, string>();
   const cssTexts = new Map<string, string>();
   const revokeList: string[] = [];

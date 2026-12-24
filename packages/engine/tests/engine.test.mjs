@@ -3,7 +3,7 @@
 // out-of-process iframe is recorded through a child session.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { gunzipSync } from "node:zlib";
+import { documentJson } from "../../player/dist/extras.js";
 import { record, recordingMetrics } from "../lib/node.js";
 import { CHROME, launchChromePipe, metricsDiff, serve, sleep } from "./harness.mjs";
 
@@ -85,7 +85,7 @@ test("a JS dialog holds reads and never holds stop", { skip: !CHROME && "no Chro
     await opened;
     // Stop with the dialog open: it resolves (a blocked page is not waited on).
     const { bytes } = await bounded(rec.stop(), 15_000, "stop waited on the open dialog");
-    const events = dcastEvents(bytes);
+    const events = await dcastEvents(bytes);
     const dialogs = events.filter(([, c, p]) => c === "mark" && p.name === "dialog").map(([t, , p]) => [t, p.data]);
     assert.deepEqual(dialogs.map(([, d]) => d), [
       { type: "confirm", message: "Sure?", default: "" },
@@ -114,8 +114,7 @@ async function waitFor(check) {
   while (!(await check())) await sleep(50);
 }
 
-/** The events of a `.dcast` (header, then the gzipped JSON document). */
-function dcastEvents(bytes) {
-  const b = Buffer.from(bytes);
-  return JSON.parse(gunzipSync(b.subarray(16, 16 + b.readUInt32LE(8)))).events;
+/** The events of a `.dcast`. */
+async function dcastEvents(bytes) {
+  return JSON.parse(await documentJson(bytes)).events;
 }

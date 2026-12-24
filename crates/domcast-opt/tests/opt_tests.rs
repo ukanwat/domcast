@@ -894,8 +894,7 @@ fn redaction_rewrites_css_urls_in_stylesheet_text_stored_as_assets() {
     assert!(texts.iter().all(|t| t.contains("cdn.example.com/redacted.png") && !t.contains("alice")), "{texts:?}");
     // Nothing of the old text anywhere in the file: not in the document, not in the assets.
     let meta_len = u32::from_le_bytes(out[8..12].try_into().unwrap()) as usize;
-    let mut json = String::new();
-    std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(&out[HEADER_LEN..HEADER_LEN + meta_len]), &mut json).unwrap();
+    let json = String::from_utf8(domcast_format::document_json(&out).unwrap()).unwrap();
     assert!(!json.contains("alice"));
     assert!(!out[HEADER_LEN + meta_len..].windows(5).any(|w| w == b"alice"));
     assert!(back.doc.assets.is_empty(), "in memory the text is inline");

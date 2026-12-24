@@ -24,9 +24,9 @@ export function createCore(load) {
       const { flags, doc } = JSON.parse(raw.json);
       return { doc, flags, assets: new Map(raw.assets) };
     },
-    async encode(doc, assets = new Map(), { flags = 0 } = {}) {
+    async encode(doc, assets = new Map(), { flags = 0, timeline = "structured" } = {}) {
       const pairs = assets instanceof Map ? [...assets] : Object.entries(assets);
-      return (await load()).encode(JSON.stringify(doc), pairs.map(([k, v]) => [k, u8(v)]), flags >>> 0);
+      return (await load()).encode(JSON.stringify(doc), pairs.map(([k, v]) => [k, u8(v)]), flags >>> 0, timeline === "json");
     },
     async inspect(bytes, opts = {}) {
       return JSON.parse((await load()).inspect(u8(bytes), JSON.stringify(opts)));

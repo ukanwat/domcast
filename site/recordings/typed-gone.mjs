@@ -3,8 +3,9 @@
 // asset. Nothing may contain a typed value, or be one of its beginnings ("Jan", "jane.do").
 import { readFileSync } from "node:fs";
 import { gunzipSync } from "node:zlib";
+import { documentJson } from "../../packages/player/dist/extras.js"; // pnpm build
 const [file, ...typed] = process.argv.slice(2);
-const b = readFileSync(file), n = b.readUInt32LE(8), doc = JSON.parse(gunzipSync(b.subarray(16, 16 + n)));
+const b = readFileSync(file), n = b.readUInt32LE(8), doc = JSON.parse(await documentJson(b));
 const starts = new Set(typed.flatMap((t) => Array.from({ length: t.length }, (_, i) => t.slice(0, i + 1)).filter((p) => p.trim())));
 const parts = typed.flatMap((t) => [t, encodeURIComponent(t), ...t.split(/[\s@]/)]).filter((p) => p.length > 2);
 const word = new RegExp(`(?<![\\w-])(?:${parts.map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})(?![\\w'-])`, "i");

@@ -6,12 +6,13 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
+import { documentJson } from "../../player/dist/extras.js";
 import * as core from "../lib/node.js";
 import { opt } from "../lib/opt.node.js";
 
@@ -120,6 +121,35 @@ before(async () => {
 const bytesOf = (name) => readFileSync(files[name]);
 const NAMES = ["todo", "dashboard", "nav", "article", "synthetic"];
 
+/** Every recording in the repo, and those in `DOMCAST_RECORDINGS` (a directory), if set. */
+function recordings() {
+  const out = [];
+  const visit = (dir) => {
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const p = join(dir, e.name);
+      if (e.isDirectory()) ["node_modules", "vendor", "target", "dist"].includes(e.name) || visit(p);
+      else if (e.name.endsWith(".dcast") && e.name !== "bomb.dcast") out.push(p);
+    }
+  };
+  for (const d of ["crates", "packages", "site/public/rec"]) visit(join(repo, d));
+  if (process.env.DOMCAST_RECORDINGS) visit(process.env.DOMCAST_RECORDINGS);
+  return out;
+}
+
+test("the player's decoder gives back the JSON the Rust encoder was given, on every recording", async () => {
+  const all = recordings();
+  assert.ok(all.length > 15, `found only ${all.length}`);
+  for (const f of all) {
+    const { doc, assets, flags } = await core.decode(readFileSync(f));
+    const s = Buffer.from(await core.encode(doc, assets, { flags }));
+    const j = Buffer.from(await core.encode(doc, assets, { flags, timeline: "json" }));
+    assert.equal(s.readUInt16LE(14), 1, `${f}: structured`);
+    assert.equal(j.readUInt16LE(14), 0, `${f}: JSON`);
+    const json = gunzipSync(j.subarray(16, 16 + j.readUInt32LE(8)));
+    assert.ok(Buffer.from(await documentJson(s)).equals(json), `${f}: the JSON differs`);
+  }
+});
+
 describe("decode / encode", () => {
   for (const name of NAMES) {
     test(`${name}: decode matches the file's JSON and encode round-trips byte-identically`, async () => {
@@ -130,11 +160,16 @@ describe("decode / encode", () => {
       // In memory, stylesheet text is inline (SCHEMA.md §3.1): the file's JSON holds it as
       // `text/css` assets, so meta and the event sequence match, and the bytes below prove
       // nothing else changed.
-      const file = JSON.parse(gunzipSync(bytes.subarray(16, 16 + metaLen)));
+      const file = JSON.parse(await documentJson(bytes));
       assert.deepEqual(doc.meta, file.meta);
       assert.deepEqual(doc.events.map((e) => [e[0], e[1]]), file.events.map((e) => [e[0], e[1]]));
       assert.equal(assets.size, Object.keys(doc.assets).length);
-      sameBytes(await core.encode(doc, assets, { flags }), bytes, "encode(decode(x))");
+      const structured = flags & 0x10000;
+      const back = await core.encode(doc, assets, { flags, timeline: structured ? "structured" : "json" });
+      sameBytes(back, bytes, "encode(decode(x))");
+      // The other encoding holds the same JSON, as the player's own decoder reads it.
+      const other = await core.encode(doc, assets, { flags, timeline: structured ? "json" : "structured" });
+      assert.equal(await documentJson(other), await documentJson(bytes));
       // The CLI re-encodes what wasm wrote without changes (verify sees a valid archive).
       assert.equal(ok("verify", files[name]).ok, true);
     });

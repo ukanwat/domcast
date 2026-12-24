@@ -64,9 +64,9 @@ Full types are in [`lib/index.d.ts`](lib/index.d.ts) and [`lib/opt.d.ts`](lib/op
 
 Returns the document (the JSON described in [SCHEMA.md](../../SCHEMA.md)), the header flags (`1` audio, `2` trace, `4` sanitized), and a `Map` from asset hash to asset bytes.
 
-#### `encode(doc, assets?, { flags }?) → Uint8Array`
+#### `encode(doc, assets?, { flags, timeline }?) → Uint8Array`
 
-The reverse of `decode`. `doc.assets` is the asset table: every entry needs bytes in `assets`, and offsets and lengths are recomputed. `encode(decode(x))` reproduces `x` byte for byte.
+The reverse of `decode`. `doc.assets` is the asset table: every entry needs bytes in `assets`, and offsets and lengths are recomputed. `encode(decode(x))` reproduces `x` byte for byte. `timeline: "json"` stores the timeline as plain gzipped JSON, as domcast did before 1.1, for players and tools older than that; the default, `"structured"`, is much smaller ([SCHEMA.md §1.1](../../SCHEMA.md)).
 
 ```js
 const { doc, assets, flags } = await decode(rec);

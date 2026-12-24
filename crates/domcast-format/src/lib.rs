@@ -15,12 +15,13 @@ pub mod selector;
 pub mod semdiff;
 pub mod sheet_text;
 pub mod state;
+pub mod timeline;
 pub mod urls;
 
 pub use annotate::{add_annotation, list_annotations, remove_annotations, retime_annotations};
 pub use urls::{drop_dead_font_faces, inert_in_replay, CssUrl, ElementIndex, SrcsetCandidate, css_urls, map_css_urls, map_selector_pseudos, UrlAttr, format_srcset, is_self_contained_url, parse_srcset, subresource_attr};
 pub use depth::{CLIPPED_ATTR, DepthClamp, MAX_DOM_DEPTH, clip_tree, tree_height};
-pub use codec::{DcastArchive, asset_keys, DcastError, HEADER_LEN, MAX_INFLATE_RATIO, MAX_JSON_BYTES, MAX_JSON_DEPTH, Result, parse_document, parse_json};
+pub use codec::{DcastArchive, TimelineEncoding, asset_keys, default_encoding, document_json, set_default_encoding, DcastError, HEADER_LEN, MAX_INFLATE_RATIO, MAX_JSON_BYTES, MAX_JSON_DEPTH, Result, parse_document, parse_json};
 pub use freeze::{FreezeOpts, FreezeReport, freeze_html, resolve_color_scheme_css};
 pub use retarget::retarget_document;
 pub use retime::{TimeMap, retime, verify_times};
@@ -35,7 +36,7 @@ pub use schema::{
     ANNOTATION_KINDS, ASSET_URL_PREFIX, Annotation, AnnotationTarget, AssetEntry, AudioKind, AudioTrack, CanEvent,
     ColorScheme, CssEvent, CssOp, ENC_GZIP, ScrollbarKind, Scrollbars, compressible_mime,
     DcastDocument, DcastEvent, DcastMeta, DomNode, EventPayload, Extra, FLAG_HAS_AUDIO, FLAG_HAS_TRACE,
-    FLAG_SANITIZED, FLAGS_MUST_UNDERSTAND, FLAGS_UNDERSTOOD, FORMAT_VERSION, FrameSnapshot, InpEvent, InputState, KfEvent, Locator, LogEvent,
+    FLAG_SANITIZED, FLAG_STRUCTURED, FLAGS_MUST_UNDERSTAND, FLAGS_UNDERSTOOD, FORMAT_VERSION, FrameSnapshot, InpEvent, InputState, KfEvent, Locator, LogEvent,
     AudEvent, LogLevel, MAGIC, MarkEvent, MarkerEntry, MediaEvent, MediaKind, MutAdd, MutEvent, Namespace, NavEvent, NavKind,
     NetEvent, PageEntry, PtrEvent, PtrKind, ScrEvent, SelEvent, ShadowMode, StyleSheetRecord,
     TileEvent, TopLayerKind, TopLayerState, Transition, UnknownEvent, Viewport, VpEvent,

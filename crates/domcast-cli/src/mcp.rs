@@ -358,6 +358,7 @@ fn call_tool(params: &Value) -> Result<Value, (i64, String)> {
     let out = Command::new(exe)
         .current_dir(&root)
         .args(&argv)
+        .args((domcast_format::default_encoding() == domcast_format::TimelineEncoding::Json).then_some("--json-timeline"))
         .stdin(std::process::Stdio::null())
         .output()
         .map_err(|e| (-32603, format!("failed to run domcast: {e}")))?;

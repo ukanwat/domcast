@@ -2,10 +2,9 @@
 //! keeps those parts, as written, through every rewrite (SCHEMA.md §4.3).
 
 use flate2::Compression;
-use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use serde_json::{Value, json};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 use tempfile::TempDir;
@@ -16,9 +15,8 @@ fn read_json(path: &Path) -> (Value, u32, Vec<u8>) {
     let b = std::fs::read(path).unwrap();
     let meta_len = u32::from_le_bytes(b[8..12].try_into().unwrap()) as usize;
     let flags = u32::from_le_bytes(b[12..16].try_into().unwrap());
-    let mut json = String::new();
-    GzDecoder::new(&b[16..16 + meta_len]).read_to_string(&mut json).unwrap();
-    (serde_json::from_str(&json).unwrap(), flags, b[16 + meta_len..].to_vec())
+    let json = domcast_format::document_json(&b).unwrap();
+    (serde_json::from_slice(&json).unwrap(), flags & !domcast_format::FLAG_STRUCTURED, b[16 + meta_len..].to_vec())
 }
 
 fn write_json(path: &Path, doc: &Value, flags: u32, pack: &[u8]) {

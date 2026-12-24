@@ -147,6 +147,9 @@ pub async fn start_detached_session(session_id: &str, opts: &RecordOpts) -> Resu
     if opts.trace {
         cmd.arg("--trace");
     }
+    if domcast_format::default_encoding() == domcast_format::TimelineEncoding::Json {
+        cmd.arg("--json-timeline");
+    }
 
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())

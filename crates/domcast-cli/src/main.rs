@@ -25,7 +25,7 @@ use domcast_cdp::{
     render_video, verify_in_browser,
 };
 use domcast_format::{
-    AudioKind, DcastArchive, EventPayload, FLAG_HAS_AUDIO, InspectAtOpts, VerifyReport,
+    AudioKind, DcastArchive, EventPayload, FLAG_HAS_AUDIO, InspectAtOpts, TimelineEncoding, VerifyReport,
     filter_summary_fields, format_diff, format_summary, generate_playwright_test, inspect_at,
     inspect_diff, inspect_summary, search_timeline, verify_archive, verify_invariants,
 };
@@ -66,6 +66,10 @@ struct Cli {
     /// Explicit path to domcast TOML config file
     #[arg(long, global = true)]
     config: Option<PathBuf>,
+
+    /// Write recordings with the timeline as plain gzipped JSON, which players and tools before 1.1 read too (bigger files)
+    #[arg(long, global = true)]
+    json_timeline: bool,
 
     #[command(subcommand)]
     command: Commands,
@@ -686,6 +690,9 @@ const STACK_BYTES: usize = 512 * 1024 * 1024;
 fn main() {
     // macOS may append a process serial number when it launches the binary from Finder.
     let cli = Cli::parse_from(std::env::args_os().filter(|a| !a.to_string_lossy().starts_with("-psn_")));
+    if cli.json_timeline {
+        domcast_format::set_default_encoding(TimelineEncoding::Json);
+    }
     // The native viewer owns the main thread (AppKit) and runs without the tokio runtime.
     #[cfg(feature = "viewer")]
     let cli = match cli {
@@ -1400,14 +1407,15 @@ fn cmd_opt(
         ..Default::default()
     };
 
-    // Never bigger than the input file (or, with provenance stripped, than the stripped input).
+    // Never bigger than the input file (or, with provenance stripped or the timeline asked for as
+    // JSON, than the input written that way).
     let input_bytes = std::fs::read(&args.input).map_err(|e| CliError::not_found("FILE_NOT_FOUND", e.to_string(), ""))?;
     if args.strip_provenance {
         for entry in archive.doc.assets.values_mut() {
             entry.orig_url = None;
         }
     }
-    let lean = optimize_no_bigger(&archive, (!args.strip_provenance).then_some(input_bytes.as_slice()), &opts)
+    let lean = optimize_no_bigger(&archive, (!args.strip_provenance && domcast_format::default_encoding() == TimelineEncoding::Structured).then_some(input_bytes.as_slice()), &opts)
         .map_err(|e| CliError::bad_args("OPT_FAILED", e.to_string(), ""))?;
     let stats = &lean.stats;
 
