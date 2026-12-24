@@ -33,4 +33,4 @@ Error with `disconnected: true` or `timeout: true` otherwise.
 
 Build: `pnpm build` (needs the wasm32 rustup toolchain, `wasm-bindgen-cli` at the version
 pinned in `crates/domcast-cdp-wasm/Cargo.toml`, and optionally `wasm-opt`). Size after
-`wasm-opt -Oz`: about 1.6 MB raw, 620 KB gzip, 465 KB brotli (`dist/size.json`).
+`wasm-opt -Oz`: about 2.5 MB raw, 980 KB gzip, 731 KB brotli (`dist/size.json`).

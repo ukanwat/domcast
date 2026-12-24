@@ -37,8 +37,8 @@ The package exports two WebAssembly modules from the same Rust crate (`crates/do
 
 | Import | What it does | Size (wasm-opt -Oz) |
 | --- | --- | --- |
-| `@domcast/core` | decode, encode, inspect, search, diff, patch, redactPii, verifyNoPii, edit / trim / cut / speed / compressIdle, concat, verify | 1.42 MB raw, **534 KB gzip**, 391 KB brotli |
-| `@domcast/core/opt` | `opt`: asset GC and dedup, PNG/JPEG → WebP, font subsetting, keyframe rebalancing (it brings in the image and font stacks) | 2.71 MB raw, **1.05 MB gzip**, 777 KB brotli |
+| `@domcast/core` | decode, encode, inspect, search, diff, patch, redactPii, verifyNoPii, edit / trim / cut / speed / compressIdle, concat, verify | 1.82 MB raw, **707 KB gzip**, 520 KB brotli |
+| `@domcast/core/opt` | `opt`: asset GC and dedup, PNG/JPEG → WebP, font subsetting, keyframe rebalancing (it brings in the image and font stacks) | 3.04 MB raw, **1.18 MB gzip**, 868 KB brotli |
 
 Both load lazily. Nothing is fetched or compiled until you first call a function (or call `init()`). The opt module only loads if you import `@domcast/core/opt`, so code that never optimises never downloads it. In a browser, a dynamic `import("@domcast/core/opt")` defers it until it's needed.
 
