@@ -6,7 +6,7 @@ description: Install domcast, make a recording, play it, share it.
 import { Steps } from "@astrojs/starlight/components";
 
 You need Chrome or Chromium installed for recording (domcast drives it over the DevTools protocol)
-and a Rust toolchain to build the CLI.
+and, to build the CLI yourself, a Rust toolchain.
 
 <Steps>
 
@@ -16,7 +16,8 @@ and a Rust toolchain to build the CLI.
    cargo install --git https://github.com/ukanwat/domcast domcast-cli
    ```
 
-   {/* TODO(release): replace with prebuilt binaries / crates.io once published. */}
+   Or unpack a prebuilt binary for macOS or Linux from the
+   [releases page](https://github.com/ukanwat/domcast/releases) and put `domcast` on your `PATH`.
 
 2. **Record a page.** domcast opens Chrome; browse, then press Ctrl+C to stop.
 

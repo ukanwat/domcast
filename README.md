@@ -19,7 +19,13 @@ cargo install --git https://github.com/ukanwat/domcast domcast-cli
 domcast rec demo.dcast https://news.ycombinator.com --headed     # browse, Ctrl+C to stop
 domcast export demo.dcast -o demo.html                           # one file, opens anywhere
 ```
-<!-- TODO(release): swap the install line for binaries / crates.io once published -->
+
+Or take a prebuilt binary for macOS or Linux from the
+[releases page](https://github.com/ukanwat/domcast/releases): unpack it and put `domcast` on your `PATH`.
+The macOS ones aren't signed or notarized, so after a browser download run
+`xattr -d com.apple.quarantine domcast` once. The Linux ones need glibc 2.35 or newer, and
+the default one won't start without WebKitGTK (`libwebkit2gtk-4.1-0`), which draws `domcast play`'s
+window. The `noviewer` one doesn't need it and plays in the browser instead: use that on servers and in containers.
 
 Recording needs Chrome or Chromium. Video and GIF export need `ffmpeg`. The default build compiles
 libvpx for canvas/WebGL capture, which needs a C compiler (see [CONTRIBUTING.md](CONTRIBUTING.md)
@@ -170,7 +176,7 @@ The CLI is one Rust binary:
 
 The player, [`@domcast/player`](site/src/content/docs/docs/player.mdx), has no dependencies.
 `player.min.js` is 15,970 B gzipped (the build fails above 16,384 B). Recordings with pixel tiles, synced media and audio tracks, recorded animations and transitions, a top layer (modal dialogs, popovers) or `content-visibility: auto` boxes also load
-`media.min.js` (8,417 B gzipped), which should sit next to it.
+`media.min.js` (8,511 B gzipped), which should sit next to it.
 
 ```html
 <script src="player.min.js"></script>
