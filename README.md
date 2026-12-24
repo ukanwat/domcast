@@ -168,17 +168,6 @@ How it works and what's still rough: [STREAM.md](STREAM.md).
 | Records in | anything | any modern browser | Chromium only |
 | Best at | playing anywhere | recording your users in production | recordings you want to read, edit or hand on |
 
-A `.dcast` isn't always smaller than a video. Its size depends on the page's images, fonts and CSS, not on length or resolution. Four of my recordings next to the MP4 `domcast export` makes from each (H.264, CRF 20, 30 fps):
-
-| Recording | `.dcast` | MP4 |
-|---|---:|---:|
-| [a small todo app](site/public/rec/todo.dcast), 12 s | 37 KB | 65 KB |
-| [an agent reading docs](site/public/rec/agent-run.dcast), 9 s | 76 KB | 444 KB |
-| [a planning app](site/public/rec/release.dcast), 22 s | 387 KB | 966 KB |
-| [the recording at the top](site/public/rec/harbour.dcast), 35 s | 1,785 KB | 2,666 KB |
-
-A page full of large photos can come out bigger than its MP4.
-
 ## The format
 
 `.dcast` v1 is frozen and written down in [SCHEMA.md](SCHEMA.md): a 16-byte header, then gzipped JSON. Later versions only add to it. The spec is MIT like the code. If you write your own recorder or player, `domcast verify --browser` will check its files.
