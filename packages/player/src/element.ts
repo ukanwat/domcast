@@ -36,7 +36,10 @@ function fmtTime(ms: number): string {
   return `${m}:${r < 10 ? "0" : ""}${r}`;
 }
 
-export class DomcastPlayerElement extends HTMLElement {
+/** Without a DOM (server-side rendering) the module still loads; it defines no element there. */
+const Base = (globalThis.HTMLElement || Object) as typeof HTMLElement;
+
+export class DomcastPlayerElement extends Base {
   static observedAttributes = ["src", "controls", "copy-mode", "search", "fit", "autoplay", "loop", "rate", "steps"];
 
   private _player: DomcastPlayer | null = null;
