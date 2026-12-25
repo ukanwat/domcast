@@ -189,13 +189,9 @@ function setElementAttr(
   const lowerTag = tag.toLowerCase();
   const lowerName = name.toLowerCase();
 
-  // Never allow <link rel="stylesheet"> to fetch external stylesheets
-  if (lowerTag === "link" && lowerName === "href") {
-    const rel = (el.getAttribute("rel") || "").toLowerCase();
-    if (rel.includes("stylesheet") || rawValue.startsWith("http://") || rawValue.startsWith("https://")) {
-      return;
-    }
-  }
+  // A <link> only loads things, and a replay loads nothing (its stylesheets are recorded text): no
+  // href, and no rel either (browsers complain about a preload with nothing to load).
+  if (lowerTag === "link" && /^(rel|href)$/.test(lowerName)) return;
 
   // A replay holds its images in memory: load them eagerly so seek() can wait for them.
   if (lowerName === "loading") return;

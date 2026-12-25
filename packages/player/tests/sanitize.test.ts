@@ -218,9 +218,9 @@ describe("Zero-trust sanitizer & XSS torture suite", () => {
     expect(metas.length).toBe(1);
     expect(metas[0].getAttribute("content")).toBe(CSP_POLICY);
 
-    // External stylesheet link neutralized
-    const linkEl = doc.querySelector('link[rel="stylesheet"]');
-    expect(linkEl?.getAttribute("href")).toBeNull();
+    // External stylesheet link neutralized (a <link> loads nothing in a replay)
+    const linkEl = doc.querySelector("link")!;
+    expect([linkEl.getAttribute("href"), linkEl.getAttribute("rel")]).toEqual([null, null]);
 
     // Zero on* attrs, srcdoc, or dangerous URI schemes survive on ANY element
     for (const el of [...doc.querySelectorAll("*")]) {

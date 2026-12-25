@@ -414,6 +414,10 @@ impl<'a> Ctx<'a> {
             if lk == "srcdoc" || (lower == "iframe" && (lk == "src" || lk == "sandbox")) {
                 continue;
             }
+            // A <link> loads nothing here, as in the player (setElementAttr).
+            if lower == "link" && (lk == "rel" || inert_in_replay(lower, &lk)) {
+                continue;
+            }
             let val = if lk == "style" {
                 Some(self.css(v))
             } else if lk == "srcset" {
