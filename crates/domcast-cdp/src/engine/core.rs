@@ -3282,7 +3282,7 @@ impl<S: EventSink> RecorderEngine<S> {
                     // Sensitive by the state as known, or by what this very read saw: a script
                     // may make a field a password and fill it before its attribute change is read.
                     let read_sensitive = super::mirror::is_sensitive(v.get("t").and_then(|t| t.as_str()), v.get("ac").and_then(|a| a.as_str()));
-                    let val = if read_sensitive || is_sensitive_field(&self.mirror, id) { MASK.to_string() } else { val.to_string() };
+                    let val = if read_sensitive || is_sensitive_field(&self.mirror, id) { mask(val) } else { val }.to_string();
                     self.values.inputs.insert(id, InputState { id, val: Some(val), chk: None, sel: None, extra: Default::default() });
                 }
             }
@@ -5369,7 +5369,7 @@ impl<S: EventSink> RecorderEngine<S> {
             if matches!(ty.as_str(), "checkbox" | "radio" | "hidden") {
                 continue;
             }
-            let val = if is_sensitive_field(mirror, id) { MASK.to_string() } else { val };
+            let val = if is_sensitive_field(mirror, id) { mask(&val).to_string() } else { val };
             out.inputs.insert(id, InputState { id, val: Some(val), chk: None, sel: None, extra: Default::default() });
         }
         for id in mirror.elements_by_tag("input") {
@@ -5586,8 +5586,12 @@ fn box_fraction(r: &Value, x: f64, y: f64) -> Option<(f64, f64)> {
     Some((round((x - x0) / (x1 - x0)), round((y - y0) / (y1 - y0))))
 }
 
-/// What a sensitive field's value becomes, wherever it appears (attribute or live value).
-pub(crate) const MASK: &str = "••••";
+/// What a sensitive field's value becomes, wherever it appears (attribute or live value): the
+/// same dots whatever was typed, so neither the value nor its length is recorded. An empty field
+/// stays empty: it shows no dots, and its placeholder.
+pub(crate) fn mask(val: &str) -> &'static str {
+    if val.is_empty() { "" } else { "••••" }
+}
 
 /// Passwords, payment card fields and one-time codes: never recorded.
 pub(crate) fn is_sensitive_field(mirror: &Mirror, id: u32) -> bool {

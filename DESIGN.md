@@ -100,7 +100,7 @@ use them.
   scripts, `on*` attributes, `javascript:` URLs, refresh/CSP `<meta>` and the rest of the
   SCHEMA §5 list are dropped, and decoding is bounded (§2).
 - **Capture-time hygiene.** Password, credit-card and one-time-code inputs are masked by the
-  engine, for files and streams alike. `--trace` strips authorization and cookie headers. A
+  engine, for files and streams alike (an empty one stays empty). `--trace` strips authorization and cookie headers. A
   launched Chrome runs `--incognito`.
 - **Redaction is a file operation.** `patch` rewrites the recording at every moment (selector
   rules follow the page's state; text rules cover every field, trace and URL), and

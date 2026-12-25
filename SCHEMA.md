@@ -191,7 +191,7 @@ export interface StyleSheetRecord {
 
 export interface InputState {
   id: number;
-  val?: string;                // masked to "••••" for input[type=password]
+  val?: string;                // "••••" for a password, card or one-time-code field with anything in it; "" when empty
   chk?: boolean;
   sel?: number;
 }

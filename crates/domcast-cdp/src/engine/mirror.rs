@@ -628,11 +628,11 @@ impl Mirror {
     fn shown_attrs(id: u32, lower: &str, attrs: &BTreeMap<String, String>, svg: bool, ctx: &dyn SerializeCtx) -> BTreeMap<String, String> {
         let mut attrs = attrs.clone();
         if lower == "input"
-            && attrs.contains_key("value")
             && is_sensitive(attrs.get("type").map(|s| s.as_str()), attrs.get("autocomplete").map(|s| s.as_str()))
+            && let Some(v) = attrs.get_mut("value")
         {
             // Secrets never leave the engine, whichever form they take.
-            attrs.insert("value".into(), "••••".into());
+            *v = super::core::mask(v).into();
         }
         if !svg && lower.contains('-') && ctx.undefined_element(lower) {
             // State for `:defined` (replays run no scripts; the player maps it).

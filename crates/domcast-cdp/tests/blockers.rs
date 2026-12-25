@@ -192,6 +192,42 @@ async fn b4_sensitive_values_are_masked_everywhere() {
     assert!(json.contains("visible name"), "ordinary values are kept");
 }
 
+/// An empty sensitive field is recorded empty (dots in it, or a hidden placeholder, are not what
+/// the page showed), from the attribute, the first snapshot and later reads alike. Anything typed
+/// is the same dots, whatever its length.
+#[tokio::test]
+async fn empty_sensitive_fields_stay_empty() {
+    if find_chrome_binary().is_err() {
+        return;
+    }
+    let page = r#"<!doctype html><body>
+<input id=none autocomplete="new-password"><input id=attr autocomplete="new-password" value="">
+<input id=pw type=password placeholder="Password"><input id=short type=password><input id=long autocomplete="cc-number">
+<input id=cleared type=password value="hunter2-attr">
+<script>setTimeout(()=>{short.value='h';long.value='4111111111111111';cleared.value='';cleared.setAttribute('value','')},600)</script>
+</body>"#;
+    let server = EphemeralServer::start(routes(&[("/", "text/html; charset=utf-8", page)])).await.unwrap();
+    let (archive, _) = record(&format!("{}/", server.base_url), 1500).await;
+    let json = doc_json(&archive);
+    assert!(!json.contains("hunter2") && !json.contains("4111"));
+    let val = |t, sel: &str| {
+        let st = reconstruct_at(&archive.doc, t).unwrap();
+        let id = st.query_selector_all(sel).unwrap()[0];
+        st.inputs.get(&id).and_then(|i| i.val.clone())
+    };
+    for sel in ["#none", "#attr", "#pw", "#short", "#long"] {
+        assert_eq!(val(Default::default(), sel).unwrap_or_default(), "", "{sel} at the start");
+    }
+    assert_eq!(val(Default::default(), "#cleared").as_deref(), Some("••••"));
+    let end = archive.doc.meta.duration_ms;
+    assert_eq!(val(end, "#cleared").as_deref(), Some(""));
+    assert_eq!((val(end, "#short").as_deref(), val(end, "#long").as_deref()), (Some("••••"), Some("••••")));
+    let end = reconstruct_at(&archive.doc, end).unwrap();
+    for sel in ["#attr", "#cleared"] {
+        assert_eq!(end.query_selector_all(&format!("{sel}[value='']")).unwrap().len(), 1, "{sel}'s attribute");
+    }
+}
+
 /// B5: checkbox and radio state survive an iframe on the page.
 #[tokio::test]
 async fn b5_checkbox_state_survives_iframes() {
