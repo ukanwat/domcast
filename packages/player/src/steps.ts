@@ -1,5 +1,5 @@
 /**
- * Click-through for <domcast-player steps>: the recording plays up to just before each recorded
+ * Click-through (`<domcast-player steps>`, `@domcast/react`): the recording plays up to just before each recorded
  * click and waits there with the clicked element highlighted; clicking it plays on to the next.
  * `steps.min.js` (its own bundle: the core pays only for loading it), next to player.min.js.
  *
@@ -134,33 +134,39 @@ function target(player: DomcastPlayer, s: Step): Box | null {
   return x || y ? cut({ l: x - 20, t: y - 20, r: x + 20, b: y + 20 }, view) : null;
 }
 
+// The page's own styles reach this where the player is not in a shadow root (`all:unset`).
 const CSS = `.dcst{position:absolute;inset:0;z-index:7;overflow:hidden}
-.dcst .hot{position:absolute;display:block;min-width:0;height:auto;padding:0;border-radius:6px;opacity:0;pointer-events:none;touch-action:manipulation;transition:opacity .15s;box-shadow:0 0 0 2px #fff,0 0 0 4px #2563eb,0 0 0 9999px rgba(10,12,18,.3)}
+.dcst .hot{all:unset;position:absolute;border-radius:6px;cursor:pointer;opacity:0;pointer-events:none;touch-action:manipulation;transition:opacity .15s;box-shadow:0 0 0 2px #fff,0 0 0 4px #2563eb,0 0 0 9999px rgba(10,12,18,.3)}
 .dcst .hot,.dcst .hot:hover{background:transparent}
 .dcst .hot.on{opacity:1;pointer-events:auto}
 .dcst .hot::before{content:"";position:absolute;inset:-9px}
 .dcst .hot::after{content:"";position:absolute;inset:-4px;border-radius:9px;border:2px solid #2563eb;animation:dcst 1.8s ease-out infinite}
 .dcst .hot:focus-visible{outline:3px solid #facc15;outline-offset:5px}
 .dcst .hot.hint{box-shadow:0 0 0 2px #fff,0 0 0 9px #2563eb,0 0 0 9999px rgba(10,12,18,.45)}
-.dcst .tip{position:absolute;box-sizing:border-box;width:max-content;max-width:min(280px,100% - 16px);padding:8px 12px;border-radius:6px;background:#111318;color:#f4f5f7;font-size:13px;line-height:1.4;overflow-wrap:anywhere;pointer-events:none;box-shadow:0 4px 16px rgba(0,0,0,.3)}
+.dcst .tip{position:absolute;box-sizing:border-box;width:max-content;max-width:min(280px,100% - 16px);padding:8px 12px;border-radius:6px;background:#111318;color:#f4f5f7;font:13px/1.4 ui-sans-serif,system-ui,-apple-system,sans-serif;overflow-wrap:anywhere;pointer-events:none;box-shadow:0 4px 16px rgba(0,0,0,.3)}
 .stage:has(>.dcst.on) .dcs-cursor{visibility:hidden}
-.dcst-bar{position:relative;z-index:8;justify-content:space-between}
-.dcst-bar button{height:32px;padding:0 12px}
-.dcst-bar .next{background:#2563eb;color:#fff}
-.dcst-bar .next:hover{background:#1d4ed8}
-.dcst-bar .hint{outline:2px solid #93c5fd;outline-offset:2px}
-.dcst-bar [aria-disabled=true]{opacity:.4;cursor:default}
-.dcst-bar .n{color:#aeb6c4;font-variant-numeric:tabular-nums}
+.dcst-bar{position:relative;z-index:8;flex:none;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;border-top:1px solid #262b38;background:#161922;font:12px/1.4 ui-sans-serif,system-ui,-apple-system,sans-serif;user-select:none;-webkit-user-select:none}
+.dcst-bar button{all:unset;height:32px;padding:0 12px;border-radius:4px;color:#e5e8ef;line-height:32px;cursor:pointer}
+.dcst-bar button:hover{background:#252a37}
+.dcst-bar button:focus-visible{outline:2px solid #60a5fa;outline-offset:1px}
+.dcst-bar button.next{background:#2563eb;color:#fff}
+.dcst-bar button.next:hover{background:#1d4ed8}
+.dcst-bar button.hint{outline:2px solid #93c5fd;outline-offset:2px}
+.dcst-bar button[aria-disabled=true]{opacity:.4;cursor:default}
+.dcst-bar .n{color:#aeb6c4;white-space:nowrap;font-variant-numeric:tabular-nums}
 .dcst-sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
-@keyframes dcst{0%{transform:scale(1);opacity:.8}70%,100%{transform:scale(1.06);opacity:0}}`;
+@keyframes dcst{0%{transform:scale(1);opacity:.8}70%,100%{transform:scale(1.06);opacity:0}}
+@media(prefers-reduced-motion:reduce){.dcst *{transition:none!important}.dcst .hot::after{animation:none}}`;
 
-/** Makes a loaded `<domcast-player>` click-through (its `steps` attribute does this). The element
- *  fires `step` (StepDetail) when it waits at a step and `finish` at the end. Returns an undo. */
-export function attachSteps(el: HTMLElement & { player: DomcastPlayer | null }): () => void {
-  const p = el.player;
-  const root = el.shadowRoot;
-  const stage = root?.querySelector<HTMLElement>(".stage");
-  if (!p || !root || !stage) return () => {};
+/** Makes a player click-through: `p`, mounted in `stage`, in the element `el` (by default a loaded
+ *  `<domcast-player>`'s own). The step bar goes after the stage. `el` gets `step` (StepDetail) when
+ *  it waits at a step and `finish` at the end. Returns an undo. */
+export function attachSteps(
+  el: HTMLElement & { player?: DomcastPlayer | null },
+  p = el.player,
+  stage = el.shadowRoot?.querySelector<HTMLElement>(".stage"),
+): () => void {
+  if (!p || !stage) return () => {};
   if ("liveStats" in p) {
     console.error("domcast: steps needs a recording, not a live stream");
     return () => {};
@@ -176,7 +182,7 @@ export function attachSteps(el: HTMLElement & { player: DomcastPlayer | null }):
   layer.className = "dcst";
   layer.innerHTML = `<style>${CSS}</style><button type="button" class="hot" tabindex="-1"></button><div class="tip" aria-hidden="true" hidden></div>`;
   const bar = document.createElement("div");
-  bar.className = "bar dcst-bar";
+  bar.className = "dcst-bar";
   bar.setAttribute("role", "group");
   bar.setAttribute("aria-label", "Steps");
   bar.innerHTML = `<button type="button" class="back">Back</button><span class="n" aria-hidden="true"></span><span class="dcst-sr" role="status"></span><button type="button" class="next"></button>`;

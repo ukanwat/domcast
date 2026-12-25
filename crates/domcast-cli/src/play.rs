@@ -1,4 +1,4 @@
-use crate::assets::{MEDIA_MIN_JS, PLAYER_LIVE_MIN_JS, PLAYER_MIN_JS};
+use crate::assets::{MEDIA_MIN_JS, PLAYER_LIVE_MIN_JS, PLAYER_MIN_JS, STEPS_MIN_JS};
 use crate::error::CliError;
 use axum::Router;
 use axum::extract::State;
@@ -61,8 +61,9 @@ pub async fn run_play_server(
 
     let app = Router::new()
         .route("/", get(serve_index))
-        .route("/player.min.js", get(serve_player_js))
-        .route("/media.min.js", get(serve_media_js))
+        .route("/player.min.js", get(|| serve_js(PLAYER_MIN_JS)))
+        .route("/media.min.js", get(|| serve_js(MEDIA_MIN_JS)))
+        .route("/steps.min.js", get(|| serve_js(STEPS_MIN_JS)))
         .route("/recording.dcast", get(serve_dcast))
         .route("/events", get(serve_sse))
         // The wrapper's own files (scripts, styles, images) are served from its directory.
@@ -186,20 +187,8 @@ fn content_type(path: &std::path::Path) -> &'static str {
     }
 }
 
-async fn serve_player_js() -> Response {
-    (
-        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
-        PLAYER_MIN_JS,
-    )
-        .into_response()
-}
-
-async fn serve_media_js() -> Response {
-    (
-        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
-        MEDIA_MIN_JS,
-    )
-        .into_response()
+async fn serve_js(js: &'static str) -> Response {
+    ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8")], js).into_response()
 }
 
 async fn serve_dcast(State(state): State<Arc<PlayState>>) -> Response {

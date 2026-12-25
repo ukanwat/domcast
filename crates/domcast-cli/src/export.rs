@@ -1,4 +1,4 @@
-use crate::assets::player_with_media;
+use crate::assets::{STEPS_MIN_JS, player_with_media};
 use base64::Engine;
 
 pub struct HtmlBundleOpts {
@@ -20,13 +20,19 @@ pub fn build_standalone_html(dcast_bytes: &[u8], opts: &HtmlBundleOpts) -> Strin
     let title = html_escape(&opts.title);
 
     if let Some(wrapper) = &opts.wrapper_html {
+        // The page may use anything the player has, so it carries the optional modules too.
+        let steps_js = STEPS_MIN_JS.replace("</script", "<\\/script");
         let injected_script = format!(
-            r#"<script>{safe_player_js}</script>
+            r#"<script>{steps_js}
+{safe_player_js}</script>
 <script>
 window.__DOMCAST_DATA_URL__ = "data:application/octet-stream;base64,{b64}";
 </script>"#
         );
         let mut out = wrapper.clone();
+        for module in ["media", "steps"] {
+            out = out.replace(&format!("<script src=\"/{module}.min.js\"></script>"), "");
+        }
         out = out.replace("{{DOMCAST_SRC}}", &format!("data:application/octet-stream;base64,{b64}"));
         out = out.replace("{{DOMCAST_TITLE}}", &title);
         if out.contains("src=\"/recording.dcast\"") {

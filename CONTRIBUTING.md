@@ -66,6 +66,6 @@ For a slim build without any of them (HarfBuzz still needs a C++ compiler):
 `packages/player` builds `player.min.js` (core, gate ≤ 16,384 B gzip) and the lazily loaded
 `media.min.js` (tiles, synced media and audio, recorded animations and transitions; for the
 file player also the state in `src/rare-state.ts`). `steps.min.js` (click-through) is loaded only for
-`<domcast-player steps>` and isn't embedded in the CLI. The build copies the first two into `crates/domcast-cli/assets`
-and `crates/domcast-viewer/assets`, which embed them with `include_str!`. Never edit or
+`<domcast-player steps>`. The build copies the first two into `crates/domcast-cli/assets` and
+`crates/domcast-viewer/assets`, and `steps.min.js` into the first, which embed them with `include_str!`. Never edit or
 hand-merge those copies; rebuild the player.

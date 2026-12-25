@@ -21,3 +21,4 @@ export {
   sanitizeCss,
 } from "./sanitize";
 export type * from "./types";
+export type { StepDetail } from "./steps";

@@ -169,4 +169,6 @@ for (const crate of ["domcast-cli", "domcast-viewer"]) {
     copyFileSync(path.join(distDir, file), path.resolve(root, "../../crates", crate, "assets", file));
   }
 }
-copyFileSync(path.join(distDir, "player-live.min.js"), path.resolve(root, "../../crates/domcast-cli/assets/player-live.min.js"));
+for (const file of ["player-live.min.js", "steps.min.js"]) {
+  copyFileSync(path.join(distDir, file), path.resolve(root, "../../crates/domcast-cli/assets", file));
+}

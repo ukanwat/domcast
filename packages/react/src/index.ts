@@ -15,4 +15,5 @@ export type {
   PlayerSource,
   RectResult,
   SearchHit,
+  StepDetail,
 } from "@domcast/player";

@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
 /// Paths domcast itself serves next to a wrapper (and replaces or inlines in an export).
-pub const DOMCAST_PATHS: &[&str] = &["/player.min.js", "/media.min.js", "/recording.dcast", "/events"];
+pub const DOMCAST_PATHS: &[&str] = &["/player.min.js", "/media.min.js", "/steps.min.js", "/recording.dcast", "/events"];
 
 /// The file under `dir` that a wrapper's reference `url` names, if it is a local file: relative,
 /// or absolute from the wrapper's directory, never outside it. Remote URLs, data: URLs and the

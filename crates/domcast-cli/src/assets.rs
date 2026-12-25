@@ -7,6 +7,10 @@ pub const PLAYER_MIN_JS: &str = include_str!("../assets/player.min.js");
 /// `player.min.js`; registers `globalThis.domcastMedia`.
 pub const MEDIA_MIN_JS: &str = include_str!("../assets/media.min.js");
 
+/// Click-through for `<domcast-player steps>` (`steps.min.js`), loaded lazily next to
+/// `player.min.js`; registers `globalThis.domcastSteps`. Only a `--wrapper` page can use it.
+pub const STEPS_MIN_JS: &str = include_str!("../assets/steps.min.js");
+
 /// Both scripts as one, for pages that inline the player (exports, render, verify).
 pub fn player_with_media() -> String {
     format!("{MEDIA_MIN_JS}\n{PLAYER_MIN_JS}")

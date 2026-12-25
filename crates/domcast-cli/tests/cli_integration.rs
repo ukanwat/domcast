@@ -1344,6 +1344,56 @@ fn export_inlines_the_wrappers_local_scripts_and_styles() {
     assert_eq!(v["error"]["code"], "WRAPPER_FILE_NOT_FOUND");
 }
 
+/// A wrapper with `<domcast-player steps>` is a click-through served by `play` and as one exported
+/// file: `steps.min.js` is there in both, and the exported page waits at the first click in Chrome.
+#[test]
+fn a_wrapper_can_be_a_click_through() {
+    let tmp = TempDir::new().unwrap();
+    let sample = tmp.path().join("sample.dcast");
+    write_sample(&sample, false);
+    let page = tmp.path().join("index.html");
+    std::fs::write(
+        &page,
+        r#"<html><head><script src="/player.min.js"></script><script src="/steps.min.js"></script></head><body>
+<script>addEventListener("step", (e) => document.title = `waits at ${e.detail.index + 1}`, true); addEventListener("error", (e) => document.title = `error ${e.detail}`, true)</script>
+<domcast-player src="/recording.dcast" steps></domcast-player></body></html>"#,
+    )
+    .unwrap();
+    let steps = include_str!("../assets/steps.min.js").trim_end();
+
+    let mut server = domcast_bin()
+        .args(["play", sample.to_str().unwrap(), "--browser", "--port", "0", "--wrapper", page.to_str().unwrap()])
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(server.stderr.take().unwrap()), &mut line).unwrap();
+    let host = line.split("http://").nth(1).and_then(|s| s.split_whitespace().next()).expect(&line).to_string();
+    let mut sock = std::net::TcpStream::connect(&host).unwrap();
+    std::io::Write::write_all(&mut sock, format!("GET /steps.min.js HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+    let mut got = String::new();
+    std::io::Read::read_to_string(&mut sock, &mut got).unwrap();
+    let _ = server.kill();
+    let _ = server.wait();
+    assert!(got.starts_with("HTTP/1.1 200") && got.contains(steps), "{}", &got[..got.len().min(300)]);
+
+    let out = tmp.path().join("o.html");
+    let r = run(&["export", sample.to_str().unwrap(), "-o", out.to_str().unwrap(), "--wrapper", page.to_str().unwrap()]);
+    assert_eq!(r.status.code(), Some(0), "{}", String::from_utf8_lossy(&r.stderr));
+    let html = std::fs::read_to_string(&out).unwrap();
+    assert!(html.contains("domcastSteps=") && !html.contains(".min.js\"></script>"));
+    let Ok(chrome) = domcast_cdp::find_chrome_binary() else { return };
+    // (Reduced motion: it goes to the step without playing, which --dump-dom has no frames for.)
+    let mut c = Command::new(chrome);
+    c.args(["--headless=new", "--mute-audio", "--force-prefers-reduced-motion", "--virtual-time-budget=5000", "--dump-dom"]);
+    if std::env::var_os("CHROME_NO_SANDBOX").is_some() {
+        c.arg("--no-sandbox");
+    }
+    let dom = c.arg(format!("--user-data-dir={}", tmp.path().join("prof").display())).arg(format!("file://{}", out.display())).output().unwrap();
+    let dom = String::from_utf8_lossy(&dom.stdout);
+    assert!(dom.contains("<title>waits at 1</title>"), "{}", &dom[dom.len().saturating_sub(300)..]);
+}
+
 #[test]
 fn session_not_found_names_the_platform_sessions_dir() {
     let out = run(&["mark", "x", "--session", "no-such-session-7f3a", "--json"]);

@@ -364,7 +364,7 @@ domcast verify --live https://example.com [--duration 3s] [--json]
 ```
 
 `play --browser` serves the wrapper (or a default page) at `/`, the player at `/player.min.js`
-and `/media.min.js`, the recording at `/recording.dcast`, and every other path from the
+(`/media.min.js` and `/steps.min.js` too), the recording at `/recording.dcast`, and every other path from the
 wrapper's directory (never outside it; nothing else without `--wrapper`). Builds without
 the `viewer` cargo feature always use `--browser`.
 
@@ -427,7 +427,8 @@ makes it, plus its bar. Set a height and the replay fits inside.
 
 `steps` makes it a click-through: it waits before each recorded click with the element highlighted,
 and clicking that element plays on to the next. It needs `steps.min.js` next to `player.min.js`; without it
-the element logs an error, fires `error` and shows its controls. A step's text is the last
+the element logs an error, fires `error` and shows its controls. `play --browser --wrapper` serves it and
+`.html` exports of a wrapper include it. A step's text is the last
 annotation, or else the last marker label, after the previous click and up to its own. Events:
 `step` (`detail`: `{ index, count, ms, nodeId?, text? }`) and `finish`.
 

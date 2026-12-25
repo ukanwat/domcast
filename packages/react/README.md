@@ -9,6 +9,13 @@ import { DomcastPlayer } from "@domcast/react";
 <DomcastPlayer src="/demo.dcast" fit="contain" onReady={(player) => player.play()} />
 ```
 
+With `steps` it's a click-through demo: it waits before each recorded click, with Back and Next under
+the replay. `onStep({ index, count, ms, nodeId, text })` and `onFinish({ count })` report where it is.
+
+```jsx
+<DomcastPlayer src="/demo.dcast" steps onStep={(step) => console.log(step.index)} />
+```
+
 `useDomcast(src, options)` returns the same player with its state (`ms`, `playing`, `cursor`,
 `activeMarker`, `rect()`, `search()`, …) and a `ref` for the element to mount it in.
 
