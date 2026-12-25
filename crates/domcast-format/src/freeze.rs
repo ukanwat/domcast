@@ -21,7 +21,7 @@ use crate::schema::{
     InputState, Namespace, StyleSheetRecord, TopLayerKind,
 };
 use crate::state::VirtualDom;
-use crate::urls::{map_css_urls, map_selector_pseudos};
+use crate::urls::{drop_dead_font_sources, inert_in_replay, map_css_urls, map_selector_pseudos};
 use base64::Engine;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -577,7 +577,7 @@ impl<'a> Ctx<'a> {
         out = BINDING_RE.replace_all(&out, "/* blocked */ --dc-blocked:").into_owned();
         // One URL tokenizer (urls.rs): `url()`, `@import`, `image-set()`, `src()`; never inside
         // comments or other strings. A URL that can't be kept requests nothing.
-        out = map_css_urls(&out, |u| Some(self.css_url(u.trim()).unwrap_or_else(|| "data:,".into())));
+        out = drop_dead_font_sources(&map_css_urls(&out, |u| self.css_url(u.trim())));
         resolve_color_scheme_css(&out, self.scheme)
     }
 

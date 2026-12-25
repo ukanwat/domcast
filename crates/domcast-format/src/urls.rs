@@ -5,7 +5,9 @@
 //! subresources.
 
 use crate::{DomNode, Namespace};
+use regex::Regex;
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 /// How an attribute holds subresource URLs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,11 +236,12 @@ pub fn map_css_urls(css: &str, mut f: impl FnMut(&str) -> Option<String>) -> Str
     out
 }
 
-/// Removes `@font-face` rules left with no usable source: every `url()` was emptied (the
-/// browser never loaded it, so it rendered nothing) and there is no `local()`. Such a face is
-/// invalid in a replay (it fails at once instead of staying unloaded). Faces with a packed or
-/// self-contained source, or a `local()` fallback, are kept.
-pub fn drop_dead_font_faces(css: &str) -> String {
+/// A font source whose `url()` was emptied (the browser never loaded it) is no source. A
+/// `@font-face` left with none rendered nothing: it is removed (in a replay it would fail at once
+/// instead of staying unloaded). In a face with a packed or self-contained source, or a
+/// `local()` fallback, `local("")`, which names no font, takes the place of each emptied one:
+/// WebKit loads the page itself as the font for a `url("")`.
+pub fn drop_dead_font_sources(css: &str) -> String {
     let lower = css.to_ascii_lowercase();
     let b = css.as_bytes();
     let mut out = String::with_capacity(css.len());
@@ -281,15 +284,20 @@ pub fn drop_dead_font_faces(css: &str) -> String {
         let block = &css[start..end];
         let usable = css_urls(block).iter().any(|u| !u.url.trim().is_empty())
             || block.to_ascii_lowercase().contains("local(");
-        if !usable {
-            out.push_str(&css[last..start]);
-            last = end;
+        out.push_str(&css[last..start]);
+        if usable {
+            out.push_str(&EMPTY_FONT_SOURCE.replace_all(block, r#"local("")"#));
         }
+        last = end;
         from = end;
     }
     out.push_str(&css[last..]);
     out
 }
+
+/// An emptied `url()` with its `format()`/`tech()` hints (as in the player's sanitizeCss).
+static EMPTY_FONT_SOURCE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)url\(\s*(?:""|'')?\s*\)(?:\s*(?:format|tech)\([^)]*\))*"#).unwrap());
 
 /// One `srcset` candidate: URL and its descriptor (`2x`, `640w`, or empty).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -483,12 +491,15 @@ mod tests {
     }
 
     #[test]
-    fn font_faces_without_a_usable_source_are_dropped() {
+    fn font_sources_never_loaded_are_dropped() {
         let css = r#"a{x:y}@font-face{font-family:Geist Mono;src:url("")format("woff2");unicode-range:U+460-52F}@font-face{font-family:Geist Mono;src:url("dcast://a/ab")format("woff2")}@font-face{font-family:F Fallback;src:local("Arial");size-adjust:104%}@media (x){@font-face{font-family:G;src:url('')}}b{c:d}"#;
-        let out = drop_dead_font_faces(css);
+        let out = drop_dead_font_sources(css);
         assert_eq!(out.matches("@font-face").count(), 2, "{out}");
         assert!(out.contains("dcast://a/ab") && out.contains(r#"local("Arial")"#) && out.starts_with("a{x:y}") && out.ends_with("b{c:d}"), "{out}");
         assert!(out.contains("@media (x){}"), "{out}");
+        // One of several sources never loaded (Font Awesome's woff2 + ttf): only that one goes.
+        let fa = r#"@font-face{font-family:FA;src:url("dcast://a/ab")format("woff2"),url("") format("truetype") tech(variations)}i{background:url("")}"#;
+        assert_eq!(drop_dead_font_sources(fa), r#"@font-face{font-family:FA;src:url("dcast://a/ab")format("woff2"),local("")}i{background:url("")}"#);
     }
 
     #[test]

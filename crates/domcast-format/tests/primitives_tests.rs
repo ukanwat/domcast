@@ -319,13 +319,27 @@ dialog:modal{color:red} @import "https://evil.test/i.css";"#;
         "@media (hover:hover){.m{color:green}}",
         "::-webkit-scrollbar-thumb:hover{color:red}",
         r#"content:"url(https://evil.test/s.png)""#,
-        r#"background:url("data:,")"#,
+        r#"background:url("")"#,
         ":not(:not([data-dc-undefined])){color:red}",
         "dialog[data-dc-modal]{color:red}",
-        r#"@import "data:,""#,
+        r#"@import """#,
     ] {
         assert!(html.contains(want), "{want} in {html}");
     }
+}
+
+/// A frozen page asks for nothing that isn't in it: a font source never downloaded is no source
+/// (WebKit loads the page itself for a `url("")`), and a `<link>` has nothing left to load.
+#[test]
+fn freeze_drops_dead_font_sources_and_links() {
+    let doc = doc_with(
+        json!([[24, "link", {"rel": "preload", "as": "font", "class": "l"}, []]]),
+        json!([{"id": 1, "css": r#"@font-face{font-family:A;src:url("data:font/woff2;base64,AA==") format("woff2"),url("") format("truetype")}"#}]),
+        json!([]),
+    );
+    let (html, _) = freeze(&doc, &HashMap::new(), FreezeOpts::default());
+    assert!(html.contains(r#"src:url("data:font/woff2;base64,AA==") format("woff2"),local("")}"#), "{html}");
+    assert!(html.contains(r#"class="l""#) && !html.contains("preload"), "{html}");
 }
 
 #[test]

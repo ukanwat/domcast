@@ -281,6 +281,10 @@ export function sanitizeCss(
   urls(/url\(\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|([^)'"]*))\s*\)/gi, "url(", ")", 'url("")');
   urls(/@import\s+(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)')/gi, "@import ", "", "/* blocked */");
 
+  // A font source with no bytes (`url("")`: never downloaded when recorded) is no source: WebKit
+  // would load the page itself as the font. `local("")` holds its place and names no font.
+  out = out.replace(/@font-face[^}]*/gi, (m) => m.replace(/url\(\s*(""|'')?\s*\)(\s*(format|tech)\([^)]*\))*/gi, 'local("")'));
+
   // Neutralize legacy CSS script execution sinks
   out = out.replace(/expression\s*\(/gi, "dc-blocked(");
   out = out.replace(/(-moz-binding|behavior)\s*:/gi, "/* blocked */ --dc-blocked:");

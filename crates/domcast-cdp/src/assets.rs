@@ -580,8 +580,8 @@ fn inline_css(
 
     // 2. Every URL token: the packed asset, a self-contained URL, or nothing (the one rule).
     let mapped = domcast_format::map_css_urls(&inlined, |raw| packed_url(raw.trim(), base, url_to_hash));
-    // 3. A font face whose sources the browser never loaded rendered nothing: drop it.
-    domcast_format::drop_dead_font_faces(&mapped)
+    // 3. A font source the browser never loaded rendered nothing: drop it.
+    domcast_format::drop_dead_font_sources(&mapped)
 }
 
 fn lookup_url_hash<'a>(
