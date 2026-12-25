@@ -223,7 +223,7 @@ Building from source needs Rust and a C compiler. [CONTRIBUTING.md](CONTRIBUTING
 
 - [Getting started](https://ukanwat.github.io/domcast/docs/getting-started/) and [every command](https://ukanwat.github.io/domcast/docs/cli/)
 - [Examples](examples/): a custom player, a guided tour, a scroll-driven hero, a Remotion video
-- [`packages/`](packages/): the player, React and Playwright bindings, the Chrome extension, and the CLI's core as WebAssembly. They aren't on npm or the Chrome Web Store yet
+- [`packages/`](packages/): the player, React and Playwright bindings, the Chrome extension, and the CLI's core as WebAssembly. On npm as `@domcast/player`, `core`, `engine`, `playwright`, `react` and `remotion`. The extension isn't on the Chrome Web Store yet
 - [DESIGN.md](DESIGN.md) and [ARCHITECTURE.md](ARCHITECTURE.md): how it works and why
 
 MIT. A personal project by [Utkarsh Kanwat](https://utkarshkanwat.com).

@@ -11,6 +11,10 @@ pixel tiles, synced media and audio tracks, recorded animations and transitions,
 recording is mounted in a sandboxed iframe with a strict CSP: scripts from the recording don't
 run and it can't make network requests.
 
+```sh
+npm install @domcast/player
+```
+
 ## Element
 
 ```html
@@ -18,7 +22,7 @@ run and it can't make network requests.
 <domcast-player src="demo.dcast" controls copy-mode search autoplay loop></domcast-player>
 ```
 
-Download [player.min.js](https://ukanwat.github.io/domcast/assets/player.min.js), [media.min.js](https://ukanwat.github.io/domcast/assets/media.min.js) and [steps.min.js](https://ukanwat.github.io/domcast/assets/steps.min.js), and host them in one folder.
+Without npm, download [player.min.js](https://ukanwat.github.io/domcast/assets/player.min.js), [media.min.js](https://ukanwat.github.io/domcast/assets/media.min.js) and [steps.min.js](https://ukanwat.github.io/domcast/assets/steps.min.js), and host them in one folder.
 
 The player needs `media.min.js` next to it. It loads it only for
 recordings that need it (pixel tiles for canvas, WebGL and MSE video, and the rest listed above),

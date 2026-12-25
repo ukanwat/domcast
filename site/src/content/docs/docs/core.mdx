@@ -8,6 +8,10 @@ optimises `.dcast` recordings in Node or the browser. It isn't a port: it's `dom
 `domcast-opt` compiled to WebAssembly, and its tests run every operation through both the CLI and the
 package and require identical output.
 
+```sh
+npm install @domcast/core
+```
+
 ```js
 import { readFile, writeFile } from "node:fs/promises";
 import { inspect, search, patch, redactPii, verifyNoPii, trim } from "@domcast/core";
