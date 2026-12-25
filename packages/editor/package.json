@@ -1,6 +1,6 @@
 {
   "name": "@domcast/editor",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Standalone static .dcast editor: preview, trim and redact recordings locally with @domcast/player and @domcast/core.",
   "private": true,
   "type": "module",

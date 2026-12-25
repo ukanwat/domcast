@@ -1,6 +1,6 @@
 {
   "name": "@domcast/engine",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "domcast's CDP recording engine (the CLI's recorder) compiled to WebAssembly, driven through any JS CDP transport: Playwright CDPSession, chrome.debugger.",
   "repository": {
     "type": "git",

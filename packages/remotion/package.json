@@ -1,6 +1,6 @@
 {
   "name": "@domcast/remotion",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Remotion adapter for @domcast/player with deterministic frame seeking and delayRender/fonts.ready synchronization.",
   "repository": {
     "type": "git",

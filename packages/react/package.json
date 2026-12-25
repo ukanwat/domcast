@@ -1,6 +1,6 @@
 {
   "name": "@domcast/react",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "React hooks and <DomcastPlayer> component wrapping @domcast/player.",
   "repository": {
     "type": "git",

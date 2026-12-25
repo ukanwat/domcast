@@ -1,6 +1,6 @@
 {
   "name": "@domcast/extension",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Chrome MV3 extension: records a tab with domcast's CDP engine (WebAssembly) over chrome.debugger; opens the standalone editor to trim and redact.",
   "private": true,
   "type": "module",
