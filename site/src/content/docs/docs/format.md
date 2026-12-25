@@ -198,7 +198,7 @@ export interface StyleSheetRecord {
 
 export interface InputState {
   id: number;
-  val?: string;                // masked to "••••" for input[type=password]
+  val?: string;                // "••••" for a password, card or one-time-code field with anything in it; "" when empty
   chk?: boolean;
   sel?: number;
 }
@@ -387,6 +387,7 @@ Both `domcast-format::sanitize` (Rust) and `@domcast/player` (JS) MUST enforce i
 - **Forbidden `<meta>`:** any `<meta>` with `http-equiv` matching `refresh` or `content-security-policy` (case-insensitive)
 - **Forbidden attributes:** any attribute starting with `on` (e.g., `onclick`, `onerror`, `onload`), `autofocus` (page behaviour; focus is recorded state), `srcdoc` on `<iframe>`, `data-dc-s` (the replay's interaction state, below)
 - **Forbidden URI schemes** in `href`, `src`, `xlink:href`, `action`, `formaction`, `poster`, `data`, CSS `url(...)`: `javascript:`, `vbscript:`, `data:text/html`
+- **Nothing to load:** a replayed `<link>` gets no `href` and no `rel`. A font source with no captured bytes (`url("")` in `@font-face`) is no source: `local("")` takes its place.
 - **Replay is a closed document:** clicks never navigate the replay or change its recorded state (capture-phase `preventDefault`); a clicked link is reported to the embedder (`player.on("link", {ms, href, nodeId})`), which decides what to do.
 - **Interaction state is recorded state:** in style-rule selectors only (not at-rule preludes, declarations, strings, comments, escapes, or after a pseudo-element) the player rewrites `:hover`, `:active`, `:focus`, `:focus-visible`, `:focus-within` to `[data-dc-s~=hover]`, `[data-dc-s~=active]`, `[data-dc-s~=focus]`, `[data-dc-s~=focus-visible]`, `[data-dc-s~=focus-within]` and `:defined` to `:not([data-dc-undefined])`, and sets those tokens of `data-dc-s` from `ptr` (`hover` chain; `:active` and `:focus-within` on the element and its flat-tree ancestors). Same specificity as the pseudo-class. The state lives in an attribute no recording writes, so a recorded `class` write never clears it; after a keyframe rebuild the player restores the focus, hover chain and pressed element as of that time (the recorder also re-states them after every `kf`).
 - **Iframe replay sandbox:** `<iframe sandbox="allow-same-origin">` (NEVER `allow-scripts`), with injected `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline' blob: data:; img-src blob: data:; font-src blob: data:; media-src blob: data:;">`.

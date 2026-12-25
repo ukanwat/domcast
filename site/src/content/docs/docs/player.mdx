@@ -6,7 +6,7 @@ description: "@domcast/player: the <domcast-player> element and the headless JS 
 import StepsDemo from "../../../components/StepsDemo.astro";
 
 `@domcast/player` plays `.dcast` files in the browser. It has no dependencies; the standalone
-bundle (`player.min.js`) is 16,104 B gzipped, and the build fails above 16,384 B. Recordings with
+bundle (`player.min.js`) is 16,217 B gzipped, and the build fails above 16,384 B. Recordings with
 pixel tiles, synced media and audio tracks, recorded animations and transitions, a top layer (modal dialogs, popovers) or `content-visibility: auto` boxes also load `media.min.js` (8,511 B gzipped). The
 recording is mounted in a sandboxed iframe with a strict CSP: scripts from the recording don't
 run and it can't make network requests.
@@ -47,7 +47,7 @@ Restart. The steps come from the clicks in the file, so any recording with click
 <StepsDemo />
 
 Host these files together: `player.min.js`, `steps.min.js`, and `media.min.js` for recordings that
-need it. If `steps.min.js` can't be loaded, the element logs a console error, fires `error` and
+need it. An `.html` export of your own page (`--wrapper`) already includes them. If `steps.min.js` can't be loaded, the element logs a console error, fires `error` and
 shows its normal controls.
 
 To add text to a step, annotate the recording at the click's time (`domcast inspect` prints it):
@@ -66,6 +66,8 @@ The element fires `step` each time it waits and `finish` at the end:
 el.addEventListener("step", (e) => {});   // e.detail: { index, count, ms, nodeId?, text? }, index from 0
 el.addEventListener("finish", () => {});
 ```
+
+In React, use `<DomcastPlayer src="demo.dcast" steps onStep={…} onFinish={…} />` from `@domcast/react`.
 
 - A double click is one step. A drag that ends in a click, like a slider, plays after the stop.
   Typing between clicks just plays.
