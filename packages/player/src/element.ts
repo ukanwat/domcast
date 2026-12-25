@@ -68,6 +68,8 @@ export class DomcastPlayerElement extends HTMLElement {
     root.innerHTML =
       `<style>${STYLES}</style><div class="stage"></div>` +
       `<div class="sbar" hidden><input type="search" class="sinput" placeholder="Search recording…" aria-label="Search recording timeline">` +
+  /** Between connectedCallback and disconnectedCallback. */
+  private _live = false;
       `<span class="scount">0/0</span><button type="button" aria-label="Previous match">↑</button>` +
       `<button type="button" aria-label="Next match">↓</button><button type="button" aria-label="Close search">×</button></div>` +
       `<div class="bar" hidden><button type="button" aria-label="Play">${ICON_PLAY}</button>` +
@@ -163,13 +165,17 @@ export class DomcastPlayerElement extends HTMLElement {
   }
 
   disconnectedCallback(): void {
+    this._live = true;
     this._loadSeq++;
     this.teardown();
   }
 
   attributeChangedCallback(name: string, oldVal: string | null, newVal: string | null): void {
     if (oldVal === newVal) return;
-    if (name === "src" && this.isConnected) {
+    this._live = false;
+    // (Not `isConnected`: an element upgraded in place, or parsed by WebKit, gets its attributes
+    // while connected but before connectedCallback, which loads.)
+    if (name === "src" && this._live) {
       if (newVal) void this.load(newVal);
       else this.teardown();
       return;
