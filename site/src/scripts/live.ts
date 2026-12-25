@@ -8,7 +8,7 @@
 // here. Nothing of this loads until the section is near.
 type Entry = [number, string, ...(string | number)[]];
 type Data = { hello: Record<string, unknown>; t0: number; viewport: { width: number; height: number }; log: Entry[]; frames: { at: number; data: ArrayBuffer }[] };
-type LivePlayer = { destroy(): void; trace(): { frames: { emit: number; applied: number }[] }; cursor?(): { x: number; y: number; pressed?: boolean } | null };
+type LivePlayer = { destroy(): void; trace(): { frames: { emit: number; arrived: number; applied: number }[] }; cursor?(): { x: number; y: number; pressed?: boolean } | null };
 type App = Window & { slackwater?: { play(log: Entry[], t0: number, on: (x: number, y: number, k: string) => void): (ms: number) => boolean } };
 
 const NET = 40; // simulated one-way network, ms
@@ -102,7 +102,9 @@ export function mountDuo(root: HTMLElement) {
       send(b: Uint8Array) { // clock probes cross the same simulated network, both ways
         if (b[0] !== 5) return;
         const { clientTime } = JSON.parse(new TextDecoder().decode(b.subarray(5)));
-        setTimeout(() => { const serverTime = wall(); setTimeout(() => this.onmessage?.({ data: frame(6, { serverTime, clientTime }) }), NET); }, NET);
+        // Server and viewer are on one clock here, so the answer says "no offset" however late a
+        // busy page runs these timers.
+        setTimeout(() => this.onmessage?.({ data: frame(6, { serverTime: (clientTime + wall()) / 2, clientTime }) }), 2 * NET);
       }
     }
     window.WebSocket = function (url: string, p?: string | string[]) { return url === key ? new Sock() : new Native(url, p); } as unknown as typeof WebSocket;
@@ -128,7 +130,9 @@ export function mountDuo(root: HTMLElement) {
       frameUp();
       if (now - shown > 400) {
         shown = now;
-        const f = player.trace().frames.slice(-12).map((x) => x.applied - x.emit).sort((a, b) => a - b);
+        // Only what arrived since the start: the page before it came all at once, its times still
+        // on the clock of `start` above (`arrived` is this page's clock, so is `t`).
+        const f = player.trace().frames.filter((x) => x.arrived >= t).slice(-12).map((x) => x.applied - x.emit).sort((a, b) => a - b);
         if (f.length && now > 700) ms.textContent = `${Math.round(f[f.length >> 1])} ms`;
       }
       if (now > last + NET + 1800) { over ||= 1; if (seen) return void play(); }
