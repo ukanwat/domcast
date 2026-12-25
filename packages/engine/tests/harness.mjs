@@ -114,17 +114,24 @@ export function launchChromePipe({ args: extraArgs = [], downloadDir } = {}) {
         continue;
       }
       const p = pending.get(msg.id);
+      if (!p) continue;
       pending.delete(msg.id);
       if (msg.error) p.reject(Object.assign(new Error(`${p.method}: ${msg.error.message}`), msg.error));
       else p.resolve(msg.result);
     }
   });
-  const send = (method, params = {}, sessionId) =>
-    new Promise((resolve, reject) => {
+  let closed = false;
+  const gone = (method) => Object.assign(new Error(`${method}: Chrome is closed`), { disconnected: true });
+  const send = (method, params = {}, sessionId) => {
+    const answer = new Promise((resolve, reject) => {
+      if (closed) return reject(gone(method));
       const id = ++nextId;
       pending.set(id, { resolve, reject, method });
       toChrome.write(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }) + "\0");
     });
+    answer.catch(() => {}); // (one nobody waits for any more may still fail when Chrome closes)
+    return answer;
+  };
   /** Evaluates `expression` (awaiting promises) in a flat session; returns the value or throws. */
   const evaluate = async (sessionId, expression) => {
     const r = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }, sessionId);
@@ -135,8 +142,12 @@ export function launchChromePipe({ args: extraArgs = [], downloadDir } = {}) {
     send,
     evaluate,
     on: (l) => (listeners.add(l), () => listeners.delete(l)),
+    /** Kills Chrome; every command still waiting, or sent later, fails: nothing waits on it. */
     close() {
-      proc.kill();
+      closed = true;
+      for (const p of pending.values()) p.reject(gone(p.method));
+      pending.clear();
+      proc.kill("SIGKILL");
       setTimeout(() => rmSync(profile, { recursive: true, force: true }), 500);
     },
   };

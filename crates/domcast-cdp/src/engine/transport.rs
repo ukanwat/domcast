@@ -121,6 +121,47 @@ pub trait CdpTransport: MaybeSend + MaybeSync {
     fn dialog(&self) -> (Option<Value>, Option<Value>) {
         (None, None)
     }
+
+    /// Resolves once a JS dialog is open: the page answers nothing sent to it until it closes,
+    /// so whoever waits on it stops waiting. Default: never.
+    fn dialog_opened(&self) -> impl Future<Output = ()> + MaybeSend {
+        std::future::pending()
+    }
+}
+
+/// What a transport knows of the page's JS dialog (see [`CdpTransport::dialog`]), told of each
+/// page event as it arrives.
+#[derive(Default)]
+pub struct DialogState(std::sync::Mutex<(Option<Value>, Option<Value>, Option<std::task::Waker>)>);
+
+impl DialogState {
+    pub fn on_event(&self, method: &str, params: &Value) {
+        let mut d = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match method {
+            "Page.javascriptDialogOpening" => {
+                d.0 = Some(params.clone());
+                if let Some(w) = d.2.take() {
+                    w.wake();
+                }
+            }
+            "Page.javascriptDialogClosed" => (d.0, d.1) = (None, Some(params.clone())),
+            _ => {}
+        }
+    }
+
+    pub fn get(&self) -> (Option<Value>, Option<Value>) {
+        let d = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        (d.0.clone(), d.1.clone())
+    }
+
+    /// See [`CdpTransport::dialog_opened`]. One waiter at a time (the tick).
+    pub fn opened(&self) -> impl Future<Output = ()> + '_ {
+        std::future::poll_fn(|cx| {
+            let mut d = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            d.2 = Some(cx.waker().clone());
+            if d.0.is_some() { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }
+        })
+    }
 }
 
 /// Monotonic millisecond clock injected by the host (`Instant` natively, `performance.now()` in JS).

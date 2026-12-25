@@ -6,7 +6,7 @@ use crate::chrome::{
 };
 use crate::client::{CdpClient, CdpError, CdpEvent};
 use crate::engine::{
-    CdpTransport, RecordOpts, RecordingSession, SessionError, TransportError,
+    CdpTransport, DialogState, RecordOpts, RecordingSession, SessionError, TransportError,
     TransportEvent,
 };
 use chrono::Utc;
@@ -53,7 +53,7 @@ pub struct WsTransport {
     /// `seq` of the last event handed to the event loop.
     returned: std::sync::atomic::AtomicU64,
     /// The page's open JS dialog and the last close (see [`CdpTransport::dialog`]).
-    dialog: Arc<std::sync::Mutex<(Option<Value>, Option<Value>)>>,
+    dialog: Arc<DialogState>,
 }
 
 impl WsTransport {
@@ -61,20 +61,13 @@ impl WsTransport {
     pub fn new(client: CdpClient, session_id: Option<String>) -> Self {
         let events = Mutex::new(client.subscribe());
         // Dialog events on their own receiver: never behind the event loop.
-        let dialog: Arc<std::sync::Mutex<(Option<Value>, Option<Value>)>> = Arc::default();
+        let dialog: Arc<DialogState> = Arc::default();
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let (mut rx, d, me) = (client.subscribe(), dialog.clone(), session_id.clone());
             rt.spawn(async move {
                 loop {
                     match rx.recv().await {
-                        Ok(ev) if ev.session_id == me => {
-                            let mut d = d.lock().unwrap_or_else(|e| e.into_inner());
-                            match ev.method.as_str() {
-                                "Page.javascriptDialogOpening" => d.0 = Some(ev.params),
-                                "Page.javascriptDialogClosed" => *d = (None, Some(ev.params)),
-                                _ => {}
-                            }
-                        }
+                        Ok(ev) if ev.session_id == me => d.on_event(&ev.method, &ev.params),
                         Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
@@ -116,7 +109,11 @@ impl WsTransport {
 
 impl CdpTransport for WsTransport {
     fn dialog(&self) -> (Option<Value>, Option<Value>) {
-        self.dialog.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.dialog.get()
+    }
+
+    async fn dialog_opened(&self) {
+        self.dialog.opened().await
     }
 
     async fn send(&self, session: Option<&str>, method: &str, params: Value) -> Result<Value, TransportError> {

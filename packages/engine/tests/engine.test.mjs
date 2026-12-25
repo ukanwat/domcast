@@ -4,8 +4,25 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { gunzipSync } from "node:zlib";
-import { record, recordingMetrics } from "../lib/node.js";
+import { record as recordPage, recordingMetrics } from "../lib/node.js";
 import { CHROME, launchChromePipe, metricsDiff, serve, sleep } from "./harness.mjs";
+
+const opened = [];
+/** `record`, ended with its test whatever happens in it (a recording left running keeps the
+ *  process alive). */
+const record = async (...args) => {
+  const rec = await recordPage(...args);
+  opened.push(rec);
+  return rec;
+};
+
+/** Closes a test's Chrome and site, then its recordings (which then wait on nothing). */
+async function end(chrome, site) {
+  chrome.close();
+  site.server.closeAllConnections();
+  site.close();
+  await Promise.all(opened.splice(0).map((rec) => rec.stop().catch(() => {})));
+}
 
 test("records a page through any JS CDP transport", { skip: !CHROME && "no Chrome" }, async () => {
   const site = await serve();
@@ -35,8 +52,7 @@ test("records a page through any JS CDP transport", { skip: !CHROME && "no Chrom
     assert.ok(replay.words >= 40, `words ${replay.words}`);
     await assert.rejects(rec.stop(), /already stopped/);
   } finally {
-    chrome.close();
-    site.close();
+    await end(chrome, site);
   }
 });
 
@@ -98,10 +114,57 @@ test("a JS dialog holds reads and never holds stop", { skip: !CHROME && "no Chro
     assert.ok(between.includes('"no"'), "the page's state after the answer is recorded");
     await chrome.send("Page.handleJavaScriptDialog", { accept: true }, page);
   } finally {
-    chrome.close();
-    site.close();
+    await end(chrome, site);
   }
 });
+
+// A read the page can't answer until the dialog closes must not keep the recording from it: the
+// dialog here opens just before a state read is sent (which happens by chance on any page).
+for (const answerDialogs of [false, true]) {
+  test(`a JS dialog that opens during a read is reported and ${answerDialogs ? "answered" : "recorded"}`, { skip: !CHROME && "no Chrome" }, async () => {
+    const site = await serve();
+    const chrome = launchChromePipe();
+    try {
+      const { targetId } = await chrome.send("Target.createTarget", { url: "about:blank" });
+      const { sessionId: page } = await chrome.send("Target.attachToTarget", { targetId, flatten: true });
+      let armed = false;
+      let held;
+      const transport = {
+        send: async (sessionId, method, params) => {
+          if (armed && !sessionId && /^(DOM|DOMSnapshot|Runtime)\./.test(method)) {
+            armed = false;
+            held = method;
+            const shown = new Promise((r) => chrome.on((m) => m.method === "Page.javascriptDialogOpening" && r()));
+            await chrome.evaluate(page, "setTimeout(ask), 0");
+            await shown;
+          }
+          return chrome.send(method, params, sessionId ?? page);
+        },
+        subscribe: (listener) => chrome.on((m) => m.sessionId && listener(m.method, m.params ?? {}, m.sessionId === page ? undefined : m.sessionId)),
+      };
+      const rec = await record(transport, { url: `http://127.0.0.1:${site.port}/dialog.html`, emulate: true, answerDialogs });
+      armed = true;
+      await bounded(waitFor(() => held), 10_000, "no read was sent");
+      if (!answerDialogs) {
+        await bounded(waitFor(async () => (await rec.status()).dialog?.message === "Sure?"), 5_000, `the recording never saw the dialog (${held} in flight)`);
+        await chrome.send("Page.handleJavaScriptDialog", { accept: false }, page);
+      }
+      await bounded(waitFor(async () => (await chrome.evaluate(page, "p.textContent")) === "no"), 5_000, "the dialog was never answered");
+      const after = (await rec.status()).reads.reads;
+      await bounded(waitFor(async () => (await rec.status()).reads.reads >= after + 2), 10_000, "no read after the dialog closed");
+      const { bytes, report } = await bounded(rec.stop(), 15_000, "stop never ended");
+      assert.equal(report.selfCheck.ok, true, JSON.stringify(report.selfCheck));
+      const events = dcastEvents(bytes);
+      const marks = events.filter(([, c, p]) => c === "mark" && p.name === "dialog");
+      assert.deepEqual(marks.map(([, , p]) => p.data), [{ type: "confirm", message: "Sure?", default: "" }, { closed: true, accept: false, text: "" }]);
+      // What the page did with the answer is after it in the timeline.
+      const no = events.find((e) => JSON.stringify(e[2]).includes('"no"'));
+      assert.ok(no && events.indexOf(no) > events.indexOf(marks[1]), "the answer's effect is recorded after it");
+    } finally {
+      await end(chrome, site);
+    }
+  });
+}
 
 /** `p`, or a failure naming what never happened. */
 function bounded(p, ms, what) {

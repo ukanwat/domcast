@@ -437,12 +437,20 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
     }
 
     /// Resolves once a top-level commit replaced document generation `doc` (the engine handled
-    /// it). Only the tick's chain waits on it (one at a time).
-    fn superseded(&self, doc: u64) -> impl std::future::Future<Output = ()> + '_ {
-        std::future::poll_fn(move |cx| {
+    /// it), or a JS dialog the engine does not know yet blocks the page. Only the tick's chain
+    /// waits on it (one at a time).
+    async fn superseded(&self, doc: u64) {
+        let dialog = async {
+            if self.engine().dialog().is_some() {
+                std::future::pending::<()>().await;
+            }
+            self.transport.dialog_opened().await
+        };
+        let commit = std::future::poll_fn(move |cx| {
             *self.commit_waker.lock().unwrap_or_else(|e| e.into_inner()) = Some(cx.waker().clone());
             if self.engine().doc_gen() != doc { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }
-        })
+        });
+        futures_util::future::select(commit, Box::pin(dialog)).await;
     }
 
     /// `ordered`: results are fed back only after every event that preceded them on the wire
@@ -451,7 +459,10 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
     /// (and such follow-ups) go to [`Self::pump`] (the event loop and the tick). `abandon`: the
     /// chain reads the current document (the tick's): once a top-level commit replaces it, its
     /// reads are abandoned, in flight or queued (their answers are ignored), so the new
-    /// document's reads never wait on the old one's.
+    /// document's reads never wait on the old one's. So they are when a JS dialog opens: they
+    /// would be answered only once it closes, partly with what the page did after it, and the
+    /// next tick is what records, shows and (if asked) answers the dialog, whose close asks for
+    /// a new read.
     async fn run_cmds(&self, cmds: Vec<CdpCommand>, ordered: bool, defer: bool) -> Result<(), SessionError> {
         let cmds = if defer { self.defer_all(cmds) } else { cmds };
         self.run_chain(cmds, ordered, defer, false).await
@@ -501,7 +512,8 @@ impl<T: CdpTransport, S: EventSink> RecordingSession<T, S> {
                         None => Some(all.await),
                     };
                     let Some(answers) = answers else {
-                        // Their answers would describe a dead document: dropped in flight.
+                        // Their answers would describe a dead document (or wait on a dialog):
+                        // dropped in flight.
                         abandoned = true;
                         continue;
                     };

@@ -3,7 +3,7 @@
 
 use crate::metrics::{archive_end_metrics, tree_metrics};
 use domcast_cdp::engine::{
-    CdpTransport, RecordOpts, RecordingSession, TransportError, TransportEvent,
+    CdpTransport, DialogState, RecordOpts, RecordingSession, TransportError, TransportEvent,
 };
 use domcast_format::{ColorScheme, DcastArchive, EventPayload};
 use futures_channel::{mpsc, oneshot};
@@ -77,7 +77,7 @@ struct JsTransport {
     events: Mutex<mpsc::UnboundedReceiver<TransportEvent>>,
     /// The page's open JS dialog and the last close, set as `pushEvent` receives them (ahead of
     /// the event loop, as the native `WsTransport` sees them; see [`CdpTransport::dialog`]).
-    dialog: RefCell<(Option<Value>, Option<Value>)>,
+    dialog: DialogState,
 }
 
 impl CdpTransport for JsTransport {
@@ -96,7 +96,11 @@ impl CdpTransport for JsTransport {
     }
 
     fn dialog(&self) -> (Option<Value>, Option<Value>) {
-        self.dialog.borrow().clone()
+        self.dialog.get()
+    }
+
+    async fn dialog_opened(&self) {
+        self.dialog.opened().await
     }
 }
 
@@ -175,7 +179,7 @@ impl Recorder {
         let t0 = now.call0(&perf).ok().and_then(|v| v.as_f64()).unwrap_or(0.0);
         let clock = move || (now.call0(&perf).ok().and_then(|v| v.as_f64()).unwrap_or(t0) - t0).max(0.0) as u64;
         let created_at = js_sys::Date::new_0().to_iso_string().as_string().unwrap_or_default();
-        let transport = JsTransport { send, events: Mutex::new(rx), dialog: RefCell::default() };
+        let transport = JsTransport { send, events: Mutex::new(rx), dialog: DialogState::default() };
         Ok(Recorder {
             inner: Rc::new(Inner {
                 session: RecordingSession::new(transport, opts, created_at, clock),
@@ -203,12 +207,7 @@ impl Recorder {
             }
         };
         if page {
-            let mut d = self.inner.session.transport().dialog.borrow_mut();
-            match method.as_str() {
-                "Page.javascriptDialogOpening" => d.0 = Some(params.clone()),
-                "Page.javascriptDialogClosed" => *d = (None, Some(params.clone())),
-                _ => {}
-            }
+            self.inner.session.transport().dialog.on_event(&method, &params);
         }
         let ev = match session_id {
             Some(s) => TransportEvent::child(method, params, s),
