@@ -422,6 +422,9 @@ synced media and audio tracks, recorded animations and transitions, a top layer 
 popovers) or `content-visibility: auto` boxes. `player-live.min.js` is `player.min.js` plus the
 experimental live mode (`src="ws://…"`, §2.6).
 
+With no height set, the element is as wide as its container and as tall as the recording's shape
+makes it, plus its bar. Set a height and the replay fits inside.
+
 `steps` makes it a click-through: it waits before each recorded click with the element highlighted,
 and clicking that element plays on to the next. It needs `steps.min.js` next to `player.min.js`; without it
 the element logs an error, fires `error` and shows its controls. A step's text is the last

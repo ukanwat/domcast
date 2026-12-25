@@ -9,6 +9,6 @@ const files = __FILES__;
 <script is:inline src={`${files}assets/player.min.js`} defer></script>
 <style>
   .steps-demo { container-type: inline-size; margin-block: 1.5rem; }
-  /* The recording is 1280x800; the step bar is 45 px. */
+  /* The height the player takes by itself, kept free from the start so the page does not move. */
   .steps-demo domcast-player { display: flex; height: calc(62.5cqw + 45px); }
 </style>

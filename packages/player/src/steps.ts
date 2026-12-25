@@ -186,7 +186,7 @@ export function attachSteps(el: HTMLElement & { player: DomcastPlayer | null }):
   const back = q<HTMLButtonElement>(bar, ".back");
   const next = q<HTMLButtonElement>(bar, ".next");
   stage.append(layer);
-  root.append(bar);
+  stage.after(bar);
 
   let now = 0;
   let playing = false;

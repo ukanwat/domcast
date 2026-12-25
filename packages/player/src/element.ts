@@ -9,9 +9,14 @@ const ICON_PAUSE = `<svg viewBox="0 0 16 16" width="14" height="14" fill="curren
 const ICON_SEARCH = `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg>`;
 const ICON_COPY = `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="5.5" y="5.5" width="7.5" height="8" rx="1.2"/><path d="M3 10.5V3.5A1 1 0 014 2.5h6"/></svg>`;
 
+// `.wrap` lays out whatever `display` the page gives the element, in the height it has: its own, or
+// the content's within its min-height and max-height. (The player's stage is absolute: WebKit
+// resolves its 100% against the height .stage had before it grew or shrank.)
 const STYLES = `
 :host{display:flex;flex-direction:column;position:relative;background:#111318;color:#f4f5f7;font:12px/1.4 ui-sans-serif,system-ui,-apple-system,sans-serif;overflow:hidden;border-radius:6px;min-height:120px}
-.stage{flex:1;position:relative;min-height:0;width:100%}
+.wrap{display:flex;flex-direction:column;flex:1;height:100%;width:100%;min-height:inherit;max-height:inherit}
+.stage{flex:1;position:relative;min-height:0;width:100%;aspect-ratio:16/10}
+[data-dc-stage]{position:absolute!important}
 .bar{display:flex;align-items:center;gap:8px;padding:6px 10px;background:#161922;border-top:1px solid #262b38;user-select:none}
 .bar[hidden],.sbar[hidden]{display:none}
 button{display:inline-flex;align-items:center;justify-content:center;gap:4px;min-width:28px;height:28px;padding:0 6px;border:0;border-radius:4px;background:transparent;color:#e5e8ef;font:inherit;cursor:pointer;font-variant-numeric:tabular-nums}
@@ -63,16 +68,16 @@ export class DomcastPlayerElement extends Base {
   private _hits: SearchHit[] = [];
   private _hitIdx = -1;
   private _loadSeq = 0;
+  /** Between connectedCallback and disconnectedCallback. */
+  private _live = false;
 
   constructor() {
     super();
     const root = this.attachShadow({ mode: "open" });
     // Static player chrome (no recorded data): one template, then look the parts up.
     root.innerHTML =
-      `<style>${STYLES}</style><div class="stage"></div>` +
+      `<style>${STYLES}</style><div class="wrap"><div class="stage"></div>` +
       `<div class="sbar" hidden><input type="search" class="sinput" placeholder="Search recording…" aria-label="Search recording timeline">` +
-  /** Between connectedCallback and disconnectedCallback. */
-  private _live = false;
       `<span class="scount">0/0</span><button type="button" aria-label="Previous match">↑</button>` +
       `<button type="button" aria-label="Next match">↓</button><button type="button" aria-label="Close search">×</button></div>` +
       `<div class="bar" hidden><button type="button" aria-label="Play">${ICON_PLAY}</button>` +
@@ -80,7 +85,7 @@ export class DomcastPlayerElement extends Base {
       `<span class="time">0:00 / 0:00</span>` +
       `<button type="button" aria-label="Playback speed">1×</button>` +
       `<button type="button" aria-label="Toggle text copy mode" aria-pressed="false">${ICON_COPY}</button>` +
-      `<button type="button" aria-label="Search timeline" aria-expanded="false">${ICON_SEARCH}</button></div>`;
+      `<button type="button" aria-label="Search timeline" aria-expanded="false">${ICON_SEARCH}</button></div></div>`;
     const q = <T extends Element>(sel: string) => root.querySelector(sel) as T;
     const btn = (label: string) => q<HTMLButtonElement>(`button[aria-label="${label}"]`);
     this._stage = q(".stage");
@@ -160,22 +165,20 @@ export class DomcastPlayerElement extends Base {
   }
 
   connectedCallback(): void {
+    this._live = true;
     this.syncAttributes();
     const src = this.getAttribute("src");
-    if (src && !this._player) {
-      void this.load(src);
-    }
+    if (src) void this.load(src);
   }
 
   disconnectedCallback(): void {
-    this._live = true;
+    this._live = false;
     this._loadSeq++;
     this.teardown();
   }
 
   attributeChangedCallback(name: string, oldVal: string | null, newVal: string | null): void {
     if (oldVal === newVal) return;
-    this._live = false;
     // (Not `isConnected`: an element upgraded in place, or parsed by WebKit, gets its attributes
     // while connected but before connectedCallback, which loads.)
     if (name === "src" && this._live) {
@@ -233,6 +236,8 @@ export class DomcastPlayerElement extends Base {
     }
     this._player = player;
     const meta = player.meta();
+    // With no height set on it, the element takes the recording's shape, plus its bars.
+    this._stage.style.aspectRatio = `${meta.viewport.w}/${meta.viewport.h}`;
     this._duration = meta.durationMs;
     this._scrub.max = String(meta.durationMs);
     this._timeEl.textContent = `0:00 / ${fmtTime(meta.durationMs)}`;
